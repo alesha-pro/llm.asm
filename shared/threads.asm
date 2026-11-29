@@ -34,6 +34,7 @@ extern sys_mmap_anon
 extern sys_detect_cpus
 extern matmul_q8_0_range
 %if FAST_Q8
+extern matmul_init_cpu_features
 extern quantize_x_q8_0
 extern gqa_attn_range
 %endif
@@ -105,6 +106,11 @@ tp_init:
     inc     rcx
     jmp     .clr_lp
 .clr_done:
+
+%if FAST_Q8
+    ; Detect SIMD capabilities once, before creating worker threads.
+    call    matmul_init_cpu_features
+%endif
 
     cmp     rdi, 1
     jle     .set_spin
