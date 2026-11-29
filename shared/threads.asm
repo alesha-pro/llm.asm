@@ -110,6 +110,7 @@ tp_init:
 %if FAST_Q8
     ; Detect SIMD capabilities once, before creating worker threads.
     call    matmul_init_cpu_features
+    mov     rdi, [rel tp_n_threads]
 %endif
 
     cmp     rdi, 1
