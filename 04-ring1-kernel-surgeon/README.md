@@ -85,6 +85,15 @@ make hv          # Build only build/surgeon.elf (75 KB Ring -1 hypervisor)
 make all         # Build surgeon.elf, guest/crash_mod/surgeon_crash.ko, initramfs, and ISO
 ```
 
+### 1b. Windows Console App (host LLM engine only)
+
+The Ring `-1` hypervisor cannot run inside Windows. The same `hv/llm_engine.c` MiniCPM5-2B engine does build as a native Windows `.exe` and runs the 4 built-in `#PF` / `#DE` / `#UD` / `HALT` telemetry prompts. You need MinGW-w64 `gcc` and an AVX2 CPU, and you run it from Git Bash or MSYS2:
+
+```bash
+make win                                              # -> build/surgeon_host.exe (static, needs only system DLLs)
+./build/surgeon_host.exe models/minicpm5-2b-surgeon.r1m   # or set MODEL_R1M
+```
+
 ### 2. Launch Interactive QEMU Nested-SVM + VNC
 
 ```bash
