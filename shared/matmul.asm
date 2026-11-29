@@ -310,9 +310,9 @@ quantize_x_q8_0:
 
 %endmacro
 
-; Macro VNNI: misma distribución de escalas y acumuladores FP32 que AVX2.
-; Los acumuladores enteros temporales son ymm7, ymm13, ymm14 y ymm15.
-; ymm15 queda sobrescrito: debe restaurarse antes de las colas AVX2.
+; VNNI macro: same scale and FP32 accumulator layout as the AVX2 path.
+; Temporary integer accumulators are ymm7, ymm13, ymm14, and ymm15.
+; ymm15 is clobbered and must be restored before processing an AVX2 tail.
 %macro INT8_1ROW_4BLK_VNNI 0
     Q8_PREFETCH [r8 + rbx]
     Q8_PREFETCH [r8 + rbx + 64]
@@ -449,9 +449,9 @@ align 16
     jb      .blk4_f32_vnni
 
 .tail_f32:
-    vpbroadcastw ymm15, [rel q8_one16]
     cmp     rbx, r15
     jae     .red_f32
+    vpbroadcastw ymm15, [rel q8_one16]
     vmovdqa    ymm4, [r11 + rbx]
     vpabsb     ymm5, ymm4
     vmovdqu    ymm6, [rax + rbx]
@@ -539,9 +539,9 @@ align 16
     jb      .blk4_f16_vnni
 
 .tail_f16:
-    vpbroadcastw ymm15, [rel q8_one16]
     cmp     rbx, r15
     jae     .red_f16
+    vpbroadcastw ymm15, [rel q8_one16]
     vmovdqa    ymm4, [r11 + rbx]
     vpabsb     ymm5, ymm4
     vmovdqu    ymm6, [rax + rbx]
