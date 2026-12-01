@@ -1,0 +1,23 @@
+name: VI Base27 Lab
+on:
+  push:
+    paths: ['07-vi-base27-lab/**', '.github/workflows/vi-base27-lab.yml']
+  pull_request:
+    paths: ['07-vi-base27-lab/**', '.github/workflows/vi-base27-lab.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: 07-vi-base27-lab
+    steps:
+      - uses: actions/checkout@v4
+      - run: make test
+      - run: python3 lab.py --steps 40
+      - run: node --check prepare.cjs
+      - run: |
+          python3 -c 'from pathlib import Path; s=Path("index.html").read_text(); Path("/tmp/vi-lab.js").write_text(s.split("<script>")[1].split("</script>")[0])'
+          node --check /tmp/vi-lab.js
