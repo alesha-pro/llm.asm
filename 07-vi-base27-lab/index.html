@@ -1,0 +1,20 @@
+<!doctype html><html lang="vi"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>VI.LLM.ASM | Base27 Lab</title>
+<style>html{color-scheme:dark}body{font:16px system-ui;background:#0b1512;color:#d8eee2;max-width:900px;margin:auto;padding:24px}header{border-bottom:1px solid #345547;padding-bottom:20px}h1{color:#83e9b2}section{background:#12221c;border:1px solid #345547;border-radius:12px;padding:20px;margin:18px 0}textarea,input,button{font:inherit;padding:10px;border:1px solid #527463;border-radius:6px;background:#0a1913;color:inherit;box-sizing:border-box}textarea{width:100%;min-height:90px}button{background:#246b49;cursor:pointer;margin:8px 0}pre{white-space:pre-wrap;overflow-wrap:anywhere}small{color:#a7c3b4}a{color:#83e9b2}</style>
+<header><small>RESEARCH PREVIEW / 0.1</small><h1>VI.LLM.ASM</h1><p>Tiếng Việt · CVNSS4.0 · Base27 · Balanced ternary</p><a href="https://github.com/xulytiengviet/vi.llm.asm">Mã nguồn GitHub</a></header>
+<section><h2>01 / Dữ liệu thực nghiệm CVSS</h2><p>Nhập a–z và dấu cách. Quốc ngữ cần chuyển bằng prepare.cjs với converter được cấp quyền. Demo không tải converter từ mạng.</p><textarea id="corpus" maxlength="100000">toiy iwy tizb vidf toiy iwy tizb vidf toiy iwy tizb vidf</textarea><button id="train">Huấn luyện bigram</button><pre id="stats"></pre></section>
+<section><h2>02 / Dự đoán ký tự</h2><input id="prompt" value="toiy " maxlength="200"><button id="generate">Sinh tối đa 40 ký tự</button><pre id="out"></pre><small>Baseline đếm tần suất, không phải LLM suy luận. Chạy JS tham chiếu, không chạy native Assembly.</small></section>
+<section><h2>03 / Base27 → 3 trit</h2><input id="symbol" value="a" maxlength="1"><button id="encode">Mã hóa</button><pre id="trits"></pre><button id="check">Kiểm tra 27 ký hiệu và dot product</button><pre id="tests"></pre></section>
+<script>
+"use strict";
+const A="abcdefghijklmnopqrstuvwxyz ",$=id=>document.getElementById(id);
+const ids=s=>{if(!/^[a-z ]+$/.test(s))throw Error("Chỉ dùng a-z và dấu cách");return Array.from(s,c=>A.indexOf(c))};
+const tri=i=>[Math.floor(i/9)-1,Math.floor(i/3)%3-1,i%3-1];
+const dot=(x,t)=>x.reduce((s,v,i)=>s+v*t[i],0);
+let m=null;
+function pred(i){const t=Array.from({length:27},(_,k)=>+(i===k));const s=m.map(r=>dot(r,t));return Math.max(...s)>0?s.indexOf(Math.max(...s)):-1}
+function run(id,fn){try{$(id).textContent=fn()}catch(e){$(id).textContent=e.message}}
+$("train").onclick=()=>run("stats",()=>{m=null;const a=ids($("corpus").value),n=Math.floor(a.length*.8);if(n<2)throw Error("Corpus quá ngắn");m=Array.from({length:27},()=>Array(27).fill(0));for(let i=1;i<n;i++)m[a[i]][a[i-1]]=Math.min(127,m[a[i]][a[i-1]]+1);let hit=0,total=0;for(let i=n+1;i<a.length;i++){hit+=+(pred(a[i-1])===a[i]);total++}return JSON.stringify({train_symbols:n,heldout_pairs:total,correct:hit,weights:729,storage:"729 bytes if INT8 packed as bytes"},null,2)});
+$("generate").onclick=()=>run("out",()=>{if(!m)throw Error("Huấn luyện trước");const q=ids($("prompt").value);for(let i=0;i<40;i++){const j=pred(q[q.length-1]);if(j<0)break;q.push(j)}return q.map(i=>A[i]).join("")});
+$("encode").onclick=()=>run("trits",()=>{const i=ids($("symbol").value)[0];return "ID "+i+" → ["+tri(i).join(", ")+"]"});
+$("check").onclick=()=>run("tests",()=>{for(let i=0;i<27;i++){const [a,b,c]=tri(i);if(9*a+3*b+c!==i-13)throw Error("FAIL")}if(dot([-128,127],[-1,1])!==255)throw Error("FAIL");return "PASS: 27 Base27 mappings + 1 dot product reference test"});
+</script></html>
