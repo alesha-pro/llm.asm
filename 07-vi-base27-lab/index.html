@@ -7,7 +7,7 @@
 <script>
 "use strict";
 const A="abcdefghijklmnopqrstuvwxyz ",$=id=>document.getElementById(id);
-const ids=s=>{if(!/^[a-z ]+$/.test(s))throw Error("Chỉ dùng a-z và dấu cách");return Array.from(s,c=>A.indexOf(c))};
+const ids=s=>{if(!s||/[^a-z ]/.test(s))throw Error("Chỉ dùng a-z và dấu cách");return Array.from(s,c=>A.indexOf(c))};
 const tri=i=>[Math.floor(i/9)-1,Math.floor(i/3)%3-1,i%3-1];
 const dot=(x,t)=>x.reduce((s,v,i)=>s+v*t[i],0);
 let m=null;
