@@ -1,0 +1,45 @@
+{
+  "date": "2026-12-01",
+  "environment": {
+    "arch": "x86_64",
+    "gcc": "14.2.0",
+    "node": "22.16.0"
+  },
+  "converter": {
+    "version": "5.0.0-audit-safe",
+    "sha256": "8137cdf0949444f5e7cec215befc9391d768701c9dafc5f93adcf3d0e58ba708",
+    "selfTest": 23,
+    "baseRows": 758,
+    "patches": 336,
+    "ambiguityGroups": 56,
+    "criticalCollisionGroups": 5,
+    "silentReverseOverwrite": 0
+  },
+  "dotParity": {
+    "passed": 1002,
+    "total": 1002
+  },
+  "base27": {
+    "passed": 27,
+    "total": 27
+  },
+  "logitsParity": {
+    "passed": 729,
+    "total": 729
+  },
+  "fixture": {
+    "train": [
+      "toiy iwy tizb vidf",
+      "tizb vidf lal wony wuw cuaz chugj ta",
+      "hocr tizb vidf moig wayl",
+      "mayj tihj xuv lij wony wuw"
+    ],
+    "test": [
+      "chugj ta hocr moig wayl",
+      "toiy hocr wony wuw"
+    ],
+    "correct": 16,
+    "total": 39
+  },
+  "limits": "Local synthetic experiment; no independent corpus or MCU or browser integration test."
+}

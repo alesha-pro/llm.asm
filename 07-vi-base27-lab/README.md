@@ -1,26 +1,16 @@
-# VI.LLM.ASM — Phase 07 / Research preview v0.1
+# VI.LLM.ASM / Terminal Research Lab v0.2
 
-A separate Vietnamese experiment; phases 01–06 remain unchanged. The upstream project's benchmark figures are NOT results of this phase.
+Giao diện trắng đen monospace. Phase 07 độc lập; giữ nguyên phase 01–06. Bigram 27 ký hiệu, 729 trọng số INT8, kernel GNU Assembly x86-64 System V; browser là JS reference. Không phải LLM Transformer, không phải firmware ESP32.
 
-Pipeline: licensed local CVNSS4.0 5.0 Audit-Safe converter → lowercase CVSS character stream → Base27 (a-z + space) → bigram baseline → INT8 × ternary activation dot kernel in GNU x86-64 assembly (Linux System V ABI). This is not a transformer, not full assembly training, not ternary weights, not an ESP32 firmware. No privileged execution or generated machine code.
+## Reproduce (Linux x86-64 / WSL2)
+```sh
+make test
+node reproduce.cjs /path/to/authorized-converter.js
+python3 verify_repro.py
+python3 -m http.server 8000
+```
+Open http://localhost:8000. Browser accepts the exact licensed converter through a local file picker, SHA-256 verified before execution. Requires a secure context (HTTPS or localhost). No upload. No redistribution of converter.
 
-## Reproduce
-On Linux x86-64 (Windows: WSL2), install gcc, make, Python 3; Node.js only for preprocessing.
+Expected fixture: 23 converter tests, 27 Base27 mappings, 1002 native dot cases, 729 logits parity, 16/39 held-out character predictions. Four synthetic training sentences and two synthetic test sentences; not independent quality benchmark. No transitions across documents. Case/punctuation discarded; canonical conversion ambiguous. Keep original text separately.
 
-    cd 07-vi-base27-lab
-    make test
-    python3 lab.py --prompt "toiy " --steps 40
-    node prepare.cjs /path/to/authorized-converter.js input.txt corpus.txt
-    python3 lab.py --corpus corpus.txt --prompt "toiy " --steps 40
-    python3 -m http.server 8000
-
-Open http://localhost:8000/ for the browser lab; JS reference only, no WASM. The converter is deliberately excluded: separately supplied, proprietary, SHA-256 pinned. Punctuation, case and digits are discarded by preprocessing, and canonical decoding can be ambiguous. No claim of lossless reconstruction; retain original text separately. Corpus must be authorized for training.
-
-## Acceptance gates
-- Exact INT32 kernel parity for 1002 deterministic cases; 27 trit round trips; reject unsupported alphabet.
-- Browser reference tests; compare browser and native predictions on same corpus and prompt.
-- Independent Vietnamese corpus split by document, report accuracy and perplexity with a probabilistic baseline before claims of language-model quality.
-- Benchmark native kernel separately from Python overhead, report CPU, compiler, memory and latency; compare against C scalar.
-- Future: ternary weight packing, WASM parity, trained Nano-317K integration, separate MCU port and hardware measurements. No Stable claim.
-
-The new lab code follows the repository MIT license. The converter is not covered by that license.
+Local reference report from 2026-12-01: Linux x86-64, GCC 14.2, Node 22.16. New lab code follows MIT; converter is separately licensed. No claim of Stable. Independent corpus, browser integration testing, device measurements, and actual NanoLLM training are pending.

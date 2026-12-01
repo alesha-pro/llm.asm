@@ -1,0 +1,28 @@
+name: VI Lab Pages
+on:
+  push:
+    branches: [main]
+    paths: ['07-vi-base27-lab/**', '.github/workflows/vi-lab-pages.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+concurrency:
+  group: vi-lab-pages
+  cancel-in-progress: false
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: make -C 07-vi-base27-lab test
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: 07-vi-base27-lab
+      - uses: actions/deploy-pages@v4
+        id: deployment
