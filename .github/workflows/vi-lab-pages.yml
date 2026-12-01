@@ -20,9 +20,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: make -C 07-vi-base27-lab test
+      - run: mkdir -p site && cp 07-vi-base27-lab/index.html 07-vi-base27-lab/evidence.json site/
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with:
-          path: 07-vi-base27-lab
+          path: site
       - uses: actions/deploy-pages@v4
         id: deployment
