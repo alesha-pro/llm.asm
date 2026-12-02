@@ -1069,6 +1069,7 @@ gqa_attn_range:
     mov     x0, x21
     mov     x1, x26
     ldr     x2, [x28, #CTX_HEAD_DIM]
+    prfm    pldl1strm, [x26, x20]          /* prefetch next k row */
     bl      dot_f32_avx2
     ldr     w9, [sp, #G_SC]
     fmov    s1, w9
@@ -1108,6 +1109,7 @@ gqa_attn_range:
     mov     x0, x27
     mov     x1, x26
     ldr     x2, [x28, #CTX_HEAD_DIM]
+    prfm    pldl1strm, [x26, x20]          /* prefetch next v row */
     bl      saxpy_f32_avx2
     add     x26, x26, x20
     add     x25, x25, #1

@@ -10,7 +10,7 @@ read/write/clone/futex). Build here with the cross binutils; run on a Pi 4 with 
 make -C arm64 all                 # -> asm-llm-a64 (~54 KB), test_math-a64
 make -C arm64 ISA=v82 all          # DotProd variant (A76+/Graviton3/Apple M1)
 make -C arm64 ISA=v86 all          # + I8MM (Cortex-A715 / Apple M4-class)
-make -C arm64 ISA=v88 all          # + SVE (Apple M2 Pro/Max, next-gen)
+make -C arm64 ISA=v88 all          # + SVE (Apple M2 Pro/Max, next-gen) — see note below
 ```
 
 ## Verify on the dev box (qemu user emulation)
@@ -29,6 +29,15 @@ v80, cortex-a76 otherwise).
 ## Run on real hardware
 
 See `PI4-DEPLOY.md` (two-file scp + desktop chat launcher + measured tok/s).
+
+### ISA variant notes
+
+- v80: pure NEON (Sshll/Smlal fallback) — Pi 4 baseline.
+- v82: DotProd — `sdot` for the int8 dot. Cortex-A76 / Graviton3 / Apple M1.
+- v86: I8MM — `sdot` (I8MM-compatible). Cortex-A715 / Apple M4-class.
+- v88: SVE — currently uses the same `sdot` path (no SVE-specific instructions yet);
+  compile-time SVE target only. Apple M2 Pro/Max list as a target but the SVE path is
+  not yet wired — tracked as follow-up.
 
 ## What is in here
 
@@ -64,5 +73,5 @@ globally serialized — an unbounded retry loop livelocks. Rules the pool follow
   `ret` loops onto itself (one svc-free core pinned at 100%, all else parked).
 
 Measured (this build): qemu cortex-a72 decode 0.44 → 1.22 tok/s (`-t 1` → `-t 4`);
-Pi 4B (single build): 1.46 → 3.40 tok/s decode, 2.17 → 4.98 tok/s prefill, tokens identical
-to the x86 reference at `-t 1/4` (`-t 2/8` unverified here).
+Pi 4B (single build): 1.55 → 3.54 tok/s decode, 2.31 → 4.85 tok/s prefill, tokens identical
+to the x86 reference at `-t 1/2/4/8` (all four verified in selftest.sh).

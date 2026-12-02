@@ -5,7 +5,8 @@
 #   v80  armv8-a               -default - Cortex-A72 / Raspberry Pi 4 / all ARMv8.0
 #   v82  armv8.2-a+dotprod     - Cortex-A76+ / Graviton3 / Apple M1 / Samsung/?
 #   v86  armv8.6-a+dotprod+i8mm - Cortex-A715 / Apple M4-class
-#   v88  armv8.8-a+sve+dotprod+i8mm - SVE (Apple M2 Pro/Max, next-gen)
+#   v88  armv8.8-a+sve+dotprod+i8mm - SVE target (Apple M2 Pro/Max, next-gen);
+#         currently uses the same sdot path — SVE-specific path pending
 
 ISA      ?= v80
 

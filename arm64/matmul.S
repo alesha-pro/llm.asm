@@ -267,6 +267,8 @@ matmul_q8_0_range:
     /* ---- int8 dot of block ---- */
     add     x10, x25, x3
     add     x11, x24, x3
+    prfm    pldl1strm, [x10, #64]         /* prefetch next 2 blocks of xq */
+    prfm    pldl1strm, [x11, #64]         /* prefetch next 2 blocks of w */
     ld1     {v0.16b, v1.16b}, [x10]       /* xq 32B */
     ld1     {v2.16b, v3.16b}, [x11]       /* w  32B */
 .if ISA_DOTPROD
@@ -342,6 +344,8 @@ dot_f32_avx2:
 .Ldt_lp:
     cmp     x0, x4
     b.hs    .Ldt_red
+    prfm    pldl1strm, [x0, #64]
+    prfm    pldl1strm, [x1, #64]
     ld1     {v2.4s, v3.4s}, [x0], #32
     ld1     {v4.4s, v5.4s}, [x1], #32
     fmla    v0.4s, v2.4s, v4.4s
