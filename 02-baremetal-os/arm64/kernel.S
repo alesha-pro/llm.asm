@@ -912,6 +912,130 @@ kernel_main:
 
 .repl_go:
 
+    /* ==================================================================
+     * prefill stage 4 at EL1:
+     *  a) rope_apply_avx2 IDENTITY at pos 0 — synthetic nonzero ramp:
+     *     x*1 -/+ p*0 == x exactly; the order-sensitive rolling checksum
+     *     over 8 KiB catches any permutation/arithmetic slip.
+     *  b) full layer-0 gate/up MLP projections (3072+3072 rows; intra-layer
+     *     offsets 6693888 / 10036224 — verified: norms 9216 + wq 2228224
+     *     + wk 1114112 + wv 1114112 + wo(2048-col) 2228224; running sum
+     *     + up + down == layer_stride 16720896 EXACTLY).
+     * Goldens: tests/stage1_golden.py stage4().
+     * ================================================================== */
+    adrp    x0, msg_stg4
+    add     x0, x0, :lo12:msg_stg4
+    bl      write_cstr_raw
+    /* fill ramp[i] = (i+1).0f (no zeros: +-0 identity hazards avoided) */
+    adrp    x0, k_ramp
+    add     x0, x0, :lo12:k_ramp
+    mov     x1, xzr
+.s4_fill:
+    add     w2, w1, #1
+    ucvtf   s0, w2
+    str     s0, [x0, x1, lsl #2]
+    add     x1, x1, #1
+    cmp     x1, #2048
+    b.lt    .s4_fill
+    /* checksum before (also validates the fill itself) */
+    adrp    x0, k_ramp
+    add     x0, x0, :lo12:k_ramp
+    mov     x1, #8192
+    ldr     w7, =0x7D9ADDE3
+    bl      .s3_rotchk
+    cbnz    x0, .s4_fail
+    /* rope_apply(vec, cos, sin, 16 heads, 128) — pos-0 cos/sin from stage 3 */
+    adrp    x0, k_ramp
+    add     x0, x0, :lo12:k_ramp
+    adrp    x1, k_cos
+    add     x1, x1, :lo12:k_cos
+    adrp    x2, k_sin
+    add     x2, x2, :lo12:k_sin
+    mov     x3, #16
+    mov     x4, #128
+    bl      rope_apply_avx2
+    /* same checksum => rope applied identity at pos 0 */
+    adrp    x0, k_ramp
+    add     x0, x0, :lo12:k_ramp
+    mov     x1, #8192
+    ldr     w7, =0x7D9ADDE3
+    bl      .s3_rotchk
+    cbnz    x0, .s4_fail
+    adrp    x0, msg_s4a
+    add     x0, x0, :lo12:msg_s4a
+    bl      write_cstr_raw
+    /* re-quantize x = k_buf2 (input unchanged since stage 3; re-run so the
+       block is independently valid), then gate + up */
+    adrp    x0, k_buf2
+    add     x0, x0, :lo12:k_buf2
+    adrp    x4, g_dbg1
+    add     x4, x4, :lo12:g_dbg1
+    ldr     w1, [x4, #16]
+    bl      quantize_x_q8_0
+    /* gate: W = base + off_layers + 6693888 -> k_buf7, 3072 rows */
+    adrp    x4, g_dbg1
+    add     x4, x4, :lo12:g_dbg1
+    ldr     x0, [x4, #32]
+    ldr     x6, =6693888
+    add     x0, x0, x6
+    mov     x19, #MODEL_RAM_BASE
+    add     x0, x0, x19
+    adrp    x2, k_buf7
+    add     x2, x2, :lo12:k_buf7
+    adrp    x4, g_dbg1
+    add     x4, x4, :lo12:g_dbg1
+    ldr     w3, [x4, #16]
+    mov     x4, xzr
+    mov     x5, #3072
+    bl      matmul_q8_0_range
+    adrp    x0, k_buf7
+    add     x0, x0, :lo12:k_buf7
+    mov     x1, #12288
+    ldr     w7, =0x46BA1ADC
+    bl      .s3_rotchk
+    cbnz    x0, .s4_fail
+    /* up: + 10036224 -> k_buf8 */
+    adrp    x4, g_dbg1
+    add     x4, x4, :lo12:g_dbg1
+    ldr     x0, [x4, #32]
+    ldr     x6, =10036224
+    add     x0, x0, x6
+    mov     x19, #MODEL_RAM_BASE
+    add     x0, x0, x19
+    adrp    x2, k_buf8
+    add     x2, x2, :lo12:k_buf8
+    adrp    x4, g_dbg1
+    add     x4, x4, :lo12:g_dbg1
+    ldr     w3, [x4, #16]
+    mov     x4, xzr
+    mov     x5, #3072
+    bl      matmul_q8_0_range
+    adrp    x0, k_buf8
+    add     x0, x0, :lo12:k_buf8
+    mov     x1, #12288
+    ldr     w7, =0x5FD62F11
+    bl      .s3_rotchk
+    cbnz    x0, .s4_fail
+    adrp    x0, msg_stg4_ok
+    add     x0, x0, :lo12:msg_stg4_ok
+    bl      write_cstr_raw
+    adrp    x0, msg_nl
+    add     x0, x0, :lo12:msg_nl
+    bl      write_cstr_raw
+    b       .s4_done
+.s4_fail:
+    adrp    x0, msg_stg4_err
+    add     x0, x0, :lo12:msg_stg4_err
+    bl      write_cstr_raw
+    adrp    x0, g_dbg1
+    add     x0, x0, :lo12:g_dbg1
+    ldr     x0, [x0, #56]
+    bl      print_u64_raw
+    adrp    x0, msg_nl
+    add     x0, x0, :lo12:msg_nl
+    bl      write_cstr_raw
+.s4_done:
+
     /* REPL: echo + Ctrl-A X quit */
     adrp    x0, msg_echo_help
     add     x0, x0, :lo12:msg_echo_help
@@ -1075,6 +1199,12 @@ k_buf5:
     .space 4096
 k_buf6:
     .space 4096
+k_buf7:
+    .space 12288
+k_buf8:
+    .space 12288
+k_ramp:
+    .space 8192
 k_invf:
     .space 512
 k_cos:
@@ -1117,6 +1247,10 @@ msg_stg2_ok:   .asciz "qkv [ok]"
 msg_stg3:      .asciz "[test] prefill stage3 @EL1 (rope, cs@0, full qkv): "
 msg_stg3_ok:   .asciz "rope cs q k v [ok]"
 msg_stg3_err:  .asciz "[ERR] stage3 (actual/golden "
+msg_stg4:      .asciz "[test] prefill stage4 @EL1 (rope-id@pos0, gate, up): "
+msg_s4a:       .asciz "identity "
+msg_stg4_ok:   .asciz "gate up [ok]"
+msg_stg4_err:  .asciz "[ERR] stage4 (actual/golden "
 msg_stg2_err:  .asciz "[ERR] stage2"
 msg_qkv_lbl:   .asciz " (actual "
 msg_stg1_err:  .asciz "[ERR] stage1\n"

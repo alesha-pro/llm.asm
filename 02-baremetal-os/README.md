@@ -278,11 +278,17 @@ toolchain story as the Phase-1 port).
   q/k/v projections (2048+1024+1024 rows, 8.4 MB of real weights) with rotsum goldens
   `q=0x1EAD913D k=0x02325CDE v=0x25CB2D3D` (stage3 in `arm64/tests/stage1_golden.py`).
   → `[test] prefill stage3 @EL1 (rope, cs@0, full qkv): rope cs q k v [ok]`.
+- **prefill stage 4 (every boot):** `rope_apply_avx2` identity at pos 0 (synthetic nonzero
+  ramp — x·1 ± p·0 == x bit-exact, order-sensitive checksum before/after) plus the full
+  layer-0 MLP input: gate/up projections, 3072+3072 rows (intra-layer offsets 6693888 /
+  10036224 — the running sum of all nine tensors equals `layer_stride` exactly).
+  Goldens `gate=0x46BA1ADC up=0x5FD62F11`.
+  → `[test] prefill stage4 @EL1 (rope-id@pos0, gate, up): identity gate up [ok]`.
 - **Known gaps (vs the x86 Phase 2):** PSCI/SMP unavailable at EL1 under qemu virt (SMC traps
   to the vector table — no EL2/EL3 firmware in this test config); no framebuffer, chat loop,
-  or the attention/FFN body yet — stage 3 already produced real Q/K/V for token 0; the
-  remaining pipeline is RoPE application, softmax over KV, o_proj, the MLP pair and residual
-  adds (all existing kernels), wired through a g_ctx; the transformer orchestration (`shared/arm64/transformer.S`) still needs
+  or the attention/FFN body yet — stages 3+4 produced real Q/K/V + gate/up for token 0 and
+  validated rope_apply at pos 0; what remains is the attention dot/softmax/KV-cache and
+  o_proj/silu_mul/down/residual (all existing kernels), wired through a g_ctx; the transformer orchestration (`shared/arm64/transformer.S`) still needs
   a runtime-struct port (mmap arena → fixed RAM carve-out) before a forward pass can run;
   the REPL polls RDR in a plain loop (the UART IRQ only wakes WFI — an RX ring in the handler
   is the next step); `Ctrl-A X` needs a real UART terminal (piped stdin shows the hard-cap

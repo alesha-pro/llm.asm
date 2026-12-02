@@ -71,6 +71,18 @@ def stage2(normed, f, u64, nrows=16):
     rs = len(normed) + (len(normed) >> 4)
     return _mm_rows(xq, xs, wq, nrows, len(normed), f, rs)
 
+def stage4(normed, f, u64):
+    """Full layer-0 gate/up projections (MLP input), same x as stage3."""
+    xq, xs = _quant(normed)
+    K = len(normed)
+    rs = K + (K >> 4)
+    # intra-layer layout verified arithmetically: the 4 norm vectors (9216 B) then
+    # wq(2048x1088) wk(1024x1088) wv(1024x1088) wo(1024x2176) — all 64-aligned sums:
+    # gate = 6693888, up = 10036224, down = 13378560; total = stride 16720896 EXACT.
+    g = _mm_rows(xq, xs, u64[2] + 6693888, 3072, K, f, rs)
+    u = _mm_rows(xq, xs, u64[2] + 10036224, 3072, K, f, rs)
+    return g, u
+
 def stage3(normed, f, u64):
     """Full layer-0 q/k/v projections (2048 + 1024 + 1024 rows)."""
     xq, xs = _quant(normed)
@@ -90,5 +102,7 @@ def rot(a, arr):
 
 qkv = stage2(out, f, u64, nrows=16)
 s3 = stage3(out, f, u64)
+g, u = stage4(out, f, u64)
 print("h0=0x%08x normed=0x%08x qkv=0x%08x" % (rot(0, h0.view(np.uint8)), rot(0, out.view(np.uint8)), rot(0, qkv.view(np.uint8))))
 print("qfull=0x%08x kfull=0x%08x vfull=0x%08x" % tuple(rot(0, a.view(np.uint8)) for a in s3))
+print("gate=0x%08x up=0x%08x" % (rot(0, g.view(np.uint8)), rot(0, u.view(np.uint8))))
