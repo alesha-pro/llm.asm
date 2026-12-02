@@ -32,8 +32,7 @@ See `PI4-DEPLOY.md` (two-file scp + desktop chat launcher + measured tok/s).
 - `transformer.S` — layer orchestration (qkv/attn/mlp) calling the kernels
 - `threads.S` — futex thread pool (`tp_init/tp_matmul_q8_0/tp_gqa_attn/tp_shutdown`)
 - `constants.inc` — model dims, syscall/futex numbers, spin budgets
-- `tests/` — selftest.sh (kernels + `t4repro.S` pool microtest + `svc_abi_probe.S`
-  qemu-user ABI witness + e2e parity vs `oracle.txt`), `a64tool.py` logits A/B tool
+- `tests/` — selftest.sh (kernel unit tests + e2e greedy parity vs `oracle.txt`)
 - `dev/` — local-only debugging scratch (gitignored)
 
 ## Thread pool design (why it looks unusual)
