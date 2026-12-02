@@ -38,6 +38,14 @@ boot ok, MMU on, timer on, no SMP yet\n(bare-metal REPL — echoing back; Ctrl-A
 - 模型从 RAM（0x48000000）读取；qemu `-device loader` 在启动前把模型搬进来
 - 校验：magic / version(1..2) / dim(≥1, ≤16384)
 
+## REPL 行为（qemu-system-aarch64 限制）
+
+`-nographic` 下，控制台是 qemu 的虚拟 UART — 不通过 stdin 管道把键盘输入送给 guest UART 使用。
+- echo 工作（guest 写到 UART，控制台回显）
+- Ctrl-A X 退出：在 qemu-system-aarch64 下**不生效**（输入不会送到 guest），但在真实硬件（Pi 4 UART→终端）
+  上应能正常触发 — 代码路径已就位，只是需要真实的 UART 输入
+- 256 字节硬截止退出：**在 qemu 上也能工作**（guest 读到 0 后，已不读时也会退出）
+
 ## 已知限制（Phase 2 仍需补齐）
 
 - PSCI（SMC）在 qemu virt EL1 下不工作（Undefined Instruction trap；需要 EL2/EL3 固件或 Multiboot 式 bootloader 才可用）。SMP 暂缓。
