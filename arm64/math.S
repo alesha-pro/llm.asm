@@ -658,6 +658,8 @@ sample_top_p:
     mov     x0, x20
     mov     x1, x21
     bl      softmax_avx2
+    adrp    x9, mc_f                       /* softmax may clobber x9 */
+    add     x9, x9, :lo12:mc_f
     ldr     x5, [x22]
     lsr     x6, x5, #12
     eor     x5, x5, x6

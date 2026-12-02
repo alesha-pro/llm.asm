@@ -44,11 +44,8 @@ all: asm-llm-a64 test_math-a64
 %.o: %.S constants.inc
 	$(AS) $(ASFLAGS) $< -o $@
 
-test_sys: test_sys.o syscalls.o
-	$(LD) -o $@ $^
-
-test: test_sys
-	$(QEMU) ./test_sys; echo "rc=$$?"
+test: all
+	python3 ../scripts/test_math.py ./run-a64.sh
 
 asm-llm-a64: main.o $(ALL)
 	$(LD) -o $@ $^
@@ -57,4 +54,4 @@ test_math-a64: test_math.o $(ALL)
 	$(LD) -o $@ $^
 
 clean:
-	rm -f *.o asm-llm-a64 test_math-a64 test_sys
+	rm -f *.o asm-llm-a64 test_math-a64

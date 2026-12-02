@@ -301,6 +301,7 @@ model_init:
     cmp     x0, #0
     b.lt    .mi_err_arena
     mov     x25, x0                         /* arena base */
+    str     x25, [x19, #CTX_ARENA_BASE]
 
     /* relocate the 20 CTX_BUF_* slots (CTX_BUF_X .. CTX_BUF_PROBS) */
     add     x9, x19, #CTX_BUF_X
