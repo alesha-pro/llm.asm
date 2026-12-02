@@ -242,6 +242,8 @@ tp_init:
     lsl     x9, x19, #6
     add     x9, x25, x9
 .wpost:
+    dmb     ish                        /* release: job results (out buffer, q8_xs)
+                                           visible before the done slot */
     str     w20, [x9]                   /* single writer per slot; plain store */
     dmb     ish
     mov     x0, x23                       /* WAKE(tp_done): main may be parked */
@@ -294,6 +296,8 @@ tp_shutdown:
     ldr     w1, [x19]                   /* single writer (main); no LL/SC:
                                            TCG serialises those and livelocks */
     add     w2, w1, #1
+    dmb     ish                        /* release: params + q8_xq visible before
+                                           the gen bump that wakes workers */
     str     w2, [x19]
     mov     w20, w2
     dmb     ish
