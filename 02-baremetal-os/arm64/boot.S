@@ -6,13 +6,45 @@
 .globl _start
 .section .text
 
-/* ----- exception vector table (16 entries, 32 bytes each) ----- */
+/* ----- exception vector table (16 slots x 128 bytes = 2 KiB) ----- */
 .align 11
 vector_table:
-    .rept 16
-    b       .panic
-    .space  28
-    .endr
+    /* AArch64 vectors: 16 slots x 128B (VBAR-aligned). Only the
+       current-EL-with-SPx IRQ slot (offset 0x280) has a real handler;
+       everything else panics. */
+    .org    vector_table + 0x000
+    b       .panic                            /* 0x000 sync,   EL1 SP0 */
+    .org    vector_table + 0x080
+    b       .panic                            /* 0x080 IRQ,    EL1 SP0 */
+    .org    vector_table + 0x100
+    b       .panic                            /* 0x100 FIQ,    EL1 SP0 */
+    .org    vector_table + 0x180
+    b       .panic                            /* 0x180 SError, EL1 SP0 */
+    .org    vector_table + 0x200
+    b       .panic                            /* 0x200 sync,   EL1 SPx */
+    .org    vector_table + 0x280
+    b       irq_handler                       /* 0x280 IRQ,    EL1 SPx */
+    .org    vector_table + 0x300
+    b       .panic                            /* 0x300 FIQ,    EL1 SPx */
+    .org    vector_table + 0x380
+    b       .panic                            /* 0x380 SError, EL1 SPx */
+    .org    vector_table + 0x400
+    b       .panic                            /* 0x400 sync,   lower EL A64 */
+    .org    vector_table + 0x480
+    b       .panic                            /* 0x480 IRQ,    lower EL A64 */
+    .org    vector_table + 0x500
+    b       .panic                            /* 0x500 FIQ,    lower EL A64 */
+    .org    vector_table + 0x580
+    b       .panic                            /* 0x580 SError, lower EL A64 */
+    .org    vector_table + 0x600
+    b       .panic                            /* 0x600 sync,   lower EL A32 */
+    .org    vector_table + 0x680
+    b       .panic                            /* 0x680 IRQ,    lower EL A32 */
+    .org    vector_table + 0x700
+    b       .panic                            /* 0x700 FIQ,    lower EL A32 */
+    .org    vector_table + 0x780
+    b       .panic                            /* 0x780 SError, lower EL A32 */
+    .org    vector_table + 0x800
 
 /* panic handler — prints fault info and waits forever */
 .panic:

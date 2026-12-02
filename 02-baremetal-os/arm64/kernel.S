@@ -9,11 +9,14 @@
  * so this image deliberately takes the model from RAM via the qemu
  * -device loader path (fixed address) rather than parsing the FDT.
  *
- * Enabled: 4-level MMU (identity map, 1GB huge pages, SCTLR = bit 12 only).
+ * Enabled: 4-level MMU (identity map, 1GB huge pages, SCTLR = bit 12 only),
+ * 2 KiB exception vector table (panic + GICv2 IRQ routing), GIC-400 with the
+ * EL1 *virtual* timer (PPI 27) and PL011 RX (SPI 33) delivered as real IRQs,
+ * WFI-based idle in the REPL loop.
  *
- * Remaining TODO (Phase 2 parity with 02-baremetal-os/):
- *   - GIC (interrupt controller)
- *   - SMP via PSCI (cpu-on)
+ * Remaining TODO (Phase 2 parity with the x86 bare-metal OS):
+ *   - SMP via PSCI (cpu-on; SMC traps at EL1 on qemu virt without EL2/EL3)
+ *   - interrupt-driven REPL (RX ring in the IRQ handler; WFI wake + read)
  *   - VGA/framebuffer console (fbcon), PS/2 or USB HID keyboard
  *   - the REPL chat, threading, and zero-copy .asmbin binding
  * ========================================================================= */
@@ -26,6 +29,21 @@
 .equ  MODEL_VERSION_MIN, 1
 .equ  MODEL_VERSION_MAX, 2
 .equ  UART0,           0x09000000
+
+/* ----- GIC-400 (qemu virt): distributor + CPU interface ----- */
+.equ  GICD,             0x08000000
+.equ  GICC,             0x08010000
+.equ  GICD_CTLR,        0x000
+.equ  GICD_IGROUPR,     0x080
+.equ  GICD_ISENABLER,   0x100
+.equ  GICD_IPRIORITYR,  0x400             /* byte per irq: +33 = uart0 SPI */
+.equ  GICD_ITARGETSR,   0x800             /* byte per irq: +33 = uart0 SPI */
+.equ  GICC_CTLR,        0x000
+.equ  GICC_PMR,         0x004
+.equ  GICC_IAR,         0x00C
+.equ  GICC_EOIR,        0x010
+.equ  IRQ_TIMER_EL1V,   27                /* ARM architected NS-EL1 VIRT timer PPI (virt machine DT: ppi 27) */
+
 
 /* ----- serial helpers (caller keeps x9-x12, x20-x23) ----- */
 .globl write_cstr_raw
@@ -117,6 +135,127 @@ print_u64_raw:
     add     sp, sp, #32
     ret
 
+.bss
+    .align 3
+g_timer_irqs: .space 8
+    .text
+
+/* ======================================================================
+ * irq_handler — EL1 IRQ vector (see boot.S vector table @0x280).
+ * Ack the GIC, count timer PPIs, re-arm +1 s, EOI. Minimal save/restore.
+ * ====================================================================== */
+.globl irq_handler
+irq_handler:
+    sub     sp, sp, #32
+    stp     x0, x1, [sp]
+    stp     x2, x30, [sp, #16]
+    ldr     x0, =GICC
+    ldr     w0, [x0, #GICC_IAR]           /* acknowledge (also fetches id) */
+    mov     w2, w0                        /* keep the id for EOI */
+    cmp     w0, #1020                     /* spurious? */
+    b.eq    .irq_eoi
+    cmp     w0, #IRQ_TIMER_EL1V
+    b.eq    .irq_count
+    cmp     w0, #33                       /* uart RX: level line drops when the
+                                             polling loop reads RDR — just count */
+    b.ne    .irq_eoi
+.irq_count:
+    ldr     x0, =g_timer_irqs
+    ldr     x1, [x0]
+    add     x1, x1, #1
+    str     x1, [x0]
+    cmp     w2, #IRQ_TIMER_EL1V           /* only the timer needs re-arming */
+    b.ne    .irq_eoi
+    mrs     x0, CNTVCT_EL0                /* re-arm: CVVAL = now + freq (1 s) */
+    mrs     x1, CNTFRQ_EL0
+    add     x0, x0, x1
+    msr     CNTV_CVAL_EL0, x0
+.irq_eoi:
+    ldr     x0, =GICC
+    str     w2, [x0, #GICC_EOIR]
+    ldp     x0, x1, [sp]
+    ldp     x2, x30, [sp, #16]
+    add     sp, sp, #32
+    eret
+
+/* ======================================================================
+ * gic_init — GICv2 dist+cpu for the single EL1-virt timer PPI (27),
+ * arm CNTV_CTL_EL0, then unmask IRQ at DAIF.
+ * ====================================================================== */
+gic_init:
+    ldr     x19, =GICD
+    mov     w0, #1
+    str     w0, [x19, #GICD_CTLR]         /* enable distributor */
+    /* irq27: group 0 (GICD_CTLR=1 enables group 0 only in qemu's NS view;
+       a group-1 target would never dispatch) */
+    ldr     w0, [x19, #GICD_IGROUPR]
+    bic     w0, w0, #0x08000000   /* bit 27 -> group 0 */
+    str     w0, [x19, #GICD_IGROUPR]
+    /* priority = 0x20 (numeric < PMR 0x80, else masked!), target = CPU0 */
+    mov     w0, #0x20
+    strb    w0, [x19, #GICD_IPRIORITYR + IRQ_TIMER_EL1V]
+    mov     w0, #1
+    strb    w0, [x19, #GICD_ITARGETSR + IRQ_TIMER_EL1V]
+    /* enable IRQ27 (word 0 bit 27) */
+    mov     w0, #1
+    lsl     w0, w0, #27
+    str     w0, [x19, #GICD_ISENABLER]
+    /* enable IRQ33 = PL011 uart0 SPI (word 1 bit 1: 33-32) */
+    mov     w0, #1
+    lsl     w0, w0, #1
+    str     w0, [x19, #GICD_ISENABLER + 4]
+    /* irq33: group 0, priority 0x20, target CPU0 */
+    ldr     w0, [x19, #GICD_IGROUPR + 4]  /* word1 covers 32..63 */
+    bic     w0, w0, #2                    /* bit (33-32)=1 -> group 0 */
+    str     w0, [x19, #GICD_IGROUPR + 4]
+    mov     w0, #0x20
+    strb    w0, [x19, #GICD_IPRIORITYR + 33]
+    mov     w0, #1
+    strb    w0, [x19, #GICD_ITARGETSR + 33]
+    /* uart IMSC1 (offset 0x44): bit 4 = RX interrupt enable */
+    ldr     x20, =UART0
+    ldr     w0, [x20, #0x44]
+    orr     w0, w0, #0x10
+    str     w0, [x20, #0x44]
+    /* cpu interface: enable, priority mask 0x80 */
+    ldr     x19, =GICC
+    mov     w0, #1
+    str     w0, [x19, #GICC_CTLR]
+    mov     w0, #0x80
+    str     w0, [x19, #GICC_PMR]
+    /* arm the EL1 *virtual* timer: CVAL = CNTVCT + freq (fires ~1s out).
+       PPI 27 (NS EL1 virt) is the line wired to the GIC in virt's DT. */
+    mrs     x0, CNTVCT_EL0
+    mrs     x1, CNTFRQ_EL0
+    add     x0, x0, x1
+    msr     CNTV_CVAL_EL0, x0
+    mov     x0, #1                        /* ENABLE, IMASK=0 */
+    msr     CNTV_CTL_EL0, x0
+    /* unmask IRQ */
+    msr     DAIFClr, #2
+    ret
+
+/* Wait up to ~5 s for the first timer IRQ; returns tick count in x0 */
+gic_wait_ticks:
+    ldr     x19, =1000
+    mrs     x20, CNTFRQ_EL0               /* deadline: now + 5*freq */
+    ldr     x21, =5
+    mul     x20, x20, x21
+    mrs     x22, CNTPCT_EL0
+    add     x20, x20, x22
+.gwt_loop:
+    ldr     x0, =g_timer_irqs
+    ldr     x0, [x0]
+    cbnz    x0, .gwt_done
+    mrs     x1, CNTPCT_EL0
+    cmp     x1, x20
+    b.ge    .gwt_done
+    b       .gwt_loop
+.gwt_done:
+    ldr     x0, =g_timer_irqs
+    ldr     x0, [x0]
+    ret
+
 kernel_main:
     /* boot timestamp */
     bl      timer_ns
@@ -206,6 +345,18 @@ kernel_main:
     add     x0, x0, :lo12:msg_ms
     bl      write_cstr_raw
 
+    bl      gic_init
+    bl      gic_wait_ticks                /* x0 = number of timer IRQs seen */
+    mov     x21, x0                       /* survive the string prints */
+    adrp    x0, msg_gic
+    add     x0, x0, :lo12:msg_gic
+    bl      write_cstr_raw
+    mov     x0, x21
+    bl      print_u64_raw
+    adrp    x0, msg_nl
+    add     x0, x0, :lo12:msg_nl
+    bl      write_cstr_raw
+
     /* REPL: echo + Ctrl-A X quit */
     adrp    x0, msg_echo_help
     add     x0, x0, :lo12:msg_echo_help
@@ -264,8 +415,8 @@ kernel_main:
     /* keep reading */
     b       .repl_read
 .repl_wait:
-    /* no input — wait (wfe) and retry */
-    wfe
+    /* no input: sleep until the next interrupt (uart RX or 1 s tick) */
+    wfi
     b       .repl_read
 
 .repl_done:
@@ -316,7 +467,7 @@ kernel_main:
 
 .section .rodata
 msg_banner:    .asciz "ARM64 bare-metal Qwen3 OS (Phase 2)\n"
-msg_banner2:    .asciz "boot ok, MMU on, timer on, no SMP yet\n"
+msg_banner2:    .asciz "boot ok, MMU + GIC + timer IRQs on, no SMP yet\n"
 msg_ok:        .asciz "[ok] model header parsed\n"
 msg_nl:        .asciz "\n"
 msg_prompt:    .asciz "> "
@@ -331,5 +482,9 @@ msg_bad_ver:    .asciz "[ERR] unsupported model version\n"
 msg_bad_mul32: .asciz "[ERR] dim not multiple of 32\n"
 msg_bad_flags: .asciz "[ERR] missing tied-emb or QK-norm flag\n"
 msg_bad_ht:    .asciz "[ERR] HT_MASK mismatch\n"
+msg_gic0:      .asciz "[dbg] gic init...\n"
+msg_curlel:    .asciz "[dbg] running at EL"
+msg_gic1:      .asciz "[dbg] gic init done, waiting...\n"
+msg_gic:       .asciz "[info] gic timer irqs= "
 msg_panic:    .asciz "[PANIC] ESR= "
 msg_far:      .asciz " FAR= "

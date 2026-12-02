@@ -28,15 +28,19 @@ cd ~/llm-a64 && ./pi_run.sh 4     # 交互式聊天（-t 4 线程池）；参数
 ```
 桌面快捷方式：`~/Desktop/LLM-ARM64.desktop`（右键 Allow Launch），lxterminal 中打开聊天。
 
-## 5. 实测吞吐（Pi 4B 4GB，本机记录，均为 ISA=v80 默认构建）
+## 5. 实测吞吐（Pi 4B Rev1.2 3GB @1500MHz，本机记录，均为 ISA=v80 默认构建）
 | 配置 | prefill | decode | 说明 |
 |---|---|---|---|
-| -t 1 | 2.31 tok/s | 1.55 tok/s | 单线程基线路径 |
-| -t 2 | 3.40 tok/s | 2.45 tok/s | 双线程 |
-| -t 4 | 4.85 tok/s | 3.54 tok/s | 线程池（约 2.3×；2026-12-02 实测，token 序列与 -t 1 及 x86 参考逐位一致） |
-| -t 8 | 4.35 tok/s | 3.18 tok/s | 八线程（饱和点，比 -t 4 略慢） |
+| -t 1 | 2.29 tok/s | 1.55 tok/s | 单线程基线路径 |
+| -t 2 | 3.46 tok/s | 2.44 tok/s | 双线程 |
+| -t 4 | 4.62 tok/s | 3.25 tok/s | 线程池（3 次中位数：4.57/4.62/4.71 + 3.05/3.25/3.29；token 序列与 -t 1 及 x86 参考逐位一致，2026-12-03 复测） |
+| -t 8 | 4.32 tok/s | 3.10 tok/s | 八线程（饱和点，比 -t 4 略慢） |
 
-新机上重新实测后再写数字（不要沿用旧数）。
+decode 带宽核算：-t 4 时 3.25 tok/s × 614 MB 权重全流 ≈ **2.0 GB/s**，已达 Pi 4（LPDDR4-3200 单通道）
+实测可用带宽上限——decode 路径是 DRAM-bound，循环级 SIMD 微调收益有限；提升空间主要在
+权重驻留/更省字节的量化，而不是内核指令数。
+
+（qemu cortex-a72 开发机对照：-t 1 = 0.44、-t 4 = 1.22 tok/s decode。引擎 md5 见 pi_run.sh 启动横幅。）
 
 （qemu cortex-a72 开发机对照：-t 1 = 0.44、-t 4 = 1.22 tok/s decode。引擎 md5 见 pi_run.sh 启动横幅。）
 
