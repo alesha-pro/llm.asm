@@ -1,0 +1,220 @@
+/*
+ * test_math.S — arm64 port of 01-qwen3-inference/test_math.asm
+ * Same stdin/stdout raw-float protocol -> reuse scripts/test_math.py driver.
+ * Extra: a 1-byte progress tag to stderr (fd2) between sections (harmless to
+ * the stdout protocol, aids hang bisection).
+ * Input (5488B): exp64 sc64 rmsx128 rmsw128 gate64 up64 mmx160 | w-v1 1440 | w-v2 1360
+ * Output: exp256 sin256 cos256 rope512(f64) rms512 silu256 mm32 mm16-32
+ */
+    .include "constants.inc"
+
+    .set IN_EXP,    0
+    .set IN_SC,     256
+    .set IN_RX,     512
+    .set IN_RW,     1024
+    .set IN_GATE,   1536
+    .set IN_UP,     1792
+    .set IN_MMX,    2048
+    .set IN_MMW,    2688
+    .set IN_MMW16,  4128
+    .set IN_TOTAL,  5488
+    .set OUT_SIN,   256
+    .set OUT_COS,   512
+    .set OUT_ROPE,  768
+    .set OUT_RMS,   1280
+    .set OUT_MM,    1792
+    .set OUT_MM16,  1824
+
+    .extern sys_write_all, sys_exit_group
+    .extern fast_expf_avx2, fast_sincosf, init_rope_freqs
+    .extern rmsnorm_avx2, silu_mul_avx2
+    .extern quantize_x_q8_0, matmul_q8_0_range, matmul_set_fp16
+
+    .text
+    .globl _start
+
+_start:
+    adrp    x19, in_block
+    add     x19, x19, :lo12:in_block
+    adrp    x22, out_block
+    add     x22, x22, :lo12:out_block
+    /* read_all(0, in_block, IN_TOTAL) */
+    mov     x20, x19
+    mov     x2, #IN_TOTAL
+    add     x21, x19, x2
+.Lrd:
+    cmp     x20, x21
+    b.hs    .Lrd_done
+    mov     x0, xzr
+    mov     x1, x20
+    sub     x2, x21, x20
+    mov     x8, #SYS_read
+    svc     #0
+    cbz     x0, .Lrd_done
+    cmp     x0, #0
+    b.lt    .Lrd_done
+    add     x20, x20, x0
+    b       .Lrd
+.Lrd_done:
+    /* tag 'r' */
+    mov     x0, #2
+    adrp    x1, tags
+    add     x1, x1, :lo12:tags
+    add     x1, x1, #0
+    mov     x2, #1
+    bl      sys_write_all
+
+    /* 1. exp: 64 floats, 4 at a time (fast_expf preserves x19-x22) */
+    mov     x2, xzr
+.Lexp:
+    cmp     x2, #256
+    b.hs    .Lexp_done
+    add     x0, x19, x2
+    ldr     q0, [x0]
+    bl      fast_expf_avx2
+    add     x0, x22, x2
+    str     q0, [x0]
+    add     x2, x2, #16
+    b       .Lexp
+.Lexp_done:
+    mov     x0, #2
+    adrp    x1, tags
+    add     x1, x1, :lo12:tags
+    add     x1, x1, #1
+    mov     x2, #1
+    bl      sys_write_all
+
+    /* 2. sincos: 64 scalar */
+    mov     x20, xzr
+.Lsc_lp:
+    cmp     x20, #64
+    b.hs    .Lsc_done
+    add     x0, x19, #IN_SC
+    ldr     s0, [x0, x20, lsl #2]
+    bl      fast_sincosf
+    add     x0, x22, #OUT_SIN
+    str     s0, [x0, x20, lsl #2]
+    add     x0, x22, #OUT_COS
+    str     s1, [x0, x20, lsl #2]
+    add     x20, x20, #1
+    b       .Lsc_lp
+.Lsc_done:
+    mov     x0, #2
+    adrp    x1, tags
+    add     x1, x1, :lo12:tags
+    add     x1, x1, #2
+    mov     x2, #1
+    bl      sys_write_all
+
+    /* 3. init_rope_freqs(out_rope, 128, 1e6f) */
+    add     x0, x22, #OUT_ROPE
+    mov     x1, #128
+    adrp    x4, f_theta
+    ldr     s0, [x4, :lo12:f_theta]
+    bl      init_rope_freqs
+    /* 4. rmsnorm */
+    add     x0, x22, #OUT_RMS
+    add     x1, x19, #IN_RX
+    add     x2, x19, #IN_RW
+    mov     x3, #128
+    adrp    x4, f_eps
+    ldr     s0, [x4, :lo12:f_eps]
+    bl      rmsnorm_avx2
+    /* 5. silu_mul */
+    add     x0, x19, #IN_GATE
+    add     x1, x19, #IN_UP
+    mov     x2, #64
+    bl      silu_mul_avx2
+    mov     x0, #2
+    adrp    x1, tags
+    add     x1, x1, :lo12:tags
+    add     x1, x1, #3
+    mov     x2, #1
+    bl      sys_write_all
+
+    /* 6. quantize + matmul v1 (K=160: one 4-block body + one 32B tail block) */
+    add     x0, x19, #IN_MMX
+    mov     x1, #160
+    bl      quantize_x_q8_0
+    mov     x0, xzr
+    bl      matmul_set_fp16
+    add     x0, x19, #IN_MMW
+    mov     x1, #IN_MMX
+    add     x1, x19, x1
+    add     x2, x22, #OUT_MM
+    mov     x3, #160
+    mov     x4, xzr
+    mov     x5, #8
+    bl      matmul_q8_0_range
+    mov     x0, #2
+    adrp    x1, tags
+    add     x1, x1, :lo12:tags
+    add     x1, x1, #4
+    mov     x2, #1
+    bl      sys_write_all
+    /* 7. matmul v2 */
+    mov     x0, #1
+    bl      matmul_set_fp16
+    mov     x0, #IN_MMW16
+    add     x0, x19, x0
+    mov     x1, #IN_MMX
+    add     x1, x19, x1
+    add     x2, x22, #OUT_MM16
+    mov     x3, #160
+    mov     x4, xzr
+    mov     x5, #8
+    bl      matmul_q8_0_range
+    mov     x0, #2
+    adrp    x1, tags
+    add     x1, x1, :lo12:tags
+    add     x1, x1, #5
+    mov     x2, #1
+    bl      sys_write_all
+
+    /* ---- stdout results ---- */
+    mov     x0, #1
+    mov     x1, x22
+    mov     x2, #256
+    bl      sys_write_all
+    mov     x0, #1
+    add     x1, x22, #OUT_SIN
+    mov     x2, #256
+    bl      sys_write_all
+    mov     x0, #1
+    add     x1, x22, #OUT_COS
+    mov     x2, #256
+    bl      sys_write_all
+    mov     x0, #1
+    add     x1, x22, #OUT_ROPE
+    mov     x2, #512
+    bl      sys_write_all
+    mov     x0, #1
+    add     x1, x22, #OUT_RMS
+    mov     x2, #512
+    bl      sys_write_all
+    mov     x0, #1
+    add     x1, x19, #IN_GATE
+    mov     x2, #256
+    bl      sys_write_all
+    mov     x0, #1
+    add     x1, x22, #OUT_MM
+    mov     x2, #32
+    bl      sys_write_all
+    mov     x0, #1
+    add     x1, x22, #OUT_MM16
+    mov     x2, #32
+    bl      sys_write_all
+    mov     x0, xzr
+    bl      sys_exit_group
+
+    .section .rodata
+    .align 2
+f_theta: .float 1000000.0
+f_eps:   .float 1.0e-6
+tags:    .ascii "rscqmv"
+
+    .section .bss
+    .align 6
+in_block:  .space 5488
+    .align 6
+out_block: .space 1856

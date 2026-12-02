@@ -1,0 +1,9 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=LLM ARM64 聊天
+Comment=树莓派4 纯汇编 Qwen3-0.6B 交互式聊天（零 libc 引擎）
+Exec=lxterminal -e /home/sui/llm-a64/pi_run.sh 4
+Icon=utilities-terminal
+Terminal=false
+Categories=Utility;Development;

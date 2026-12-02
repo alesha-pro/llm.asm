@@ -275,3 +275,9 @@ python3 scripts/test_math.py build/test_math   # after make test-math AVX1=1
 > *Prompt:* `Write a one-sentence motto for a systems programmer.`  
 > *Output (146.74 tok/s prefill, 102.09 tok/s decode):*  
 > A systems programmer thrives in the intersection of complexity and precision, building the foundation of innovation.
+
+---
+
+## AArch64 port (Raspberry Pi 4 / Cortex-A72)
+
+[`../arm64/`](../arm64/) is a complete AArch64 (GAS) port of this phase: zero-libc static ELF on an ARMv8.0+NEON baseline (no LSE/DotProd/SVE), token-identical to this x86 engine at `-t 1/2/4/8` — verified under `qemu-aarch64 -cpu cortex-a72` and on a real Pi 4B (decode 1.46 → 3.57 tok/s `-t 1` → `-t 4`, thread pool included). Acceptance: `bash ../arm64/tests/selftest.sh`; deployment is a two-file scp (`../arm64/PI4-DEPLOY.md`); chat launcher + desktop shortcut in `../arm64/pi_run.sh`.

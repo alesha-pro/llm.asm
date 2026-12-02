@@ -1,0 +1,5 @@
+The capital of France is **Paris**.
+GEN_TOKENS:785,6722,315,9625,374,3070,59604,334,13
+# ^ stdout line 1 and stderr token list produced by the x86 build/asm-llm for
+#   -p "The capital of France is" -n 16 greedy; the arm64 engine reproduces
+#   both byte-for-byte at -t 1/2/4/8 (qemu cortex-a72) and on a real Pi 4B.
