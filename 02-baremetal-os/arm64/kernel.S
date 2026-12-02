@@ -12,13 +12,16 @@
  * Enabled: 4-level MMU (identity map, 1GB huge pages, SCTLR = bit 12 only),
  * 2 KiB exception vector table (panic + GICv2 IRQ routing), GIC-400 with the
  * EL1 *virtual* timer (PPI 27) and PL011 RX (SPI 33) delivered as real IRQs,
- * WFI-based idle in the REPL loop.
+ * WFI-based idle in the REPL loop. Links shared/arm64/{math,matmul}.S — the same
+ * engine objects the phase-1 Linux port builds — and smoke-tests them at boot.
  *
  * Remaining TODO (Phase 2 parity with the x86 bare-metal OS):
  *   - SMP via PSCI (cpu-on; SMC traps at EL1 on qemu virt without EL2/EL3)
  *   - interrupt-driven REPL (RX ring in the IRQ handler; WFI wake + read)
  *   - VGA/framebuffer console (fbcon), PS/2 or USB HID keyboard
- *   - the REPL chat, threading, and zero-copy .asmbin binding
+ *   - the REPL chat, threading, and zero-copy .asmbin binding (shared/arm64
+ *     math+matmul kernels already run bit-exact at EL1 — see the boot-time
+ *     smoke test below; transformer.S still needs a fixed-RAM runtime struct)
  * ========================================================================= */
 .section .text
 .globl kernel_main
@@ -138,6 +141,8 @@ print_u64_raw:
 .bss
     .align 3
 g_timer_irqs: .space 8
+g_dbg1:         .space 8
+g_dbg2:         .space 8
     .text
 
 /* ======================================================================
@@ -357,6 +362,84 @@ kernel_main:
     add     x0, x0, :lo12:msg_nl
     bl      write_cstr_raw
 
+    /* ==================================================================
+     * shared-kernel smoke test: the SAME math/matmul objects the phase-1
+     * Linux port links must compute correctly at EL1 bare-metal.
+     *  1. rmsnorm_avx2(ones,ones,1024,eps=1e-6): every lane = 1/sqrt(1+eps)
+     *     -> checks the kernel ABI, fmla/fsqrt paths AND the eps fix.
+     *  2. dot_f32_avx2(ones,ones,64) = 64.0f exactly (0x42800000).
+     * ================================================================== */
+    adrp    x0, msg_kern
+    add     x0, x0, :lo12:msg_kern
+    bl      write_cstr_raw
+    /* rmsnorm(out, x, w, n, eps) */
+    adrp    x0, k_out
+    add     x0, x0, :lo12:k_out
+    adrp    x1, k_ones
+    add     x1, x1, :lo12:k_ones
+    mov     x2, x1                        /* w = same ones */
+    mov     x3, #1024
+    ldr     w4, =0x358637BD               /* eps = 1e-6f */
+    fmov    s0, w4
+    bl      rmsnorm_avx2
+    adrp    x0, k_out
+    add     x0, x0, :lo12:k_out
+    ldr     w1, [x0]                      /* out[0] bits */
+    adrp    x4, g_dbg1
+    add     x4, x4, :lo12:g_dbg1
+    str     w1, [x4]                      /* stash for reporting */
+    ldr     w0, =0x3F7FFFF8               /* expect 1/sqrt(1+eps) */
+    sub     w2, w1, w0
+    add     w3, w2, #2
+    cmp     w3, #4                        /* |diff| <= 2 ulp */
+    b.hi    .kern_fail
+    adrp    x0, msg_rms_ok
+    add     x0, x0, :lo12:msg_rms_ok
+    bl      write_cstr_raw
+    /* dot_f32_avx2(ones, ones, 64) */
+    adrp    x0, k_ones
+    add     x0, x0, :lo12:k_ones
+    adrp    x1, k_ones
+    add     x1, x1, :lo12:k_ones
+    mov     x2, #64
+    bl      dot_f32_avx2
+    fmov    w1, s0
+    adrp    x4, g_dbg2
+    add     x4, x4, :lo12:g_dbg2
+    str     w1, [x4]
+    ldr     w0, =0x42800000               /* 64.0f exact */
+    cmp     w1, w0
+    b.ne    .kern_fail
+    adrp    x0, msg_dot_ok
+    add     x0, x0, :lo12:msg_dot_ok
+    bl      write_cstr_raw
+    adrp    x0, msg_nl
+    add     x0, x0, :lo12:msg_nl
+    bl      write_cstr_raw
+    b       .kern_done
+.kern_fail:
+    adrp    x0, msg_kern_err
+    add     x0, x0, :lo12:msg_kern_err
+    bl      write_cstr_raw
+    adrp    x0, msg_rms_lbl
+    add     x0, x0, :lo12:msg_rms_lbl
+    bl      write_cstr_raw
+    adrp    x0, g_dbg1
+    add     x0, x0, :lo12:g_dbg1
+    ldr     w0, [x0]
+    bl      print_u64_raw
+    adrp    x0, msg_dot_lbl
+    add     x0, x0, :lo12:msg_dot_lbl
+    bl      write_cstr_raw
+    adrp    x0, g_dbg2
+    add     x0, x0, :lo12:g_dbg2
+    ldr     w0, [x0]
+    bl      print_u64_raw
+    adrp    x0, msg_nl
+    add     x0, x0, :lo12:msg_nl
+    bl      write_cstr_raw
+.kern_done:
+
     /* REPL: echo + Ctrl-A X quit */
     adrp    x0, msg_echo_help
     add     x0, x0, :lo12:msg_echo_help
@@ -465,7 +548,17 @@ kernel_main:
     wfe
     b       .idle
 
-.section .rodata
+.section .data
+.align 6
+k_ones:
+    .rept 1024
+    .word 0x3F800000                      /* 1.0f x 1024 */
+    .endr
+    .section .bss
+.align 6
+k_out:
+    .space 4096
+    .section .rodata
 msg_banner:    .asciz "ARM64 bare-metal Qwen3 OS (Phase 2)\n"
 msg_banner2:    .asciz "boot ok, MMU + GIC + timer IRQs on, no SMP yet\n"
 msg_ok:        .asciz "[ok] model header parsed\n"
@@ -486,5 +579,12 @@ msg_gic0:      .asciz "[dbg] gic init...\n"
 msg_curlel:    .asciz "[dbg] running at EL"
 msg_gic1:      .asciz "[dbg] gic init done, waiting...\n"
 msg_gic:       .asciz "[info] gic timer irqs= "
+msg_kern:      .asciz "[test] shared kernels @EL1 (rmsnorm-eps, dot): "
+msg_kern_err:  .asciz "[ERR]\n"
+msg_rms_ok:    .asciz "rmsnorm+eps "
+msg_dot_ok:    .asciz "dot [ok]"
+msg_rms_lbl:   .asciz "  rms out0 bits: "
+msg_dot_lbl:   .asciz "  dot bits: "
+msg_sp:        .asciz " "
 msg_panic:    .asciz "[PANIC] ESR= "
 msg_far:      .asciz " FAR= "

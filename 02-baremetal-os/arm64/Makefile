@@ -1,15 +1,23 @@
 # Phase 2 arm64 port — bare-metal kernel (qemu -M virt). Toolchain + ISA variants:
 # shared/arm64/Makefile.defs. Entry _start at 0x40080000 (linker.ld).
+# Links the SAME shared kernels as the phase-1 Linux port (math/matmul) — first step of
+# "bare-metal engine": the NEON kernels must run at EL1 before the transformer does.
 
 include ../../shared/arm64/Makefile.defs
 
 .PHONY: all qemu-run run clean
 all: kernel.elf
 
-%.o: %.S linker.ld
+boot.o kernel.o: %.o: %.S linker.ld
 	$(AS) $(ASFLAGS) $< -o $@
 
-kernel.elf: boot.o kernel.o
+math.o: $(ARM64_SHARED)math.S
+	$(AS) $(ASFLAGS) $< -o $@
+
+matmul.o: $(ARM64_SHARED)matmul.S
+	$(AS) $(ASFLAGS) $< -o $@
+
+kernel.elf: boot.o kernel.o math.o matmul.o
 	$(LD) -T linker.ld -o $@ $^
 
 qemu-run: kernel.elf

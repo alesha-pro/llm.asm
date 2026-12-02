@@ -133,6 +133,11 @@ _start:
     ldr     x0, =0x1000
     msr     SCTLR_EL1, x0
 
+    /* enable FP/NEON at EL1 (CPACR_EL1.FPEN=0b11; reset default traps: EC=0x07) */
+    mov     x0, #(3 << 20)
+    msr     CPACR_EL1, x0
+    isb
+
     /* set exception vector table */
     ldr     x0, =vector_table
     msr     VBAR_EL1, x0

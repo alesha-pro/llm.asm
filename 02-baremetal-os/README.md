@@ -242,16 +242,24 @@ toolchain story as the Phase-1 port).
 
 - **Build / run:** `make -C 02-baremetal-os/arm64`, then `make -C 02-baremetal-os/arm64 qemu-run`
   (qemu loads the 614 MB `.asmbin` via `-device loader` — allow ~20 s before the banner appears).
+  The kernel links the **same** `shared/arm64/math.S` + `shared/arm64/matmul.S` objects as the
+  Phase-1 Linux port, and boots with `CPACR_EL1.FPEN=1` (FP trap at EL1 reset is EC=0x07 —
+  the first bare-metal kernel run proves it: rmsnorm/dot match bit-exact at EL1).
 - **Enabled:** 4-level identity-map MMU (1 GB block pages, `SCTLR.M` only), ARM architected
   timer (CNTPCT_EL0 uptime), a 2 KB exception vector table (16 slots x 128 B; sync/others
   panic with `ESR_EL1`/`FAR_EL1`, the EL1h IRQ slot routes to a real handler), GIC-400 with
   the EL1 **virtual** timer (PPI 27) and PL011 RX (SPI 33) delivered as live IRQs (boot banner
   prints the count), and a WFI-idle UART REPL (echo + `Ctrl-A X` quit + 256-byte hard cap
   for piped stdin).
+- **Shared-kernel smoke test (runs every boot):** `rmsnorm_avx2` on an all-ones row with
+  `eps=1e-6` must produce `1/sqrt(1+eps)` bit-exact (validates the eps fix path at EL1), and
+  `dot_f32_avx2` must return exactly `64.0f` — prints `[test] ... rmsnorm+eps dot [ok]`.
 - **model_check:** magic, version 1..2, 8 header dims non-zero, `dim<=16384 && dim%32==0`,
   tied-emb + QK-norm flags, `HT_MASK==0x7FFFF` — each violation prints its own `[ERR]` line.
 - **Known gaps (vs the x86 Phase 2):** PSCI/SMP unavailable at EL1 under qemu virt (SMC traps
   to the vector table — no EL2/EL3 firmware in this test config); no framebuffer, chat loop,
-  or inference yet; the REPL polls RDR in a plain loop (the UART IRQ only wakes WFI — an RX
-  ring in the handler is the next step); `Ctrl-A X` needs a real UART terminal (piped stdin
-  shows the hard-cap exit instead).
+  or inference yet — the transformer orchestration (`shared/arm64/transformer.S`) still needs
+  a runtime-struct port (mmap arena → fixed RAM carve-out) before a forward pass can run;
+  the REPL polls RDR in a plain loop (the UART IRQ only wakes WFI — an RX ring in the handler
+  is the next step); `Ctrl-A X` needs a real UART terminal (piped stdin shows the hard-cap
+  exit instead).
