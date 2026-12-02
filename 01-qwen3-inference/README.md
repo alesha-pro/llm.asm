@@ -280,4 +280,26 @@ python3 scripts/test_math.py build/test_math   # after make test-math AVX1=1
 
 ## AArch64 port (Raspberry Pi 4 / Cortex-A72)
 
-[`../arm64/`](../arm64/) is a complete AArch64 (GAS) port of this phase: zero-libc static ELF on an ARMv8.0+NEON baseline (no LSE/DotProd/SVE), token-identical to this x86 engine at `-t 1/2/4/8` — verified under `qemu-aarch64 -cpu cortex-a72` and on a real Pi 4B (decode 1.46 → 3.57 tok/s `-t 1` → `-t 4`, thread pool included). Acceptance: `bash ../arm64/tests/selftest.sh`; deployment is a two-file scp (`../arm64/PI4-DEPLOY.md`); chat launcher + desktop shortcut in `../arm64/pi_run.sh`.
+## arm64 port (`arm64/` + `../shared/arm64/`)
+
+Zero-libc static AArch64 ELF — a complete port of this phase, token-identical to the x86 engine
+(`-t 1/2/4/8`, greedy). Shared kernels live in [`../shared/arm64/`](../shared/arm64/)
+(syscalls/math/matmul/threads/tokenizer/transformer + constants.inc), mirroring the x86
+`shared/` layout; this directory adds only the phase entry points (`main.S`, `test_math.S`).
+
+- **Build:** `make -C 01-qwen3-inference/arm64 all` → `asm-llm-a64` (~54 KB), `test_math-a64`.
+  Cross binutils only (`aarch64-linux-gnu-as/ld`); no libc, no runtime deps.
+- **ISA variants (unified in `../shared/arm64/Makefile.defs`):**
+  `make ISA=v80` (default; ARMv8.0+NEON — Pi 4 / Cortex-A72 baseline),
+  `ISA=v82` (DotProd), `ISA=v86` (+I8MM), `ISA=v88` (+SVE, config-only — SVE path not yet wired).
+  All four variants run the same `sshll+smlal` int8 dot: `sdot` miscomputes under qemu-user
+  10.0.13 (verified — matmul output diverges), so the DotProd path is left as a real-hardware
+  follow-up. `make test ISA=vXX` picks the matching `QEMU_CPU` automatically.
+- **Acceptance:** `bash 01-qwen3-inference/arm64/tests/selftest.sh` — kernel unit tests +
+  e2e greedy parity vs the x86 oracle at `-t 1/2/4/8` (all pass on every ISA variant).
+- **Pi 4 deploy:** see [`PI4-DEPLOY.md`](PI4-DEPLOY.md); chat launcher [`pi_run.sh`](pi_run.sh)
+  (copy it plus `asm-llm-a64` + the model to `~/llm-a64/` — two files + weights).
+- **Measured (Pi 4B, ISA=v80):** prefill 2.31 / 4.85 tok/s, decode 1.55 / 3.54 tok/s
+  (`-t 1` → `-t 4`; tokens byte-identical to the x86 reference at `-t 1/2/4/8`).
+- **Thread pool:** single-writer stores + `dmb ish` + futex park (no LL/SC on the hot path) —
+  the TGEMU-safe pattern documented at the top of `../shared/arm64/threads.S`.

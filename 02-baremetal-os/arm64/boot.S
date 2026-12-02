@@ -7,7 +7,7 @@
 .section .text
 
 /* ----- exception vector table (16 entries, 32 bytes each) ----- */
-.align 2048
+.align 11
 vector_table:
     .rept 16
     b       .panic

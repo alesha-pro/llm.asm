@@ -1,7 +1,0 @@
-*.o
-asm-llm-a64
-test_math-a64
-test_sys
-dev/
-e2e_t*_out.txt
-e2e_t*_err.txt

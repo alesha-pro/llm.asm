@@ -9,17 +9,17 @@
 
 ## 2. 构建（开发机，一次）
 ```sh
-make -C arm64 all        # WSL2: aarch64-linux-gnu-as/ld
+make -C 01-qwen3-inference/arm64 all        # WSL2: aarch64-linux-gnu-as/ld
 ```
 
 ## 3. 传输（两个文件，共 ~615 MB；模型只需传一次）
 ```sh
 ssh pi@<IP> 'mkdir -p ~/llm-a64'
-scp arm64/pi_run.sh                    pi@<IP>:~/llm-a64/   # 4 KB
-scp arm64/asm-llm-a64                  pi@<IP>:~/llm-a64/   # 54 KB，引擎
+scp 01-qwen3-inference/pi_run.sh                    pi@<IP>:~/llm-a64/   # 4 KB
+scp 01-qwen3-inference/arm64/asm-llm-a64                  pi@<IP>:~/llm-a64/   # 54 KB，引擎
 scp llm.asm/models/qwen3-0.6b-q8_0.asmbin pi@<IP>:~/llm-a64/ # 614 MB，模型(校验 md5)
 ```
-本仓库默认对端：`bash arm64/sync_pi.sh`（增量只推引擎+脚本；按实际 IP/密钥改为个人路径）。
+个人同步脚本：`01-qwen3-inference/arm64/sync_pi.sh`（本地文件，不入库——含硬编码 IP/密钥路径；增量只推引擎+脚本）。
 
 ## 4. 运行
 ```sh

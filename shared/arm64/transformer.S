@@ -3,7 +3,7 @@
  *
  * Qwen3 model loader (.asmbin mmap + arena) and single-token forward pass.
  * All numeric kernels live in math.S / matmul.S (verified by test_math-a64);
- * parallelism via tp_* (threads.S).  Same g_ctx layout as arm64/constants.inc.
+ * parallelism via tp_* (threads.S).  Same g_ctx layout as constants.inc.
  *
  * Conventions (AAPCS64): args x0..x4 / s0, results x0 / s0.
  * Every exported function strictly preserves x19-x28, v8-v15 (worker threads

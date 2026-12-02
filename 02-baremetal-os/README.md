@@ -230,3 +230,25 @@ All 5 parity prompts (English technical, English concise, Russian UTF-8, arithme
 |---|---:|---:|---:|---:|
 | CPU cache explanation (3 sentences) | 25 | 52 | 286.20 ms (**87.35 tok/s**) | 920.15 ms (**55.43 tok/s**) |
 | Alice & Bob apples word problem | 39 | 96 | 446.86 ms (**87.28 tok/s**) | 1770.49 ms (**53.66 tok/s**) |
+
+---
+
+## arm64 port (`arm64/`)
+
+Bare-metal AArch64 kernel (Phase-2 port, in progress): boots on `qemu -M virt` at EL1,
+flat ET_EXEC at `0x40080000`, zero libc, GAS/`armv8-a` (see
+[`../shared/arm64/Makefile.defs`](../shared/arm64/Makefile.defs) for ISA variants — same
+toolchain story as the Phase-1 port).
+
+- **Build / run:** `make -C 02-baremetal-os/arm64`, then `make -C 02-baremetal-os/arm64 qemu-run`
+  (qemu loads the 614 MB `.asmbin` via `-device loader` — allow ~20 s before the banner appears).
+- **Enabled:** 4-level identity-map MMU (1 GB block pages, `SCTLR.M` only), ARM architected
+  timer (CNTPCT_EL0 uptime), PL011 UART REPL (echo + `Ctrl-A X` quit + 256-byte hard cap for
+  piped stdin), and a 2 KB-aligned exception vector table with a panic handler that prints
+  `ESR_EL1`/`FAR_EL1` once and idles.
+- **model_check:** magic, version 1..2, 8 header dims non-zero, `dim<=16384 && dim%32==0`,
+  tied-emb + QK-norm flags, `HT_MASK==0x7FFFF` — each violation prints its own `[ERR]` line.
+- **Known gaps (vs the x86 Phase 2):** PSCI/SMP unavailable at EL1 under qemu virt (SMC traps
+  to the vector table — no EL2/EL3 firmware in this test config); no GIC, framebuffer, chat
+  loop, or inference yet; REPL `Ctrl-A X` needs a real UART terminal (piped stdin shows the
+  hard-cap exit instead).
