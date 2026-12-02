@@ -1,0 +1,52 @@
+# arm64-os — 裸金属 Qwen3 内核（Phase 2, arm64 移植）
+
+裸机（Bare-Metal）OS 部分：加载 Qwen3-0.6B 的 .asmbin 并校验其头。无 MMU、无 SMP。
+
+## 运行
+
+```bash
+make -C arm64-os            # 构建 arm64-os/kernel.elf
+make -C arm64-os qemu-run    # qemu-system-aarch64 启动
+```
+
+也可手动运行：
+
+```bash
+timeout 15 qemu-system-aarch64 -M virt -cpu cortex-a72 -m 1024M -nographic \
+  -kernel arm64-os/kernel.elf \
+  -device loader,file=models/qwen3-0.6b-q8_0.asmbin,addr=0x48000000
+```
+
+预期输出：
+
+```
+ARM64 bare-metal Qwen3 OS (Phase 2)
+boot ok, no MMU, no SMP yet
+[ok] model header parsed
+[info] dim= 1024
+```
+
+模型不存在 / 无 loader 时输出 `[ERR] model header invalid/missing` 并停住。
+
+## 机器现状
+
+- 目标：`qemu-system-aarch64 -M virt`，CPU Cortex-A72，RAM 1 GiB
+- 入口 `_start` @ 0x40080000（flat ELF, 无 MMU）
+- UART0 @ 0x09000000，通过裸 `str` 写（无 libc）
+- 栈末端 0x400a0000（64 KiB）、bss 清零
+- 模型从 RAM（0x48000000）读取；qemu `-device loader` 在启动前把模型搬进来
+- 校验：magic / version(1..2) / dim(≥1, ≤16384)
+
+## 已知限制（Phase 2 仍需补齐）
+
+- 无 MMU / 无 SMP / 无 GIC / 无系统时钟
+- 无控制台/REPL；只能启动和打印
+- 未实现 .asmbin 零拷贝绑定与 Chat 循环
+- 未在真实 Pi 4 上启动验证（仅 qemu virt）
+
+## 文件
+
+- `boot.S` — _start：栈、bss 清零、kernel 入口
+- `kernel.S` — banner、模型头校验、dim 打印（UART）
+- `linker.ld` — flat ELF @ 0x40080000
+- `Makefile` — 构建与 qemu-run

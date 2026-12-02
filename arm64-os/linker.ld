@@ -1,0 +1,18 @@
+/* arm64 bare-metal linker script: flat image at 0x40080000 (qemu -machine virt) */
+OUTPUT_FORMAT("elf64-littleaarch64")
+ENTRY(_start)
+SECTIONS {
+    . = 0x40080000;
+    .text : ALIGN(4096) { *(.text .text.*) }
+    .rodata : ALIGN(64) { *(.rodata .rodata.*) }
+    .data : ALIGN(4096) { *(.data .data.*) }
+    .bss : ALIGN(4096) {
+        bss_start = .;
+        *(.bss .bss.*)
+        *(COMMON)
+        bss_end = .;
+    }
+    . = ALIGN(4096);
+    kernel_end = .;
+    /DISCARD/ : { *(.comment) *(.eh_frame) *(.eh_frame_hdr) *(.note .note.*) }
+}
