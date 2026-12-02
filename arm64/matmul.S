@@ -269,6 +269,14 @@ matmul_q8_0_range:
     add     x11, x24, x3
     ld1     {v0.16b, v1.16b}, [x10]       /* xq 32B */
     ld1     {v2.16b, v3.16b}, [x11]       /* w  32B */
+.if ISA_DOTPROD
+    sdot    v4.4s, v0.16b, v2.16b        /* 16 int8 pairs -> 4 s32 sub-dots */
+    sdot    v5.4s, v1.16b, v3.16b        /* 16 int8 pairs -> 4 s32 sub-dots */
+    addv    s15, v4.4s
+    addv    s16, v5.4s
+    fadd    s15, s15, s16
+    fmov    w0, s15                       /* exact int32 block dot */
+.else
     sshll   v4.8h, v0.8b, #0
     sshll2  v5.8h, v0.16b, #0
     sshll   v6.8h, v2.8b, #0
@@ -288,6 +296,7 @@ matmul_q8_0_range:
     smlal2  v14.4s, v11.8h, v13.8h
     addv    s15, v14.4s
     fmov    w0, s15                       /* exact int32 block dot */
+.endif
     /* ---- combined scale f = s_w[b] * s_x[b] ---- */
     ldr     w1, [sp, #120]
     cbnz    w1, .Lmm_sc16
