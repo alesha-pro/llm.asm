@@ -60,8 +60,10 @@ boot ok, MMU on, timer on, no SMP yet\n(bare-metal REPL — echoing back; Ctrl-A
 
 ## 文件
 
-- `boot.S` — _start：栈、bss 清零、MMU 初始化（1GB 大页 identity map）、kernel 入口
+- `boot.S` — _start：栈、bss 清零、MMU 初始化（1GB 大页 identity map）、VBAR_EL1 + exception vector table、kernel 入口
+- `boot.S` 附 panic handler：异常时打印 ESR + FAR 一次再 idle
+- `kernel.S` — _start：栈、bss 清零、MMU 初始化（1GB 大页 identity map）、kernel 入口
 - `kernel.S` — banner、时钟（timer_ns/timer_ms）、模型头校验、dim 打印、uptime 打印、UART REPL（echo + Ctrl-A X quit + hard cap）
-- 已验证：MMU 开启、panic、error path（dim % 32 / flags / HT_MASK）、uptime 1ms
+- 已验证：MMU 开启、panic（vector table + ESR/FAR 打印）、error path（dim % 32 / flags / HT_MASK）、uptime 1ms
 - `linker.ld` — flat ELF @ 0x40080000
 - `Makefile` — 构建与 qemu-run
