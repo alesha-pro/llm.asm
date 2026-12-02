@@ -5,13 +5,13 @@
 # ISA=<v80|v82|v86|v88>   selects the build variant (default v80 = Pi 4 / ARMv8.0).
 # QEMU_CPU                 Override the CPU qemu-user emulates (default: cortex-a72).
 #   v82 = cortex-a76, v86 = cortex-a710/neoverse-n2, v88 = neoverse-v1/max.
-set -e
+set -eo pipefail
 cd "$(dirname "$0")/.."
 ISA=${ISA:-v80}
 QEMU_CPU=${QEMU_CPU:-$([ "$ISA" = v80 ] && echo cortex-a72 || echo cortex-a76)}
 make ISA=$ISA >/dev/null
 echo "[1/2] kernel unit tests (upstream driver, 8 sections)"
-QEMU_CPU=$QEMU_CPU python3 ../scripts/test_math.py ./run-a64.sh | tail -1
+QEMU_CPU=$QEMU_CPU python3 ../scripts/test_math.py ./run-a64.sh | tail -2
 echo "[2/2] e2e greedy parity vs oracle.txt (-t 1, -t 4)"
 export QEMU_CPU
 for T in 1 4; do

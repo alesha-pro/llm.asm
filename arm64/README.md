@@ -1,23 +1,30 @@
 # llm.asm arm64 — Cortex-A72 / NEON port (Phase 1, pure assembly)
 
-Zero-libc, static AArch64 ELF (ARMv8.0 baseline + NEON; no LSE/DotProd/SVE — runs on
-Raspberry Pi 4's Cortex-A72). Zero runtime deps: raw Linux syscalls only (openat/fstat/mmap/
+Zero-libc, static AArch64 ELF. Build with `make -C arm64 ISA=<v80|v82|v86|v88>`
+(default `v80` = ARMv8.0 + NEON for the Cortex-A72 / Raspberry Pi 4). Zero runtime deps: raw Linux syscalls only (openat/fstat/mmap/
 read/write/clone/futex). Build here with the cross binutils; run on a Pi 4 with two files (see PI4-DEPLOY.md).
 
-## Build (WSL2 Ubuntu or any Linux with binutils-aarch64-linux-gnu)
+## Build (any Linux with binutils-aarch64-linux-gnu)
 
 ```sh
-make -C arm64 all        # -> asm-llm-a64 (~54 KB), test_math-a64
+make -C arm64 all                 # -> asm-llm-a64 (~54 KB), test_math-a64
+make -C arm64 ISA=v82 all          # DotProd variant (A76+/Graviton3/Apple M1)
+make -C arm64 ISA=v86 all          # + I8MM (Cortex-A715 / Apple M4-class)
+make -C arm64 ISA=v88 all          # + SVE (Apple M2 Pro/Max, next-gen)
 ```
 
-## Verify on the dev box (qemu TCG emulating cortex-a72)
+## Verify on the dev box (qemu user emulation)
 
 ```sh
-bash tests/selftest.sh                       # the whole acceptance suite in one go
-python3 ../scripts/test_math.py ./run-a64.sh   # 8/8 kernels PASS
+make test                                    # kernel unit tests (8 sections)
+make test ISA=v82                            # same kernels, DotProd variant
+bash tests/selftest.sh                       # whole acceptance suite in one go
+bash tests/selftest.sh ISA=v82              # same suite under cortex-a76
 ./e2e.sh 1 16        # token-identical to x86: 'The capital of France is **Paris**.'
 ./e2e.sh 4 16        # thread pool: same tokens, ~2.8x faster than -t 1 even under MTTCG
 ```
+Set `QEMU_CPU=<cpu>` to override the emulated CPU for a variant (defaults: cortex-a72 for
+v80, cortex-a76 otherwise).
 
 ## Run on real hardware
 
@@ -57,5 +64,5 @@ globally serialized — an unbounded retry loop livelocks. Rules the pool follow
   `ret` loops onto itself (one svc-free core pinned at 100%, all else parked).
 
 Measured (this build): qemu cortex-a72 decode 0.44 → 1.22 tok/s (`-t 1` → `-t 4`);
-Pi 4B: 1.46 → 3.57 tok/s decode, 2.15 → 4.29 tok/s prefill, tokens identical to the
-x86 reference at `-t 1/2/4/8`.
+Pi 4B (single build): 1.46 → 3.40 tok/s decode, 2.17 → 4.98 tok/s prefill, tokens identical
+to the x86 reference at `-t 1/4` (`-t 2/8` unverified here).

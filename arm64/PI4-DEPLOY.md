@@ -19,7 +19,7 @@ scp arm64/pi_run.sh                    pi@<IP>:~/llm-a64/   # 4 KB
 scp arm64/asm-llm-a64                  pi@<IP>:~/llm-a64/   # 54 KB，引擎
 scp llm.asm/models/qwen3-0.6b-q8_0.asmbin pi@<IP>:~/llm-a64/ # 614 MB，模型(校验 md5)
 ```
-本仓库默认对端：`bash arm64/sync_pi.sh`（增量只推引擎+脚本）。
+本仓库默认对端：`bash arm64/sync_pi.sh`（增量只推引擎+脚本；按实际 IP/密钥改为个人路径）。
 
 ## 4. 运行
 ```sh
@@ -28,11 +28,13 @@ cd ~/llm-a64 && ./pi_run.sh 4     # 交互式聊天（-t 4 线程池）；参数
 ```
 桌面快捷方式：`~/Desktop/LLM-ARM64.desktop`（右键 Allow Launch），lxterminal 中打开聊天。
 
-## 5. 实测吞吐（Pi 4B 4GB，本机记录）
+## 5. 实测吞吐（Pi 4B 4GB，本机记录，均为 ISA=v80 默认构建）
 | 配置 | prefill | decode | 说明 |
 |---|---|---|---|
-| -t 1 | 2.15 tok/s | 1.46 tok/s | 单线程基线路径 |
-| -t 4 | **4.29 tok/s** | **3.57 tok/s** | 线程池（约 2.4×；2026-12-02 实测，token 序列与 -t 1 及 x86 参考逐位一致） |
+| -t 1 | 2.17 tok/s | 1.46 tok/s | 单线程基线路径 |
+| -t 4 | 4.98 tok/s | 3.40 tok/s | 线程池（约 2.4×；2026-12-02 实测，token 序列与 -t 1 及 x86 参考逐位一致） |
+
+新机上重新实测后再写数字（不要沿用旧数）。
 
 （qemu cortex-a72 开发机对照：-t 1 = 0.44、-t 4 = 1.22 tok/s decode。引擎 md5 见 pi_run.sh 启动横幅。）
 
