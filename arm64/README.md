@@ -33,11 +33,25 @@ See `PI4-DEPLOY.md` (two-file scp + desktop chat launcher + measured tok/s).
 ### ISA variant notes
 
 - v80: pure NEON (Sshll/Smlal fallback) — Pi 4 baseline.
-- v82: DotProd — `sdot` for the int8 dot. Cortex-A76 / Graviton3 / Apple M1.
-- v86: I8MM — `sdot` (I8MM-compatible). Cortex-A715 / Apple M4-class.
-- v88: SVE — currently uses the same `sdot` path (no SVE-specific instructions yet);
-  compile-time SVE target only. Apple M2 Pro/Max list as a target but the SVE path is
-  not yet wired — tracked as follow-up.
+- v82: DotProd target. Same sshll+smlal int8 dot path (see note below). Cortex-A76 / Graviton3 / Apple M1.
+- v86: I8MM target. Same sshll+smlal int8 dot path (see note below). Cortex-A715 / Apple M4-class.
+- v88: SVE target. Same sshll+smlal int8 dot path (see note below). Apple M2 Pro/Max list as a target,
+  but the SVE path is not yet wired — SVE instructions crash qemu-user — tracked as follow-up.
+
+### ISA variant implementation note
+
+All variants (v80/v82/v86/v88) build the same `sshll` + `smlal` int8 dot path in `matmul.S`.
+The march flag + `-defsym ISA_*` flags exist for compile-time ISA selection, but the
+runtime code path is identical across variants.
+
+Reason: qemu-user 10.0.13 has an emulation issue with `sdot` — the v82/v86/v88 builds
+produced incorrect matmul output (err_mm ~1.845e+06 vs baseline 4.77e-07), causing
+token-level mismatch in e2e. With `sshll`+`smlal`, all variants produce identical,
+correct results (err_mm = 4.77e-07, e2e passes at -t 1/2/4/8).
+
+On real hardware (Pi 4 / Apple M-series / Graviton3), the `sdot` path should work —
+this is the only place the ISA variants differ in runtime. SVE (v88) is also not yet
+wired — SVE instructions crash qemu-user — tracked as follow-up.
 
 ## What is in here
 

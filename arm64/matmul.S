@@ -1,6 +1,7 @@
 /*
  * matmul.S — arm64 port of shared/matmul.asm, FAST_Q8=1 path, ARMv8.0
- * baseline NEON only (Cortex-A72 / RPi4): no DotProd/I8MM/SVE.
+ * baseline NEON only (Cortex-A72 / RPi4). All ISA variants (v80/v82/v86/v88)
+ * use the same sshll+smlal int8 dot path.
  *   int8 dot per 32B block: sshll(2) -> smlal(2) accumulate -> addv -> s32
  *   v1 fp32 / v2 fp16 weight scales (integer half-expander, no FEAT_FP16)
  * ABI: x0..x5 args (rdi..r9), s0 float args, x0/s0 returns.
