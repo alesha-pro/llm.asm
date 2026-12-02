@@ -1,8 +1,8 @@
-# Phase 2: Bare-Metal Bootable Qwen3-0.6B OS in 39 KB of Pure Assembly
+# Phase 2: Bare-Metal Bootable Qwen3-0.6B OS in 44 KB of Pure Assembly
 
 A standalone bootable x86-64 operating system that runs **Qwen/Qwen3-0.6B** directly on hardware or KVM with **no Linux, no Windows, no C, no Rust, and no libc**.
 
-- **39,188 bytes** stripped static Multiboot 1 kernel (`FAST_Q8=1`, default: `.text` = 29,101 B, `.rodata` = 5,741 B, `.bss` = 2.8 MiB `NOBITS`, zero dynamic dependencies), or **32,332 bytes** (`FAST_Q8=0`, legacy Q8_0xFP32).
+- **43,668 bytes** stripped static Multiboot 1 kernel (`FAST_Q8=1`, default: `.text` = 33,341 B, `.rodata` = 5,997 B, `.bss` = 3.8 MiB `NOBITS`, zero dynamic dependencies), or **32,684 bytes** (`FAST_Q8=0`, legacy Q8_0xFP32).
 - **74-94 ms cold boot** to interactive `asm-llm>` multi-turn chat with persistent KV-cache across turns, all SMP cores online, and the `.asmbin` v2 (`614 MiB` FP16 scales), v1 (`649 MiB` FP32 scales), or v4 Q4_0 / Q4_K model bound zero-copy from physical RAM on 2 MiB huge pages. The banner prints `Q8_0`, `Q4_0`, or `Q4_K` (and `-mix` / `-all` when some tensors stay Q8 or the embedding is Q4).
 - **100% token-exact and byte-for-byte parity** with [Phase 1](../01-qwen3-inference/) across `1..32` vCPUs.
 - **134.9 tok/s** decode on QEMU KVM (AMD EPYC 7642, 16 vCPUs; **23.7 tok/s** at 1 vCPU, **118.1 tok/s** at 8 vCPUs, **136.6 tok/s** peak) and **55.4 tok/s** live on a **0 GB disk Proxmox VE VM** (Intel Xeon E5-2670 v3, 12 cores).
@@ -95,7 +95,7 @@ qemu-system-x86_64 -enable-kvm -cpu host -m 2G -smp 16 \
 
 ### Option B: Bootable Hybrid BIOS+UEFI ISO
 
-Packages the 39 KB kernel, GRUB2 Multiboot 1 config, and the 649 MiB `.asmbin` model into a single self-contained `~661 MiB` bootable ISO (`build/asm-llm-os.iso`):
+Packages the 44 KB kernel, GRUB2 Multiboot 1 config, and the 649 MiB `.asmbin` model into a single self-contained `~661 MiB` bootable ISO (`build/asm-llm-os.iso`):
 
 ```bash
 make os-iso MODEL=models/qwen3-0.6b-q8_0.asmbin
@@ -207,6 +207,7 @@ Pass via QEMU `-append "..."`, `make os-run CMDLINE='...'`, or `make os-iso CMDL
 | `taps=0\|1` | `0` | qwen35 kernel only: print one `TAP` line (f64 sum, sum of abs, sum of squares, first 8 values) per layer and position, for comparison with a reference via `scripts/diff_taps.py` |
 | `logits=0\|1` | `0` | qwen35 kernel only: print the top-5 logits (`LG id:f32bits`) of every sampled token |
 | `batch=N` | `32` | Prefill chunk size (`0`/`1` = token by token); batched prefill is bit-identical |
+| `vnni=0\|1` | `1` | `0`: batched prefill with the AVX2 kernel on a CPU with AVX512-VNNI (the banner shows `AVX512-VNNI` when it is used); bit-identical either way |
 
 ---
 
