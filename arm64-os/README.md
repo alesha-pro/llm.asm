@@ -40,7 +40,8 @@ boot ok, MMU on, timer on, no SMP yet
 
 ## 已知限制（Phase 2 仍需补齐）
 
-- 已开启 MMU（4-level 1GB 大页 identity map, SCTLR=0x1000）/ 已开启系统时钟（ARM architected timer, CNTPCT_EL0）/ 无 SMP / 无 GIC
+- PSCI（SMC）在 qemu virt EL1 下不工作（Undefined Instruction trap；需要 EL2/EL3 固件或 Multiboot 式 bootloader 才可用）。SMP 暂缓。
+- 已开启 MMU（4-level 1GB 大页 identity map, SCTLR=0x1000）/ 已开启系统时钟（ARM architected timer, CNTPCT_EL0）/ 无 SMP（PSCI via SMC 不可用 — EL1 bare-metal 无 EL2/EL3 固件）/ 无 GIC
 - 无控制台/REPL；只能启动和打印
 - 未实现 .asmbin 零拷贝绑定与 Chat 循环
 - 未在真实 Pi 4 上启动验证（仅 qemu virt）
@@ -49,5 +50,6 @@ boot ok, MMU on, timer on, no SMP yet
 
 - `boot.S` — _start：栈、bss 清零、MMU 初始化（1GB 大页 identity map）、kernel 入口
 - `kernel.S` — banner、时钟（timer_ns/timer_ms）、模型头校验、dim 打印、uptime 打印（UART）
+- 已验证：MMU 开启、panic、error path、uptime 1ms
 - `linker.ld` — flat ELF @ 0x40080000
 - `Makefile` — 构建与 qemu-run
