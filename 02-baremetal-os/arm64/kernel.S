@@ -440,6 +440,83 @@ kernel_main:
     bl      write_cstr_raw
 .kern_done:
 
+    /* ==================================================================
+     * real-model tensor walk at EL1: header offsets -> section fit-check
+     * -> embedding row0 rolling checksum -> final_norm[0].
+     * Goldens for qwen3-0.6b-q8_0.asmbin v2 (dim=1024, vocab=151936):
+     *   embed row0 rotsum = 0x815C2055, final_norm[0] = 3.9375f
+     * (computed independently with python from the .asmbin file).
+     * ================================================================== */
+    adrp    x0, msg_tens
+    add     x0, x0, :lo12:msg_tens
+    bl      write_cstr_raw
+    mov     x19, #MODEL_RAM_BASE
+    ldr     w5, [x19, #4]                 /* version */
+    ldr     w1, [x19, #8]                 /* dim */
+    ldr     w2, [x19, #32]                /* vocab */
+    ldr     w3, [x19, #16]                /* n_layers */
+    ldr     x8, [x19, #72]                /* off_embed */
+    ldr     x9, [x19, #80]                /* off_layers */
+    ldr     x10, [x19, #88]               /* layer_stride */
+    ldr     x11, [x19, #96]               /* off_final */
+    ldr     x12, [x19, #104]              /* file_size */
+    /* row_stride = dim + (v2 ? dim>>4 : dim>>3) */
+    cmp     w5, #2
+    b.ne    .tw_v1
+    lsr     x6, x1, #4
+    b       .tw_rs
+.tw_v1:
+    lsr     x6, x1, #3
+.tw_rs:
+    add     x6, x1, x6                    /* row_stride */
+    /* embed_end = off_embed + vocab*row_stride <= off_layers */
+    mul     x7, x2, x6
+    add     x7, x8, x7
+    cmp     x7, x9
+    b.hi    .tw_fail
+    /* layers_end = off_layers + n_layers*stride <= off_final */
+    mul     x4, x3, x10
+    add     x4, x9, x4
+    cmp     x4, x11
+    b.hi    .tw_fail
+    /* final_end = off_final + dim*4 <= file_size <= 896 MiB (RAM window) */
+    add     x1, x11, x1, lsl #2
+    cmp     x1, x12
+    b.hi    .tw_fail
+    ldr     x1, =0x38000000
+    cmp     x12, x1
+    b.hi    .tw_fail
+    /* embed row0 rotsum: acc=(acc+byte) rotl 3, over row_stride bytes */
+    add     x0, x19, x8
+    mov     x1, x6
+    mov     x2, xzr                       /* acc */
+    mov     x3, xzr                       /* idx */
+.tw_sum:
+    ldrb    w4, [x0, x3]
+    add     w2, w2, w4
+    ror     w2, w2, #29                   /* rotl #3 */
+    add     x3, x3, #1
+    cmp     x3, x1
+    b.lt    .tw_sum
+    ldr     w0, =0x815C2055
+    cmp     w2, w0
+    b.ne    .tw_fail
+    /* final_norm[0] == 3.9375f (0x407C0000) for this checkpoint */
+    add     x0, x19, x11
+    ldr     w0, [x0]
+    ldr     w1, =0x407C0000
+    cmp     w0, w1
+    b.ne    .tw_fail
+    adrp    x0, msg_tens_ok
+    add     x0, x0, :lo12:msg_tens_ok
+    bl      write_cstr_raw
+    b       .tw_done
+.tw_fail:
+    adrp    x0, msg_tens_err
+    add     x0, x0, :lo12:msg_tens_err
+    bl      write_cstr_raw
+.tw_done:
+
     /* REPL: echo + Ctrl-A X quit */
     adrp    x0, msg_echo_help
     add     x0, x0, :lo12:msg_echo_help
@@ -584,7 +661,10 @@ msg_kern_err:  .asciz "[ERR]\n"
 msg_rms_ok:    .asciz "rmsnorm+eps "
 msg_dot_ok:    .asciz "dot [ok]"
 msg_rms_lbl:   .asciz "  rms out0 bits: "
+msg_tens:      .asciz "[test] model tensor walk @EL1: "
 msg_dot_lbl:   .asciz "  dot bits: "
+msg_tens_ok:   .asciz "sections-fit, embed-rotsum, norm0 [ok]\n"
+msg_tens_err:  .asciz "[ERR] tensor walk\n"
 msg_sp:        .asciz " "
 msg_panic:    .asciz "[PANIC] ESR= "
 msg_far:      .asciz " FAR= "
