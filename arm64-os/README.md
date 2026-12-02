@@ -14,8 +14,12 @@ make -C arm64-os qemu-run    # qemu-system-aarch64 启动
 ```bash
 timeout 15 qemu-system-aarch64 -M virt -cpu cortex-a72 -m 1024M -nographic \
   -kernel arm64-os/kernel.elf \
-  -device loader,file=models/qwen3-0.6b-q8_0.asmbin,addr=0x48000000
+  -device loader,file=/path/to/qwen3-0.6b-q8_0.asmbin,addr=0x48000000
 ```
+
+注意：`models/qwen3-0.6b-q8_0.asmbin` 是 symlink — qemu-system-aarch64 的 `-device loader` 在
+某些 Linux 下读不到 symlink 目标的内容（header 校验失败）；用实际路径（如
+`/home/sui/llm-a64/qwen3-0.6b-q8_0.asmbin`）可正确加载。
 
 预期输出：
 
