@@ -98,6 +98,14 @@
 .equ TOK_NL,                198
 .equ TOK_NL2,               271
 
+.equ MODEL_MAX_K,         16384      /* = q8_xq size in matmul.S */
+.equ MODEL_MAX_LAYERS,    255         /* sanity bound; Qwen3-32B has 64 */
+.equ MODEL_HT_MASK,       0x7FFFF     /* = HT_SHIFT/8, table 2^19 */
+.equ TOK_HEADER_BYTES,    64          /* tokenizer section fixed header */
+.equ TOK_B2T_BYTES,       1024        /* uint32 byte_to_tok[256] */
+.equ TOK_HT_BYTES,        8388608     /* (0x7FFFF+1) * 16 */
+.equ HDR_OFF_LM_HEAD,     112
+
 .equ MAX_THREADS,           64
 .equ WORKER_STACK_SIZE,     65536
 .equ MAX_PROMPT_TOKENS,     8192

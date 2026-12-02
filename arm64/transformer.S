@@ -124,6 +124,19 @@ model_init:
     cmp     w9, #ASMBIN_VERSION_V2
     b.ne    .mi_err_badhdr
 .mi_ver_ok:
+    mov     x0, x20                         /* base */
+    mov     x1, x21                         /* file size */
+    bl      model_check
+    mov     x9, x0
+    cbz     x9, .mi_check_ok
+    adrl    x10, g_model_err
+    str     x9, [x10]                         /* message pointer for main */
+    mov     x0, x20
+    mov     x1, x21
+    bl      sys_munmap
+    ldr     x0, =-5
+    b       .mi_ret
+.mi_check_ok:
     ldr     w10, [x20, #HDR_FLAGS]
     tst     w10, #HDR_FLAG_FP16_SCALES
     cset    w11, ne
@@ -337,6 +350,308 @@ model_init:
     ldp     x19, x20, [sp], #MI_FRAME
     ret
 
+/* ======================================================================
+ * const char *model_check(const void *base x0, uint64 size x1)
+ * Mirrors shared/transformer.asm model_check: returns 0 (NULL) on
+ * success, else a pointer to a static NUL-terminated "error: ..." line
+ * describing the first violation. Every tensor and tokenizer table is
+ * proven to lie inside the file before model_init reports success.
+ * 64-bit arithmetic throughout; a length is compared with what is left
+ * after its offset before the offset is ever used.
+ * ====================================================================== */
+    .globl g_model_err
+model_check:
+    stp     x19, x20, [sp, #-96]!
+    stp     x21, x22, [sp, #16]
+    stp     x23, x24, [sp, #32]
+    stp     x25, x26, [sp, #48]
+    stp     x27, x28, [sp, #64]
+    str     x30, [sp, #80]
+
+    mov     x30, x0
+    mov     x8, x1                          /* file size */
+
+    /* --- 1. header file size must not exceed the mapped file --- */
+    ldr     x10, [x30, #HDR_FILE_SIZE]
+    cmp     x10, x8
+    b.hi    .mc_fail_trunc
+    /* --- 2. reserved LM-head pointer must be 0 --- */
+    ldr     x10, [x30, #HDR_OFF_LM_HEAD]
+    cmp     x10, xzr
+    b.ne    .mc_fail_untied
+    /* --- 3. tied embedding flag required --- */
+    ldr     w10, [x30, #HDR_FLAGS]
+    tst     w10, #HDR_FLAG_TIED_EMB
+    cbz     w10, .mc_fail_nohead
+    /* --- 4. QK-norm flag required --- */
+    tst     w10, #HDR_FLAG_QK_NORM
+    cbz     w10, .mc_fail_qknorm
+    /* --- 5. tokenizer merge table must be 2^19 slots --- */
+    ldr     w10, [x30, #HDR_HT_MASK]
+    ldr     w12, =MODEL_HT_MASK
+    cmp     w10, w12
+    b.ne    .mc_fail_ht
+    /* --- 6. the 8 dims must be non-zero --- */
+    mov     x11, x30
+    add     x11, x11, #HDR_DIM
+    mov     x10, #0
+.mc_zero:
+    ldr     w12, [x11]
+    cbz     w12, .mc_fail_zero
+    add     x11, x11, #4
+    add     x10, x10, #1
+    cmp     x10, #8
+    b.lt    .mc_zero
+    /* --- 7. named dims --- */
+    ldr     w9,  [x30, #HDR_DIM]
+    mov     x19, x9
+    ldr     w9,  [x30, #HDR_HIDDEN_DIM]
+    mov     x20, x9
+    ldr     w9,  [x30, #HDR_HEAD_DIM]
+    mov     x21, x9
+    ldr     w9,  [x30, #HDR_N_LAYERS]
+    mov     x22, x9
+    ldr     w9,  [x30, #HDR_N_HEADS]
+    mov     x23, x9
+    ldr     w9,  [x30, #HDR_N_KV_HEADS]
+    mov     x24, x9
+    ldr     w9,  [x30, #HDR_VOCAB_SIZE]
+    mov     x25, x9
+    /* --- 8. layer count sanity --- */
+    cmp     x22, #MODEL_MAX_LAYERS
+    b.hi    .mc_fail_layers
+    /* --- 9. dim/hidden/head_dim multiples of 32 --- */
+    and     x12, x19, #31
+    cbnz    x12, .mc_fail_mul32
+    and     x12, x20, #31
+    cbnz    x12, .mc_fail_mul32
+    and     x12, x21, #31
+    cbnz    x12, .mc_fail_hd
+    /* --- 10. GQA divisibility + q_dim/kv_dim --- */
+    udiv    x10, x23, x24
+    msub    x11, x10, x24, x23
+    cbnz    x11, .mc_fail_gqa
+    mul     x26, x23, x21
+    mul     x27, x24, x21
+    /* --- 11. dim/hidden/q_dim <= MODEL_MAX_K --- */
+    cmp     x19, #MODEL_MAX_K
+    b.hi    .mc_fail_maxk
+    cmp     x20, #MODEL_MAX_K
+    b.hi    .mc_fail_maxk
+    cmp     x26, #MODEL_MAX_K
+    b.hi    .mc_fail_maxk
+    /* --- 12. vocab/special-token sanity --- */
+    ldr     x18, =TOK_THINK_END
+    cmp     x25, x18
+    b.le    .mc_fail_vocab
+    ldr     w10, [x30, #HDR_EOS_1]
+    cmp     x10, x25
+    b.hs    .mc_fail_vocab
+    ldr     w10, [x30, #HDR_EOS_2]
+    cmp     x10, x25
+    b.hs    .mc_fail_vocab
+    /* --- 13. scale shift (fp32=3, fp16/v2=4) --- */
+    ldr     w10, [x30, #HDR_VERSION]
+    cmp     w10, #ASMBIN_VERSION_V2
+    b.eq    .mc_v2
+    ldr     w10, [x30, #HDR_FLAGS]
+    tst     w10, #HDR_FLAG_FP16_SCALES
+    b.eq    .mc_v2
+    mov     x9, #3
+    b       .mc_sh
+.mc_v2:
+    mov     x9, #4
+.mc_sh:
+    /* --- 14. one-layer tensor walk (same order as model_init) --- */
+    mov     x10, x19
+    lsr     x10, x10, x9
+    add     x10, x10, x19                       /* row_stride(dim) */
+    mov     x11, x19
+    add     x11, x11, x21
+    lsl     x11, x11, #3
+    add     x11, x11, #63
+    bic     x11, x11, #63                       /* norms (8*(dim+hd), ALIGN64) */
+    mov     x12, x26
+    mul     x12, x12, x10
+    add     x11, x11, x12                       /* q_proj */
+    add     x11, x11, #63
+    bic     x11, x11, #63
+    mov     x12, x27
+    mul     x12, x12, x10
+    add     x11, x11, x12                       /* k_proj */
+    add     x11, x11, #63
+    bic     x11, x11, #63
+    add     x11, x11, x12                       /* v_proj */
+    add     x11, x11, #63
+    bic     x11, x11, #63
+    mov     x12, x26
+    lsr     x12, x12, x9
+    add     x12, x12, x26
+    mul     x12, x12, x19                       /* row_stride(q_dim)*dim */
+    add     x11, x11, x12                       /* o_proj */
+    add     x11, x11, #63
+    bic     x11, x11, #63
+    mov     x12, x20
+    mul     x12, x12, x10
+    add     x11, x11, x12                       /* gate_proj */
+    add     x11, x11, #63
+    bic     x11, x11, #63
+    add     x11, x11, x12                       /* up_proj */
+    add     x11, x11, #63
+    bic     x11, x11, #63
+    mov     x12, x20
+    lsr     x12, x12, x9
+    add     x12, x12, x20
+    mul     x12, x12, x19
+    add     x11, x11, x12                       /* down_proj */
+    /* --- 15. layer_stride big enough --- */
+    ldr     x12, [x30, #HDR_LAYER_STRIDE]
+    cmp     x11, x12
+    b.hi    .mc_fail_stride
+    /* --- 16. layers fit inside the file --- */
+    ldr     x11, [x30, #HDR_OFF_LAYERS]
+    cmp     x11, x8
+    b.hi    .mc_fail_range
+    sub     x12, x8, x11
+    udiv    x13, x12, x22
+    ldr     x12, [x30, #HDR_LAYER_STRIDE]
+    cmp     x12, x13
+    b.hi    .mc_fail_range
+    /* --- 17. embeddings fit --- */
+    mov     x10, x25
+    mov     x11, x19
+    lsr     x11, x11, x9
+    add     x11, x11, x19
+    mul     x10, x10, x11                       /* vocab * row_stride(dim) */
+    ldr     x12, [x30, #HDR_OFF_EMBED]
+    cmp     x12, x8
+    b.hi    .mc_fail_range
+    sub     x13, x8, x12
+    cmp     x10, x13
+    b.hi    .mc_fail_range
+    /* --- 18. final norm fits --- */
+    mov     x10, x19
+    lsl     x10, x10, #2
+    ldr     x12, [x30, #HDR_OFF_FINAL_NORM]
+    cmp     x12, x8
+    b.hi    .mc_fail_range
+    sub     x13, x8, x12
+    cmp     x10, x13
+    b.hi    .mc_fail_range
+    /* --- 19. tokenizer section header --- */
+    ldr     x12, [x30, #HDR_OFF_TOKENIZER]
+    cmp     x12, x8
+    b.hi    .mc_fail_tokhdr
+    sub     x13, x8, x12                        /* room for the tokenizer section */
+    cmp     x13, #TOK_HEADER_BYTES
+    b.lt    .mc_fail_tokhdr
+    add     x14, x30, x12                        /* tok_base */
+    /* --- 20. b2t table lies inside the section --- */
+    ldr     x15, [x14, #TOKH_OFF_B2T]
+    cmp     x15, x13
+    b.hi    .mc_fail_tok
+    sub     x16, x13, x15
+    cmp     x16, #TOK_B2T_BYTES
+    b.lt    .mc_fail_tok
+    /* --- 21. merge table lies inside the section --- */
+    ldr     x15, [x14, #TOKH_OFF_HT]
+    cmp     x15, x13
+    b.hi    .mc_fail_tok
+    sub     x16, x13, x15
+    ldr     x26, =TOK_HT_BYTES
+    cmp     x16, x26
+    b.lt    .mc_fail_tok
+    /* --- 22. offsets table (vocab+1 entries) lies inside the section --- */
+    ldr     x15, [x14, #TOKH_OFF_OFFSETS]
+    cmp     x15, x13
+    b.hi    .mc_fail_tok
+    sub     x16, x13, x15
+    mov     x17, x25
+    lsl     x17, x17, #2
+    add     x17, x17, #4
+    cmp     x17, x16
+    b.hi    .mc_fail_tok
+    add     x18, x14, x15                        /* tok_offsets abs */
+    /* --- 23. bytes section pointer (checked only against the section) --- */
+    ldr     x12, [x14, #TOKH_OFF_BYTES]
+    cmp     x12, x13
+    b.hi    .mc_fail_tok
+    sub     x15, x13, x12                         /* room for tok_bytes */
+    /* --- 24. tok_offsets must be non-decreasing; last one must fit --- */
+    ldr     w13, [x18]
+    mov     x10, xzr
+.mc_offs:
+    add     x10, x10, #1
+    ldr     w17, [x18, x10, lsl #2]
+    cmp     x17, x13
+    b.lt    .mc_fail_tokoffs
+    mov     x13, x17
+    cmp     x10, x25
+    b.lt    .mc_offs
+    cmp     x12, x15
+    b.hi    .mc_fail_tokoffs
+    mov     x0, xzr
+    b       .mc_ret
+    /* --- error paths --- */
+.mc_fail_trunc:
+    adrl    x0, me_trunc
+    b       .mc_ret
+.mc_fail_untied:
+    adrl    x0, me_untied
+    b       .mc_ret
+.mc_fail_nohead:
+    adrl    x0, me_nohead
+    b       .mc_ret
+.mc_fail_qknorm:
+    adrl    x0, me_qknorm
+    b       .mc_ret
+.mc_fail_ht:
+    adrl    x0, me_ht
+    b       .mc_ret
+.mc_fail_zero:
+    adrl    x0, me_zero
+    b       .mc_ret
+.mc_fail_layers:
+    adrl    x0, me_layers
+    b       .mc_ret
+.mc_fail_mul32:
+    adrl    x0, me_mul32
+    b       .mc_ret
+.mc_fail_hd:
+    adrl    x0, me_hd
+    b       .mc_ret
+.mc_fail_gqa:
+    adrl    x0, me_gqa
+    b       .mc_ret
+.mc_fail_maxk:
+    adrl    x0, me_maxk
+    b       .mc_ret
+.mc_fail_vocab:
+    adrl    x0, me_vocab
+    b       .mc_ret
+.mc_fail_stride:
+    adrl    x0, me_stride
+    b       .mc_ret
+.mc_fail_range:
+    adrl    x0, me_range
+    b       .mc_ret
+.mc_fail_tokhdr:
+    adrl    x0, me_tokhdr
+    b       .mc_ret
+.mc_fail_tok:
+    adrl    x0, me_tok
+    b       .mc_ret
+.mc_fail_tokoffs:
+    adrl    x0, me_tokoffs
+    b       .mc_ret
+.mc_ret:
+    ldp     x27, x28, [sp, #64]
+    ldp     x25, x26, [sp, #48]
+    ldp     x23, x24, [sp, #32]
+    ldp     x21, x22, [sp, #16]
+    ldr     x30, [sp, #80]
+    ldp     x19, x20, [sp], #96
+    ret
 /* ======================================================================
  * void model_free(void)
  * ====================================================================== */
@@ -810,6 +1125,7 @@ gqa_attn_range:
     ldp     x21, x22, [sp, #16]
     ldp     x19, x20, [sp], #GA_FRAME
     ret
+
     .section .data
     .balign 8
 .align 3
@@ -818,8 +1134,59 @@ gqa_attn_range:
     .align 2
 
     .extern sys_openat_wr, sys_close
+
+    .section .data
+    .balign 8
+.align 3
+    .space 8
+    .space 8
+    .align 2
+
+    .extern sys_openat_wr, sys_close
+
+    .section .rodata
+    .align 4
+me_trunc:
+    .asciz "error: model file is shorter than its header says (truncated or incomplete copy)\n"
+me_untied:
+    .asciz "error: model stores an untied lm_head (header off_lm_head), which is not supported\n"
+me_nohead:
+    .asciz "error: model header has neither tied embeddings nor an lm_head\n"
+me_qknorm:
+    .asciz "error: model header lacks the QK-norm flag: not a Qwen3 .asmbin\n"
+me_ht:
+    .asciz "error: tokenizer merge table is not 2^19 slots\n"
+me_zero:
+    .asciz "error: model header has a zero dimension\n"
+me_layers:
+    .asciz "error: model has more than 255 layers\n"
+me_mul32:
+    .asciz "error: dim and hidden_dim must be multiples of 32\n"
+me_hd:
+    .asciz "error: head_dim must be a multiple of 32\n"
+me_gqa:
+    .asciz "error: n_heads must be a multiple of n_kv_heads\n"
+me_maxk:
+    .asciz "error: dim, hidden_dim and n_heads*head_dim must be at most 16384\n"
+me_vocab:
+    .asciz "error: vocab_size is too small for the Qwen3 special tokens\n"
+me_stride:
+    .asciz "error: layer_stride is smaller than one layer's tensors\n"
+me_range:
+    .asciz "error: a tensor in the model header lies outside the file\n"
+me_tokhdr:
+    .asciz "error: tokenizer section header lies outside the file\n"
+me_tok:
+    .asciz "error: a tokenizer table lies outside the file\n"
+me_tokoffs:
+    .asciz "error: tokenizer token offsets descend or run past the token bytes\n"
+
     .section .bss
     .align 2
     .balign 64
 g_ctx:
     .space CTX_SIZE
+
+    .align 3
+g_model_err:
+    .space 8

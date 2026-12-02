@@ -402,11 +402,10 @@ rmsnorm_avx2:
     stp     x19, x20, [sp, #-64]!
     stp     x21, x29, [sp, #16]
     str     x30, [sp, #32]
-    str     d8, [sp, #40]
     mov     x19, x0                         /* out */
     mov     x20, x1                         /* x */
     mov     x21, x2                         /* w */
-    fmov    s8, s0                          /* eps (upper d8 garbage never read) */
+    fmov    s8, s0                          /* eps in s8 (never reused) */
     lsl     x2, x3, #2                      /* n_bytes */
     mov     x10, xzr
     mov     x4, x20                         /* walk ptr */
@@ -438,7 +437,7 @@ rmsnorm_avx2:
     ucvtf   d2, x4
     fcvt    s2, d2
     fdiv    s1, s1, s2                      /* mean(x^2) */
-    fcvt    s0, d8
+    fmov    s0, s8                        /* eps, not caller's d8 */
     fadd    s1, s1, s0
     fsqrt   s1, s1
     fmov    s0, #1.0
@@ -464,7 +463,6 @@ rmsnorm_avx2:
     b       .Lrn_sc
 .Lrn_done:
     ldr     x30, [sp, #32]
-    ldr     d8, [sp, #40]
     ldp     x21, x29, [sp, #16]
     ldp     x19, x20, [sp], #64
     ret

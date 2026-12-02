@@ -7,7 +7,7 @@
  */
     .include "constants.inc"
 
-    .extern g_ctx, model_init, model_free, transformer_forward
+    .extern g_ctx, g_model_err, model_init, model_free, transformer_forward
     .extern sys_openat_wr, sys_close, sys_write_all, sys_clock_ns, sys_exit_group
     .extern str_len, str_eq, parse_u64, parse_f32
     .extern write_cstr, write_u64, write_f64_2dp
@@ -449,6 +449,15 @@ _start:
     bl      sys_exit_group
 
 .m_err_model:
+    cmp     x0, #-5
+    b.ne    .m_err_model_generic
+    adrl    x9, g_model_err
+    ldr     x1, [x9]
+    mov     x0, #2
+    bl      write_cstr
+    mov     x0, #2
+    bl      sys_exit_group
+.m_err_model_generic:
     wcstr2  msg_err_model
     mov     x0, #2
     bl      sys_exit_group
