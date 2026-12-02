@@ -1,6 +1,6 @@
 # arm64-os — 裸金属 Qwen3 内核（Phase 2, arm64 移植）
 
-裸机（Bare-Metal）OS 部分：加载 Qwen3-0.6B 的 .asmbin 并校验其头。已开启 MMU（4-level 1GB 大页 identity map）与系统时钟（ARM architected timer）。
+裸机（Bare-Metal）OS 部分：加载 Qwen3-0.6B 的 .asmbin 并校验其头。已开启 MMU（4-level 1GB 大页 identity map）、系统时钟（ARM architected timer）与 UART REPL（回显 + Ctrl-A X 退出 + 256 字节 hard cap）。
 
 ## 运行
 
@@ -21,7 +21,7 @@ timeout 15 qemu-system-aarch64 -M virt -cpu cortex-a72 -m 1024M -nographic \
 
 ```
 ARM64 bare-metal Qwen3 OS (Phase 2)
-boot ok, MMU on, timer on, no SMP yet
+boot ok, MMU on, timer on, no SMP yet\n(bare-metal REPL — echoing back; Ctrl-A then X to quit)\n> 
 [ok] model header parsed
 [info] dim= 1024
 [info] uptime= 1 ms
@@ -42,14 +42,14 @@ boot ok, MMU on, timer on, no SMP yet
 
 - PSCI（SMC）在 qemu virt EL1 下不工作（Undefined Instruction trap；需要 EL2/EL3 固件或 Multiboot 式 bootloader 才可用）。SMP 暂缓。
 - 已开启 MMU（4-level 1GB 大页 identity map, SCTLR=0x1000）/ 已开启系统时钟（ARM architected timer, CNTPCT_EL0）/ 无 SMP（PSCI via SMC 不可用 — EL1 bare-metal 无 EL2/EL3 固件）/ 无 GIC
-- 无控制台/REPL；只能启动和打印
+- 无 VGA 控制台（仅 UART REPL）；无 SMP（PSCI via SMC 不可用）；无 GIC
 - 未实现 .asmbin 零拷贝绑定与 Chat 循环
 - 未在真实 Pi 4 上启动验证（仅 qemu virt）
 
 ## 文件
 
 - `boot.S` — _start：栈、bss 清零、MMU 初始化（1GB 大页 identity map）、kernel 入口
-- `kernel.S` — banner、时钟（timer_ns/timer_ms）、模型头校验、dim 打印、uptime 打印（UART）
+- `kernel.S` — banner、时钟（timer_ns/timer_ms）、模型头校验、dim 打印、uptime 打印、UART REPL（echo + Ctrl-A X quit + hard cap）
 - 已验证：MMU 开启、panic、error path、uptime 1ms
 - `linker.ld` — flat ELF @ 0x40080000
 - `Makefile` — 构建与 qemu-run
