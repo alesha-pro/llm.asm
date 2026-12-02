@@ -12,7 +12,7 @@
  * Enabled: 4-level MMU (identity map, 1GB huge pages, SCTLR = bit 12 only).
  *
  * Remaining TODO (Phase 2 parity with 02-baremetal-os/):
- *   - GIC/timer
+ *   - GIC (interrupt controller)
  *   - SMP via PSCI (cpu-on)
  *   - VGA/framebuffer console (fbcon), PS/2 or USB HID keyboard
  *   - the REPL chat, threading, and zero-copy .asmbin binding
@@ -41,6 +41,27 @@ write_cstr_raw:
     b       .w_loop
 .w_done:
     mov     x0, x19
+    ret
+
+
+/* ----- ARM architected timer ----- */
+/* timer_ns: returns nanoseconds since epoch (CNTPCT * 1e9 / CNTFRQ) */
+.globl timer_ns
+timer_ns:
+    mrs     x0, CNTPCT_EL0        /* physical counter */
+    mrs     x1, CNTFRQ_EL0        /* frequency in Hz */
+    /* x0 = ticks; convert to ns: ticks * 1e9 / freq */
+    ldr     x2, =1000000000
+    mul     x0, x0, x2
+    udiv    x0, x0, x1
+    ret
+
+/* timer_ms: returns milliseconds since epoch */
+.globl timer_ms
+timer_ms:
+    bl      timer_ns
+    ldr     x1, =1000000
+    udiv    x0, x0, x1
     ret
 
 /* ----- decimal print of a 64-bit value (small values): MSB-first via stack buffer ----- */
@@ -77,6 +98,10 @@ print_u64_raw:
     ret
 
 kernel_main:
+    /* boot timestamp */
+    bl      timer_ns
+    mov     x9, x0
+
     /* banner */
     adrp    x0, msg_banner
     add     x0, x0, :lo12:msg_banner
@@ -113,6 +138,21 @@ kernel_main:
     add     x0, x0, :lo12:msg_nl
     bl      write_cstr_raw
 
+    /* elapsed uptime */
+    bl      timer_ns
+    sub     x0, x0, x9
+    ldr     x1, =1000000
+    udiv    x0, x0, x1
+    mov     x21, x0
+    adrp    x0, msg_uptime
+    add     x0, x0, :lo12:msg_uptime
+    bl      write_cstr_raw
+    mov     x0, x21
+    bl      print_u64_raw
+    adrp    x0, msg_ms
+    add     x0, x0, :lo12:msg_ms
+    bl      write_cstr_raw
+
     /* stop — idle */
     wfe
     b       .idle
@@ -136,9 +176,11 @@ kernel_main:
 
 .section .rodata
 msg_banner:    .asciz "ARM64 bare-metal Qwen3 OS (Phase 2)\n"
-msg_banner2:    .asciz "boot ok, MMU on, no SMP yet\n"
+msg_banner2:    .asciz "boot ok, MMU on, timer on, no SMP yet\n"
 msg_ok:        .asciz "[ok] model header parsed\n"
 msg_nl:        .asciz "\n"
+msg_uptime:    .asciz "[info] uptime= "
+msg_ms:        .asciz " ms\n"
 msg_dim:       .asciz "[info] dim= "
 msg_bad_hdr:    .asciz "[ERR] model header invalid/missing\n"
 msg_bad_ver:    .asciz "[ERR] unsupported model version\n"

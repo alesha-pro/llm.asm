@@ -1,6 +1,6 @@
 # arm64-os — 裸金属 Qwen3 内核（Phase 2, arm64 移植）
 
-裸机（Bare-Metal）OS 部分：加载 Qwen3-0.6B 的 .asmbin 并校验其头。已开启 MMU（4-level 1GB 大页 identity map）。
+裸机（Bare-Metal）OS 部分：加载 Qwen3-0.6B 的 .asmbin 并校验其头。已开启 MMU（4-level 1GB 大页 identity map）与系统时钟（ARM architected timer）。
 
 ## 运行
 
@@ -21,9 +21,10 @@ timeout 15 qemu-system-aarch64 -M virt -cpu cortex-a72 -m 1024M -nographic \
 
 ```
 ARM64 bare-metal Qwen3 OS (Phase 2)
-boot ok, MMU on, no SMP yet
+boot ok, MMU on, timer on, no SMP yet
 [ok] model header parsed
 [info] dim= 1024
+[info] uptime= 1 ms
 ```
 
 模型不存在 / 无 loader 时输出 `[ERR] model header invalid/missing` 并停住。
@@ -39,7 +40,7 @@ boot ok, MMU on, no SMP yet
 
 ## 已知限制（Phase 2 仍需补齐）
 
-- 已开启 MMU（4-level 1GB 大页 identity map, SCTLR=0x1000）/ 无 SMP / 无 GIC / 无系统时钟
+- 已开启 MMU（4-level 1GB 大页 identity map, SCTLR=0x1000）/ 已开启系统时钟（ARM architected timer, CNTPCT_EL0）/ 无 SMP / 无 GIC
 - 无控制台/REPL；只能启动和打印
 - 未实现 .asmbin 零拷贝绑定与 Chat 循环
 - 未在真实 Pi 4 上启动验证（仅 qemu virt）
@@ -47,6 +48,6 @@ boot ok, MMU on, no SMP yet
 ## 文件
 
 - `boot.S` — _start：栈、bss 清零、MMU 初始化（1GB 大页 identity map）、kernel 入口
-- `kernel.S` — banner、模型头校验、dim 打印（UART）
+- `kernel.S` — banner、时钟（timer_ns/timer_ms）、模型头校验、dim 打印、uptime 打印（UART）
 - `linker.ld` — flat ELF @ 0x40080000
 - `Makefile` — 构建与 qemu-run
