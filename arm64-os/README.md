@@ -36,7 +36,7 @@ boot ok, MMU on, timer on, no SMP yet\n(bare-metal REPL — echoing back; Ctrl-A
 - UART0 @ 0x09000000，通过裸 `str` 写（无 libc）
 - 栈末端 0x400a0000（64 KiB）、bss 清零
 - 模型从 RAM（0x48000000）读取；qemu `-device loader` 在启动前把模型搬进来
-- 校验：magic / version(1..2) / dim(≥1, ≤16384)
+- 校验：magic / version(1..2) / 8 个 dim 非零 / dim ≤ 16384 且 dim%32==0 / tied-emb + QK-norm 旗标 / HT_MASK == 0x7FFFF
 
 ## REPL 行为（qemu-system-aarch64 限制）
 
@@ -58,6 +58,6 @@ boot ok, MMU on, timer on, no SMP yet\n(bare-metal REPL — echoing back; Ctrl-A
 
 - `boot.S` — _start：栈、bss 清零、MMU 初始化（1GB 大页 identity map）、kernel 入口
 - `kernel.S` — banner、时钟（timer_ns/timer_ms）、模型头校验、dim 打印、uptime 打印、UART REPL（echo + Ctrl-A X quit + hard cap）
-- 已验证：MMU 开启、panic、error path、uptime 1ms
+- 已验证：MMU 开启、panic、error path（dim % 32 / flags / HT_MASK）、uptime 1ms
 - `linker.ld` — flat ELF @ 0x40080000
 - `Makefile` — 构建与 qemu-run
