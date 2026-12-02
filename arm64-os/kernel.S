@@ -3,14 +3,16 @@
  *
  * Boots on qemu -machine virt (and is written to be bootable on a real
  * Cortex-A72 / Pi 4 via its firmware payload path). Prints a banner over the
- * UART and validates the .asmbin header passed in RAM. No MMU yet.
+ * UART and validates the .asmbin header passed in RAM. MMU on (identity map).
  *
  * QEMU virt passes the kernel entry at _start with x0 = 0 (no bootloader) —
  * so this image deliberately takes the model from RAM via the qemu
  * -device loader path (fixed address) rather than parsing the FDT.
  *
+ * Enabled: 4-level MMU (identity map, 1GB huge pages, SCTLR = bit 12 only).
+ *
  * Remaining TODO (Phase 2 parity with 02-baremetal-os/):
- *   - MMU on (4-level tables, identity map), GIC/timer
+ *   - GIC/timer
  *   - SMP via PSCI (cpu-on)
  *   - VGA/framebuffer console (fbcon), PS/2 or USB HID keyboard
  *   - the REPL chat, threading, and zero-copy .asmbin binding
@@ -134,7 +136,7 @@ kernel_main:
 
 .section .rodata
 msg_banner:    .asciz "ARM64 bare-metal Qwen3 OS (Phase 2)\n"
-msg_banner2:    .asciz "boot ok, no MMU, no SMP yet\n"
+msg_banner2:    .asciz "boot ok, MMU on, no SMP yet\n"
 msg_ok:        .asciz "[ok] model header parsed\n"
 msg_nl:        .asciz "\n"
 msg_dim:       .asciz "[info] dim= "

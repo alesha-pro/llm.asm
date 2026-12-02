@@ -1,6 +1,6 @@
 # arm64-os — 裸金属 Qwen3 内核（Phase 2, arm64 移植）
 
-裸机（Bare-Metal）OS 部分：加载 Qwen3-0.6B 的 .asmbin 并校验其头。无 MMU、无 SMP。
+裸机（Bare-Metal）OS 部分：加载 Qwen3-0.6B 的 .asmbin 并校验其头。已开启 MMU（4-level 1GB 大页 identity map）。
 
 ## 运行
 
@@ -21,7 +21,7 @@ timeout 15 qemu-system-aarch64 -M virt -cpu cortex-a72 -m 1024M -nographic \
 
 ```
 ARM64 bare-metal Qwen3 OS (Phase 2)
-boot ok, no MMU, no SMP yet
+boot ok, MMU on, no SMP yet
 [ok] model header parsed
 [info] dim= 1024
 ```
@@ -31,7 +31,7 @@ boot ok, no MMU, no SMP yet
 ## 机器现状
 
 - 目标：`qemu-system-aarch64 -M virt`，CPU Cortex-A72，RAM 1 GiB
-- 入口 `_start` @ 0x40080000（flat ELF, 无 MMU）
+- 入口 `_start` @ 0x40080000（flat ELF，带 MMU identity map）
 - UART0 @ 0x09000000，通过裸 `str` 写（无 libc）
 - 栈末端 0x400a0000（64 KiB）、bss 清零
 - 模型从 RAM（0x48000000）读取；qemu `-device loader` 在启动前把模型搬进来
@@ -39,14 +39,14 @@ boot ok, no MMU, no SMP yet
 
 ## 已知限制（Phase 2 仍需补齐）
 
-- 无 MMU / 无 SMP / 无 GIC / 无系统时钟
+- 已开启 MMU（4-level 1GB 大页 identity map, SCTLR=0x1000）/ 无 SMP / 无 GIC / 无系统时钟
 - 无控制台/REPL；只能启动和打印
 - 未实现 .asmbin 零拷贝绑定与 Chat 循环
 - 未在真实 Pi 4 上启动验证（仅 qemu virt）
 
 ## 文件
 
-- `boot.S` — _start：栈、bss 清零、kernel 入口
+- `boot.S` — _start：栈、bss 清零、MMU 初始化（1GB 大页 identity map）、kernel 入口
 - `kernel.S` — banner、模型头校验、dim 打印（UART）
 - `linker.ld` — flat ELF @ 0x40080000
 - `Makefile` — 构建与 qemu-run
