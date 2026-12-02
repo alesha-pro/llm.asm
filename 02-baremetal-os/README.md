@@ -267,6 +267,11 @@ toolchain story as the Phase-1 port).
   `h0=0x93AB4931` / `normed=0xEF01E12A` — generated offline by
   `arm64/tests/stage1_golden.py` (numpy, independent code path; fmla ordering replicated
   with f64 intermediates). → `[test] prefill stage1 @EL1 ...: h0+normed [ok]`.
+- **prefill stage 2 (every boot):** the stage-1 output is Q8_0-quantized (kernel semantics:
+  scale=amax/127, RNE, clamp) and a real int8×int8 matmul runs over layer-0 `q_proj` rows
+  0..15 (in-layer offset 9216 B after the four norm vectors); output rotsum must equal
+  `qkv=0xBA14DBC1` — the golden's fmla is single-rounding fused, matching the kernel exactly.
+  → `[test] prefill stage2 @EL1 (quant x, q_proj x16): qkv [ok]`.
 - **Known gaps (vs the x86 Phase 2):** PSCI/SMP unavailable at EL1 under qemu virt (SMC traps
   to the vector table — no EL2/EL3 firmware in this test config); no framebuffer, chat loop,
   or inference yet — the transformer orchestration (`shared/arm64/transformer.S`) still needs
