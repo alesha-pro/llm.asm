@@ -129,15 +129,48 @@ kernel_main:
 
     /* model header from RAM (qemu -device loader) */
     mov     x19, #MODEL_RAM_BASE
+    /* magic */
     ldr     w0, [x19, #0]
     ldr     w10, =MODEL_MAGIC
     cmp     w0, w10
     b.ne    .k_bad_header
+    /* version 1..2 */
     ldr     w0, [x19, #4]
     cmp     w0, #MODEL_VERSION_MIN
     b.lt    .k_bad_header
     cmp     w0, #MODEL_VERSION_MAX
     b.gt    .k_bad_version
+    /* dim 1..16384 and % 32 */
+    ldr     w0, [x19, #8]                     /* dim */
+    cmp     w0, #1
+    b.lt    .k_bad_header
+    mov     w10, #16384
+    cmp     w0, w10
+    b.gt    .k_bad_header
+    and     w1, w0, #31
+    cbnz    w1, .k_bad_dim_mul32
+    /* 8 dims non-zero (dim..head_dim) */
+    mov     x12, x19
+    add     x12, x12, #8
+    mov     x10, #0
+.Lmm_check_dims:
+    ldr     w1, [x12]
+    cbz     w1, .k_bad_header
+    add     x12, x12, #4
+    add     x10, x10, #1
+    cmp     x10, #8
+    b.lt    .Lmm_check_dims
+    /* flag bits — tied-emb + QK-norm required */
+    ldr     w1, [x19, #60]                       /* HDR_FLAGS */
+    tst     w1, #1
+    b.eq     .k_bad_flags
+    tst     w1, #2
+    b.eq     .k_bad_flags
+    /* HT_MASK == 0x7FFFF */
+    ldr     w0, [x19, #56]
+    ldr     w1, =0x7FFFF
+    cmp     w0, w1
+    b.ne    .k_bad_ht
     adrp    x0, msg_ok
     add     x0, x0, :lo12:msg_ok
     bl      write_cstr_raw
@@ -257,6 +290,27 @@ kernel_main:
     wfe
     b       .idle
 
+.k_bad_dim_mul32:
+    adrp    x0, msg_bad_mul32
+    add     x0, x0, :lo12:msg_bad_mul32
+    bl      write_cstr_raw
+    wfe
+    b       .idle
+
+.k_bad_flags:
+    adrp    x0, msg_bad_flags
+    add     x0, x0, :lo12:msg_bad_flags
+    bl      write_cstr_raw
+    wfe
+    b       .idle
+
+.k_bad_ht:
+    adrp    x0, msg_bad_ht
+    add     x0, x0, :lo12:msg_bad_ht
+    bl      write_cstr_raw
+    wfe
+    b       .idle
+
 .section .rodata
 msg_banner:    .asciz "ARM64 bare-metal Qwen3 OS (Phase 2)\n"
 msg_banner2:    .asciz "boot ok, MMU on, timer on, no SMP yet\n"
@@ -271,3 +325,6 @@ msg_ms:        .asciz " ms\n"
 msg_dim:       .asciz "[info] dim= "
 msg_bad_hdr:    .asciz "[ERR] model header invalid/missing\n"
 msg_bad_ver:    .asciz "[ERR] unsupported model version\n"
+msg_bad_mul32: .asciz "[ERR] dim not multiple of 32\n"
+msg_bad_flags: .asciz "[ERR] missing tied-emb or QK-norm flag\n"
+msg_bad_ht:    .asciz "[ERR] HT_MASK mismatch\n"
