@@ -179,7 +179,8 @@ kernel_main:
     adrp    x0, msg_prompt
     add     x0, x0, :lo12:msg_prompt
     bl      write_cstr_raw
-    mov     x2, #0
+    mov     x2, #0                     /* Ctrl-A flag */
+    mov     x4, #256                   /* hard echo cap */
 .repl_read:
     /* read char */
     bl      read_char
@@ -188,6 +189,14 @@ kernel_main:
     mov     w1, w0
     mov     x0, #UART0
     str     w1, [x0]
+    sub     x4, x4, #1
+    cbnz    x4, .repl_echo_ok
+    /* hard cap hit — quit */
+    adrp    x0, msg_quit
+    add     x0, x0, :lo12:msg_quit
+    bl      write_cstr_raw
+    b       .repl_done
+.repl_echo_ok:
     /* Ctrl-A */
     cmp     w0, #1
     b.ne     .repl_not_ctrl_a
@@ -207,7 +216,11 @@ kernel_main:
 .repl_not_x:
     /* newline → reset flag + re-prompt */
     cmp     w0, #10
-    b.ne     .repl_loop_inner
+    b.eq     .repl_newline
+    cmp     w0, #13
+    b.eq     .repl_newline
+    b       .repl_loop_inner
+.repl_newline:
     mov     x2, #0
     b       .repl_loop
 
@@ -215,6 +228,7 @@ kernel_main:
     /* keep reading */
     b       .repl_read
 .repl_wait:
+    /* no input — wait (wfe) and retry */
     wfe
     b       .repl_read
 
@@ -251,6 +265,7 @@ msg_nl:        .asciz "\n"
 msg_prompt:    .asciz "> "
 msg_echo_help: .asciz "(bare-metal REPL — echoing back; Ctrl-A then X to quit)\n"
 msg_quit:     .asciz "bye\n"
+msg_diag:     .asciz "\n"
 msg_uptime:    .asciz "[info] uptime= "
 msg_ms:        .asciz " ms\n"
 msg_dim:       .asciz "[info] dim= "
