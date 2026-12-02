@@ -39,23 +39,23 @@ root = np.float32(math.sqrt(float(np.float32(mean + eps))))
 inv = np.float32(np.float32(1.0) / root)
 out = ((h0 * inv) * w).astype(np.float32)
 
-def stage2(normed, f, u64):
-    """Quantize stage-1 output (kernel semantics: xs=amax/127 via *(1/127),
-    inv=127/amax, RNE, clamp), matmul layer-0 q_proj rows 0..15."""
+def _quant(normed):
     nb = len(normed) // 32
     xb = normed.reshape(nb, 32)
     amax = np.max(np.abs(xb), axis=1)
     xs = (amax * np.float32(1.0 / 127.0)).astype(np.float32)
     inv = np.where(amax > 0, np.float32(127.0) / amax, np.float32(0.0)).astype(np.float32)
     xq = np.clip(np.rint(xb * inv[:, None]), -127, 127).astype(np.int8)
-    off_layers, layer_stride = u64[2], u64[3]
-    f.seek(off_layers + 9216)                     # layer0 wq (4 norm vectors first)
-    rs = len(normed) + (len(normed) >> 4)          # K + K/16 bytes (v2 fp16 scales)
-    out = np.empty(16, dtype=np.float32)
-    for r in range(16):
+    return xq, xs
+
+def _mm_rows(xq, xs, wbase, nrows, K, f, rs):
+    nb = K // 32
+    out = np.empty(nrows, dtype=np.float32)
+    for r in range(nrows):
+        f.seek(wbase + r * rs)
         blk = f.read(rs)
-        w = np.frombuffer(blk[:len(normed)], dtype=np.int8).astype(np.int32).reshape(nb, 32)
-        ws16 = np.frombuffer(blk[len(normed):], dtype=np.float16).astype(np.float32)
+        w = np.frombuffer(blk[:K], dtype=np.int8).astype(np.int32).reshape(nb, 32)
+        ws16 = np.frombuffer(blk[K:], dtype=np.float16).astype(np.float32)
         dots = (w * xq.astype(np.int32)).sum(axis=1, dtype=np.int32)
         acc = np.float32(0.0)
         for b in range(nb):
@@ -65,11 +65,30 @@ def stage2(normed, f, u64):
         out[r] = acc
     return out
 
+def stage2(normed, f, u64, nrows=16):
+    xq, xs = _quant(normed)
+    wq = u64[2] + 9216
+    rs = len(normed) + (len(normed) >> 4)
+    return _mm_rows(xq, xs, wq, nrows, len(normed), f, rs)
+
+def stage3(normed, f, u64):
+    """Full layer-0 q/k/v projections (2048 + 1024 + 1024 rows)."""
+    xq, xs = _quant(normed)
+    K = len(normed)
+    rs = K + (K >> 4)
+    wq = u64[2] + 9216
+    q = _mm_rows(xq, xs, wq, 2048, K, f, rs)
+    k = _mm_rows(xq, xs, wq + 2048 * rs, 1024, K, f, rs)
+    v = _mm_rows(xq, xs, wq + 2048 * rs + 1024 * rs, 1024, K, f, rs)
+    return q, k, v
+
 def rot(a, arr):
     for b in arr.tolist():
         a = (a + b) & 0xFFFFFFFF
         a = ((a << 3) | (a >> 29)) & 0xFFFFFFFF
     return a
 
-qkv = stage2(out, f, u64)
+qkv = stage2(out, f, u64, nrows=16)
+s3 = stage3(out, f, u64)
 print("h0=0x%08x normed=0x%08x qkv=0x%08x" % (rot(0, h0.view(np.uint8)), rot(0, out.view(np.uint8)), rot(0, qkv.view(np.uint8))))
+print("qfull=0x%08x kfull=0x%08x vfull=0x%08x" % tuple(rot(0, a.view(np.uint8)) for a in s3))

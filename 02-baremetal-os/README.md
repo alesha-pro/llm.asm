@@ -272,9 +272,17 @@ toolchain story as the Phase-1 port).
   0..15 (in-layer offset 9216 B after the four norm vectors); output rotsum must equal
   `qkv=0xBA14DBC1` — the golden's fmla is single-rounding fused, matching the kernel exactly.
   → `[test] prefill stage2 @EL1 (quant x, q_proj x16): qkv [ok]`.
+- **prefill stage 3 (every boot):** full layer-0 attention inputs at EL1 — `init_rope_freqs`
+  (64 f64, **bit-exact against the same kernel captured natively under Linux**: cross-OS
+  engine equivalence), `compute_rope_cs` at pos 0 (f32 cos==1.0, sin==±0.0), and complete
+  q/k/v projections (2048+1024+1024 rows, 8.4 MB of real weights) with rotsum goldens
+  `q=0x1EAD913D k=0x02325CDE v=0x25CB2D3D` (stage3 in `arm64/tests/stage1_golden.py`).
+  → `[test] prefill stage3 @EL1 (rope, cs@0, full qkv): rope cs q k v [ok]`.
 - **Known gaps (vs the x86 Phase 2):** PSCI/SMP unavailable at EL1 under qemu virt (SMC traps
   to the vector table — no EL2/EL3 firmware in this test config); no framebuffer, chat loop,
-  or inference yet — the transformer orchestration (`shared/arm64/transformer.S`) still needs
+  or the attention/FFN body yet — stage 3 already produced real Q/K/V for token 0; the
+  remaining pipeline is RoPE application, softmax over KV, o_proj, the MLP pair and residual
+  adds (all existing kernels), wired through a g_ctx; the transformer orchestration (`shared/arm64/transformer.S`) still needs
   a runtime-struct port (mmap arena → fixed RAM carve-out) before a forward pass can run;
   the REPL polls RDR in a plain loop (the UART IRQ only wakes WFI — an RX ring in the handler
   is the next step); `Ctrl-A X` needs a real UART terminal (piped stdin shows the hard-cap

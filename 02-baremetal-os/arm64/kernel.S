@@ -25,7 +25,9 @@
  *     (dequant embedding row -> rmsnorm with real weights + real eps) already
  *     runs bit-exact at EL1 every boot, checksums from tests/stage1_golden.py;
  *     what remains is transformer.S's g_ctx (mmap arena -> fixed-RAM
- *     carve-out) for the attention/FFN body
+ *     carve-out) for the attention/FFN body. Stage 3 (this file) already
+ *     computes real Q/K/V for token 0; lesson baked into rotchk: AArch64
+ *     integer eor/adrp never touch flags — comparisons need cmp/cmn/tst.
  * ========================================================================= */
 .section .text
 .globl kernel_main
@@ -730,6 +732,186 @@ kernel_main:
     bl      write_cstr_raw
 .s2_done:
 
+    /* ==================================================================
+     * prefill stage 3 at EL1: full layer-0 attention inputs —
+     *   init_rope_freqs (64 f64, bit-exact vs the SAME kernel captured
+     *     natively under Linux — cross-OS engine equivalence),
+     *   compute_rope_cs at pos 0 (cos==1.0, sin==0.0 bit-exact),
+     *   q/k/v_proj full 2048+1024+1024 rows, rotsum goldens from
+     *     tests/stage1_golden.py stage3().
+     * ================================================================== */
+    adrp    x0, msg_stg3
+    add     x0, x0, :lo12:msg_stg3
+    bl      write_cstr_raw
+    /* init_rope_freqs(k_invf, 128, theta from header) */
+    adrp    x0, k_invf
+    add     x0, x0, :lo12:k_invf
+    mov     x1, #128
+    mov     x19, #MODEL_RAM_BASE
+    ldr     w4, [x19, #44]                /* theta bits (1e6f) */
+    fmov    s0, w4
+    bl      init_rope_freqs
+    /* bit-compare 64 f64 against the native-captured golden */
+    adrp    x0, k_invf
+    add     x0, x0, :lo12:k_invf
+    adrp    x1, k_rope_gold
+    add     x1, x1, :lo12:k_rope_gold
+    mov     x2, xzr
+.s3_rope:
+    ldr     x3, [x0, x2, lsl #3]
+    ldr     x4, [x1, x2, lsl #3]
+    cmp     x3, x4
+    b.ne    .s3_fail
+    add     x2, x2, #1
+    cmp     x2, #64
+    b.lt    .s3_rope
+    /* compute_rope_cs(cos, sin, inv_freq, half=64, pos=0) */
+    adrp    x0, k_cos
+    add     x0, x0, :lo12:k_cos
+    adrp    x1, k_sin
+    add     x1, x1, :lo12:k_sin
+    adrp    x2, k_invf
+    add     x2, x2, :lo12:k_invf
+    mov     x3, #64
+    mov     x4, xzr
+    bl      compute_rope_cs
+    adrp    x0, k_cos
+    add     x0, x0, :lo12:k_cos
+    ldr     w2, =0x3F800000               /* f32 cos(0) == 1.0 exactly (fcvt of d1) */
+    ldr     w3, [x0]
+    cmp     w3, w2
+    b.ne    .s3_fail
+    adrp    x0, k_sin
+    add     x0, x0, :lo12:k_sin
+    ldr     w3, [x0]                      /* f32 sin(0) == +-0.0 (poly keeps sign) */
+    bic     w3, w3, #0x80000000
+    cbnz    w3, .s3_fail
+    /* every cos/sin lane identical at pos 0: sample-check lane 63 too */
+    ldr     w3, [x0, #252]
+    bic     w3, w3, #0x80000000
+    cbnz    w3, .s3_fail
+    /* --- full projections (x = k_buf2 normed; already quantized in stage 2,
+           matmul re-reads q8_xq/q8_xs globals — quantize once more for safety) --- */
+    adrp    x0, k_buf2
+    add     x0, x0, :lo12:k_buf2
+    adrp    x4, g_dbg1
+    add     x4, x4, :lo12:g_dbg1
+    ldr     w1, [x4, #16]
+    bl      quantize_x_q8_0
+    /* q: W = base + off_layers + 9216, rows 0..2048 -> k_buf4 */
+    adrp    x4, g_dbg1
+    add     x4, x4, :lo12:g_dbg1
+    ldr     x0, [x4, #32]
+    mov     x6, #9216
+    add     x0, x0, x6
+    mov     x19, #MODEL_RAM_BASE
+    add     x0, x0, x19
+    adrp    x2, k_buf4
+    add     x2, x2, :lo12:k_buf4
+    adrp    x4, g_dbg1
+    add     x4, x4, :lo12:g_dbg1
+    ldr     w3, [x4, #16]
+    mov     x4, xzr
+    mov     x5, #2048
+    bl      matmul_q8_0_range
+    adrp    x0, k_buf4
+    add     x0, x0, :lo12:k_buf4
+    mov     x1, #8192
+    ldr     w7, =0x1EAD913D
+    bl      .s3_rotchk
+    cbnz    x0, .s3_fail
+    /* k: W += 2048*1088 = 0x220000, 1024 rows -> k_buf5 */
+    adrp    x4, g_dbg1
+    add     x4, x4, :lo12:g_dbg1
+    ldr     x0, [x4, #32]
+    mov     x6, #9216
+    add     x0, x0, x6
+    ldr     x6, =0x220000
+    add     x0, x0, x6
+    mov     x19, #MODEL_RAM_BASE
+    add     x0, x0, x19
+    adrp    x2, k_buf5
+    add     x2, x2, :lo12:k_buf5
+    adrp    x4, g_dbg1
+    add     x4, x4, :lo12:g_dbg1
+    ldr     w3, [x4, #16]
+    mov     x4, xzr
+    mov     x5, #1024
+    bl      matmul_q8_0_range
+    adrp    x0, k_buf5
+    add     x0, x0, :lo12:k_buf5
+    mov     x1, #4096
+    ldr     w7, =0x02325CDE
+    bl      .s3_rotchk
+    cbnz    x0, .s3_fail
+    /* v: W += 1024*1088 = 0x110000 more */
+    adrp    x4, g_dbg1
+    add     x4, x4, :lo12:g_dbg1
+    ldr     x0, [x4, #32]
+    mov     x6, #9216
+    add     x0, x0, x6
+    ldr     x6, =0x330000                 /* 0x220000 + 0x110000 */
+    add     x0, x0, x6
+    mov     x19, #MODEL_RAM_BASE
+    add     x0, x0, x19
+    adrp    x2, k_buf6
+    add     x2, x2, :lo12:k_buf6
+    adrp    x4, g_dbg1
+    add     x4, x4, :lo12:g_dbg1
+    ldr     w3, [x4, #16]
+    mov     x4, xzr
+    mov     x5, #1024
+    bl      matmul_q8_0_range
+    adrp    x0, k_buf6
+    add     x0, x0, :lo12:k_buf6
+    mov     x1, #4096
+    ldr     w7, =0x25CB2D3D
+    bl      .s3_rotchk
+    cbnz    x0, .s3_fail
+    adrp    x0, msg_stg3_ok
+    add     x0, x0, :lo12:msg_stg3_ok
+    bl      write_cstr_raw
+    adrp    x0, msg_nl
+    add     x0, x0, :lo12:msg_nl
+    bl      write_cstr_raw
+    b       .s3_done
+.s3_fail:
+    adrp    x0, msg_stg3_err
+    add     x0, x0, :lo12:msg_stg3_err
+    bl      write_cstr_raw
+    adrp    x0, g_dbg1
+    add     x0, x0, :lo12:g_dbg1
+    ldr     x0, [x0, #56]                 /* both words: actual (low) golden (high) */
+    bl      print_u64_raw
+    adrp    x0, msg_nl
+    add     x0, x0, :lo12:msg_nl
+    bl      write_cstr_raw
+.s3_done:
+    b       .repl_go
+
+    /* x0 = ptr, x1 = len, w7 = golden -> result x0: 0 ok / 1 mismatch
+       (internal regs x2,x3,x4 only — rotsum over bytes) */
+.s3_rotchk:
+    mov     x2, xzr
+    mov     x3, xzr
+.s3_rc_lp:
+    ldrb    w4, [x0, x3]
+    add     w2, w2, w4
+    ror     w2, w2, #29
+    add     x3, x3, #1
+    cmp     x3, x1
+    b.lt    .s3_rc_lp
+    adrp    x4, g_dbg1
+    add     x4, x4, :lo12:g_dbg1
+    str     w2, [x4, #56]                 /* last actual rotsum */
+    str     w7, [x4, #60]                 /* golden as seen */
+    cmp     w2, w7                        /* AArch64 eor NEVER sets flags (it has
+                                             no S form) — must use cmp */
+    cset    x0, ne
+    ret
+
+.repl_go:
+
     /* REPL: echo + Ctrl-A X quit */
     adrp    x0, msg_echo_help
     add     x0, x0, :lo12:msg_echo_help
@@ -840,6 +1022,39 @@ kernel_main:
 
 .section .data
 .align 6
+k_rope_gold:
+    .byte 0,0,0,0,0,0,240,63,112,134,69,142,117,201,233,63
+    .byte 15,198,199,252,187,199,228,63,20,166,242,200,221,190,224,63
+    .byte 81,13,196,84,19,253,218,63,147,239,241,224,159,191,213,63
+    .byte 27,24,76,113,160,134,209,63,206,101,226,180,6,63,204,63
+    .byte 99,165,118,227,16,195,198,63,82,60,50,18,178,87,194,63
+    .byte 9,59,211,173,250,143,189,63,188,140,60,208,152,210,183,63
+    .byte 224,74,116,182,129,50,179,63,99,250,161,54,162,240,174,63
+    .byte 160,213,245,222,199,238,168,63,141,16,133,149,131,23,164,63
+    .byte 114,58,160,78,220,48,160,63,26,21,185,255,52,24,154,63
+    .byte 177,190,52,81,49,7,149,63,23,52,1,245,0,242,144,63
+    .byte 149,42,44,43,126,79,139,63,243,16,75,54,10,2,134,63
+    .byte 172,226,221,163,37,188,129,63,75,98,107,182,72,149,124,63
+    .byte 9,35,36,128,147,8,119,63,72,129,92,184,181,143,114,63
+    .byte 170,124,217,170,65,234,109,63,30,171,115,159,88,27,104,63
+    .byte 10,172,101,144,33,109,99,63,171,61,7,34,30,79,95,63
+    .byte 0,174,84,132,235,58,89,63,159,189,82,198,222,84,84,63
+    .byte 252,169,241,210,77,98,80,63,74,80,204,235,228,103,74,63
+    .byte 129,30,100,111,104,71,69,63,31,215,178,74,192,37,65,63
+    .byte 119,134,233,176,228,162,59,63,128,178,32,93,63,69,54,63
+    .byte 62,219,245,70,78,242,49,63,105,112,172,33,146,236,44,63
+    .byte 236,40,193,97,234,78,39,63,145,180,190,108,100,200,34,63
+    .byte 71,138,226,87,156,69,30,63,206,79,203,151,246,100,24,63
+    .byte 105,236,26,113,116,168,19,63,193,227,38,150,186,174,15,63
+    .byte 11,237,3,173,247,135,9,63,184,53,134,85,245,146,4,63
+    .byte 189,225,155,84,86,148,0,63,222,74,222,48,136,184,250,62
+    .byte 42,123,31,167,99,136,245,62,77,180,234,166,29,90,241,62
+    .byte 87,160,147,230,73,247,235,62,195,238,207,192,65,137,230,62
+    .byte 188,2,176,77,28,41,226,62,127,180,13,27,230,68,221,62
+    .byte 115,76,135,16,24,150,215,62,8,202,182,57,192,1,211,62
+    .byte 45,107,210,254,13,162,206,62,152,213,177,95,117,175,200,62
+    .byte 96,100,73,123,124,228,195,62,210,254,15,130,189,7,192,62
+    .byte 28,8,15,31,239,213,185,62,249,148,78,127,201,209,180,62
 k_ones:
     .rept 1024
     .word 0x3F800000                      /* 1.0f x 1024 */
@@ -854,6 +1069,18 @@ k_buf2:
     .space 4096
 k_buf3:
     .space 256
+k_buf4:
+    .space 8192
+k_buf5:
+    .space 4096
+k_buf6:
+    .space 4096
+k_invf:
+    .space 512
+k_cos:
+    .space 512
+k_sin:
+    .space 512
     .section .rodata
 msg_banner:    .asciz "ARM64 bare-metal Qwen3 OS (Phase 2)\n"
 msg_banner2:    .asciz "boot ok, MMU + GIC + timer IRQs on, no SMP yet\n"
@@ -887,6 +1114,9 @@ msg_stg1:      .asciz "[test] prefill stage1 @EL1 (dequant embed, rmsnorm): "
 msg_stg1_ok:   .asciz "h0+normed [ok]\n"
 msg_stg2:      .asciz "[test] prefill stage2 @EL1 (quant x, q_proj x16): "
 msg_stg2_ok:   .asciz "qkv [ok]"
+msg_stg3:      .asciz "[test] prefill stage3 @EL1 (rope, cs@0, full qkv): "
+msg_stg3_ok:   .asciz "rope cs q k v [ok]"
+msg_stg3_err:  .asciz "[ERR] stage3 (actual/golden "
 msg_stg2_err:  .asciz "[ERR] stage2"
 msg_qkv_lbl:   .asciz " (actual "
 msg_stg1_err:  .asciz "[ERR] stage1\n"

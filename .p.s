@@ -1,2 +1,2 @@
 .text
-lsli z0.z, #1
+fmmla z0.s, z1.h, z2.h
