@@ -256,6 +256,11 @@ toolchain story as the Phase-1 port).
   `dot_f32_avx2` must return exactly `64.0f` — prints `[test] ... rmsnorm+eps dot [ok]`.
 - **model_check:** magic, version 1..2, 8 header dims non-zero, `dim<=16384 && dim%32==0`,
   tied-emb + QK-norm flags, `HT_MASK==0x7FFFF` — each violation prints its own `[ERR]` line.
+- **tensor walk (every boot):** pure-header navigation over the real `.asmbin` — embed/layers/
+  final sections must fit each other and the declared file size (within the 896 MiB RAM
+  window); rolling rotsum over embedding row 0 must equal `0x815C2055` and `final_norm[0]`
+  must equal `3.9375f` (offline goldens from the real file) →
+  `[test] model tensor walk @EL1: sections-fit, embed-rotsum, norm0 [ok]`.
 - **Known gaps (vs the x86 Phase 2):** PSCI/SMP unavailable at EL1 under qemu virt (SMC traps
   to the vector table — no EL2/EL3 firmware in this test config); no framebuffer, chat loop,
   or inference yet — the transformer orchestration (`shared/arm64/transformer.S`) still needs

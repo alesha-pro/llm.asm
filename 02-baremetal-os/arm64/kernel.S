@@ -19,9 +19,10 @@
  *   - SMP via PSCI (cpu-on; SMC traps at EL1 on qemu virt without EL2/EL3)
  *   - interrupt-driven REPL (RX ring in the IRQ handler; WFI wake + read)
  *   - VGA/framebuffer console (fbcon), PS/2 or USB HID keyboard
- *   - the REPL chat, threading, and zero-copy .asmbin binding (shared/arm64
- *     math+matmul kernels already run bit-exact at EL1 — see the boot-time
- *     smoke test below; transformer.S still needs a fixed-RAM runtime struct)
+ *   - the REPL chat, threading, and zero-copy .asmbin binding — the shared
+ *     math+matmul kernels run bit-exact at EL1 (boot smoke test) and the real
+ *     model's tensor layout is validated (boot tensor walk); what remains is
+ *     transformer.S's g_ctx (mmap arena -> fixed-RAM carve-out)
  * ========================================================================= */
 .section .text
 .globl kernel_main
