@@ -261,6 +261,12 @@ toolchain story as the Phase-1 port).
   window); rolling rotsum over embedding row 0 must equal `0x815C2055` and `final_norm[0]`
   must equal `3.9375f` (offline goldens from the real file) →
   `[test] model tensor walk @EL1: sections-fit, embed-rotsum, norm0 [ok]`.
+- **prefill stage 1 (every boot, real model only):** `dequant_row_q8_0` of embedding row 0 →
+  `rmsnorm_avx2` with the **final-norm weights from the file** and the **eps from the header**
+  (the eps-fix path, now exercised on real data); whole-vector rolling rotsums must match
+  `h0=0x93AB4931` / `normed=0xEF01E12A` — generated offline by
+  `arm64/tests/stage1_golden.py` (numpy, independent code path; fmla ordering replicated
+  with f64 intermediates). → `[test] prefill stage1 @EL1 ...: h0+normed [ok]`.
 - **Known gaps (vs the x86 Phase 2):** PSCI/SMP unavailable at EL1 under qemu virt (SMC traps
   to the vector table — no EL2/EL3 firmware in this test config); no framebuffer, chat loop,
   or inference yet — the transformer orchestration (`shared/arm64/transformer.S`) still needs

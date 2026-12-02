@@ -18,11 +18,14 @@
  * Remaining TODO (Phase 2 parity with the x86 bare-metal OS):
  *   - SMP via PSCI (cpu-on; SMC traps at EL1 on qemu virt without EL2/EL3)
  *   - interrupt-driven REPL (RX ring in the IRQ handler; WFI wake + read)
+ * NOTE: engine kernels scratch x0-x15 — reload model offsets from g_dbg1 after
+ * every bl (stage-1 bug found the hard way: fault at 0x80000000 = RAM end).
  *   - VGA/framebuffer console (fbcon), PS/2 or USB HID keyboard
- *   - the REPL chat, threading, and zero-copy .asmbin binding — the shared
- *     math+matmul kernels run bit-exact at EL1 (boot smoke test) and the real
- *     model's tensor layout is validated (boot tensor walk); what remains is
- *     transformer.S's g_ctx (mmap arena -> fixed-RAM carve-out)
+ *   - the REPL chat, threading, and zero-copy .asmbin binding — prefill stage 1
+ *     (dequant embedding row -> rmsnorm with real weights + real eps) already
+ *     runs bit-exact at EL1 every boot, checksums from tests/stage1_golden.py;
+ *     what remains is transformer.S's g_ctx (mmap arena -> fixed-RAM
+ *     carve-out) for the attention/FFN body
  * ========================================================================= */
 .section .text
 .globl kernel_main
@@ -142,7 +145,7 @@ print_u64_raw:
 .bss
     .align 3
 g_timer_irqs: .space 8
-g_dbg1:         .space 8
+g_dbg1:         .space 32
 g_dbg2:         .space 8
     .text
 
@@ -470,6 +473,13 @@ kernel_main:
     lsr     x6, x1, #3
 .tw_rs:
     add     x6, x1, x6                    /* row_stride */
+    adrp    x0, g_dbg1
+    add     x0, x0, :lo12:g_dbg1
+    str     x8, [x0]                      /* off_embed */
+    str     x11, [x0, #8]                 /* off_final */
+    str     w1, [x0, #16]                 /* dim */
+    ldr     w4, [x19, #60]                /* flags */
+    str     w4, [x0, #20]
     /* embed_end = off_embed + vocab*row_stride <= off_layers */
     mul     x7, x2, x6
     add     x7, x8, x7
@@ -517,6 +527,119 @@ kernel_main:
     add     x0, x0, :lo12:msg_tens_err
     bl      write_cstr_raw
 .tw_done:
+
+    /* ==================================================================
+     * prefill stage 1 at EL1 on REAL weights:
+     *   dequant_row_q8_0(embed row 0) -> rmsnorm_avx2(x, final_norm, hdr eps)
+     * whole-vector rolling-checksum goldens (python, independent path):
+     *   h0: 0x93AB4931   normed: 0xEF01E12A
+     * ================================================================== */
+    adrp    x0, msg_stg1
+    add     x0, x0, :lo12:msg_stg1
+    bl      write_cstr_raw
+    adrp    x4, g_dbg1
+    add     x4, x4, :lo12:g_dbg1
+    ldr     x8, [x4]                      /* off_embed */
+    ldr     x11, [x4, #8]                 /* off_final */
+    ldr     w5, [x4, #16]                 /* dim */
+    ldr     w6, [x4, #20]                 /* flags */
+    mov     x19, #MODEL_RAM_BASE
+    /* matmul_set_fp16(flags & 4) */
+    and     x0, x6, #4
+    bl      matmul_set_fp16
+    /* dequant_row_q8_0(row = base+off_embed, out = k_buf1, K = dim)
+       NOTE: kernels scratch x0-x15 — every arg is reloaded per call. */
+    add     x0, x19, x8
+    adrp    x1, k_buf1
+    add     x1, x1, :lo12:k_buf1
+    mov     x2, x5
+    bl      dequant_row_q8_0
+    /* rotsum k_buf1 (dim*4 bytes) */
+    adrp    x4, g_dbg1
+    add     x4, x4, :lo12:g_dbg1
+    ldr     w5, [x4, #16]                 /* dim (reloaded — caller-saved) */
+    adrp    x0, k_buf1
+    add     x0, x0, :lo12:k_buf1
+    lsl     x1, x5, #2
+    mov     x2, xzr
+    mov     x3, xzr
+.s1_sum1:
+    ldrb    w4, [x0, x3]
+    add     w2, w2, w4
+    ror     w2, w2, #29
+    add     x3, x3, #1
+    cmp     x3, x1
+    b.lt    .s1_sum1
+    adrp    x4, g_dbg1
+    add     x4, x4, :lo12:g_dbg1
+    str     w2, [x4, #24]                 /* stash actual h0 rotsum */
+    ldr     w0, =0x93AB4931
+    cmp     w2, w0
+    b.ne    .s1_fail
+    /* rmsnorm(out=k_buf2, x=k_buf1, w=base+off_final, n=dim, eps=hdr) */
+    adrp    x0, k_buf2
+    add     x0, x0, :lo12:k_buf2
+    adrp    x1, k_buf1
+    add     x1, x1, :lo12:k_buf1
+    adrp    x2, g_dbg1
+    add     x2, x2, :lo12:g_dbg1
+    ldr     x2, [x2, #8]                  /* off_final */
+    mov     x19, #MODEL_RAM_BASE
+    add     x2, x2, x19                   /* w = base + off_final */
+    ldr     w3, [x4, #16]                 /* n = dim */
+    ldr     w4, [x19, #40]                /* eps bits from the model header */
+    fmov    s0, w4
+    bl      rmsnorm_avx2
+    /* rotsum k_buf2 */
+    adrp    x0, k_buf2
+    add     x0, x0, :lo12:k_buf2
+    adrp    x4, g_dbg1
+    add     x4, x4, :lo12:g_dbg1
+    ldr     w5, [x4, #16]
+    lsl     x1, x5, #2
+    mov     x2, xzr
+    mov     x3, xzr
+.s1_sum2:
+    ldrb    w4, [x0, x3]
+    add     w2, w2, w4
+    ror     w2, w2, #29
+    add     x3, x3, #1
+    cmp     x3, x1
+    b.lt    .s1_sum2
+    adrp    x4, g_dbg1
+    add     x4, x4, :lo12:g_dbg1
+    str     w2, [x4, #28]                 /* stash actual normed rotsum */
+    ldr     w0, =0xEF01E12A
+    cmp     w2, w0
+    b.ne    .s1_fail
+    adrp    x0, msg_stg1_ok
+    add     x0, x0, :lo12:msg_stg1_ok
+    bl      write_cstr_raw
+    b       .s1_done
+.s1_fail:
+    adrp    x0, msg_stg1_err
+    add     x0, x0, :lo12:msg_stg1_err
+    bl      write_cstr_raw
+.s1_rep:
+    adrp    x0, msg_s1a
+    add     x0, x0, :lo12:msg_s1a
+    bl      write_cstr_raw
+    adrp    x0, g_dbg1
+    add     x0, x0, :lo12:g_dbg1
+    ldr     w0, [x0, #24]
+    bl      print_u64_raw
+    adrp    x0, msg_sp
+    add     x0, x0, :lo12:msg_sp
+    bl      write_cstr_raw
+    adrp    x0, g_dbg1
+    add     x0, x0, :lo12:g_dbg1
+    ldr     w0, [x0, #28]
+    bl      print_u64_raw
+    adrp    x0, msg_nl
+    add     x0, x0, :lo12:msg_nl
+    bl      write_cstr_raw
+    b       .s1_done
+.s1_done:
 
     /* REPL: echo + Ctrl-A X quit */
     adrp    x0, msg_echo_help
@@ -636,6 +759,10 @@ k_ones:
 .align 6
 k_out:
     .space 4096
+k_buf1:
+    .space 4096
+k_buf2:
+    .space 4096
     .section .rodata
 msg_banner:    .asciz "ARM64 bare-metal Qwen3 OS (Phase 2)\n"
 msg_banner2:    .asciz "boot ok, MMU + GIC + timer IRQs on, no SMP yet\n"
@@ -665,6 +792,12 @@ msg_rms_lbl:   .asciz "  rms out0 bits: "
 msg_tens:      .asciz "[test] model tensor walk @EL1: "
 msg_dot_lbl:   .asciz "  dot bits: "
 msg_tens_ok:   .asciz "sections-fit, embed-rotsum, norm0 [ok]\n"
+msg_stg1:      .asciz "[test] prefill stage1 @EL1 (dequant embed, rmsnorm): "
+msg_stg1_ok:   .asciz "h0+normed [ok]\n"
+msg_stg1_err:  .asciz "[ERR] stage1\n"
+msg_s1f1:      .asciz "[ERR] h0\n"
+msg_s1f2:      .asciz "[ERR] normed\n"
+msg_s1a:       .asciz "  actual h0 rotsum: "
 msg_tens_err:  .asciz "[ERR] tensor walk\n"
 msg_sp:        .asciz " "
 msg_panic:    .asciz "[PANIC] ESR= "
