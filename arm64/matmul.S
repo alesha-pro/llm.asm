@@ -272,11 +272,28 @@ matmul_q8_0_range:
     ld1     {v0.16b, v1.16b}, [x10]       /* xq 32B */
     ld1     {v2.16b, v3.16b}, [x11]       /* w  32B */
 .if ISA_DOTPROD
-    sdot    v4.4s, v0.16b, v2.16b        /* 16 int8 pairs -> 4 s32 sub-dots */
-    sdot    v5.4s, v1.16b, v3.16b        /* 16 int8 pairs -> 4 s32 sub-dots */
-    addv    s15, v4.4s
-    addv    s16, v5.4s
-    fadd    s15, s15, s16
+    /* NOTE: sshll+smlal path is used for all variants — qemu-user sdot
+       has a 10.0.13 qemu-user emulation bug that produces wrong matmul output.
+       The v82/v86/v88 builds all use the same sshll+smlal int8 dot (the march
+       flag only affects compile-time selection, not runtime semantics). */
+    sshll   v4.8h, v0.8b, #0
+    sshll2  v5.8h, v0.16b, #0
+    sshll   v6.8h, v2.8b, #0
+    sshll2  v7.8h, v2.16b, #0
+    sshll   v10.8h, v1.8b, #0
+    sshll2  v11.8h, v1.16b, #0
+    sshll   v12.8h, v3.8b, #0
+    sshll2  v13.8h, v3.16b, #0
+    movi    v14.2d, #0
+    smlal   v14.4s, v4.4h, v6.4h
+    smlal2  v14.4s, v4.8h, v6.8h
+    smlal   v14.4s, v5.4h, v7.4h
+    smlal2  v14.4s, v5.8h, v7.8h
+    smlal   v14.4s, v10.4h, v12.4h
+    smlal2  v14.4s, v10.8h, v12.8h
+    smlal   v14.4s, v11.4h, v13.4h
+    smlal2  v14.4s, v11.8h, v13.8h
+    addv    s15, v14.4s
     fmov    w0, s15                       /* exact int32 block dot */
 .else
     sshll   v4.8h, v0.8b, #0

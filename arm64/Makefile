@@ -6,7 +6,7 @@
 #   v82  armv8.2-a+dotprod     - Cortex-A76+ / Graviton3 / Apple M1 / Samsung/?
 #   v86  armv8.6-a+dotprod+i8mm - Cortex-A715 / Apple M4-class
 #   v88  armv8.8-a+sve+dotprod+i8mm - SVE target (Apple M2 Pro/Max, next-gen);
-#         currently uses the same sdot path — SVE-specific path pending
+#         currently uses the same sshll+smlal path — no SVE instructions yet
 
 ISA      ?= v80
 
