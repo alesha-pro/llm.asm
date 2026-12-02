@@ -6,6 +6,45 @@
 .globl _start
 .section .text
 
+/* ----- exception vector table (16 entries, 32 bytes each) ----- */
+.align 2048
+vector_table:
+    .rept 16
+    b       .panic
+    .space  28
+    .endr
+
+/* panic handler — prints fault info and waits forever */
+.panic:
+    /* save ESR and FAR on the kernel stack */
+    mrs     x0, ESR_EL1
+    str     x0, [sp, #-16]!
+    mrs     x1, FAR_EL1
+    str     x1, [sp, #8]
+    /* print "[PANIC] ESR= " */
+    adrp    x0, msg_panic
+    add     x0, x0, :lo12:msg_panic
+    bl      write_cstr_raw
+    /* print ESR */
+    ldr     x0, [sp]
+    bl      print_u64_raw
+    /* print " FAR= " */
+    adrp    x0, msg_far
+    add     x0, x0, :lo12:msg_far
+    bl      write_cstr_raw
+    /* print FAR */
+    ldr     x0, [sp, #8]
+    bl      print_u64_raw
+    /* newline */
+    adrp    x0, msg_nl
+    add     x0, x0, :lo12:msg_nl
+    bl      write_cstr_raw
+    wfe
+    b       .panic_idle
+.panic_idle:
+    wfe
+    b       .panic_idle
+
 /* ----- stack: 64 KiB, top-down ----- */
 .section .bss
     .align 16
@@ -61,6 +100,10 @@ _start:
     msr     TTBR0_EL1, x0
     ldr     x0, =0x1000
     msr     SCTLR_EL1, x0
+
+    /* set exception vector table */
+    ldr     x0, =vector_table
+    msr     VBAR_EL1, x0
 
     /* kernel handoff */
     bl      kernel_main

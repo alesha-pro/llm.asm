@@ -29,6 +29,9 @@
 
 /* ----- serial helpers (caller keeps x9-x12, x20-x23) ----- */
 .globl write_cstr_raw
+.globl msg_panic
+.globl msg_far
+.globl msg_nl
 write_cstr_raw:
     mov     x19, x0
     mov     x20, #0
@@ -328,3 +331,5 @@ msg_bad_ver:    .asciz "[ERR] unsupported model version\n"
 msg_bad_mul32: .asciz "[ERR] dim not multiple of 32\n"
 msg_bad_flags: .asciz "[ERR] missing tied-emb or QK-norm flag\n"
 msg_bad_ht:    .asciz "[ERR] HT_MASK mismatch\n"
+msg_panic:    .asciz "[PANIC] ESR= "
+msg_far:      .asciz " FAR= "
