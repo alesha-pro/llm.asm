@@ -44,6 +44,23 @@ write_cstr_raw:
     ret
 
 
+
+/* ----- UART input ----- */
+/* read_char: polls UART data register, returns next char in w0 (0 = no input) */
+.globl read_char
+read_char:
+    mov     x0, #UART0
+    ldr     w0, [x0]
+    ret
+
+/* char_echo: echo w0 to UART (w0 = char) */
+.globl echo_char
+echo_char:
+    mov     x1, #UART0
+    mov     w1, w0
+    str     w1, [x1]
+    ret
+
 /* ----- ARM architected timer ----- */
 /* timer_ns: returns nanoseconds since epoch (CNTPCT * 1e9 / CNTFRQ) */
 .globl timer_ns
@@ -153,7 +170,59 @@ kernel_main:
     add     x0, x0, :lo12:msg_ms
     bl      write_cstr_raw
 
-    /* stop — idle */
+    /* REPL: echo + Ctrl-A X quit */
+    adrp    x0, msg_echo_help
+    add     x0, x0, :lo12:msg_echo_help
+    bl      write_cstr_raw
+.repl_loop:
+    /* print prompt */
+    adrp    x0, msg_prompt
+    add     x0, x0, :lo12:msg_prompt
+    bl      write_cstr_raw
+    mov     x2, #0
+.repl_read:
+    /* read char */
+    bl      read_char
+    cbz     w0, .repl_wait
+    /* echo */
+    mov     w1, w0
+    mov     x0, #UART0
+    str     w1, [x0]
+    /* Ctrl-A */
+    cmp     w0, #1
+    b.ne     .repl_not_ctrl_a
+    mov     x2, #1
+    b       .repl_loop_inner
+.repl_not_ctrl_a:
+    /* X → if Ctrl-A, quit */
+    cmp     w0, #0x58
+    b.ne     .repl_not_x
+    cmp     x2, #0
+    b.eq     .repl_loop_inner
+    /* quit */
+    adrp    x0, msg_quit
+    add     x0, x0, :lo12:msg_quit
+    bl      write_cstr_raw
+    b       .repl_done
+.repl_not_x:
+    /* newline → reset flag + re-prompt */
+    cmp     w0, #10
+    b.ne     .repl_loop_inner
+    mov     x2, #0
+    b       .repl_loop
+
+.repl_loop_inner:
+    /* keep reading */
+    b       .repl_read
+.repl_wait:
+    wfe
+    b       .repl_read
+
+.repl_done:
+    wfe
+    b       .repl_done
+
+    /* stop — idle (not reached) */
     wfe
     b       .idle
 .idle:
@@ -179,6 +248,9 @@ msg_banner:    .asciz "ARM64 bare-metal Qwen3 OS (Phase 2)\n"
 msg_banner2:    .asciz "boot ok, MMU on, timer on, no SMP yet\n"
 msg_ok:        .asciz "[ok] model header parsed\n"
 msg_nl:        .asciz "\n"
+msg_prompt:    .asciz "> "
+msg_echo_help: .asciz "(bare-metal REPL — echoing back; Ctrl-A then X to quit)\n"
+msg_quit:     .asciz "bye\n"
 msg_uptime:    .asciz "[info] uptime= "
 msg_ms:        .asciz " ms\n"
 msg_dim:       .asciz "[info] dim= "
