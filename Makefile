@@ -114,6 +114,8 @@ TEST_Q4_OBJS := \
 
 TEST_Q8B := $(BUILD)/test_q8b
 TEST_Q8B_OBJS := $(BUILD)/syscalls.o $(BUILD)/math.o $(BUILD)/matmul.o $(BUILD)/test_q8b.o
+TEST_Q8F := $(BUILD)/test_q8f
+TEST_Q8F_OBJS := $(BUILD)/syscalls.o $(BUILD)/math.o $(BUILD)/matmul.o $(BUILD)/test_q8f.o
 
 # --- Phase 2: Bare-Metal Bootable LLM OS (22 KB Multiboot 1 kernel) ---
 P2_DIR     := 02-baremetal-os
@@ -225,6 +227,24 @@ test-q8b: $(TEST_Q8B)
 
 bench-q8b: $(TEST_Q8B)
 	python3 scripts/test_q8b.py --bin $(TEST_Q8B) --bench
+
+# Fast-mode kernels (--fast, shared/matmul_fast.inc) byte for byte: the batched
+# kernel (AMX where the CPU has AMX-INT8, and VNNI) and the 1-token kernel
+# against the reference row kernel. Q8F_FLAGS=--need-amx fails on a CPU
+# without AMX; make bench-q8f times them.
+Q8F_FLAGS ?=
+$(BUILD)/test_q8f.o: $(P1_DIR)/test_q8f.asm $(SHARED_DIR)/constants.inc $(FAST_Q8_STAMP) | $(BUILD) q4-avx-guard
+	$(NASM) $(AFLAGS) $< -o $@
+
+$(TEST_Q8F): $(TEST_Q8F_OBJS) | q4-avx-guard
+	$(LD) $(LDFLAGS) $(TEST_Q8F_OBJS) -o $@
+
+.PHONY: test-q8f bench-q8f
+test-q8f: $(TEST_Q8F)
+	python3 scripts/test_q8f.py --bin $(TEST_Q8F) $(Q8F_FLAGS)
+
+bench-q8f: $(TEST_Q8F)
+	python3 scripts/test_q8f.py --bin $(TEST_Q8F) --bench
 
 check: $(TARGET)
 	ls -la $(TARGET)
