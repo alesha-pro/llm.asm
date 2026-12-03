@@ -1872,10 +1872,16 @@ KERNEL %1
     S_MOV_C0            R20, 0x1a0, CTRL_ALU(1)             ; v_stride
     S_MOV_C0            R3,  0x1a4, CTRL_ALU(4)             ; T
 
+%ifdef GA100_DELTA_1W
+    ; 1-warp/CTA (block_x=32, 4 v_cols/CTA -> 1024 CTAs on 35B, kills 126-SM tail wave!)
+    S_LOP3_I            R0,  R0, 31, LOP3_AND, CTRL_WAIT(3, 1)
+    S_SHL_I             R1,  R1, 2, CTRL_ALU(6)             ; v_base = cta * 4
+%else
     S_SHF_R_U32_I       R22, R0, 5, CTRL_WAIT(3, 1)         ; warp (0..3)
     S_LOP3_I            R0,  R0, 31, LOP3_AND, CTRL_ALU(6)  ; lane (0..31)
     S_IMAD_I            R1,  R1, 4, R22, CTRL_ALU(6)        ; warp_global = cta*4 + warp
     S_SHL_I             R1,  R1, (%2 / 4 + 1), CTRL_ALU(6)             ; v_base = warp_global * 4
+%endif
     S_SHF_R_U32_I       R2,  R1, 7, CTRL_ALU(6)             ; h = v_base >> 7
 
     ; kh = h & (Hk - 1); k_elem = kh*128 + lane*4
@@ -1914,7 +1920,11 @@ KERNEL %1
     %endrep
     FINISH
 %endmacro
+%ifdef GA100_DELTA_1W
+DELTA_PREFILL k_delta128_prefill, 4
+%else
 DELTA_PREFILL k_delta128_prefill, 8
+%endif
 
 ; ============================================================================
 ; 9a. k_moe_bucket_p1_cnt

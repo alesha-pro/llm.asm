@@ -27,6 +27,10 @@ extern k_flash256_half
 extern k_gemv_q8_planar
 extern k_shared_gu_q8_dp4a
 extern k_router_rank256,k_router_gemv2048
+%ifdef GA100_FUSE_DECODE
+extern k_rmsnorm_swiglu_heads_q8,k_attn_gate_256_half_q8
+extern k_router_shared_gu_2048,k_moe_gate_up_dp4a_topk,k_moe_down_q5k_shared512
+%endif
 extern k_gemv_q8_dp4a,k_norm_quant256
 extern k_qk_norm_rope_kv_half,k_attn_gate_128_half,k_attn_gate_256_half,k_attn_gate_256_prefill_half
 extern k_qk_norm_rope_kv,k_attn_gate_128,k_attn_gate_256

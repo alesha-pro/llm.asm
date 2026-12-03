@@ -815,6 +815,7 @@ ARGMAX k_argmax_tiles,0
 ARGMAX k_argmax_token,1
 %define F32_127 0x42fe0000
 %define F32_INV_127 0x3c010204
+%define F32_EIGHTH 0x3e000000
 %include "kernels_decode.asm"
 %include "kernels_prefill.asm"
 %include "kernels_attention.asm"
@@ -831,7 +832,6 @@ global k_quant_q8_batch,k_gemm_imma_q8_0,k_gemm_imma_64x128_q8_0
 %include "q8_imma.inc"
 %undef S_PAD_256
 %define S_Q4K_PAD_256
-%define F32_EIGHTH 0x3e000000
 %define LOP3_NOTA_AND_B 0x0c
 global k_quant_q8_1_vec,k_matvec_q6_k_q8_1
 %include "decode_quant.inc"

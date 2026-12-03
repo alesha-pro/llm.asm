@@ -82,6 +82,9 @@ s_sorted_slot: resq 1
 s_sorted_prob: resq 1
 s_moe_out: resq 1
 route_deferred: resd 1
+%ifdef GA100_FUSE_DECODE
+shared_gu_done: resd 1
+%endif
 alignb 8
 decode_q_input: resq 1
 imma_input: resq 1
@@ -1479,9 +1482,15 @@ emit_forward_layers:
     ARG32_AT 0x44,[batch]
     mov dword [grid_y],1
     mov dword [grid_z],1
+%ifdef GA100_DELTA_1W
+    mov rsi,[valuewidth]
+    shr rsi,2
+    OP_EX k_delta128_prefill,rsi,32,128,1024
+%else
     mov rsi,[valuewidth]
     shr rsi,5
     OP_EX k_delta128_prefill,rsi,128,128,1024
+%endif
     jmp .dn_after_delta
 
 .dn_delta_fast:
@@ -1517,7 +1526,30 @@ emit_forward_layers:
     mov eax,[batch]
     mov [grid_y],eax
     mov dword [grid_z],1
+%ifdef GA100_FUSE_DECODE
+    cmp qword [batch],1
+    jne .dn_norm_plain
+    cmp byte [use_imma],0
+    je .dn_norm_plain
+    test dword [valuewidth],1023
+    jnz .dn_norm_plain
+    mov rax,[r13+SO]
+    cmp dword [rax+tensor.type],8
+    jne .dn_norm_plain
+    cmp qword [rax+tensor.imma],0
+    je .dn_norm_plain
+    ARG64_AT 0x28,[imma_q]
+    ARG64_AT 0x30,[imma_sc]
+    OP_EX k_rmsnorm_swiglu_heads_q8,[hvalue],128,32,1024
+    mov rax,[snorm]
+    mov [decode_q_input],rax
+    jmp .dn_so
+.dn_norm_plain:
+%endif
     OP_EX k_rmsnorm_swiglu_heads,[hvalue],128,32,1024
+%ifdef GA100_FUSE_DECODE
+.dn_so:
+%endif
 
     ; ssm_out + fused residual add directly into sx!
     mov rdi,[r13+SO]
@@ -1730,6 +1762,27 @@ emit_forward_layers:
 .fa_launch_attn:
     cmp byte [kv_half],0
     cmovne edi,eax
+%ifdef GA100_FUSE_DECODE
+    cmp edi,k_attn_gate_256_half
+    jne .fa_launch_go
+    cmp qword [batch],1
+    jne .fa_launch_go
+    cmp byte [use_imma],0
+    je .fa_launch_go
+    test dword [qwidth],1023
+    jnz .fa_launch_go
+    mov rax,[r13+WO]
+    cmp dword [rax+tensor.type],8
+    jne .fa_launch_go
+    cmp qword [rax+tensor.imma],0
+    je .fa_launch_go
+    ARG64_AT 0x40,[imma_q]
+    ARG64_AT 0x48,[imma_sc]
+    mov edi,k_attn_gate_256_half_q8
+    mov rax,[snorm]
+    mov [decode_q_input],rax
+.fa_launch_go:
+%endif
     mov dword [k_block_x],128
     mov dword [k_regs],64
     mov dword [k_shmem],0x1400
@@ -1831,9 +1884,62 @@ emit_forward_layers:
     jmp .next_layer
 
 .moe:
+%ifdef GA100_FUSE_DECODE
+    mov dword [shared_gu_done],0
+%endif
     ; --- Sparse MoE FFN (e.g. Qwen3.5-35B-A3B & test_model.py) ---
     ; 1. Fused Router (256 rows) + Shared-Expert Gate (1 row) in ONE QMD for decode;
     ;    for prefill (batch >= 16), dispatch HMMA F32 GEMM for ROUTER!
+%ifdef GA100_FUSE_DECODE
+    cmp qword [batch],1
+    jne .moe_not_rsgu
+    cmp dword [dim],2048
+    jne .moe_not_rsgu
+    mov rax,[sx_norm]
+    cmp rax,[decode_q_input]
+    jne .moe_not_rsgu
+    mov rax,[r13+ROUTER]
+    cmp dword [rax+tensor.type],0
+    jne .moe_not_rsgu
+    mov rbx,[r13+SROUTER]
+    cmp dword [rbx+tensor.type],0
+    jne .moe_not_rsgu
+    mov rcx,[r13+SG]
+    cmp dword [rcx+tensor.type],8
+    jne .moe_not_rsgu
+    cmp qword [rcx+tensor.imma],0
+    je .moe_not_rsgu
+    mov rdx,[r13+SU]
+    cmp dword [rdx+tensor.type],8
+    jne .moe_not_rsgu
+    cmp qword [rdx+tensor.imma],0
+    je .moe_not_rsgu
+    mov r8,[weights]
+    mov r9,[rax+tensor.offset]
+    add r9,r8
+    mov [args+0x00],r9              ; w_router
+    ARG64_AT 0x08,[sx_norm]
+    ARG64_AT 0x10,[sroute]
+    ARG32_AT 0x18,[experts]
+    mov r9,[rbx+tensor.offset]
+    add r9,r8
+    mov [args+0x20],r9              ; w_srouter
+    ARG64_AT 0x28,[ssroute]
+    ARG64_AT 0x30,[rcx+tensor.imma] ; w_sg_imma
+    ARG64_AT 0x38,[rdx+tensor.imma] ; w_su_imma
+    ARG64_AT 0x40,[sgate]
+    ARG64_AT 0x48,[imma_q]
+    ARG64_AT 0x50,[imma_sc]
+    mov dword [grid_y],1
+    mov dword [grid_z],1
+    mov rsi,[experts]
+    inc rsi
+    add rsi,[sharedwidth]
+    OP_EX k_router_shared_gu_2048,rsi,128,48,1024
+    mov dword [shared_gu_done],1
+    jmp .moe_topk
+.moe_not_rsgu:
+%endif
     cmp qword [batch],16
     jae .moe_sep_router
     mov rax,[r13+ROUTER]
@@ -1924,9 +2030,14 @@ emit_forward_layers:
     mov rax,[r13+EU]
     cmp dword [rax+tensor.type],12
     jne .router_general
+%ifdef GA100_FUSE_DECODE
+    mov dword [route_deferred],2
+    jmp .moe_gu
+%else
     mov dword [route_deferred],1
     OP_EX k_router_rank256,32,256,40,1024
     jmp .moe_gu
+%endif
 .router_general:
     OP_EX k_moe_router_topk_256,[batch],256,32,1024
     jmp .moe_gu
@@ -2138,6 +2249,12 @@ emit_forward_layers:
     ARG64_AT 0x40,[sprob]
     ARG32_AT 0x48,[expert_scale]
     mov edi,k_moe_gate_up_dp4a_softmax
+%ifdef GA100_FUSE_DECODE
+    cmp dword [route_deferred],2
+    jne .emit_quant_gu
+    ARG64_AT 0x50,[sroute]
+    mov edi,k_moe_gate_up_dp4a_topk
+%endif
 .emit_quant_gu:
     OP_EX edi,rsi,128,56,1024
     mov dword [grid_y],1
@@ -2226,6 +2343,27 @@ emit_forward_layers:
     mov eax,k_moe_down_q4k_accum
     cmp dword [rcx+tensor.type],12
     cmove edi,eax
+%ifdef GA100_FUSE_DECODE
+    cmp edi,k_moe_down_q5k_accum
+    jne .dn_not_shared
+    cmp qword [batch],1
+    jne .dn_not_shared
+    cmp dword [shared_gu_done],0
+    je .dn_not_shared
+    cmp qword [sharedwidth],512
+    jne .dn_not_shared
+    mov rax,[r13+SD]
+    cmp dword [rax+tensor.type],8
+    jne .dn_not_shared
+    cmp qword [rax+tensor.imma],0
+    je .dn_not_shared
+    ARG64_AT 0x40,[rax+tensor.imma] ; w_sd_imma (c0[0x1a0])
+    ARG64_AT 0x48,[sgate]           ; sgate_va  (c0[0x1a8])
+    ARG64_AT 0x50,[ssroute]         ; ssroute   (c0[0x1b0])
+    OP_EX k_moe_down_q5k_shared512,rsi,128,64,1024
+    jmp .next_layer
+.dn_not_shared:
+%endif
     OP_EX edi,rsi,128,64,1024
     jmp .moe_shared
 
@@ -2245,6 +2383,10 @@ emit_forward_layers:
 .moe_shared:
 %ifdef PROFILE_QMD
     mov dword [profile_group],0x80000000
+%endif
+%ifdef GA100_FUSE_DECODE
+    cmp dword [shared_gu_done],0
+    jne .sh_down
 %endif
     ; 4. Shared Expert Gate + Up + SwiGLU -> sgate
     cmp qword [batch],16

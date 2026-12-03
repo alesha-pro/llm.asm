@@ -337,6 +337,17 @@ patch_qmd_kernel:
     mov     [rdi + 8*4], eax
     shr     rax, 32
     and     eax, 0x1ff
+%ifdef GPU_TARGET_GA100
+    or      eax, ((BATCH_PREFETCH_BYTES >> 8) << 9) | (QMD_SASS_SM80 << 24)
+    mov     [rdi + 31*4], eax
+    mov     [rdi + 12*4], edx
+    mov     [rdi + 13*4], ecx
+    mov     [rdi + 17*4], r8d
+    mov     eax, r9d
+    and     eax, 0xffff0000
+    or      eax, 0x24
+    mov     [rdi + 18*4], eax
+%else
     or      eax, ((BATCH_PREFETCH_BYTES >> 8) << 9)
     mov     [rdi + 51*4], eax
     mov     al, [rel g_gpu + GPU_SASS_VERSION]
@@ -345,6 +356,7 @@ patch_qmd_kernel:
     mov     [rdi + 13*4], ecx
     mov     [rdi + 17*4], r8d
     mov     [rdi + 18*4], r9d
+%endif
     mov     [rdi + 20*4], r10d
     ret
 
@@ -395,7 +407,11 @@ alloc_qmd_slot:
     mov     [rbx + 12*4], r12d
     mov     eax, r13d
     shl     eax, 16
+%ifdef GPU_TARGET_GA100
+    or      eax, 0x24
+%else
     or      eax, 0x30
+%endif
     mov     [rbx + 18*4], eax
 
     ; Batched prefill QMDs use uniform 64KB SMEM carveout (smem_cfg=17)
@@ -444,6 +460,17 @@ bake_packed_chain:
     jmp     .lp
 .tail:
     and     dword [rdi - QMD_SIZE + QMD_DEP0_CTRL_OFF], ~QMD_DEP0_MASK
+%ifdef GPU_TARGET_GA100
+    or      dword [rdi - QMD_SIZE + 4*4], QMD_REL0_ENABLE_DW4
+    mov     dword [rdi - QMD_SIZE + 11*4], QMD_DW11_SYSMEMBAR
+    mov     [rdi - QMD_SIZE + 23*4], r8d
+    mov     rax, r8
+    shr     rax, 32
+    and     eax, 0xff
+    or      eax, QMD_REL0_ONE_WORD
+    mov     [rdi - QMD_SIZE + 24*4], eax
+    mov     dword [rdi - QMD_SIZE + 25*4], 1
+%else
     mov     [rdi - QMD_SIZE + 24*4], r8d
     mov     rax, r8
     shr     rax, 32
@@ -451,6 +478,7 @@ bake_packed_chain:
     or      eax, QMD_REL0_FLAGS_64B
     mov     [rdi - QMD_SIZE + 25*4], eax
     mov     qword [rdi - QMD_SIZE + 26*4], 1
+%endif
     ret
 
 ; ----------------------------------------------------------------------------
@@ -1748,7 +1776,11 @@ gpu_model_init:
     cmp     eax, QCLASS_Q6K
     jne     .dec_emb_alloc
     lea     rsi, [rel k_embed_q6_k]
+%ifdef GPU_TARGET_GA100
+    mov     r8d, 40
+%else
     mov     r8d, 32
+%endif
 .dec_emb_alloc:
     mov     rdx, [rbx + CTX_DIM]
     add     rdx, 255
@@ -2383,7 +2415,11 @@ gpu_model_init:
     cmp     eax, QCLASS_Q6K
     jne     .bp_emb_alloc
     lea     rsi, [rel k_embed_batch_q6_k]
+%ifdef GPU_TARGET_GA100
+    mov     r8d, 40
+%else
     mov     r8d, 32
+%endif
 .bp_emb_alloc:
     mov     rdx, [rbx + CTX_DIM]
     add     rdx, 255

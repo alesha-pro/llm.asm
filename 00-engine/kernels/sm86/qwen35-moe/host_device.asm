@@ -503,6 +503,18 @@ profile_prepare:
     mov rdi,qmd_host
     xor ecx,ecx
 .stamp:
+%ifdef GPU_TARGET_GA100
+    ; QMDV02_04 FOUR_WORDS (bit 31 = 0 in dw24): writes 16B (payload + 64-bit GPU timestamp)
+    or dword [rdi+16],QMD_REL0_ENABLE_DW4
+    or dword [rdi+44],0x00004000
+    mov rax,rdx
+    mov [rdi+92],eax
+    shr rax,32
+    and eax,0xff
+    mov [rdi+96],eax
+    mov eax,[profile_ids+rcx*4]
+    mov [rdi+100],eax
+%else
     mov rax,rdx
     mov [rdi+96],eax
     shr rax,32
@@ -510,6 +522,7 @@ profile_prepare:
     mov [rdi+100],eax
     mov eax,[profile_ids+rcx*4]
     mov [rdi+104],eax
+%endif
     add rdx,16
     add rdi,1024
     inc ecx

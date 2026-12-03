@@ -246,17 +246,25 @@ k_rmsnorm_q8_1:
 
     S_LOP3_3I           (%1 + 1), (%1 + 3), 0x0f0f0f0f, R38, LOP3_AB_OR_C, CTRL_ALU(1), PRED_P4
     S_LOP3_3I           (%1 + 2), R40,      0x0f0f0f0f, R39, LOP3_AB_OR_C, CTRL_ALU(1), PRED_P4
-%ifdef GPU_TARGET_GA100
+%ifdef SM80_ZERO_I2F
+    ; Interleaved zero-stall magic-bias conversion for R36/R37 (6c spacing, 0 XU barriers!)
+    S_IADD3_I           R36, R36, 0x4b400000, RZ, CTRL_ALU(1)
+    S_F16_TO_F32_H0     R38, (%1 + 0), CTRL_ALU(1)          ; d
+    S_F16_TO_F32_H1     R39, (%1 + 0), CTRL_ALU(1)          ; dmin
+    S_IADD3_I           R37, R37, 0x4b400000, RZ, CTRL_ALU(1)
+    S_SHF_R_U32_I       (%1 + 1), (%1 + 1), 16, CTRL_ALU(1), PRED_P5
+    S_SHF_R_U32_I       (%1 + 2), (%1 + 2), 16, CTRL_ALU(1), PRED_P5
+    S_FADD_I            R36, R36, 0xcb400000, CTRL_ALU(1)
+    S_LOP3_3I           R40, (%1 + 1), 0x003f, R4, LOP3_AB_OR_C, CTRL_ALU(1)
+    S_LOP3_3I           R41, (%1 + 2), 0x003f, R4, LOP3_AB_OR_C, CTRL_ALU(1)
+    S_FADD_I            R37, R37, 0xcb400000, CTRL_ALU(1)
+    S_LOP3_3I           R42, (%1 + 1), 0x3f00, R5, LOP3_AB_OR_C, CTRL_ALU(1)
+    S_LOP3_3I           R43, (%1 + 2), 0x3f00, R5, LOP3_AB_OR_C, CTRL_ALU(2)
+%elif def_ga100_i2f
     S_I2F_S32           R36, R36, CTRL_WR(3, 1)             ; SM80 XU bar 3
     S_F16_TO_F32_H0     R38, (%1 + 0), CTRL_ALU(1)          ; d
     S_F16_TO_F32_H1     R39, (%1 + 0), CTRL_ALU(1)          ; dmin
     S_I2F_S32           R37, R37, CTRL_WR(5, 1)             ; SM80 XU bar 5
-%else
-    S_I2F_S32           R36, R36, CTRL_ALU(1)
-    S_F16_TO_F32_H0     R38, (%1 + 0), CTRL_ALU(1)          ; d
-    S_F16_TO_F32_H1     R39, (%1 + 0), CTRL_ALU(1)          ; dmin
-    S_I2F_S32           R37, R37, CTRL_ALU(1)
-%endif
     S_SHF_R_U32_I       (%1 + 1), (%1 + 1), 16, CTRL_ALU(1), PRED_P5
     S_SHF_R_U32_I       (%1 + 2), (%1 + 2), 16, CTRL_ALU(4), PRED_P5
 
@@ -264,12 +272,25 @@ k_rmsnorm_q8_1:
     S_LOP3_3I           R41, (%1 + 2), 0x003f, R4, LOP3_AB_OR_C, CTRL_ALU(1)
     S_LOP3_3I           R42, (%1 + 1), 0x3f00, R5, LOP3_AB_OR_C, CTRL_ALU(1)
     S_LOP3_3I           R43, (%1 + 2), 0x3f00, R5, LOP3_AB_OR_C, CTRL_ALU(2)
+%else
+    S_I2F_S32           R36, R36, CTRL_ALU(1)
+    S_F16_TO_F32_H0     R38, (%1 + 0), CTRL_ALU(1)          ; d
+    S_F16_TO_F32_H1     R39, (%1 + 0), CTRL_ALU(1)          ; dmin
+    S_I2F_S32           R37, R37, CTRL_ALU(1)
+    S_SHF_R_U32_I       (%1 + 1), (%1 + 1), 16, CTRL_ALU(1), PRED_P5
+    S_SHF_R_U32_I       (%1 + 2), (%1 + 2), 16, CTRL_ALU(4), PRED_P5
+
+    S_LOP3_3I           R40, (%1 + 1), 0x003f, R4, LOP3_AB_OR_C, CTRL_ALU(1)
+    S_LOP3_3I           R41, (%1 + 2), 0x003f, R4, LOP3_AB_OR_C, CTRL_ALU(1)
+    S_LOP3_3I           R42, (%1 + 1), 0x3f00, R5, LOP3_AB_OR_C, CTRL_ALU(1)
+    S_LOP3_3I           R43, (%1 + 2), 0x3f00, R5, LOP3_AB_OR_C, CTRL_ALU(2)
+%endif
     S_FADD_I            R40, R40, F32_NEG_MAGIC_B0, CTRL_ALU(1) ; sc0
     S_FADD_I            R41, R41, F32_NEG_MAGIC_B0, CTRL_ALU(1) ; m0
     S_FADD_I            R42, R42, F32_NEG_MAGIC_B1, CTRL_ALU(1) ; sc1
     S_FADD_I            R43, R43, F32_NEG_MAGIC_B1, CTRL_ALU(2) ; m1
 
-%ifdef GPU_TARGET_GA100
+%if def_ga100_i2f
     ; Wait bar 4 (16, xds) + bar 3 (8, R36 I2F) and bar 5 (32, R37 I2F):
     S_FMUL_R            R36, R36, R32, CTRL_WAIT(24, 1)     ; dot_lo * d_lo
     S_FMUL_R            R37, R37, R34, CTRL_WAIT(32, 1)     ; dot_hi * d_hi
@@ -689,7 +710,7 @@ k_matvec_swiglu_q4_k_q8_1:
     ; Wait W (%8): pack ql (R38) & qh (R39), shift qh>>2 if g==1 (P4), convert sc & d!
     S_PRMT_I            R38, %1, 0x5410, %2, CTRL_WAIT(%8, 1) ; ql4
     S_PRMT_I            R39, %3, 0x5410, %4, CTRL_ALU(1)      ; qh4
-%ifdef GPU_TARGET_GA100
+%if def_ga100_i2f
     S_I2F_S32           R42, %5, CTRL_WR(5, 1)                ; float(sc_lo) (SM80 XU bar 5)
     S_I2F_S32           R43, %6, CTRL_WR(((%8) >> 1), 1)      ; float(sc_hi) (SM80 XU bar 1/2 free)
 %else
@@ -718,7 +739,7 @@ k_matvec_swiglu_q4_k_q8_1:
     ; Wait X bar 3 (mask=8, R25/R26): 2x 1-cycle dp4a!
     S_IDP4A_S8          R40, R40, R25, RZ, CTRL_WAIT(8, 1)
     S_IDP4A_S8          R41, R41, R26, RZ, CTRL_ALU(6)
-%ifdef GPU_TARGET_GA100
+%if def_ga100_i2f
     S_I2F_S32           R40, R40, CTRL_WR(3, 1)             ; SM80 XU bar 3 (mask 8)
     S_FMUL_R            R42, R42, R27, CTRL_WAIT(48, 1)     ; wait bar 4 (xds) + bar 5 (R42 I2F)
     S_I2F_S32           R41, R41, CTRL_WR(5, 1)             ; SM80 XU bar 5 (mask 32, now free)

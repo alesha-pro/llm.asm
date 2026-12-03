@@ -27,9 +27,16 @@ msg_exp:    db " exp=", 0
 section .text
 global _start
 _start:
+    xor     r15d, r15d
+    cmp     qword [rsp], 2
+    jb      .gpu_idx_ok
+    mov     rax, [rsp + 16]
+    movzx   r15d, byte [rax]
+    sub     r15d, "0"
+.gpu_idx_ok:
     lea     rdi, [rel msg_banner]
     call    sys_write_str
-    xor     edi, edi
+    mov     edi, r15d
     call    gpu_init
     test    rax, rax
     js      .err

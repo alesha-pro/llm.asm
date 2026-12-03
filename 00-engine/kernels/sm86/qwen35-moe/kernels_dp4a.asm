@@ -1,6 +1,6 @@
 ; Routed Q4_K Gate/Up for one token, with a Q8_1 input shared by all ranks.
 ; Grid Y selects a rank. The router writes its expert ID at c0[0x198].
-%macro Q4_GATE_UP_ROWS 0
+%macro Q4_GATE_UP_ROWS 0-1 0
     S_S2R               R0, SR_TID_X, CTRL_WR(0, 4)
     S_S2R               R1, SR_CTAID_X, CTRL_WR(1, 4)
     S_S2R               R46, SR_CTAID_Y, CTRL_WR(2, 1)
@@ -19,10 +19,14 @@
     S_MOV_I             R29, F32_ZERO, CTRL_ALU(1)          ; acc_g
     S_MOV_I             R44, F32_ZERO, CTRL_ALU(4)          ; acc_u
 
+%if %1 == 1
+    S_LDS               R47, RZ, 0, CTRL_WR(3, 1)
+%else
     S_MOV_C0            R48, 0x198, CTRL_ALU(1)
     S_MOV_C0            R49, 0x19c, CTRL_ALU(6)
     S_IMAD_WIDE_U32_I   R48, R46, 4, R48, CTRL_WAIT(4, 6)
     S_LDG_E             R47, R48, 0, CTRL_WR(2, 1)
+%endif
     S_SHF_R_U32_I       R5, R0, 5, CTRL_WAIT(3, 2)
     S_LOP3_I            R0, R0, 31, LOP3_AND, CTRL_ALU(6)
     S_IMAD_I            R1, R1, 4, R5, CTRL_ALU(6)
@@ -33,7 +37,11 @@
     S_LOP3_I            R5, R0, 8, LOP3_AND, CTRL_ALU(6)
     S_ISETP_U32_I       CMP_NE, P5, R5, 0, CTRL_ALU(2)
 
+%if %1 == 1
+    S_IMAD_R            R47, R47, R2, R1, CTRL_WAIT(12, 6)
+%else
     S_IMAD_R            R47, R47, R2, R1, CTRL_WAIT(4, 6)
+%endif
     S_IMAD_R            R1, R46, R2, R1, CTRL_ALU(6)
     S_IMAD_WIDE_U32_R   R6,  R47, R4, R6,  CTRL_ALU(1)       ; gate_blk
     S_IMAD_WIDE_U32_R   R14, R47, R4, R14, CTRL_ALU(6)       ; up_blk
@@ -355,3 +363,315 @@ KERNEL k_shared_gu_q8_dp4a
     S_FMUL_R R16, R16, R20, CTRL_ALU(6)
     S_STG_E R10, 0, R16, CTRL_ALU(4)
     FINISH
+
+
+%ifdef GA100_FUSE_DECODE
+
+; Fused Warp-0 in-register 256-expert top-8 + softmax + Q4_K Gate/Up/SwiGLU.
+; Eliminates k_router_rank256 QMD completely. c0[0x1b0] = sroute_va (256 f32).
+KERNEL k_moe_gate_up_dp4a_topk
+    S_S2R               R0, SR_TID_X, CTRL_WR(0, 1)
+    S_S2R               R1, SR_CTAID_X, CTRL_WR(1, 1)
+    S_S2R               R2, SR_CTAID_Y, CTRL_WR(2, 4)
+    S_ISETP_U32_I       CMP_GE, P0, R0, 32, CTRL_WAIT_YLD(1, 13)
+    S_BRA               .topk_wait, PRED_P0, CTRL_ALU(5)
+
+    S_MOV_C0            R4, 0x1b0, CTRL_ALU(1)              ; sroute_va
+    S_MOV_C0            R5, 0x1b4, CTRL_ALU(6)
+    S_IMAD_WIDE_U32_I   R4, R0, 32, R4, CTRL_ALU(6)
+    S_LDG_E_128         R8,  R4, 0,  CTRL_WR(0, 1)          ; v0..v3
+    S_LDG_E_128         R12, R4, 16, CTRL_WR(1, 1)          ; v4..v7
+    S_LOP3_R            R3, R1, R2, LOP3_OR, CTRL_WAIT(6, 6)
+    S_ISETP_U32_I       CMP_EQ, P6, R3, 0, CTRL_ALU(1)      ; P6 = CTA (0,0)
+    S_IADD3_I           R23, R2, 1, RZ, CTRL_ALU(1)         ; n_iters = rank + 1
+    S_SHL_I             R22, R0, 3, CTRL_ALU(1)             ; base_id = lane * 8
+    S_MOV_I             R21, 0xff800000, CTRL_ALU(1)        ; -inf
+    S_MOV_I             R20, 0, CTRL_ALU(1)                 ; iter k = 0
+    S_NOP               CTRL_YLD(13)
+    S_MOV_I             R23, 8, CTRL_ALU(1), PRED_P6        ; CTA (0,0) runs all 8
+    S_NOP               CTRL_WAIT(3, 1)
+
+.topk_iter:
+    ; 3-level binary max tree over R8..R15 (IDs strictly ascending -> CMP_GT exact!)
+    S_FSETP_R           CMP_GT, P0, R9,  R8,  CTRL_ALU(1)
+    S_FSETP_R           CMP_GT, P1, R11, R10, CTRL_ALU(1)
+    S_FSETP_R           CMP_GT, P2, R13, R12, CTRL_ALU(1)
+    S_FSETP_R           CMP_GT, P3, R15, R14, CTRL_YLD(13)
+    S_FSEL_R            R26, R9,  R8,  P0, CTRL_ALU(1)
+    S_FSEL_R            R28, R11, R10, P1, CTRL_ALU(1)
+    S_FSEL_R            R30, R13, R12, P2, CTRL_ALU(1)
+    S_FSEL_R            R32, R15, R14, P3, CTRL_ALU(1)
+    S_IADD3_I           R27, R22, 0, RZ, CTRL_ALU(1)
+    S_IADD3_I           R29, R22, 2, RZ, CTRL_ALU(1)
+    S_IADD3_I           R31, R22, 4, RZ, CTRL_ALU(1)
+    S_IADD3_I           R33, R22, 6, RZ, CTRL_ALU(1)
+    S_IADD3_I           R27, R22, 1, RZ, CTRL_ALU(1), PRED_P0
+    S_IADD3_I           R29, R22, 3, RZ, CTRL_ALU(1), PRED_P1
+    S_IADD3_I           R31, R22, 5, RZ, CTRL_ALU(1), PRED_P2
+    S_IADD3_I           R33, R22, 7, RZ, CTRL_ALU(4), PRED_P3
+
+    S_FSETP_R           CMP_GT, P0, R28, R26, CTRL_ALU(1)
+    S_FSETP_R           CMP_GT, P1, R32, R30, CTRL_YLD(13)
+    S_FSEL_R            R26, R28, R26, P0, CTRL_ALU(1)
+    S_SEL_R             R27, R29, R27, P0, CTRL_ALU(1)
+    S_FSEL_R            R30, R32, R30, P1, CTRL_ALU(1)
+    S_SEL_R             R31, R33, R31, P1, CTRL_ALU(6)
+
+    S_FSETP_R           CMP_GT, P0, R30, R26, CTRL_YLD(13)
+    S_FSEL_R            R16, R30, R26, P0, CTRL_ALU(1)
+    S_SEL_R             R17, R31, R27, P0, CTRL_ALU(6)
+
+    ; 5-step warp reduction with exact lowest-ID tie-breaking
+    %assign _d 16
+    %rep 5
+        S_SHFL_BFLY     R18, R16, _d, CTRL_WR(0, 1)
+        S_SHFL_BFLY     R19, R17, _d, CTRL_WR(1, 4)
+        S_FSETP_R       CMP_GT, P0, R18, R16, CTRL_WAIT(3, 1)
+        S_FSETP_R       CMP_EQ, P1, R18, R16, CTRL_ALU(1)
+        S_ISETP_U32_R   CMP_LT, P2, R19, R17, CTRL_YLD(13)
+        S_SEL_R         R17, R19, R17, P2, CTRL_ALU(1), PRED_P1
+        S_MOV_R         R17, R19, CTRL_ALU(1), PRED_P0
+        S_MOV_R         R16, R18, CTRL_ALU(6), PRED_P0
+        %assign _d (_d >> 1)
+    %endrep
+
+    S_ISETP_U32_R       CMP_EQ, P3, R20, R0, CTRL_ALU(1)
+    S_IADD3_I           R20, R20, 1, RZ, CTRL_ALU(6)
+    S_ISETP_U32_R       CMP_EQ, P4, R20, R23, CTRL_YLD(13)
+    S_MOV_R             R24, R16, CTRL_ALU(1), PRED_P3
+    S_MOV_R             R25, R17, CTRL_ALU(1), PRED_P3
+    S_BRA               .topk_done, PRED_P4, CTRL_ALU(5)
+
+    ; Mask winning ID (R17) to -inf in owning lane
+    S_ISUB_R            R18, R17, R22, CTRL_ALU(6)
+    S_ISETP_U32_I       CMP_EQ, P0, R18, 0, CTRL_ALU(1)
+    S_ISETP_U32_I       CMP_EQ, P1, R18, 1, CTRL_ALU(1)
+    S_ISETP_U32_I       CMP_EQ, P2, R18, 2, CTRL_ALU(1)
+    S_ISETP_U32_I       CMP_EQ, P3, R18, 3, CTRL_YLD(13)
+    S_MOV_R             R8,  R21, CTRL_ALU(1), PRED_P0
+    S_MOV_R             R9,  R21, CTRL_ALU(1), PRED_P1
+    S_MOV_R             R10, R21, CTRL_ALU(1), PRED_P2
+    S_MOV_R             R11, R21, CTRL_ALU(1), PRED_P3
+    S_ISETP_U32_I       CMP_EQ, P0, R18, 4, CTRL_ALU(1)
+    S_ISETP_U32_I       CMP_EQ, P1, R18, 5, CTRL_ALU(1)
+    S_ISETP_U32_I       CMP_EQ, P2, R18, 6, CTRL_ALU(1)
+    S_ISETP_U32_I       CMP_EQ, P3, R18, 7, CTRL_YLD(13)
+    S_MOV_R             R12, R21, CTRL_ALU(1), PRED_P0
+    S_MOV_R             R13, R21, CTRL_ALU(1), PRED_P1
+    S_MOV_R             R14, R21, CTRL_ALU(1), PRED_P2
+    S_MOV_R             R15, R21, CTRL_ALU(6), PRED_P3
+    S_BRA               .topk_iter, PRED_PT, CTRL_ALU(5)
+
+.topk_done:
+    S_BRA               .topk_cta00, PRED_P6, CTRL_ALU(5)
+    S_ISETP_U32_I       CMP_EQ, P0, R0, 0, CTRL_YLD(13)
+    S_STS               RZ, 0, R17, CTRL_ALU(4), PRED_P0
+    S_BRA               .topk_wait, PRED_PT, CTRL_ALU(5)
+
+.topk_cta00:
+    S_ISETP_U32_I       CMP_EQ, P0, R0, 0, CTRL_ALU(1)
+    S_ISETP_U32_I       CMP_LT, P1, R0, 8, CTRL_YLD(13)
+    S_STS               RZ, 0, R25, CTRL_ALU(1), PRED_P0
+    S_MOV_C0            R6,  0x198, CTRL_ALU(1)             ; sids_va
+    S_MOV_C0            R7,  0x19c, CTRL_ALU(1)
+    S_MOV_C0            R8,  0x1a0, CTRL_ALU(1)             ; sprob_va
+    S_MOV_C0            R9,  0x1a4, CTRL_ALU(1)
+    S_MOV_C0            R12, 0x1a8, CTRL_ALU(6)             ; expert_scale
+    S_IMAD_WIDE_U32_I   R6, R0, 4, R6, CTRL_ALU(1)
+    S_IMAD_WIDE_U32_I   R8, R0, 4, R8, CTRL_ALU(1)
+    S_STG_E             R6, 0, R25, CTRL_ALU(1), PRED_P1    ; sids[0..7]
+    S_SHFL_IDX          R14, R24, 0, CTRL_WR(1, 4)
+    S_FSUB_R            R13, R24, R14, CTRL_WAIT(2, 6)
+    S_FMUL_I            R13, R13, F32_LOG2E, CTRL_ALU(6)
+    S_MUFU              MUFU_EX2, R13, R13, CTRL_WR(2, 4)
+    S_MOV_R             R15, R13, CTRL_WAIT(4, 6)
+    %assign _d 4
+    %rep 3
+        S_SHFL_BFLY     R14, R15, _d, CTRL_WR(0, 4)
+        S_FADD_R        R15, R15, R14, CTRL_WAIT(1, 6)
+        %assign _d (_d >> 1)
+    %endrep
+    S_MUFU              MUFU_RCP, R15, R15, CTRL_WR(2, 4)
+    S_FMUL_R            R15, R15, R12, CTRL_WAIT(4, 6)
+    S_FMUL_R            R13, R13, R15, CTRL_ALU(6)
+    S_STG_E             R8, 0, R13, CTRL_RD(5, 1), PRED_P1  ; sprob[0..7]
+    S_NOP               CTRL_WAIT(32, 1)
+
+.topk_wait:
+    S_BAR_SYNC          CTRL_ALU(6)
+    Q4_GATE_UP_ROWS     1
+
+
+; Fused Decode Router (K=2048, CTAs 0..experts) + Shared Expert Q8 Gate+Up+SwiGLU
+; (CTAs experts+1 .. experts+sharedwidth). block=128, regs=48, shmem=1024.
+; Bit-exact to k_router_gemv2048 + k_shared_gu_q8_dp4a!
+; c0: 0x160 w_router, 0x168 x_f32, 0x170 y_sroute, 0x178 u32 experts,
+;     0x180 w_srouter, 0x188 y_ssroute, 0x190 w_sg_imma, 0x198 w_su_imma,
+;     0x1a0 y_sgate, 0x1a8 xq_va, 0x1b0 xds_va.
+KERNEL k_router_shared_gu_2048
+    S_S2R               R0, SR_TID_X, CTRL_WR(0, 1)
+    S_S2R               R1, SR_CTAID_X, CTRL_WR(1, 1)
+    S_MOV_C0            R2, 0x178, CTRL_ALU(6)              ; experts (256)
+    S_IADD3_I           R3, R2, 1, RZ, CTRL_ALU(6)          ; experts + 1 (257)
+    S_ISETP_U32_R       CMP_GE, P0, R1, R3, CTRL_WAIT_YLD(2, 13)
+    S_BRA               .rsgu_shared, PRED_P0, CTRL_ALU(5)
+
+    ; --- Router + Shared-Router branch (128 threads, bit-exact 2-pass to 256-thread tree!) ---
+    S_MOV_C0            R4,  0x160, CTRL_ALU(1)             ; w_router
+    S_MOV_C0            R5,  0x164, CTRL_ALU(1)
+    S_MOV_C0            R8,  0x168, CTRL_ALU(1)             ; x_f32
+    S_MOV_C0            R9,  0x16c, CTRL_ALU(1)
+    S_MOV_C0            R10, 0x170, CTRL_ALU(1)             ; y_sroute
+    S_MOV_C0            R11, 0x174, CTRL_ALU(1)
+    S_ISETP_U32_R       CMP_EQ, P3, R1, R2, CTRL_YLD(13)
+    S_IMAD_WIDE_U32_I   R4,  R1, 8192, R4,  CTRL_ALU(1), PRED_NP3
+    S_IMAD_WIDE_U32_I   R10, R1, 4,    R10, CTRL_ALU(1), PRED_NP3
+    S_MOV_C0            R4,  0x180, CTRL_ALU(1), PRED_P3    ; w_srouter
+    S_MOV_C0            R5,  0x184, CTRL_ALU(1), PRED_P3
+    S_MOV_C0            R10, 0x188, CTRL_ALU(1), PRED_P3    ; y_ssroute
+    S_MOV_C0            R11, 0x18c, CTRL_ALU(6), PRED_P3
+    S_IMAD_WIDE_U32_I   R4, R0, 16, R4, CTRL_WAIT(1, 1)
+    S_IMAD_WIDE_U32_I   R8, R0, 16, R8, CTRL_ALU(6)
+
+    ; Pass 1 (matches 256-thread tids 0..127 -> offsets 0 & 4096)
+    S_LDG_E_128         R16, R4, 0,    CTRL_WR(0, 1)
+    S_LDG_E_128         R20, R4, 4096, CTRL_WR(1, 1)
+    S_LDG_E_128         R24, R8, 0,    CTRL_WR(2, 1)
+    S_LDG_E_128         R28, R8, 4096, CTRL_WR(3, 1)
+    S_SHF_R_U32_I       R3, R0, 5, CTRL_ALU(1)
+    S_LOP3_I            R2, R0, 31, LOP3_AND, CTRL_ALU(6)
+    S_SHL_I             R3, R3, 2, CTRL_ALU(1)
+    S_ISETP_U32_I       CMP_EQ, P0, R2, 0, CTRL_YLD(13)
+    S_FMUL_R            R12, R16, R24, CTRL_WAIT(5, 1)
+    S_FMUL_R            R13, R17, R25, CTRL_ALU(1)
+    S_FMUL_R            R14, R18, R26, CTRL_ALU(1)
+    S_FMUL_R            R15, R19, R27, CTRL_ALU(4)
+    S_FFMA_R            R12, R20, R28, R12, CTRL_WAIT(10, 1)
+    S_FFMA_R            R13, R21, R29, R13, CTRL_ALU(1)
+    S_FFMA_R            R14, R22, R30, R14, CTRL_ALU(1)
+    S_FFMA_R            R15, R23, R31, R15, CTRL_ALU(4)
+
+    ; Pass 2 (matches 256-thread tids 128..255 -> offsets 2048 & 6144)
+    S_LDG_E_128         R16, R4, 2048, CTRL_WR(0, 1)
+    S_LDG_E_128         R20, R4, 6144, CTRL_WR(1, 1)
+    S_LDG_E_128         R24, R8, 2048, CTRL_WR(2, 1)
+    S_LDG_E_128         R28, R8, 6144, CTRL_WR(3, 1)
+    S_FADD_R            R12, R12, R13, CTRL_ALU(1)
+    S_FADD_R            R14, R14, R15, CTRL_ALU(4)
+    S_FADD_R            R12, R12, R14, CTRL_ALU(1)
+    S_FMUL_R            R32, R16, R24, CTRL_WAIT(5, 1)
+    S_FMUL_R            R33, R17, R25, CTRL_ALU(1)
+    S_FMUL_R            R34, R18, R26, CTRL_ALU(1)
+    S_FMUL_R            R35, R19, R27, CTRL_ALU(4)
+    S_FFMA_R            R32, R20, R28, R32, CTRL_WAIT(10, 1)
+    S_FFMA_R            R33, R21, R29, R33, CTRL_ALU(1)
+    S_FFMA_R            R34, R22, R30, R34, CTRL_ALU(1)
+    S_FFMA_R            R35, R23, R31, R35, CTRL_ALU(4)
+    S_FADD_R            R32, R32, R33, CTRL_ALU(1)
+    S_FADD_R            R34, R34, R35, CTRL_ALU(4)
+    S_FADD_R            R32, R32, R34, CTRL_ALU(6)
+
+    %assign _d 16
+    %rep 5
+        S_SHFL_BFLY     R16, R12, _d, CTRL_WR(0, 1)
+        S_SHFL_BFLY     R17, R32, _d, CTRL_WR(1, 4)
+        S_FADD_R        R12, R12, R16, CTRL_WAIT(1, 1)
+        S_FADD_R        R32, R32, R17, CTRL_WAIT(2, 6)
+        %assign _d (_d >> 1)
+    %endrep
+    S_STS               R3, 0,  R12, CTRL_ALU(1), PRED_P0
+    S_STS               R3, 16, R32, CTRL_ALU(4), PRED_P0
+    S_BAR_SYNC          CTRL_ALU(6)
+    S_ISETP_U32_I       CMP_NE, P0, R0, 0, CTRL_YLD(13)
+    S_EXIT              PRED_P0, CTRL_ALU(5)
+    S_LDS_128           R16, RZ, 0, CTRL_WR(0, 1)
+    S_LDS_128           R20, RZ, 16, CTRL_WR(1, 4)
+    S_FADD_R            R16, R16, R17, CTRL_WAIT(1, 1)
+    S_FADD_R            R18, R18, R19, CTRL_ALU(1)
+    S_FADD_R            R20, R20, R21, CTRL_WAIT(2, 1)
+    S_FADD_R            R22, R22, R23, CTRL_ALU(4)
+    S_FADD_R            R16, R16, R18, CTRL_ALU(1)
+    S_FADD_R            R20, R20, R22, CTRL_ALU(4)
+    S_FADD_R            R16, R16, R20, CTRL_ALU(6)
+    S_STG_E             R10, 0, R16, CTRL_ALU(4)
+    FINISH
+
+.rsgu_shared:
+    ; --- Shared Expert Q8 Gate+Up+SwiGLU branch (exact match to k_shared_gu_q8_dp4a!) ---
+    S_ISUB_R            R1, R1, R3, CTRL_ALU(6)
+    S_MOV_C0            R4,  0x190, CTRL_ALU(1)             ; w_sg_imma
+    S_MOV_C0            R5,  0x194, CTRL_ALU(1)
+    S_MOV_C0            R6,  0x198, CTRL_ALU(1)             ; w_su_imma
+    S_MOV_C0            R7,  0x19c, CTRL_ALU(1)
+    S_MOV_C0            R8,  0x1a8, CTRL_ALU(1)             ; xq_va
+    S_MOV_C0            R9,  0x1ac, CTRL_ALU(1)
+    S_MOV_C0            R10, 0x1b0, CTRL_ALU(1)             ; xds_va
+    S_MOV_C0            R11, 0x1b4, CTRL_ALU(6)
+    S_IMAD_WIDE_U32_I   R4, R1, 2176, R4, CTRL_ALU(1)
+    S_IMAD_WIDE_U32_I   R6, R1, 2176, R6, CTRL_ALU(1)
+    S_SHF_R_U32_I       R2, R0, 1, CTRL_WAIT(1, 6)
+    S_IMAD_WIDE_U32_I   R12, R2, 2, R4, CTRL_ALU(1)
+    S_IMAD_WIDE_U32_I   R14, R2, 2, R6, CTRL_ALU(1)
+    S_IMAD_WIDE_U32_I   R4, R0, 16, R4, CTRL_ALU(1)
+    S_IMAD_WIDE_U32_I   R6, R0, 16, R6, CTRL_ALU(1)
+    S_IMAD_WIDE_U32_I   R8, R0, 16, R8, CTRL_ALU(1)
+    S_IMAD_WIDE_U32_I   R10, R2, 8, R10, CTRL_ALU(6)
+    S_LDG_E_128         R16, R4, 0, CTRL_WR(0, 1)
+    S_LDG_E_128         R20, R6, 0, CTRL_WR(1, 1)
+    S_LDG_E_128         R24, R8, 0, CTRL_WR(2, 1)
+    S_LDG_E_U16         R28, R12, 2048, CTRL_WR(3, 1)
+    S_LDG_E_U16         R29, R14, 2048, CTRL_WR(4, 1)
+    S_LDG_E             R30, R10, 0, CTRL_WR(5, 1)
+    S_SHF_R_U32_I       R3, R0, 5, CTRL_ALU(1)
+    S_LOP3_I            R2, R0, 31, LOP3_AND, CTRL_ALU(6)
+    S_SHL_I             R3, R3, 2, CTRL_ALU(1)
+    S_ISETP_U32_I       CMP_EQ, P0, R2, 0, CTRL_YLD(13)
+    S_IDP4A_S8          R32, R16, R24, RZ, CTRL_WAIT(5, 1)
+    S_IDP4A_S8          R33, R20, R24, RZ, CTRL_WAIT(6, 4)
+    S_IDP4A_S8          R32, R17, R25, R32, CTRL_ALU(1)
+    S_IDP4A_S8          R33, R21, R25, R33, CTRL_ALU(4)
+    S_IDP4A_S8          R32, R18, R26, R32, CTRL_ALU(1)
+    S_IDP4A_S8          R33, R22, R26, R33, CTRL_ALU(4)
+    S_IDP4A_S8          R32, R19, R27, R32, CTRL_ALU(1)
+    S_IDP4A_S8          R33, R23, R27, R33, CTRL_ALU(4)
+    S_F16_TO_F32_H0     R28, R28, CTRL_WAIT(8, 1)
+    S_F16_TO_F32_H0     R29, R29, CTRL_WAIT(16, 4)
+    S_I2F_S32           R32, R32, CTRL_WR(0, 1)
+    S_I2F_S32           R33, R33, CTRL_WR(1, 1)
+    S_FMUL_R            R28, R28, R30, CTRL_WAIT(32, 1)
+    S_FMUL_R            R29, R29, R30, CTRL_ALU(6)
+    S_FMUL_R            R32, R32, R28, CTRL_WAIT(1, 1)
+    S_FMUL_R            R33, R33, R29, CTRL_WAIT(2, 6)
+    %assign _d 16
+    %rep 5
+        S_SHFL_BFLY     R16, R32, _d, CTRL_WR(0, 1)
+        S_SHFL_BFLY     R17, R33, _d, CTRL_WR(1, 4)
+        S_FADD_R        R32, R32, R16, CTRL_WAIT(1, 1)
+        S_FADD_R        R33, R33, R17, CTRL_WAIT(2, 6)
+        %assign _d (_d >> 1)
+    %endrep
+    S_STS               R3, 0, R32, CTRL_ALU(1), PRED_P0
+    S_STS               R3, 16, R33, CTRL_ALU(4), PRED_P0
+    S_BAR_SYNC          CTRL_ALU(6)
+    S_ISETP_U32_I       CMP_NE, P0, R0, 0, CTRL_YLD(13)
+    S_EXIT              PRED_P0, CTRL_ALU(5)
+    S_LDS_128           R16, RZ, 0, CTRL_WR(0, 1)
+    S_LDS_128           R20, RZ, 16, CTRL_WR(1, 1)
+    S_MOV_C0            R10, 0x1a0, CTRL_ALU(1)             ; y_sgate
+    S_MOV_C0            R11, 0x1a4, CTRL_ALU(6)
+    S_IMAD_WIDE_U32_I   R10, R1, 4, R10, CTRL_ALU(1)
+    S_FADD_R            R16, R16, R17, CTRL_WAIT(1, 1)
+    S_FADD_R            R18, R18, R19, CTRL_ALU(1)
+    S_FADD_R            R20, R20, R21, CTRL_WAIT(2, 1)
+    S_FADD_R            R22, R22, R23, CTRL_ALU(4)
+    S_FADD_R            R16, R16, R18, CTRL_ALU(1)
+    S_FADD_R            R20, R20, R22, CTRL_ALU(4)
+    S_FMUL_I            R24, R16, F32_NEG_LOG2E, CTRL_ALU(6)
+    S_MUFU              MUFU_EX2, R24, R24, CTRL_WR(0, 4)
+    S_FADD_I            R24, R24, F32_ONE, CTRL_WAIT(1, 6)
+    S_MUFU              MUFU_RCP, R24, R24, CTRL_WR(0, 4)
+    S_FMUL_R            R16, R16, R24, CTRL_WAIT(1, 4)
+    S_FMUL_R            R16, R16, R20, CTRL_ALU(6)
+    S_STG_E             R10, 0, R16, CTRL_ALU(4)
+    FINISH
+%endif
