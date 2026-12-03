@@ -52,6 +52,7 @@ msg_out255:      db " out[255]=", 0
 msg_fail:        db "[FAIL] Mismatch at tid=", 0
 msg_got:         db " got=", 0
 msg_exp:         db " exp=", 0
+msg_isa:         db "[FAIL] SASS built for another GPU ISA (SM120: make TARGET=nvidia-gb20x / SASS_DEFINES=-DSASS_SM120)", 10, 0
 msg_dmaok:       db "[PASS] DMA Copy Engine VRAM<->Sysmem roundtrip verified!", 10, 0
 
 ; ============================================================================
@@ -81,27 +82,6 @@ sass_hello_kernel:
 sass_hello_end:
 %define SASS_HELLO_SIZE (sass_hello_end - sass_hello_kernel)
 
-; ============================================================================
-; The same kernel for Blackwell SM120 (RTX 5090). Encodings are ptxas 13.1
-; output for `out[tid] = tid * 3 + add` (-arch=sm_120) with the constant-bank
-; offsets moved onto this file's ABI: args at c[0x0][0x160]/[0x168], STG
-; memory descriptor from the zeroed c[0x0][0x170], R1 from zeroed c[0x0][0x174].
-; Checked with `nvdisasm -b SM120` (see 00-engine/PORTING_SM120.md).
-; ============================================================================
-align 128
-sass_hello_sm120:
-    dq 0x00005d00ff017b82, 0x000fe20000000800   ; LDC R1, c[0x0][0x174]
-    dq 0x0000000000077919, 0x000e2e0000002100   ; S2R R7, SR_TID.X
-    dq 0x00005a00ff007b82, 0x000e220000000800   ; LDC R0, c[0x0][0x168]
-    dq 0x00002e00ff0477ac, 0x000e6e0008000a00   ; LDCU.64 UR4, c[0x0][0x170]
-    dq 0x00005800ff027b82, 0x000ea20000000a00   ; LDC.64 R2, c[0x0][0x160]
-    dq 0x0000000307057824, 0x001fc400078e0200   ; IMAD R5, R7, 0x3, R0
-    dq 0x0000000407027825, 0x004fca00078e0002   ; IMAD.WIDE.U32 R2, R7, 0x4, R2
-    dq 0x0000000502007986, 0x002fe2000c101904   ; STG.E desc[UR4][R2.64], R5
-    dq 0x000000000000794d, 0x000fea0003800000   ; EXIT
-    dq 0xfffffffc00fc7947, 0x000fc0000383ffff   ; BRA 0x90
-sass_hello_sm120_end:
-%define SASS_HELLO_SM120_SIZE (sass_hello_sm120_end - sass_hello_sm120)
 %define QMD5_OFF        0x500           ; v05 shadow of the v03 QMD at +0x000 (after cbuf0 0x100..0x3ff)
 
 section .text
@@ -175,11 +155,19 @@ _start:
     mov     rdi, r12
     lea     rsi, [rel sass_hello_kernel]
     mov     rcx, SASS_HELLO_SIZE
+    ; The macros encode one SASS ISA per build: SM120 needs -DSASS_SM120
     lea     rax, [rel g_gpu]
     cmp     dword [rax + GPU_SASS_VERSION], QMD_SASS_SM120
+%ifdef SASS_SM120
+    je      .copy_sass
+%else
     jne     .copy_sass
-    lea     rsi, [rel sass_hello_sm120]
-    mov     rcx, SASS_HELLO_SM120_SIZE
+%endif
+    lea     rdi, [rel msg_isa]
+    call    sys_write_str
+    mov     edi, 1
+    mov     eax, SYS_exit_group
+    syscall
 .copy_sass:
     rep     movsb
     sfence

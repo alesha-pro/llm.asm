@@ -6,6 +6,7 @@ LD        := ld
 SHARED    := ../../../../shared
 BUILD     := build
 NASMFLAGS := -Werror -f elf64 -I. -I../../../runtime/http-server -I$(SHARED)
+NASMFLAGS += $(SASS_DEFINES)
 LDFLAGS   := -static -nostdlib --gc-sections -s -z noexecstack
 
 OBJS := \
@@ -20,7 +21,7 @@ OBJS := \
 	$(BUILD)/pretok.o \
 	$(BUILD)/math.o
 
-.PHONY: all clean test-hello test-gguf-cpu test-sampling
+.PHONY: all clean test-hello test-gguf-cpu test-sampling FORCE
 
 all: $(BUILD)/asm-llm-gpu
 
@@ -33,7 +34,11 @@ $(BUILD)/nvrm.o: nvrm.asm nvrm_consts.inc qmd_v5_table.inc | $(BUILD)
 $(BUILD)/sampling.o: sampling.asm | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
-$(BUILD)/kernels_sm86.o: kernels_sm86.asm kernels_sample_sm86.inc kernels_prefill_sm86.asm matvec_128.inc sass_sm86.inc q4k/sass_q4k_ext.inc q4k/kernels_q4k_sm86.asm q4k/kernels_q4k_prefill_sm86.asm q4k/kernels_q4k_dp4a_sm86.asm | $(BUILD)
+# Rebuild the kernel pack when SASS_DEFINES (e.g. -DSASS_SM120) changes.
+$(BUILD)/sass.flags: FORCE | $(BUILD)
+	@echo '$(SASS_DEFINES)' | cmp -s - $@ || echo '$(SASS_DEFINES)' > $@
+
+$(BUILD)/kernels_sm86.o: kernels_sm86.asm $(BUILD)/sass.flags kernels_sample_sm86.inc kernels_prefill_sm86.asm matvec_128.inc sass_sm86.inc q4k/sass_q4k_ext.inc q4k/kernels_q4k_sm86.asm q4k/kernels_q4k_prefill_sm86.asm q4k/kernels_q4k_dp4a_sm86.asm | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
 $(BUILD)/gguf_loader.o: gguf_loader.asm gguf_consts.inc $(SHARED)/constants.inc | $(BUILD)
@@ -42,7 +47,7 @@ $(BUILD)/gguf_loader.o: gguf_loader.asm gguf_consts.inc $(SHARED)/constants.inc 
 $(BUILD)/tokenizer_gguf.o: tokenizer_gguf.asm pretokenizer.inc unicode_categories.inc $(SHARED)/constants.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
-$(BUILD)/gpu_model.o: gpu_model.asm gguf_consts.inc nvrm_consts.inc $(SHARED)/constants.inc | $(BUILD)
+$(BUILD)/gpu_model.o: gpu_model.asm $(BUILD)/sass.flags gguf_consts.inc nvrm_consts.inc $(SHARED)/constants.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
 $(BUILD)/main.o: main.asm chat_io.inc $(SHARED)/constants.inc | $(BUILD)

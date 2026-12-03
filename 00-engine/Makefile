@@ -35,7 +35,7 @@ $(BIN):
 	mkdir -p $(BIN)
 
 $(BIN)/asm-llm-gpu: FORCE | $(BIN)
-	$(MAKE) -C $(KERNELS)/dense
+	$(MAKE) -C $(KERNELS)/dense SASS_DEFINES="$(SASS_DEFINES)"
 	cp -f $(KERNELS)/dense/build/asm-llm-gpu $@
 
 $(BIN)/qwen35: FORCE | $(BIN)
