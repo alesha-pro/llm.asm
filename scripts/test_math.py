@@ -35,9 +35,9 @@ def main():
     ])
     in_up = rng.normal(0.0, 2.0, size=64).astype(np.float32)
 
-    # 5. matmul Q8_0 (8 rows x 160 cols): v1 fp32 scales + v2 fp16 scales
-    #    K = 160 runs one 128-byte 4-block body and one 32-byte tail block
-    K, NB = 160, 5
+    # 5. matmul Q8_0 (8 rows x 288 cols): v1 fp32 scales + v2 fp16 scales
+    #    K = 288 runs two 128-byte 4-block bodies and one 32-byte tail block
+    K, NB = 288, 9
     in_mm_x = rng.normal(0.0, 1.5, size=K).astype(np.float32)
     w_f32 = rng.normal(0.0, 0.5, size=(8, K)).astype(np.float32)
     wb = w_f32.reshape(8, NB, 32)
