@@ -709,6 +709,16 @@ k_gemm_imma_q8_0:
 
     ; 3. Accumulate IMMA #0 (wait bars 4+5 = mask 48 for scales!) into R32..R35!
     ;    Tight 1,1,1,3 stalls give exact 6c RAW spacing for every register!
+%ifdef GPU_TARGET_GA100
+    S_I2F_S32           R20, R20, CTRL_WR_WAIT(2, 48, 1)
+    S_I2F_S32           R21, R21, CTRL_WR(3, 1)
+    S_I2F_S32           R22, R22, CTRL_WR(4, 1)
+    S_I2F_S32           R23, R23, CTRL_WR(5, 3)
+    S_FMUL_R            R20, R20, R16, CTRL_WAIT(4, 1)     ; d0 * sx00
+    S_FMUL_R            R21, R21, R17, CTRL_WAIT(8, 1)     ; d1 * sx01
+    S_FMUL_R            R22, R22, R16, CTRL_WAIT(16, 1)    ; d2 * sx00
+    S_FMUL_R            R23, R23, R17, CTRL_WAIT(32, 3)    ; d3 * sx01
+%else
     S_I2F_S32           R20, R20, CTRL_WAIT(48, 1)
     S_I2F_S32           R21, R21, CTRL_ALU(1)
     S_I2F_S32           R22, R22, CTRL_ALU(1)
@@ -717,6 +727,7 @@ k_gemm_imma_q8_0:
     S_FMUL_R            R21, R21, R17, CTRL_ALU(1)         ; d1 * sx01
     S_FMUL_R            R22, R22, R16, CTRL_ALU(1)         ; d2 * sx00
     S_FMUL_R            R23, R23, R17, CTRL_ALU(3)         ; d3 * sx01
+%endif
     S_FFMA_R            R32, R20, R12, R32, CTRL_ALU(1)    ; acc0 += (d0*sx00)*sw00
     S_FFMA_R            R33, R21, R12, R33, CTRL_ALU(1)    ; acc1 += (d1*sx01)*sw00
     S_FFMA_R            R34, R22, R13, R34, CTRL_ALU(1)    ; acc2 += (d2*sx00)*sw01
@@ -726,6 +737,16 @@ k_gemm_imma_q8_0:
     S_IMMA_16832_S8     R20, R4, R10, RZ, CTRL_ALU(4)
 
     ; 4. Accumulate IMMA #1 into R36..R39!
+%ifdef GPU_TARGET_GA100
+    S_I2F_S32           R24, R24, CTRL_WR(2, 1)
+    S_I2F_S32           R25, R25, CTRL_WR(3, 1)
+    S_I2F_S32           R26, R26, CTRL_WR(4, 1)
+    S_I2F_S32           R27, R27, CTRL_WR(5, 3)
+    S_FMUL_R            R24, R24, R18, CTRL_WAIT(4, 1)     ; d0 * sx10
+    S_FMUL_R            R25, R25, R19, CTRL_WAIT(8, 1)     ; d1 * sx11
+    S_FMUL_R            R26, R26, R18, CTRL_WAIT(16, 1)    ; d2 * sx10
+    S_FMUL_R            R27, R27, R19, CTRL_WAIT(32, 3)    ; d3 * sx11
+%else
     S_I2F_S32           R24, R24, CTRL_ALU(1)
     S_I2F_S32           R25, R25, CTRL_ALU(1)
     S_I2F_S32           R26, R26, CTRL_ALU(1)
@@ -734,12 +755,23 @@ k_gemm_imma_q8_0:
     S_FMUL_R            R25, R25, R19, CTRL_ALU(1)         ; d1 * sx11
     S_FMUL_R            R26, R26, R18, CTRL_ALU(1)         ; d2 * sx10
     S_FMUL_R            R27, R27, R19, CTRL_ALU(3)         ; d3 * sx11
+%endif
     S_FFMA_R            R36, R24, R12, R36, CTRL_ALU(1)
     S_FFMA_R            R37, R25, R12, R37, CTRL_ALU(1)
     S_FFMA_R            R38, R26, R13, R38, CTRL_ALU(1)
     S_FFMA_R            R39, R27, R13, R39, CTRL_ALU(1)
 
     ; 5. Accumulate IMMA #2 into R40..R43!
+%ifdef GPU_TARGET_GA100
+    S_I2F_S32           R28, R28, CTRL_WR(2, 1)
+    S_I2F_S32           R29, R29, CTRL_WR(3, 1)
+    S_I2F_S32           R30, R30, CTRL_WR(4, 1)
+    S_I2F_S32           R31, R31, CTRL_WR(5, 3)
+    S_FMUL_R            R28, R28, R16, CTRL_WAIT(4, 1)     ; d0 * sx00
+    S_FMUL_R            R29, R29, R17, CTRL_WAIT(8, 1)     ; d1 * sx01
+    S_FMUL_R            R30, R30, R16, CTRL_WAIT(16, 1)    ; d2 * sx00
+    S_FMUL_R            R31, R31, R17, CTRL_WAIT(32, 3)    ; d3 * sx01
+%else
     S_I2F_S32           R28, R28, CTRL_ALU(1)
     S_I2F_S32           R29, R29, CTRL_ALU(1)
     S_I2F_S32           R30, R30, CTRL_ALU(1)
@@ -748,12 +780,23 @@ k_gemm_imma_q8_0:
     S_FMUL_R            R29, R29, R17, CTRL_ALU(1)         ; d1 * sx01
     S_FMUL_R            R30, R30, R16, CTRL_ALU(1)         ; d2 * sx00
     S_FMUL_R            R31, R31, R17, CTRL_ALU(3)         ; d3 * sx01
+%endif
     S_FFMA_R            R40, R28, R14, R40, CTRL_ALU(1)
     S_FFMA_R            R41, R29, R14, R41, CTRL_ALU(1)
     S_FFMA_R            R42, R30, R15, R42, CTRL_ALU(1)
     S_FFMA_R            R43, R31, R15, R43, CTRL_ALU(1)
 
     ; 6. Accumulate IMMA #3 (now 36c old!) into R44..R47!
+%ifdef GPU_TARGET_GA100
+    S_I2F_S32           R20, R20, CTRL_WR(2, 1)
+    S_I2F_S32           R21, R21, CTRL_WR(3, 1)
+    S_I2F_S32           R22, R22, CTRL_WR(4, 1)
+    S_I2F_S32           R23, R23, CTRL_WR(5, 3)
+    S_FMUL_R            R20, R20, R18, CTRL_WAIT(4, 1)     ; d0 * sx10
+    S_FMUL_R            R21, R21, R19, CTRL_WAIT(8, 1)     ; d1 * sx11
+    S_FMUL_R            R22, R22, R18, CTRL_WAIT(16, 1)    ; d2 * sx10
+    S_FMUL_R            R23, R23, R19, CTRL_WAIT(32, 3)    ; d3 * sx11
+%else
     S_I2F_S32           R20, R20, CTRL_ALU(1)
     S_I2F_S32           R21, R21, CTRL_ALU(1)
     S_I2F_S32           R22, R22, CTRL_ALU(1)
@@ -762,6 +805,7 @@ k_gemm_imma_q8_0:
     S_FMUL_R            R21, R21, R19, CTRL_ALU(1)         ; d1 * sx11
     S_FMUL_R            R22, R22, R18, CTRL_ALU(1)         ; d2 * sx10
     S_FMUL_R            R23, R23, R19, CTRL_ALU(3)         ; d3 * sx11
+%endif
     S_FFMA_R            R44, R20, R14, R44, CTRL_ALU(1)
     S_FFMA_R            R45, R21, R14, R45, CTRL_ALU(1)
     S_FFMA_R            R46, R22, R15, R46, CTRL_ALU(1)
@@ -909,6 +953,37 @@ k_gemm_imma_q8_0:
 ;   Every single instruction has stall=1 (ZERO bubbles, 8c RAW spacing > 6c)!
 ;   Params: accA, intA, sxA0, sxA1, accB, intB, sxB0, sxB1, sw0, sw1
 %macro EMIT_IMMA64x128_ACC8 10
+%ifdef GPU_TARGET_GA100
+    ; SM80 XU-safe schedule using only bars 3, 4, 5 (bar 2 stays free for overlapped k1 LDSM)
+    S_IADD3_R           (%2 + 0), (%2 + 0), R116, RZ, CTRL_ALU(1)
+    S_IADD3_R           (%2 + 1), (%2 + 1), R116, RZ, CTRL_ALU(1)
+    S_IADD3_R           (%2 + 2), (%2 + 2), R116, RZ, CTRL_ALU(1)
+    S_IADD3_R           (%2 + 3), (%2 + 3), R116, RZ, CTRL_ALU(1)
+    S_I2F_S32           (%6 + 0), (%6 + 0), CTRL_WR(3, 1)
+    S_I2F_S32           (%6 + 1), (%6 + 1), CTRL_WR(4, 1)
+    S_I2F_S32           (%6 + 2), (%6 + 2), CTRL_WR(5, 1)
+    S_FADD_R            (%2 + 0), (%2 + 0), R117, CTRL_ALU(1)
+    S_FADD_R            (%2 + 1), (%2 + 1), R117, CTRL_ALU(1)
+    S_FADD_R            (%2 + 2), (%2 + 2), R117, CTRL_ALU(1)
+    S_FADD_R            (%2 + 3), (%2 + 3), R117, CTRL_ALU(1)
+    S_FMUL_R            (%6 + 0), (%6 + 0), %7, CTRL_WAIT(8, 1)
+    S_I2F_S32           (%6 + 3), (%6 + 3), CTRL_WR(3, 1)
+    S_FMUL_R            (%6 + 1), (%6 + 1), %8, CTRL_WAIT(16, 1)
+    S_FMUL_R            (%6 + 2), (%6 + 2), %7, CTRL_WAIT(32, 1)
+    S_FMUL_R            (%2 + 0), (%2 + 0), %3, CTRL_ALU(1)
+    S_FMUL_R            (%2 + 1), (%2 + 1), %4, CTRL_ALU(1)
+    S_FMUL_R            (%2 + 2), (%2 + 2), %3, CTRL_ALU(1)
+    S_FMUL_R            (%2 + 3), (%2 + 3), %4, CTRL_ALU(1)
+    S_FMUL_R            (%6 + 3), (%6 + 3), %8, CTRL_WAIT(8, 1)
+    S_FFMA_R            (%5 + 0), (%6 + 0), %9,  (%5 + 0), CTRL_ALU(1)
+    S_FFMA_R            (%5 + 1), (%6 + 1), %9,  (%5 + 1), CTRL_ALU(1)
+    S_FFMA_R            (%5 + 2), (%6 + 2), %10, (%5 + 2), CTRL_ALU(1)
+    S_FFMA_R            (%1 + 0), (%2 + 0), %9,  (%1 + 0), CTRL_ALU(1)
+    S_FFMA_R            (%1 + 1), (%2 + 1), %9,  (%1 + 1), CTRL_ALU(1)
+    S_FFMA_R            (%1 + 2), (%2 + 2), %10, (%1 + 2), CTRL_ALU(1)
+    S_FFMA_R            (%1 + 3), (%2 + 3), %10, (%1 + 3), CTRL_ALU(1)
+    S_FFMA_R            (%5 + 3), (%6 + 3), %10, (%5 + 3), CTRL_ALU(1)
+%else
     S_IADD3_R           (%2 + 0), (%2 + 0), R116, RZ, CTRL_ALU(1)
     S_IADD3_R           (%2 + 1), (%2 + 1), R116, RZ, CTRL_ALU(1)
     S_IADD3_R           (%2 + 2), (%2 + 2), R116, RZ, CTRL_ALU(1)
@@ -937,6 +1012,7 @@ k_gemm_imma_q8_0:
     S_FFMA_R            (%1 + 1), (%2 + 1), %9,  (%1 + 1), CTRL_ALU(1)
     S_FFMA_R            (%1 + 2), (%2 + 2), %10, (%1 + 2), CTRL_ALU(1)
     S_FFMA_R            (%1 + 3), (%2 + 3), %10, (%1 + 3), CTRL_ALU(1)
+%endif
 %endmacro
 
 %macro EMIT_IMMA64x128_EP_STS 0
@@ -1534,6 +1610,16 @@ k_gemm_imma_16x16_sk4_q8_0:
     S_NOP               CTRL_ALU(6)
 
     ; Accumulate IMMA #0 into R32..R35 (wait bars 4+5 = mask 48)
+%ifdef GPU_TARGET_GA100
+    S_I2F_S32           R12, R12, CTRL_WR_WAIT(2, 48, 1)
+    S_I2F_S32           R13, R13, CTRL_WR(3, 1)
+    S_I2F_S32           R14, R14, CTRL_WR(4, 1)
+    S_I2F_S32           R15, R15, CTRL_WR(5, 3)
+    S_FMUL_R            R12, R12, R56, CTRL_WAIT(4, 1)
+    S_FMUL_R            R13, R13, R57, CTRL_WAIT(8, 1)
+    S_FMUL_R            R14, R14, R56, CTRL_WAIT(16, 1)
+    S_FMUL_R            R15, R15, R57, CTRL_WAIT(32, 3)
+%else
     S_I2F_S32           R12, R12, CTRL_WAIT(48, 1)
     S_I2F_S32           R13, R13, CTRL_ALU(1)
     S_I2F_S32           R14, R14, CTRL_ALU(1)
@@ -1542,12 +1628,23 @@ k_gemm_imma_16x16_sk4_q8_0:
     S_FMUL_R            R13, R13, R57, CTRL_ALU(1)
     S_FMUL_R            R14, R14, R56, CTRL_ALU(1)
     S_FMUL_R            R15, R15, R57, CTRL_ALU(3)
+%endif
     S_FFMA_R            R32, R12, R8,  R32, CTRL_ALU(1)
     S_FFMA_R            R33, R13, R8,  R33, CTRL_ALU(1)
     S_FFMA_R            R34, R14, R9,  R34, CTRL_ALU(1)
     S_FFMA_R            R35, R15, R9,  R35, CTRL_ALU(1)
 
     ; Accumulate IMMA #1 into R36..R39
+%ifdef GPU_TARGET_GA100
+    S_I2F_S32           R16, R16, CTRL_WR(2, 1)
+    S_I2F_S32           R17, R17, CTRL_WR(3, 1)
+    S_I2F_S32           R18, R18, CTRL_WR(4, 1)
+    S_I2F_S32           R19, R19, CTRL_WR(5, 3)
+    S_FMUL_R            R16, R16, R58, CTRL_WAIT(4, 1)
+    S_FMUL_R            R17, R17, R59, CTRL_WAIT(8, 1)
+    S_FMUL_R            R18, R18, R58, CTRL_WAIT(16, 1)
+    S_FMUL_R            R19, R19, R59, CTRL_WAIT(32, 3)
+%else
     S_I2F_S32           R16, R16, CTRL_ALU(1)
     S_I2F_S32           R17, R17, CTRL_ALU(1)
     S_I2F_S32           R18, R18, CTRL_ALU(1)
@@ -1556,6 +1653,7 @@ k_gemm_imma_16x16_sk4_q8_0:
     S_FMUL_R            R17, R17, R59, CTRL_ALU(1)
     S_FMUL_R            R18, R18, R58, CTRL_ALU(1)
     S_FMUL_R            R19, R19, R59, CTRL_ALU(3)
+%endif
     S_FFMA_R            R36, R16, R8,  R36, CTRL_ALU(1)
     S_FFMA_R            R37, R17, R8,  R37, CTRL_ALU(1)
     S_FFMA_R            R38, R18, R9,  R38, CTRL_ALU(1)

@@ -64,10 +64,22 @@
 %define FERMI_CONTEXT_SHARE_A       0x00009067
 %define KEPLER_CHANNEL_GROUP_A      0x0000a06c
 %define TURING_USERMODE_A           0x0000c461
+%define AMPERE_USERMODE_A           0x0000c561
 %define AMPERE_CHANNEL_GPFIFO_A     0x0000c56f
+%define AMPERE_COMPUTE_A            0x0000c6c0
+%define AMPERE_DMA_COPY_A           0x0000c6b5
 %define AMPERE_COMPUTE_B            0x0000c7c0
 %define ADA_COMPUTE_A               0x0000c9c0
 %define AMPERE_DMA_COPY_B           0x0000c7b5
+%ifdef GPU_TARGET_GA100
+%define NV_USERMODE_CLASS           AMPERE_USERMODE_A
+%define NV_COMPUTE_CLASS            AMPERE_COMPUTE_A
+%define NV_DMA_COPY_CLASS           AMPERE_DMA_COPY_A
+%else
+%define NV_USERMODE_CLASS           TURING_USERMODE_A
+%define NV_COMPUTE_CLASS            AMPERE_COMPUTE_B
+%define NV_DMA_COPY_CLASS           AMPERE_DMA_COPY_B
+%endif
 
 ; --- NVRM Status Codes (subset used for runtime ABI/class fallback) ---
 %define NV_ERR_INVALID_ARGUMENT     0x0000001f
@@ -181,8 +193,8 @@
 %define NVCTXSHARE_FLAGS        4
 
 ; NV_CHANNEL_ALLOC_PARAMS
-;   R610+: 376 bytes (hHandleVASpace@32 shifts hUserdMemory/userdOffset/engineType)
-;   R595:  368 bytes (without hHandleVASpace; auto-detected at runtime in nvrm.asm)
+;   R610/R615+: 376 bytes (hHandleVASpace@32 shifts hUserdMemory/userdOffset/engineType)
+;   R580/R595:  368 bytes (without hHandleVASpace; auto-detected at runtime in nvrm.asm)
 %define NVCHAN_SIZE             376
 %define NVCHAN_HOBJ_ERR         0
 %define NVCHAN_HOBJ_BUF         4
@@ -283,6 +295,7 @@
 %define NVOS32_TYPE_IMAGE       0
 %define NVOS32_TYPE_NOTIFIER    13
 %define NVOS32_FL_VRAM          0x0001c101  ; MAP_NOT_REQ | HANDLE_PROV | ALIGN_FORCE | IGNORE_BANK | PERSISTENT_VIDMEM
+%define NVOS32_FL_VRAM_CPU      0x00014101  ; VRAM with MAP_NOT_REQ cleared (BAR1 CPU-mappable)
 %define NVOS32_FL_SYSMEM        0x0000c101  ; same without PERSISTENT_VIDMEM
 
 ; attr / attr2 presets:
@@ -365,6 +378,17 @@
 %define QMD_DW4_FLAGS           0x0000007f
 %define QMD_DW5_INVALIDATE      0x20000000  ; INVALIDATE_SHADER_DATA_CACHE only (zero texture ops!)
 %define QMD_DW11_FLAGS          0x44030000  ; CWD_MEMBAR_TYPE=L1_MEMBAR(3) | API_CALL_LIMIT(1) | SAMPLER_INDEX(1)
+%ifdef GPU_TARGET_GA100
+; GA100 (0xC6C0) uses NVC6C0_QMDV02_04 layout
+%define QMD_DW11_SYSMEMBAR      0x44014000  ; CWD_MEMBAR_TYPE=L1_SYSMEMBAR(1<<16) | RELEASE_MEMBAR_TYPE=FE_SYSMEMBAR(1<<14)
+%define QMD_REL0_ENABLE_DW4     0x00000400  ; DW4[10] SEMAPHORE_RELEASE_ENABLE0
+%define QMD_REL0_ONE_WORD       0x80000000  ; DW24[31] RELEASE0_STRUCTURE_SIZE_ONE_WORD
+%define QMD_DEP0_PTR_OFF        (15 * 4)    ; DW15[31:0] = child_va >> 8
+%define QMD_DEP0_CTRL_OFF       (4 * 4)     ; DW4[17:13] = ENABLE(1<<13) | ACTION_SCHEDULE(1<<14) | PREFETCH(1<<17)
+%define QMD_DEP0_LINK           0x00026000
+%define QMD_DEP0_MASK           0x0003e000
+%define QMD_SASS_SM80           0x80
+%else
 %define QMD_DW11_SYSMEMBAR      0x44010000  ; CWD_MEMBAR_TYPE=L1_SYSMEMBAR(1) for sysmem writer (k_argmax_p2)
 %define QMD_REL0_FLAGS_64B      0xa0880000  ; STRUCT_2W(2<<30=0x80000000) | PAYLOAD64B(1<<29=0x20000000) | EN(1<<23=0x00800000) | SYSMEMBAR(1<<19=0x00080000)
 %define QMD_DEP0_PTR_OFF        (15 * 4)    ; DW15[31:0] = child_va >> 8
@@ -373,6 +397,7 @@
 %define QMD_DEP0_MASK           0x1f
 %define QMD_SASS_SM86           0x86
 %define QMD_SASS_SM89           0x89
+%endif
 
 ; --- Runtime-detected GPU architecture fields in g_gpu (appended after GPU_FB_SIZE) ---
 %define GPU_COMPUTE_CLASS       192     ; u32: AMPERE_COMPUTE_B (0xC7C0) or ADA_COMPUTE_A (0xC9C0)

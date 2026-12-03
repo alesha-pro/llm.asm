@@ -257,6 +257,18 @@ flush_graph:
     shl rbx,10
     add rbx,qmd_host
     mov dword [rbx+44],QMD_DW11_SYSMEMBAR
+%ifdef GPU_TARGET_GA100
+    or dword [rbx+16],QMD_REL0_ENABLE_DW4
+    inc qword [sequence]
+    mov rax,[ctrl]
+    add rax,0x2000
+    mov [rbx+92],eax
+    shr rax,32
+    or eax,QMD_REL0_ONE_WORD
+    mov [rbx+96],eax
+    mov eax,[sequence]
+    mov [rbx+100],eax
+%else
     inc qword [sequence]
     mov rax,[ctrl]
     add rax,0x2000
@@ -266,6 +278,7 @@ flush_graph:
     mov [rbx+100],eax
     mov rax,[sequence]
     mov [rbx+104],rax
+%endif
     mov rdx,[pending]
     shl rdx,10
     mov rdi,[qmd_pool]
@@ -293,6 +306,16 @@ bake_decode_pool:
     shl rbx,10
     add rbx,qmd_host
     mov dword [rbx+44],QMD_DW11_SYSMEMBAR
+%ifdef GPU_TARGET_GA100
+    or dword [rbx+16],QMD_REL0_ENABLE_DW4
+    mov rax,[ctrl]
+    add rax,0x2000
+    mov [rbx+92],eax
+    shr rax,32
+    or eax,QMD_REL0_ONE_WORD
+    mov [rbx+96],eax
+    mov dword [rbx+100],0
+%else
     mov rax,[ctrl]
     add rax,0x2000
     mov [rbx+96],eax
@@ -300,6 +323,7 @@ bake_decode_pool:
     or eax,QMD_REL0_FLAGS_64B
     mov [rbx+100],eax
     mov qword [rbx+104],0
+%endif
     ; Upload entire decode graph to BAR-mapped VRAM ONCE!
     mov rdx,[dec_tot_cnt]
     shl rdx,10
@@ -335,6 +359,47 @@ run_decode_pool:
     ; Full forward + head + argmax
     cmp byte [dec_linked],1
     je .patch_tot_seq
+%ifdef GPU_TARGET_GA100
+    ; Relink dec_fwd_cnt-1 -> dec_fwd_cnt and disable its QMDV02_04 release0 (DW4[10]=0)
+    mov dword [rbx+44],QMD_DW11_FLAGS
+    mov eax,[rbx+QMD_DEP0_CTRL_OFF]
+    and eax,~QMD_REL0_ENABLE_DW4
+    or eax,QMD_DEP0_LINK
+    mov [rbx+QMD_DEP0_CTRL_OFF],eax
+    mov byte [dec_linked],1
+.patch_tot_seq:
+    mov rbx,[dec_tot_cnt]
+    dec rbx
+    shl rbx,10
+    add rbx,[dec_pool]
+    mov eax,[sequence]
+    mov [rbx+100],eax
+    sfence
+    mov rdi,[dec_pool]
+    call submit_decode_and_wait
+    pop r12
+    pop rbx
+    ret
+.fwd_only:
+    ; Forward only: unlink dec_fwd_cnt-1 and enable its QMDV02_04 release0 (DW4[10], DW23..25)
+    cmp byte [dec_linked],0
+    je .patch_fwd_seq
+    mov eax,[rbx+QMD_DEP0_CTRL_OFF]
+    and eax,~QMD_DEP0_LINK
+    or eax,QMD_REL0_ENABLE_DW4
+    mov [rbx+QMD_DEP0_CTRL_OFF],eax
+    mov dword [rbx+44],QMD_DW11_SYSMEMBAR
+    mov rax,[ctrl]
+    add rax,0x2000
+    mov [rbx+92],eax
+    shr rax,32
+    or eax,QMD_REL0_ONE_WORD
+    mov [rbx+96],eax
+    mov byte [dec_linked],0
+.patch_fwd_seq:
+    mov eax,[sequence]
+    mov [rbx+100],eax
+%else
     ; Relink dec_fwd_cnt-1 -> dec_fwd_cnt and disable its release0 (DW25=0!)
     mov dword [rbx+100],0
     mov dword [rbx+44],QMD_DW11_FLAGS
@@ -373,6 +438,7 @@ run_decode_pool:
 .patch_fwd_seq:
     mov rax,[sequence]
     mov [rbx+104],rax
+%endif
     sfence
     mov rdi,[dec_pool]
     call submit_decode_and_wait

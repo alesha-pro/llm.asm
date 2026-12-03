@@ -1,7 +1,15 @@
 BASE := ../dense
 SHARED := ../../../../shared
 BUILD := build
-ASM := nasm $(ASMFLAGS) -Werror -f elf64 -I./ -I$(BUILD)/ -I../../../runtime/http-server/ -I$(BASE)/ -I$(SHARED)/
+ARCH ?= sm86
+ifeq ($(ARCH),sm80)
+ARCH_UPPER := SM80
+ARCH_ASMFLAGS := -DGPU_TARGET_GA100
+else
+ARCH_UPPER := SM86
+ARCH_ASMFLAGS :=
+endif
+ASM := nasm $(ARCH_ASMFLAGS) $(ASMFLAGS) -Werror -f elf64 -I./ -I$(BUILD)/ -I../../../runtime/http-server/ -I$(BASE)/ -I$(SHARED)/
 DISASM ?= nvdisasm
 OBJS := $(addprefix $(BUILD)/,main.o kernels.o nvrm.o math.o syscalls.o tokenizer.o pretok.o)
 .PHONY: all verify clean
@@ -30,9 +38,16 @@ $(BUILD)/syscalls.o: $(SHARED)/syscalls.asm $(SHARED)/constants.inc | $(BUILD)
 	$(ASM) -o $@ $<
 $(BUILD)/qwen35: $(OBJS)
 	ld -static -nostdlib -z noexecstack -o $@ $^
+$(BUILD)/smoke_sm80.o: smoke_sm80.asm $(BASE)/nvrm_consts.inc $(BASE)/sass_sm86.inc | $(BUILD)
+	nasm -DGPU_TARGET_GA100 $(ASMFLAGS) -Werror -f elf64 -I./ -I$(BASE)/ -I$(SHARED)/ -o $@ $<
+$(BUILD)/smoke_sm80: $(BUILD)/smoke_sm80.o $(BUILD)/nvrm.o $(BUILD)/syscalls.o
+	ld -static -nostdlib -z noexecstack -o $@ $^
 verify: $(BUILD)/qwen35
-	objcopy -O binary -j .rodata $(BUILD)/kernels.o $(BUILD)/sm86.bin
-	$(DISASM) -b SM86 $(BUILD)/sm86.bin >$(BUILD)/sm86.dis
-	python3 tests/verify_sass.py $(BUILD)/sm86.bin $(BUILD)/sm86.dis
+	objcopy -O binary -j .rodata $(BUILD)/kernels.o $(BUILD)/$(ARCH).bin
+	$(DISASM) -b $(ARCH_UPPER) $(BUILD)/$(ARCH).bin >$(BUILD)/$(ARCH).dis
+	python3 tests/verify_sass.py --arch $(ARCH_UPPER) $(BUILD)/$(ARCH).bin $(BUILD)/$(ARCH).dis
+ifeq ($(ARCH),sm80)
+	python3 ../../../tools/sass-toolchain/sass.py verify --arch SM80 --nvdisasm $(DISASM) $(BUILD)/kernels.o
+endif
 	! readelf -l $(BUILD)/qwen35 | grep INTERP
-	wc -c $(BUILD)/sm86.bin $(BUILD)/qwen35
+	wc -c $(BUILD)/$(ARCH).bin $(BUILD)/qwen35
