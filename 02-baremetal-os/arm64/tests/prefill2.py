@@ -299,6 +299,15 @@ for t, tok in enumerate(TOKS):
         f.seek(off_embed)
         emb = np.frombuffer(f.read(V * (dim + (dim >> 4))), np.uint8).reshape(V, dim + (dim >> 4))
         hq_, hs_ = _quant(hf)
+        def _logit_row(r):
+            qq = emb[r, :dim].view(np.int8).astype(np.int32).reshape(-1, 32)
+            ws = emb[r, dim:].view(np.float16).astype(np.float32)
+            dots = (qq * hq_.astype(np.int32)).sum(axis=1, dtype=np.int32).astype(np.float32)
+            sf = (ws * hs_.astype(np.float32)).astype(np.float32)
+            acc = np.float32(0.0)
+            for bi in range(len(dots)):
+                acc = np.float32(np.float64(acc) + np.float64(dots[bi]) * np.float64(sf[bi]))
+            return acc
         lg = np.array([_logit_row(r) for r in range(0, 64)], np.float32)
         best = int(np.argmax(lg)); 
         print("tok1 first64 argmax-in-row:", best, "val", lg[best])
