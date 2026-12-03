@@ -44,6 +44,8 @@ AVX1    ?= 0
 AVX_VNNI ?= 1  # Runtime-dispatched 256-bit AVX-VNNI kernel (AVX2 fallback)
 REQUIRE_AVX_VNNI ?= 0  # Fail the dedicated kernel test if runtime dispatch is unavailable
 TEST_K ?= 288  # Q8 test width; positive multiple of 32
+# AVX-512-VNNI batched-prefill kernel (runtime dispatched independently of AVX-VNNI 256).
+VNNI ?= 1
 # SSE2=1: x86-64 BASELINE build of the bare-metal OS only (`make os`): no AVX/AVX2/FMA/F16C/
 # SSSE3 at all, so it runs on any x86-64 CPU (Core 2, Athlon 64/Phenom, ...). Implies
 # FAST_Q8=1 and uses shared/matmul_sse2.asm. The Linux phases are not ported:
@@ -79,12 +81,12 @@ $(error CHAT_SESSIONS must be an integer from 1 to 4)
 endif
 
 # Stamp file tracks FAST_Q8 / AVX1 / SSE2 compile-time toggles so toggling rebuilds cleanly
-FAST_Q8_STAMP := $(BUILD)/.cfg_q8_$(FAST_Q8)_avx1_$(AVX1)_sse2_$(SSE2)_avxvnni_$(AVX_VNNI)_requirevnni_$(REQUIRE_AVX_VNNI)_testk_$(TEST_K)
+FAST_Q8_STAMP := $(BUILD)/.cfg_q8_$(FAST_Q8)_avx1_$(AVX1)_sse2_$(SSE2)_avxvnni_$(AVX_VNNI)_requirevnni_$(REQUIRE_AVX_VNNI)_testk_$(TEST_K)_vnni_$(VNNI)
 CHAT_SESSIONS_STAMP := $(BUILD)/.chat_sessions_$(CHAT_SESSIONS)
 
 # --- Shared x86-64 NASM modules ---
 SHARED_DIR := shared
-AFLAGS     := -f elf64 -DFAST_Q8=$(FAST_Q8) -DAVX1=$(AVX1) -DAVX_VNNI=$(AVX_VNNI) -DREQUIRE_AVX_VNNI=$(REQUIRE_AVX_VNNI) -DTEST_K=$(TEST_K) -I$(SHARED_DIR)/
+AFLAGS     := -f elf64 -DFAST_Q8=$(FAST_Q8) -DAVX1=$(AVX1) -DAVX_VNNI=$(AVX_VNNI) -DREQUIRE_AVX_VNNI=$(REQUIRE_AVX_VNNI) -DTEST_K=$(TEST_K) -DVNNI=$(VNNI) -I$(SHARED_DIR)/
 
 # --- Phase 1: Qwen3-0.6B Linux Inference Engine (12 KB static ELF) ---
 P1_DIR  := 01-qwen3-inference
@@ -121,7 +123,7 @@ OS_BUILD   := $(BUILD)/os$(OS_SUFFIX)
 OS_ELF64   := $(OS_BUILD)/asm-llm-os.elf64
 OS_ELF     := $(BUILD)/asm-llm-os$(OS_SUFFIX).elf
 OS_ISO     := $(BUILD)/asm-llm-os$(OS_SUFFIX).iso
-OS_AFLAGS  := -f elf64 -DBARE_METAL -DFAST_Q8=$(FAST_Q8) -DAVX1=$(AVX1) -DAVX_VNNI=$(AVX_VNNI) -DSSE2=$(SSE2) -DMAX_CHAT_SESSIONS=$(CHAT_SESSIONS) -I$(SHARED_DIR)/ -I$(P2_DIR)/
+OS_AFLAGS  := -f elf64 -DBARE_METAL -DFAST_Q8=$(FAST_Q8) -DAVX1=$(AVX1) -DAVX_VNNI=$(AVX_VNNI) -DVNNI=$(VNNI) -DSSE2=$(SSE2) -DMAX_CHAT_SESSIONS=$(CHAT_SESSIONS) -I$(SHARED_DIR)/ -I$(P2_DIR)/
 ifeq ($(MODEL_ARCH),qwen35)
 OS_AFLAGS  += -DQWEN35=1
 endif
@@ -157,7 +159,7 @@ TRAIN_OBJS := \
 	$(TRAIN_BUILD)/tui.o \
 	$(TRAIN_BUILD)/main.o
 
-.PHONY: all inference test-math test-avx-vnni test-q4 check os os-qwen35 os-check os-iso os-iso-dual os-run isa-check train train-check check-all export-check qwen3-8b-check pretok-check clean
+.PHONY: all inference test-math test-avx-vnni test-vnni test-q4 check os os-qwen35 os-check os-iso os-iso-dual os-run isa-check train train-check check-all export-check qwen3-8b-check pretok-check clean
 
 all: inference $(TEST) os train
 
@@ -213,6 +215,13 @@ q4-avx-guard:
 
 test-q4: $(TEST_Q4)
 	python3 scripts/test_q4.py --bin $(TEST_Q4)
+
+# AVX-512-VNNI batched matmul test (separate from the 256-bit AVX-VNNI test).
+test-vnni: $(BUILD)/matmul.o
+	@test "$(VNNI)" != 0 -a "$(AVX1)" != 1 || { echo "test-vnni needs VNNI=1 and AVX1=0" >&2; exit 2; }
+	$(CC) -O2 -no-pie -o $(BUILD)/matmul_vnni tests/kernels/matmul_vnni.c $(BUILD)/matmul.o
+	@for a in "64 1024 25" "33 1024 1" "7 2048 30" "4096 1024 25 28" "1024 3072 25 28" "256 12288 32"; do \
+		$(BUILD)/matmul_vnni $a || exit 1; done
 
 check: $(TARGET)
 	ls -la $(TARGET)
