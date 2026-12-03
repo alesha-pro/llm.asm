@@ -367,6 +367,13 @@ tolerance, not x86 bit parity) is ISA-agnostic.
   nesting overruns the kernel's initial window at -1976 B, store ->
   SIGBUS), exit_group takes the syscall nr in x8, and gas rejects
   `[x0, x3, #-16]` register-plus-immediate on stur (fold the offset).
+- `arm64/sgemm.S` — **blocked `tp_transpose_f32`**: 4x4 tiles via
+  trn1/trn2 + zip1/zip2 (exact pairing), scalar idempotent rescan for
+  remainders.  On the 115k-param acceptance model the whole pipeline is
+  ~35 ms on the Pi 4 so transpose was never hot (measured A/B); the win
+  materialises at real weight sizes.
+- CI now has a native `ubuntu-24.04-arm` job: phases 1/2/3 arm64 suites
+  plus the v82/v86/v88 build matrix.
 - Next up: main.asm/tui.asm (the trainer front-end + checkpoint I/O),
-  extending model_test.py to backward/adamw gradient checks, then the real
-  thread pool and a blocked NEON transpose.
+  then the real thread pool (clone/futex) — single-thread v1 already
+  keeps the whole engine at 35 ms on the toy shape."
