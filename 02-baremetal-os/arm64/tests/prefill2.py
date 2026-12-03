@@ -227,8 +227,9 @@ INVF = inv_freq()
 def rope_cs(pos):
     cosv = np.empty(HD // 2, np.float32); sinv = np.empty(HD // 2, np.float32)
     for j in range(HD // 2):
-        ang = np.float32(float(INVF[j]) * pos)          # kernel: scvtf d(pos) fmul d(inv) — inv comes from
-        s64, c64 = _fsc_d(float(ang))                   # init_rope_freqs f32 table widened; pos*inv in f64
+        ang = float(INVF[j]) * float(pos)               # kernel: scvtf d(pos) fmul d(inv) — BOTH f64, no
+        s64, c64 = _fsc_d(ang)                          # f32 rounding of the angle (pos>0 differs by 1 ulp
+                                                      # in ~35% of table entries otherwise)
         cosv[j] = np.float32(c64); sinv[j] = np.float32(s64)
     return cosv, sinv
 
