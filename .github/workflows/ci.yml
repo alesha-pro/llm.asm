@@ -148,7 +148,7 @@ jobs:
         if: matrix.quant == 'q8_0'
         run: |
           mkdir -p build/ci-logs
-          PROMPT="$(python3 -c 'print(("the quick brown fox jumps over the lazy dog. " * 24).strip())')"
+          PROMPT="$(python3 -c 'print(" ".join(f"prefilltoken{i:03d}" for i in range(160)))')"
           python3 scripts/test_qemu_boot.py gen --accel kvm \
             --model "$MODEL" --ram "$RAM" --expect-model "$EXPECT_MODEL" \
             --expect-quant "$EXPECT_QUANT" --prompt "$PROMPT" \
