@@ -125,7 +125,11 @@ matmul_set_fp16:
     test    rdi, rdi
     setnz   al
     mov     [rel g_fp16_scales], eax
+%if FAST_Q8
+    jmp     matmul_detect_vnni
+%else
     ret
+%endif
 
 %if FAST_Q8 && !AVX1 && AVX_VNNI
 ; Detect AVX-VNNI (256-bit VEX form). AVX2 is already the build baseline;
@@ -1522,7 +1526,7 @@ matmul_q8_0_vnni_range:
     ret
 
 ; uint32 matmul_detect_vnni(void): g_vnni = AVX512F+VL+VNNI usable (CPUID +
-; OS-enabled ZMM state in XCR0) && g_vnni_allow. Returns g_vnni.
+; OS-enabled ZMM state in XCR0) && !g_vnni_off. Returns g_vnni.
 global matmul_detect_vnni
 matmul_detect_vnni:
     push    rbx
@@ -1995,7 +1999,7 @@ g_has_avx_vnni: resd 1
 %endif
 global g_vnni
 g_vnni:        resd 1                   ; 1 = AVX512-VNNI batch kernel usable
- global g_vnni_off
+global g_vnni_off
 g_vnni_off:    resd 1                   ; 1 = disable AVX512-VNNI batch kernel
 g_wq4:        resd 1                    ; 0 = Q8_0, 1 = Q4_0, 2 = Q4_K (FAST_Q8 only)
 %if FAST_Q8
@@ -2013,10 +2017,6 @@ alignb 4096
 q8b_xq:       resb Q8B_MAX_N * Q8B_XQ_STRIDE
 alignb 64
 q8b_xs:       resb Q8B_MAX_N * Q8B_XS_STRIDE
-alignb 64
-q8b_nc:       resb Q8B_MAX_N * Q8B_XQ_STRIDE
-alignb 64
-q8b_sx:       resb Q8B_MAX_N * Q8B_XQ_STRIDE
 %if HAVE_VNNI
 alignb 4096
               resb 1024
