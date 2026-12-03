@@ -282,6 +282,18 @@ tolerance, not x86 bit parity) is ISA-agnostic.
   Test: `make -C 03-minigpt-train/arm64 test` — random jobs (NN beta 0/1, TN,
   edge shapes, 8x16x16, transpose) against numpy under qemu cortex-a72, plus
   native Pi 4 runs (128^3 in 11.8 ms ≈ 353 MFLOP/s single core).
-- Next up: the kernels.asm port (backward/AdamW/loss; several primitives
-  already exist in `../shared/arm64/math.S`), then model.asm/main.asm/tui.asm,
+- `arm64/kernels.S` — **wave 1, tested**: `zero_f32_avx2`/`vec_add_f32_avx2`/
+  `vec_add3_f32_avx2` plus `tp_rmsnorm_fwd` and `tp_rmsnorm_bwd` (dx row-parallel,
+  dw block-parallel with the same deterministic n-serial accumulation as x86).
+  eps rides `s0` where x86 used `xmm0`; the D%4 multiple replaces x86's D%8.
+  Test: `make -C 03-minigpt-train/arm64 test` (adds `tests/test_kernels.py`:
+  analytic numpy reference, shapes up to 16x512, eps honoured — the RMSNorm
+  gap that bit Phase 1 shows its teeth here too).
+- Porting notes the toolchain forced (recorded so waves 2+ don't relearn them
+  the expensive way): this binutils parses `FADDV`/`FNMLS` only in their SVE/FP16
+  forms — v80-safe reductions are two `FADDP` folds; `FMOV Sd, Dn` does not exist —
+  stay scalar-float in `s` registers (`SCVTF Sd, Wn`, `FMOV S7, #1.0`);
+  `STP` of `q` pairs takes no register offset (two `STR q` do).
+- Next up: wave 2 (rope_batch, swiglu fwd/bwd, mha fwd/bwd, cross-entropy,
+  grad_norm, adamw, rng/init/compute_lr), then model.asm/main.asm/tui.asm,
   then the real thread pool and a blocked NEON transpose.

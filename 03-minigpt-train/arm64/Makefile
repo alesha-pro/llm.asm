@@ -2,20 +2,29 @@
 ARM64_SHARED := ../../shared/arm64/
 include $(ARM64_SHARED)/Makefile.defs
 
-all: test_sgemm-a64
+all: test_sgemm-a64 test_kernels-a64
 
 test_sgemm-a64: tests/test_sgemm.o sgemm.o
 	$(LD) -static -o $@ $^
 
+test_kernels-a64: tests/test_kernels.o sgemm.o kernels.o
+	$(LD) -static -o $@ $^
+
+tests/test_kernels.o: tests/test_kernels.S
+	$(AS) $(ASFLAGS) tests/test_kernels.S -o tests/test_kernels.o
+
 sgemm.o: sgemm.S
+kernels.o: kernels.S
+	$(AS) $(ASFLAGS) kernels.S -o kernels.o
 	$(AS) $(ASFLAGS) sgemm.S -o sgemm.o
 
 tests/test_sgemm.o: tests/test_sgemm.S sgemm.S
 	$(AS) $(ASFLAGS) -I. tests/test_sgemm.S -o tests/test_sgemm.o
 
-test: test_sgemm-a64
+test: test_sgemm-a64 test_kernels-a64
 	python3 tests/test_sgemm.py
+	python3 tests/test_kernels.py
 
 clean:
-	rm -f *.o tests/*.o test_sgemm-a64
+	rm -f *.o tests/*.o test_sgemm-a64 test_kernels-a64
 .PHONY: all test clean

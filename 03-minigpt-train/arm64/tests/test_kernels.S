@@ -1,0 +1,137 @@
+/* test_kernels.S — one kernel job per process (Phase 3 arm64 wave 1).
+ * header (32B): mode u32 | eps u32 (f32 bits, mode 2; 0 for mode 3) | N u64 | D u64
+ * mode 2 (fwd):  stdin x[N*D], w[D]      -> stdout out[N*D], inv_rms[N]
+ * mode 3 (bwd):  stdin dy, x, w, inv_rms, dw0 -> stdout dx[N*D], dw[D]
+ * Region map (pool-relative):
+ *   0      fwd x    / bwd dy
+ *   64K    fwd w    / bwd x
+ *   128K   fwd out  / bwd w
+ *   192K   fwd ir   / bwd ir (in)
+ *   224K               bwd dw (in-place)
+ *   256K               bwd dx
+ */
+    .set P0, 0
+    .set P1, 65536
+    .set P2, 131072
+    .set P3, 196608
+    .set P4, 229376
+    .set P5, 262144
+
+    .text
+    .globl _start
+_start:
+    adrp    x19, pool
+    add     x19, x19, :lo12:pool        /* region base */
+    mov     x1, x19
+    mov     x2, #32
+    bl      rdall
+    ldr     w20, [x19]                  /* mode */
+    ldr     w21, [x19, #4]              /* eps bits */
+    ldr     x22, [x19, #8]              /* N */
+    ldr     x23, [x19, #16]             /* D */
+    mul     x24, x22, x23               /* N*D */
+    cmp     w20, #2
+    b.ne    .Lbwd_in
+    /* fwd inputs */
+    mov     x1, x19
+    mov     x2, x24, lsl #2
+    bl      rdall
+    add     x1, x19, #P1
+    mov     x2, x23, lsl #2
+    bl      rdall
+    /* tp_rmsnorm_fwd(out x0=P2, ir x1=P3, x x2=P0, w x3=P1, N x4, D x5, s0) */
+    adrp    x0, pool
+    add     x0, x0, :lo12:pool
+    add     x0, x0, #P2
+    adrp    x1, pool
+    add     x1, x1, :lo12:pool
+    add     x1, x1, #P3
+    adrp    x2, pool
+    add     x2, x2, :lo12:pool
+    adrp    x3, pool
+    add     x3, x3, :lo12:pool
+    add     x3, x3, #P1
+    mov     x4, x22
+    mov     x5, x23
+    fmov    s0, w21                     /* eps */
+    bl      tp_rmsnorm_fwd
+    /* dump out then ir */
+    adrp    x0, pool
+    add     x0, x0, :lo12:pool
+    add     x1, x0, #P2
+    mov     x2, x24, lsl #2
+    bl      wrall
+    adrp    x1, pool
+    add     x1, x1, :lo12:pool
+    add     x1, x1, #P3
+    mov     x2, x22, lsl #2
+    bl      wrall
+    b       .Lexit
+.Lbwd_in:
+    mov     x1, x19
+    mov     x2, x24, lsl #2
+    bl      rdall                       /* dy */
+    add     x1, x19, #P1
+    mov     x2, x24, lsl #2
+    bl      rdall                       /* x */
+    add     x1, x19, #P2
+    mov     x2, x23, lsl #2
+    bl      rdall                       /* w */
+    add     x1, x19, #P3
+    mov     x2, x22, lsl #2
+    bl      rdall                       /* inv_rms */
+    add     x1, x19, #P4
+    mov     x2, x23, lsl #2
+    bl      rdall                       /* dw0 */
+    /* tp_rmsnorm_bwd(dx=P5, dw=P4, dy=P0, x=P1, ir=P3, w=P2, N, D) */
+    mov     x0, x19
+    add     x0, x0, #P5
+    mov     x1, x19
+    add     x1, x1, #P4
+    mov     x2, x19
+    mov     x3, x19
+    add     x3, x3, #P1
+    mov     x4, x19
+    add     x4, x4, #P3
+    mov     x5, x19
+    add     x5, x5, #P2
+    mov     x6, x22
+    mov     x7, x23
+    bl      tp_rmsnorm_bwd
+    mov     x1, x19
+    add     x1, x1, #P5
+    mov     x2, x24, lsl #2
+    bl      wrall
+    mov     x1, x19
+    add     x1, x1, #P4
+    mov     x2, x23, lsl #2
+    bl      wrall
+.Lexit:
+    mov     x0, xzr
+    mov     x8, #94
+    svc     #0
+
+rdall:                                  /* x1=buf x2=len */
+    cbz     x2, 2f
+1:  mov     x0, xzr
+    mov     x8, #63
+    svc     #0
+    cmp     x0, #0
+    b.le    1b
+    add     x1, x1, x0
+    subs    x2, x2, x0
+    b.ne    1b
+2:  ret
+wrall:                                  /* x1=buf x2=len */
+    cbz     x2, 2f
+1:  mov     x0, #1
+    mov     x8, #64
+    svc     #0
+    add     x1, x1, x0
+    subs    x2, x2, x0
+    b.ne    1b
+2:  ret
+
+    .bss
+    .align 6
+pool:   .space 327680
