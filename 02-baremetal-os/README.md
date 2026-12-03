@@ -289,6 +289,13 @@ toolchain story as the Phase-1 port).
   under the GQA head map, quantized at K=2048 and projected through wo (intra-layer 4465664,
   row stride 2176), plus the `vec_add_avx2` residual. Goldens `o_out=0x7BA6EFD1 resid=0xDFF3A5B2`.
   → `[test] attention@0 @EL1 (softmax1, gqa, o_proj, resid): sm o_proj resid [ok]`.
+- **full layer 0, MLP half (every boot):** post-attention RMSNorm (weights at intra-layer 5120 —
+  the fourth norm vector: input 4096 + q_norm 512 + k_norm 512), gate/up re-projected through the
+  post-norm activations, `silu_mul_avx2` (in place; its `fast_expf` poly is bit-replicated by the
+  golden generator, register-reuse included), down projection (K=3072, intra 13378560, row stride
+  3264) and the second residual. Goldens `h1n=0x1BE4BF63 sl=0x1A76AA0B down=0xD9A01B8E h2=0x90F49F62`;
+  after this k_buf1 holds the **layer-0 output for token 0** — the running hidden state.
+  → `[test] mlp@0 @EL1 (postnorm, silu, down, resid): pn silu down h2 [ok]`.
 - **MMU:** TCR.T0SZ=39 makes L1 the walk start; TTBR0 = the 4 KiB-aligned L1 block table;
   37 identity 1 GiB entries; IPS=40 bits (A72 PARange). TCR.IPS=0 means 32-bit PA: every
   4 GiB+ block (qemu RAM base!) faults as address-size-L1 — found via AT S1E1R self-test.
@@ -297,9 +304,10 @@ toolchain story as the Phase-1 port).
   table can look alive for a while (TLB-cached) and die only at the first cold address.
 - **Known gaps (vs the x86 Phase 2):** PSCI/SMP unavailable at EL1 under qemu virt (SMC traps
   to the vector table — no EL2/EL3 firmware in this test config); no framebuffer, chat loop,
-  or the attention/FFN body yet — stages 3+4 produced real Q/K/V + gate/up for token 0 and
-  validated rope_apply at pos 0; what remains is the attention dot/softmax/KV-cache and
-  o_proj/silu_mul/down/residual (all existing kernels), wired through a g_ctx; the transformer orchestration (`shared/arm64/transformer.S`) still needs
+  or the multi-token chat loop — layer 0 for token 0 now runs END TO END through the shared
+  kernels (stages 3-6: Q/K/V, RoPE, attention, o_proj, gate/up, SiLU·up, down, both residuals);
+  what remains is wiring it into a g_ctx loop over all 28 layers, the KV cache for pos>=1
+  (attention stops degenerating), logits head + argmax, and sampling; the transformer orchestration (`shared/arm64/transformer.S`) still needs
   a runtime-struct port (mmap arena → fixed RAM carve-out) before a forward pass can run;
   the REPL polls RDR in a plain loop (the UART IRQ only wakes WFI — an RX ring in the handler
   is the next step); `Ctrl-A X` needs a real UART terminal (piped stdin shows the hard-cap

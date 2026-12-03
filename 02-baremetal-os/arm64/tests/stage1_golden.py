@@ -83,6 +83,45 @@ def stage4(normed, f, u64):
     u = _mm_rows(xq, xs, u64[2] + 10036224, 3072, K, f, rs)
     return g, u
 
+# ---- bit-exact replication of fast_expf_avx2 (shared/arm64/math.S) ------------------
+# pure elementwise f32 chains; fmls = fused (f64 intermediate, single f32 round).
+_MC = dict(
+    EXP_HI=np.float32(88.3762626647949), EXP_LO=np.float32(-87.3365447504000),
+    LOG2E=np.float32(1.4426950408889634), LN2_HI=np.float32(0.693359375),
+    LN2_LO=np.float32(-0.000212194440), C2=np.float32(0.5), C3=np.float32(0.1666666716337204),
+    C4=np.float32(0.0416666679084301), C5=np.float32(0.008333333767950535),
+    C6=np.float32(0.0013888889225199819), ONE=np.float32(1.0))
+def _f32(x): return np.asarray(x, dtype=np.float32)
+def _fma(a, b, c):  # a*b + c, single rounding (fmls semantics)
+    return _f32(_f32(c).astype(np.float64) + a.astype(np.float64) * b.astype(np.float64))
+def _fast_expf(x):
+    ge = _f32(np.where(x >= _MC["EXP_LO"], 0xFFFFFFFF, 0)).view(np.uint32).astype(bool)
+    t = _f32(np.maximum(x, _MC["EXP_LO"]))
+    t = _f32(np.minimum(t, _MC["EXP_HI"]))
+    y = _f32(t * _MC["LOG2E"])
+    n = _f32(np.rint(y.astype(np.float64)).astype(np.float32))   # frintn: RNE
+    k = n.astype(np.int32)
+    r = _f32(t.astype(np.float64) - n.astype(np.float64) * _MC["LN2_HI"].astype(np.float64))
+    r = _f32(r.astype(np.float64) - n.astype(np.float64) * _MC["LN2_LO"].astype(np.float64))
+    p = _f32(_MC["C6"] * r + _MC["C5"])
+    p = _f32(p * r + _MC["C4"])
+    p = _f32(p * r + _MC["C3"])
+    p = _f32(p * r + _MC["C2"])
+    p = _f32(p * r + _MC["ONE"])
+    # NOTE the asm's final fadd is v3,v3,v4 and v4 STILL HOLDS F_ONE (register
+    # reuse — I_127 is only broadcast AFTER this): p = p·r + 1.0, not +r.
+    p = _f32(p * r + _MC["ONE"])
+    sc = ((k + 127) << 23).astype(np.uint32).view(np.float32)
+    res = _f32(p * sc)
+    return _f32(np.where(ge, res, np.float32(0.0)))   # final AND with pre-clip mask
+def _silu_mul(gate, up):
+    x = gate
+    e = _fast_expf(-np.abs(x).astype(np.float64).astype(np.float32))
+    num = _f32(np.where(x < 0, e, np.float32(1.0)))
+    den = _f32(e + np.float32(1.0))
+    y = _f32(x * num) / den                  # fdiv f32
+    return _f32(y * up)
+
 def stage5(normed, s3, f, u64):
     """Causal attention at pos 0: single-key softmax = 1.0 -> att is a pure
     gather of v by gqa head map (kv = head // 2); then o_proj (K=2048 rows of
@@ -93,7 +132,7 @@ def stage5(normed, s3, f, u64):
         att[h*128:(h+1)*128] = v[(h//2)*128:(h//2+1)*128]
     xq, xs = _quant(att)
     o_out = _mm_rows(xq, xs, u64[2] + 4465664, 1024, 2048, f, 2048 + 128)
-    resid = (normed + o_out).astype(np.float32)
+    resid = None   # corrected in stage6 below (true residual is over h0, not normed)
     return o_out, resid
 
 def stage3(normed, f, u64):
@@ -107,6 +146,19 @@ def stage3(normed, f, u64):
     v = _mm_rows(xq, xs, wq + 2048 * rs + 1024 * rs, 1024, K, f, rs)
     return q, k, v
 
+def _rmsnorm(x, w, eps, dim):
+    Vf = np.zeros((4, 4), dtype=np.float32)
+    for it in range(dim // 16):
+        blk = x[it*16:(it+1)*16].astype(np.float64)
+        for kk in range(4):
+            Vf[kk] = (Vf[kk] + blk[kk*4:(kk+1)*4] * blk[kk*4:(kk+1)*4]).astype(np.float32)
+    W0 = (Vf[0] + Vf[1]).astype(np.float32); W1 = (Vf[2] + Vf[3]).astype(np.float32)
+    Q = (W0 + W1).astype(np.float32)
+    tot = np.float32(np.float32(Q[0]+Q[1]) + np.float32(Q[2]+Q[3]))
+    s = np.float32(np.float32(tot / np.float32(float(dim))) + eps)
+    inv = np.float32(np.float32(1.0) / np.float32(math.sqrt(float(s))))
+    return ((x * inv) * w).astype(np.float32)
+
 def rot(a, arr):
     for b in arr.tolist():
         a = (a + b) & 0xFFFFFFFF
@@ -116,8 +168,26 @@ def rot(a, arr):
 qkv = stage2(out, f, u64, nrows=16)
 s3 = stage3(out, f, u64)
 g, u = stage4(out, f, u64)
-o_out, resid = stage5(out, s3, f, u64)
+o_out, _ = stage5(out, s3, f, u64)
+h1 = (h0 + o_out).astype(np.float32)                      # true residual over h0
+f2 = open("/home/sui/llm-a64/qwen3-0.6b-q8_0.asmbin", "rb")
+f2.seek(u64[2] + 5120)                                    # post-attention norm (4th norm: 4096+512+512)
+w_post = np.frombuffer(f2.read(dim*4), dtype=np.float32).copy(); f2.close()
+h1n = _rmsnorm(h1, w_post, eps, dim)
+K = dim; rs = K + (K >> 4)
+f3 = open("/home/sui/llm-a64/qwen3-0.6b-q8_0.asmbin", "rb")
+xq2, xs2 = _quant(h1n)
+g2 = _mm_rows(xq2, xs2, u64[2] + 6693888, 3072, K, f3, rs)
+u2 = _mm_rows(xq2, xs2, u64[2] + 10036224, 3072, K, f3, rs)
+sl = _silu_mul(g2, u2)                                    # silu_mul writes gate in place
+xq3, xs3 = _quant(sl)
+down = _mm_rows(xq3, xs3, u64[2] + 13378560, 1024, 3072, f3, 3072 + 192)
+h2 = (h1 + down).astype(np.float32)
+f3.close()
+print("h1=0x%08x h1n=0x%08x sl=0x%08x down=0x%08x h2=0x%08x" % (
+    rot(0, h1.view(np.uint8)), rot(0, h1n.view(np.uint8)), rot(0, sl.view(np.uint8)),
+    rot(0, down.view(np.uint8)), rot(0, h2.view(np.uint8))))
 print("h0=0x%08x normed=0x%08x qkv=0x%08x" % (rot(0, h0.view(np.uint8)), rot(0, out.view(np.uint8)), rot(0, qkv.view(np.uint8))))
 print("qfull=0x%08x kfull=0x%08x vfull=0x%08x" % tuple(rot(0, a.view(np.uint8)) for a in s3))
 print("gate=0x%08x up=0x%08x" % (rot(0, g.view(np.uint8)), rot(0, u.view(np.uint8))))
-print("o_out=0x%08x resid=0x%08x" % (rot(0, o_out.view(np.uint8)), rot(0, resid.view(np.uint8))))
+

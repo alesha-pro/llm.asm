@@ -930,7 +930,7 @@ kernel_main:
     add     x0, x0, :lo12:msg_nl
     bl      write_cstr_raw
 .s3_done:
-    b       .repl_go
+    b       .s4_start
 
     /* x0 = ptr, x1 = len, w7 = golden -> result x0: 0 ok / 1 mismatch
        (internal regs x2,x3,x4 only — rotsum over bytes) */
@@ -953,7 +953,7 @@ kernel_main:
     cset    x0, ne
     ret
 
-.repl_go:
+.s4_start:
 
     /* ==================================================================
      * prefill stage 4 at EL1:
@@ -1155,23 +1155,20 @@ kernel_main:
     adrp    x0, msg_s5b
     add     x0, x0, :lo12:msg_s5b
     bl      write_cstr_raw
-    /* residual: k_buf2 (normed) += k_buf9 (o_out) */
-    adrp    x0, k_buf2
-    add     x0, x0, :lo12:k_buf2
+    /* true residual: h1 = h0 + o_out (over the PRE-norm activations, matching
+       the engine; k_att is dead since its quantize fed o_proj) */
+    adrp    x0, k_buf1
+    add     x0, x0, :lo12:k_buf1
     adrp    x1, k_buf9
     add     x1, x1, :lo12:k_buf9
     adrp    x4, g_dbg1
     add     x4, x4, :lo12:g_dbg1
-    ldr     w2, [x4, #16]                 /* 32-bit load! the slot holds dim in
-                                             [+16,+20) and flags in [+20,+24) —
-                                             a 64-bit ldr would drag flags into
-                                             the upper half and vec_add would
-                                             add 2^31+ words (faulted @0x80000000) */
-    bl      vec_add_avx2
-    adrp    x0, k_buf2
-    add     x0, x0, :lo12:k_buf2
+    ldr     w2, [x4, #16]                 /* 32-bit: slot +16=dim +20=flags */
+    bl      vec_add_avx2                  /* k_buf1 = h0 + o_out = h1 (in place) */
+    adrp    x0, k_buf1
+    add     x0, x0, :lo12:k_buf1
     mov     x1, #4096
-    ldr     w7, =0xDFF3A5B2
+    ldr     w7, =0xB982E998
     bl      .s3_rotchk
     cbnz    x0, .s5_fail
     adrp    x0, msg_stg5_ok
@@ -1180,7 +1177,7 @@ kernel_main:
     adrp    x0, msg_nl
     add     x0, x0, :lo12:msg_nl
     bl      write_cstr_raw
-    b       .s5_done
+    b       .s6_start
 .s5_fail:
     adrp    x0, msg_stg5_err
     add     x0, x0, :lo12:msg_stg5_err
@@ -1193,8 +1190,167 @@ kernel_main:
     add     x0, x0, :lo12:msg_nl
     bl      write_cstr_raw
 .s5_done:
+    nop                          /* falls through to stage 6 */
+
+    /* ==================================================================
+     * stage 6 — MLP half of layer 0 for token 0 (completes the layer):
+     *  post-attention RMSNorm (layer-0 intra offset 5120 — the 4th norm:
+     *  input 4096 + q_norm 512 + k_norm 512), fresh gate/up through the
+     *  post-norm activations, silu_mul (in place over gate), down (K=3072,
+     *  intra 13378560, row stride 3264), and the second residual.
+     *  h2 is the layer-0 output for token 0.
+     * ================================================================== */
+.s6_start:
+    adrp    x0, msg_stg6
+    add     x0, x0, :lo12:msg_stg6
+    bl      write_cstr_raw
+    /* h1n = rmsnorm(h1=k_buf1, w=base+off_layers+5120, dim, eps) -> k_out */
+    adrp    x0, k_out
+    add     x0, x0, :lo12:k_out
+    adrp    x1, k_buf1
+    add     x1, x1, :lo12:k_buf1
+    adrp    x4, g_dbg1
+    add     x4, x4, :lo12:g_dbg1
+    ldr     x2, [x4, #32]
+    ldr     x7, =5120
+    add     x2, x2, x7
+    mov     x19, #MODEL_RAM_BASE
+    add     x2, x2, x19
+    adrp    x4, g_dbg1
+    add     x4, x4, :lo12:g_dbg1
+    ldr     w3, [x4, #16]
+    adrp    x4, g_dbg1
+    add     x4, x4, :lo12:g_dbg1
+    ldr     w3, [x4, #16]                 /* n = dim */
+    ldr     w4, [x19, #40]                /* eps bits straight from the mapped header */
+    fmov    s0, w4
+    bl      rmsnorm_avx2
+    adrp    x0, k_out
+    add     x0, x0, :lo12:k_out
+    mov     x1, #4096
+    ldr     w7, =0x1BE4BF63
+    bl      .s3_rotchk
+    cbnz    x0, .s6_fail
+    adrp    x0, msg_s6a
+    add     x0, x0, :lo12:msg_s6a
+    bl      write_cstr_raw
+    /* quantize h1n, gate2/up2 through k_buf7/k_buf8 */
+    adrp    x0, k_out
+    add     x0, x0, :lo12:k_out
+    adrp    x4, g_dbg1
+    add     x4, x4, :lo12:g_dbg1
+    ldr     w1, [x4, #16]
+    bl      quantize_x_q8_0
+    adrp    x4, g_dbg1
+    add     x4, x4, :lo12:g_dbg1
+    ldr     x0, [x4, #32]
+    ldr     x6, =6693888
+    add     x0, x0, x6
+    mov     x19, #MODEL_RAM_BASE
+    add     x0, x0, x19
+    adrp    x2, k_buf7
+    add     x2, x2, :lo12:k_buf7
+    adrp    x4, g_dbg1
+    add     x4, x4, :lo12:g_dbg1
+    ldr     w3, [x4, #16]
+    mov     x4, xzr
+    mov     x5, #3072
+    bl      matmul_q8_0_range
+    adrp    x4, g_dbg1
+    add     x4, x4, :lo12:g_dbg1
+    ldr     x0, [x4, #32]
+    ldr     x6, =10036224
+    add     x0, x0, x6
+    mov     x19, #MODEL_RAM_BASE
+    add     x0, x0, x19
+    adrp    x2, k_buf8
+    add     x2, x2, :lo12:k_buf8
+    adrp    x4, g_dbg1
+    add     x4, x4, :lo12:g_dbg1
+    ldr     w3, [x4, #16]
+    mov     x4, xzr
+    mov     x5, #3072
+    bl      matmul_q8_0_range
+    /* silu_mul(gate=k_buf7, up=k_buf8, 3072) — in place over k_buf7 */
+    adrp    x0, k_buf7
+    add     x0, x0, :lo12:k_buf7
+    adrp    x1, k_buf8
+    add     x1, x1, :lo12:k_buf8
+    mov     x2, #3072
+    bl      silu_mul_avx2
+    adrp    x0, k_buf7
+    add     x0, x0, :lo12:k_buf7
+    mov     x1, #12288
+    ldr     w7, =0x1A76AA0B
+    bl      .s3_rotchk
+    cbnz    x0, .s6_fail
+    adrp    x0, msg_s6b
+    add     x0, x0, :lo12:msg_s6b
+    bl      write_cstr_raw
+    /* quantize silu output at K=3072; down: intra 13378560, K=3072, 1024 rows */
+    adrp    x0, k_buf7
+    add     x0, x0, :lo12:k_buf7
+    mov     x1, #3072
+    bl      quantize_x_q8_0
+    adrp    x4, g_dbg1
+    add     x4, x4, :lo12:g_dbg1
+    ldr     x0, [x4, #32]
+    ldr     x6, =13378560
+    add     x0, x0, x6
+    mov     x19, #MODEL_RAM_BASE
+    add     x0, x0, x19
+    adrp    x2, k_buf9
+    add     x2, x2, :lo12:k_buf9
+    mov     x3, #3072
+    mov     x4, xzr
+    mov     x5, #1024
+    bl      matmul_q8_0_range
+    adrp    x0, k_buf9
+    add     x0, x0, :lo12:k_buf9
+    mov     x1, #4096
+    ldr     w7, =0xD9A01B8E
+    bl      .s3_rotchk
+    cbnz    x0, .s6_fail
+    adrp    x0, msg_s6c
+    add     x0, x0, :lo12:msg_s6c
+    bl      write_cstr_raw
+    /* second residual: h2 = h1(k_buf1) + down(k_buf9); k_buf1 now holds the
+       layer-0 output — the running hidden state for token 0 */
+    adrp    x0, k_buf1
+    add     x0, x0, :lo12:k_buf1
+    adrp    x1, k_buf9
+    add     x1, x1, :lo12:k_buf9
+    adrp    x4, g_dbg1
+    add     x4, x4, :lo12:g_dbg1
+    ldr     w2, [x4, #16]
+    bl      vec_add_avx2
+    adrp    x0, k_buf1
+    add     x0, x0, :lo12:k_buf1
+    mov     x1, #4096
+    ldr     w7, =0x90F49F62
+    bl      .s3_rotchk
+    cbnz    x0, .s6_fail
+    adrp    x0, msg_stg6_ok
+    add     x0, x0, :lo12:msg_stg6_ok
+    bl      write_cstr_raw
+    adrp    x0, msg_nl
+    add     x0, x0, :lo12:msg_nl
+    bl      write_cstr_raw
+    b       .repl_prompt
+.s6_fail:
+    adrp    x0, msg_stg6_err
+    add     x0, x0, :lo12:msg_stg6_err
+    bl      write_cstr_raw
+    adrp    x0, g_dbg1
+    add     x0, x0, :lo12:g_dbg1
+    ldr     x0, [x0, #56]
+    bl      print_u64_raw
+    adrp    x0, msg_nl
+    add     x0, x0, :lo12:msg_nl
+    bl      write_cstr_raw
 
     /* REPL: echo + Ctrl-A X quit */
+.repl_prompt:
     adrp    x0, msg_echo_help
     add     x0, x0, :lo12:msg_echo_help
     bl      write_cstr_raw
@@ -1420,8 +1576,14 @@ msg_stg4:      .asciz "[test] prefill stage4 @EL1 (rope-id@pos0, gate, up): "
 msg_s4a:       .asciz "identity "
 msg_stg4_ok:   .asciz "gate up [ok]"
 msg_s5b:       .asciz "o_proj "
+msg_s6b:       .asciz "silu "
+msg_s6c:       .asciz "down "
+msg_stg6_ok:   .asciz "h2 [ok]"
+msg_stg6_err:  .asciz "[ERR] stage6 (actual/golden "
 msg_stg4_err:  .asciz "[ERR] stage4 (actual/golden "
 msg_stg5_ok:   .asciz "resid [ok]"
+msg_stg6:      .asciz "[test] mlp@0 @EL1 (postnorm, silu, down, resid): "
+msg_s6a:       .asciz "pn "
 msg_stg5_err:  .asciz "[ERR] stage5 (actual/golden "
 msg_stg5:      .asciz "[test] attention@0 @EL1 (softmax1, gqa, o_proj, resid): "
 msg_s5a:       .asciz "sm "
