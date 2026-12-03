@@ -59,7 +59,6 @@ extern sys_mmap_file
 %endif
 extern sys_mmap_anon
 %ifndef BARE_METAL
-extern sys_mmap_anon_populate
 %endif
 extern sys_munmap
 
@@ -763,8 +762,7 @@ model_init:
 %endif
     mov     [rbx + CTX_ARENA_SIZE], rbp
 
-    ; Allocate arena via anonymous mmap (Linux: prefaulted, see
-    ; sys_mmap_anon_populate; the bare-metal heap has no page faults)
+    ; Allocate arena lazily on Linux; only touched pages become resident
     mov     rdi, rbp
 %ifdef BARE_METAL
     call    sys_mmap_anon
@@ -1469,7 +1467,29 @@ model_free:
     test    rdi, rdi
     jz      .unmap_model
 %ifndef BARE_METAL
-    mov     rax, [rbx + CTX_KV_TABLE]   ; Linux: the KV mapping (kv_reserve)
+%ifndef QWEN35
+    ; Batch attention scratch mappings are independent of the model arena.
+    mov     rdi, [rbx + CTX_BB_SCRQ]
+    test    rdi, rdi
+    jz      .no_scrq
+    mov     qword [rbx + CTX_BB_SCRQ], 0
+    mov     rsi, [rbx + CTX_MAX_SEQ]
+    shl     rsi, 3
+    imul    rsi, rsi, ATT_Q
+    imul    rsi, [rel tp_n_threads]
+    call    sys_munmap
+.no_scrq:
+    mov     rdi, [rbx + CTX_BB_SCR]
+    test    rdi, rdi
+    jz      .no_scr
+    mov     qword [rbx + CTX_BB_SCR], 0
+    mov     rsi, [rbx + CTX_MAX_SEQ]
+    shl     rsi, 3
+    imul    rsi, rsi, MAX_THREADS
+    call    sys_munmap
+.no_scr:
+%endif
+    mov     rax, [rbx + CTX_KV_TABLE]   ; Linux: the paged KV mapping
     mov     rdi, [rax]
     test    rdi, rdi
     jz      .no_kv
