@@ -168,10 +168,10 @@ test-math: $(TEST)
 # Exercise exact two-block K and all possible Q8_0 residual sizes (0/32/64/96).
 test-avx-vnni:
 	@set -e; for k in 256 288 320 352; do \
-		echo "===== AVX2/VNNI differential test: K=$k ====="; \
-		$(MAKE) --no-print-directory BUILD=build-avx2-k$k TEST_K=$k AVX_VNNI=0 test-math; \
-		$(MAKE) --no-print-directory BUILD=build-vnni-k$k TEST_K=$k AVX_VNNI=1 REQUIRE_AVX_VNNI=1 test-math; \
-		python3 scripts/test_math.py build-vnni-k$k/test_math build-avx2-k$k/test_math $k; \
+		echo "===== AVX2/VNNI differential test: K=$$k ====="; \
+		$(MAKE) --no-print-directory BUILD=build-avx2-k$$k TEST_K=$$k AVX_VNNI=0 test-math; \
+		$(MAKE) --no-print-directory BUILD=build-vnni-k$$k TEST_K=$$k AVX_VNNI=1 REQUIRE_AVX_VNNI=1 test-math; \
+		python3 scripts/test_math.py build-vnni-k$$k/test_math build-avx2-k$$k/test_math $$k; \
 	done
 
 $(BUILD):
