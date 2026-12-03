@@ -7,9 +7,9 @@
 ; to stdout:
 ;   stdin : [64 floats for exp] [64 floats for sincos] [128 floats x + 128 floats w for rmsnorm]
 ;           [64 floats gate + 64 floats up for silu_mul]
-;           [160 floats x_vec + 8x160 Q8_0 v1 fp32-scale rows (8*180=1440B)
-;            + 8x160 Q8_0 v2 fp16-scale rows (8*170=1360B)]
-;           K = 160 = one 128-byte 4-block body plus one 32-byte tail block
+;           [288 floats x_vec + 8x288 Q8_0 v1 fp32-scale rows (8*324=2592B)
+;            + 8x288 Q8_0 v2 fp16-scale rows (8*306=2448B)]
+;           K = 288 = two 128-byte 4-block bodies plus one 32-byte tail block
 ;   stdout: [64 exp_out] [64 sin_out] [64 cos_out] [64 rope_inv_freq f64 (512B)]
 ;           [128 rmsnorm_out] [64 silu_out] [8 matmul_v1_out] [8 matmul_v2_out]
 ; ============================================================================
@@ -162,7 +162,7 @@ _start:
     lea     rdi, [rel in_mm_w]
     lea     rsi, [rel in_mm_x]
     lea     rdx, [rel out_mm]
-    mov     rcx, 160            ; K
+    mov     rcx, 288            ; K
     mov     r8,  5              ; r0 = 5
     mov     r9,  8              ; r1 = 8
     call    matmul_q8_0_range
