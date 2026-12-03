@@ -1156,7 +1156,7 @@ msg_usage:
     db "  --dump-all-logits <path> Dump float32 logits of every prompt position", 10
     db "  --print-tokens       Print prompt & generated token IDs to stderr", 10
     db "  --pretok             Split the prompt like the Qwen tokenizer before BPE", 10
-    db "  --no-batch           Prefill token by token (default: batches of 32)", 10, 0
+    db "  --no-batch           Prefill token by token (default: batches of 128)", 10, 0
 
 section .bss
 alignb 8
