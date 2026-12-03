@@ -341,8 +341,30 @@ tolerance, not x86 bit parity) is ISA-agnostic.
   callee regs borrowed by a prologue that only pairs x29/x30, and now a
   cursor whose scale depends on which edge of a loop you arrive from.
   Suite: 25/25 (modes 0-13, four CE shapes), sgemm 8/8.
-- Next up: model.asm/main.asm/tui.asm (the trainer's assembly body — all of
-  kernels.S and sgemm.S are now ported), then the real thread pool, then a
-  blocked NEON transpose.
-  then model.asm/main.asm/tui.asm, then the real thread pool and a blocked
-  NEON transpose.
+- `arm64/model.S` — **wave 3a, tested**: the trainer engine body —
+  `gpt_init_layout/gpt_init_weights/gpt_forward/gpt_backward/gpt_adamw_step/
+  gpt_sample/gpt_free`, port of the 1707-line `model.asm`, with
+  `trainer_constants.S` mechanically converted from `train_constants.inc`.
+  Acceptance (`tests/model_test.py` + `tests/test_model.S`): the harness
+  dumps layout/params/loss/d_logits/grads after one step, and a numpy
+  reference consumes the *dumped* params — no RNG re-implementation needed
+  because forward runs on exactly the bytes the binary initialised.
+  Result: loss and d_logits err 0.0 (bit-for-bit), adamw sanity via
+  gnorm/loss2.  Four systemic lessons, each invisible in isolation:
+  (1) `tp_sgemm_nt` marshalled A/C/M in x19-x22 across its own
+  `tp_transpose_f32` call, and transpose scribbles exactly those — the fix
+  moves the doomed args into the frame (wave 1 never linked a caller).
+  (2) the layer loop cached D/FF in x12/x13 — ip0/ip1 are *call-clobbered*;
+  anything spanning a bl needs a real callee reg (x20/x21 here).
+  (3) `tp_rmsnorm_bwd` used a 72-byte frame: the ARMv8 SP alignment check
+  fires on *any* sp-based access when sp%16==8, even an 8-byte-aligned
+  store — every frame delta in this tree must be a multiple of 16.
+  (4) `zero_f32_avx2` had `str q0,[x3,#-16]` with the dst base register
+  missing — dead-code bug, first-ever caller, immediate SIGSEGV.
+  Also: the raw-asm harness needs its own stack (the forward+backward
+  nesting overruns the kernel's initial window at -1976 B, store ->
+  SIGBUS), exit_group takes the syscall nr in x8, and gas rejects
+  `[x0, x3, #-16]` register-plus-immediate on stur (fold the offset).
+- Next up: main.asm/tui.asm (the trainer front-end + checkpoint I/O),
+  extending model_test.py to backward/adamw gradient checks, then the real
+  thread pool and a blocked NEON transpose.
