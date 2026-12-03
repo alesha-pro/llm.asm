@@ -32,6 +32,8 @@ jobs:
           sudo apt-get install -y --no-install-recommends nasm binutils file gcc
       - name: make all
         run: make all
+      - name: AVX2-only fallback build (both VNNI kernels disabled)
+        run: make BUILD=build-avx2 AVX_VNNI=0 VNNI=0 inference
       - name: AVX1 fallback build (AVX-VNNI must be excluded)
         run: make BUILD=build-avx1 AVX1=1 AVX_VNNI=1 inference
       - name: SSE2 bare-metal compatibility build
