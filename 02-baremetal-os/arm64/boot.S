@@ -67,6 +67,11 @@ vector_table:
     /* print FAR */
     ldr     x0, [sp, #8]
     bl      print_u64_raw
+    adrp    x0, msg_elr
+    add     x0, x0, :lo12:msg_elr
+    bl      write_cstr_raw
+    mrs     x0, elr_el1
+    bl      print_u64_raw
     /* newline */
     adrp    x0, msg_nl
     add     x0, x0, :lo12:msg_nl

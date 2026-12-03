@@ -2113,6 +2113,8 @@ msg_curlel:    .asciz "[dbg] running at EL"
 msg_gic1:      .asciz "[dbg] gic init done, waiting...\n"
 msg_gic:       .asciz "[info] gic timer irqs= "
 msg_t1ok:      .asciz " tok1-hf [ok]\n"
+.globl msg_elr
+msg_elr:       .asciz " ELR="
 msg_kern:      .asciz "[test] shared kernels @EL1 (rmsnorm-eps, dot): "
 msg_kern_err:  .asciz "[ERR]\n"
 msg_rms_ok:    .asciz "rmsnorm+eps "
