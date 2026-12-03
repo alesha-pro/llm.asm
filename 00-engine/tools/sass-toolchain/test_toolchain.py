@@ -99,13 +99,34 @@ class CodecTests(unittest.TestCase):
         values = dict(D="R16", A="R24", B="R32", C="R40", P="P1", Q="P2", S="SR_TID.Z",
                       I="0x35", F="-3.5", H="0x2104", L="0xea", N="0x4", O="0x40",
                       K="0x160", J="0x8", T="start")
-        for arch in ("SM86","SM89"):
+        for arch in ("SM70","SM86","SM89"):
             with self.subTest(arch=arch):
                 ops = [f.name + " " + f.template.format(**values)
-                       for forms in FORMS.values() for f in forms if arch == "SM89" or not f.ada_only]
+                       for forms in FORMS.values() for f in forms if arch in f.arches]
                 code = assemble("start: " + "\n".join(ops), arch=arch)
                 image = Image(Path("forms.bin"), code, [(0,"forms")], True)
                 differential(image, arch, os.environ["NVDISASM"])
+
+
+
+    def test_volta_sm70_architecture_gate(self):
+        # ptxas 12.9 sm_70 Volta Tensor Core HMMA.884 + NVLink strong system ops.
+        src = "\n".join([
+            "HMMA.884.F32.F32.STEP0 R64, R0.ROW, R16.COL, R64 | stall=1",
+            "LDG.E.STRONG.SYS R9, [R4] | wr=0 stall=4",
+            "STG.E.STRONG.SYS [R2], R8 | stall=6",
+            "MEMBAR.ALL.SYS | stall=6",
+            "ERRBAR | stall=6",
+            "CCTL.IVALL | stall=6",
+            "F2F.F16.F32 R28, R28 | wr=0 stall=1",
+        ])
+        code = assemble(src, arch="SM70")
+        text = "\n".join(i.text("SM70") for i in instructions(code, arch="SM70"))
+        self.assertEqual(assemble(text, arch="SM70"), code)
+        with self.assertRaises(ValueError):
+            assemble("HMMA.884.F32.F32.STEP0 R64, R0.ROW, R16.COL, R64", arch="SM86")
+        with self.assertRaises(ValueError):
+            assemble("IMMA.16832.S8.S8 R16, R8.ROW, R4.COL, RZ", arch="SM70")
 
 
 class AuditTests(unittest.TestCase):

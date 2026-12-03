@@ -78,7 +78,7 @@ class Instruction:
 
 def decode(word, pc, arch="SM86"):
     for form in OPCODES.get(word & 0xfff, ()):
-        if (arch == "SM89" or not form.ada_only) and word & form.fixed == form.base:
+        if arch in form.arches and word & form.fixed == form.base:
             fields = {k: (word & FIELDS[k].mask) >> FIELDS[k].pos for k in form.keys}
             return Instruction(pc, form, fields, word >> 12 & 15, Control.decode(word))
     raise ValueError(f"{pc:#x}: unknown encoding {word:032x}")
@@ -131,8 +131,8 @@ def encode(op, pc, labels, control, arch="SM86"):
         # IMAD can also spell MOV when both multiplicands are RZ.
         forms = [*forms, *FORMS["IMAD.U32"]]
     for form in forms:
-        if form.ada_only and arch != "SM89":
-            raise ValueError(f"{name} requires SM89")
+        if arch not in form.arches:
+            continue
         match = form.operands.fullmatch(operands)
         if match is None:
             continue

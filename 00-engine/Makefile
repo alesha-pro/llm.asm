@@ -8,7 +8,7 @@ BIN     := bin
 KERNELS := kernels/$(GPU_ISA)
 RUNTIME := runtime
 
-CORE_BINS := \
+CORE_BINS ?= \
 	$(BIN)/asm-llm-gpu \
 	$(BIN)/qwen35 \
 	$(BIN)/multi-arch \
@@ -65,14 +65,14 @@ extra: engine
 	$(MAKE) -C baremetal/boot-legacy/boot-studio
 
 verify-static: engine
-	@for b in $(BIN)/asm-llm-gpu $(BIN)/qwen35 $(BIN)/multi-arch $(BIN)/asm-llm-server $(BIN)/llm-asm $(BIN)/asm-llm-gpu-os; do \
+	@for b in $(filter-out %.EFI,$(CORE_BINS)); do \
 		echo "=== $$b ==="; \
 		file "$$b"; \
 		! readelf -lW "$$b" | grep -q INTERP; \
 		readelf -lW "$$b" | grep GNU_STACK; \
 		! readelf -lW "$$b" | grep GNU_STACK | grep -q RWE; \
 	done
-	@file $(BIN)/BOOTX64.EFI
+	@if [ -f $(BIN)/BOOTX64.EFI ]; then file $(BIN)/BOOTX64.EFI; fi
 
 test-cpu: engine
 	$(MAKE) -C $(RUNTIME)/http-server test
