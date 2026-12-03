@@ -234,6 +234,8 @@ def main():
     ap.add_argument("--timeout", type=int, default=0, help="seconds (default: 120 kvm / 3600 tcg)")
     ap.add_argument("--prompt", default="Hello")
     ap.add_argument("--max-tokens", type=int, default=8)
+    ap.add_argument("--min-prefill-toks", type=int, default=0,
+                    help="fail if the prompt prefill processes fewer tokens")
     ap.add_argument("--expect-model", help="e.g. Qwen3-0.6B (exact banner model name)")
     ap.add_argument("--expect-quant", help="e.g. Q8_0 or Q4_0 (exact banner weight type)")
     ap.add_argument("--expect-text", help="substring the generated reply must contain")
@@ -320,7 +322,10 @@ def main():
         check(pf is not None, "prefill stats line present")
         check(dc is not None, "decode stats line present")
         if pf:
-            print(f"[test] prefill: {pf.group(1).decode()} tok, {pf.group(3).decode()} tok/s")
+            prefill_toks = int(pf.group(1))
+            print(f"[test] prefill: {prefill_toks} tok, {pf.group(3).decode()} tok/s")
+            check(prefill_toks >= a.min_prefill_toks,
+                  f"prefill processed at least {a.min_prefill_toks} tokens (got {prefill_toks})")
         if dc:
             n, tps = int(dc.group(1)), float(dc.group(3))
             print(f"[test] decode : {n} tok, {tps} tok/s, cores={dc.group(4).decode()}")
