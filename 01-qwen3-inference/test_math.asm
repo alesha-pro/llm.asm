@@ -35,6 +35,9 @@ extern silu_mul_avx2
 extern matmul_set_fp16
 %if FAST_Q8
 extern quantize_x_q8_0
+%if AVX_VNNI && !AVX1
+extern matmul_init_cpu_features
+%endif
 %endif
 extern matmul_q8_0_range
 
@@ -126,6 +129,10 @@ _start:
     call    silu_mul_avx2
 
     ; 6. matmul_q8_0_range (8 rows x 160 cols): v1 fp32 scales + v2 fp16 scales
+%if FAST_Q8 && AVX_VNNI && !AVX1
+    ; Unit-test binary bypasses tp_init(), so initialize runtime dispatch here.
+    call    matmul_init_cpu_features
+%endif
 %if FAST_Q8
     lea     rdi, [rel in_mm_x]
     mov     rsi, 160
