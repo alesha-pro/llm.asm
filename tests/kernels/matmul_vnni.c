@@ -54,7 +54,9 @@ int main(int argc, char **argv) {
     int M = atoi(argv[1]), K = atoi(argv[2]), N = atoi(argv[3]), L = argc > 4 ? atoi(argv[4]) : 1;
     if (K % 128 || K > MAX_K || N < 1 || N > 128) { fprintf(stderr, "need K %% 128 == 0, K <= 16384, 1 <= N <= 128\n"); return 2; }
     size_t rs = K + K / 16, mat = (size_t)M * rs;
-    uint8_t *W = aligned_alloc(64, (mat * L + 63) & ~(size_t)63);
+    size_t wbytes = (mat * (size_t)L + 63) & ~(size_t)63;
+    uint8_t *W = aligned_alloc(64, wbytes);
+    if (!W) { perror("aligned_alloc W"); return 1; }
     srand(1);
     for (size_t i = 0; i < mat * L; i++) { int8_t v = rand(); W[i] = v == -128 ? 0x81 : (uint8_t)v; }
     for (size_t r = 0; r < (size_t)M * L; r++)
@@ -63,6 +65,7 @@ int main(int argc, char **argv) {
     matmul_set_fp16(1);
     if (!matmul_detect_vnni()) { printf("SKIP: no AVX512-VNNI\n"); return 0; }
     float *x = malloc(4 * (size_t)K);
+    if (!x) { perror("malloc x"); free(W); return 1; }
     for (int b = 0; b < N; b++) {
         for (int k = 0; k < K; k++) x[k] = (rand() / (float)RAND_MAX - 0.5f) * (1 + b);
         quantize_x_q8_0_to(x, K, q8b_xq + (size_t)b * XQ_STRIDE, (float *)((char *)q8b_xs + (size_t)b * XS_STRIDE));
@@ -70,7 +73,9 @@ int main(int argc, char **argv) {
     }
     q8b_n = N;
     q8b_out_stride = 4 * (uint64_t)M;
-    float *o1 = aligned_alloc(64, 4 * (size_t)M * N), *o2 = aligned_alloc(64, 4 * (size_t)M * N);
+    size_t obytes = (4 * (size_t)M * N + 63) & ~(size_t)63;
+    float *o1 = aligned_alloc(64, obytes), *o2 = aligned_alloc(64, obytes);
+    if (!o1 || !o2) { perror("aligned_alloc outputs"); free(W); free(x); free(o1); free(o2); return 1; }
     double t1 = run(matmul_q8_0_batch_range, W, mat, L, o1, M, K);
     double t2 = run(matmul_q8_0_vnni_range, W, mat, L, o2, M, K);
     double mac = (double)M * K * N * L;
@@ -78,5 +83,6 @@ int main(int argc, char **argv) {
     for (size_t i = 0; i < (size_t)M * N; i++) diff += memcmp(o1 + i, o2 + i, 4) != 0;
     printf("M=%d K=%d N=%d L=%d  avx2 %.1f GMAC/s  vnni %.1f GMAC/s  (x%.2f)  %s\n", M, K, N, L,
            mac / t1 * 1e-9, mac / t2 * 1e-9, t1 / t2, diff ? "MISMATCH" : "bit-identical");
+    free(W); free(x); free(o1); free(o2);
     return diff != 0;
 }
