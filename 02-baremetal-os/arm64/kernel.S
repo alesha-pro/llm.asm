@@ -1401,6 +1401,9 @@ kernel_main:
     ldr     x21, [x4, #32]                /* off_layers (64-bit, persistent) */
     ldr     x22, [x4, #40]                /* layer_stride */
     mov     x20, xzr
+    b       .s7_loop                      /* (control flow used to fall through into
+                                           the copy helper when it was inserted at the
+                                           loop label — a wild 4096-byte trampoline) */
 .s8_copy:                               /* dst x0, src x1, n x2 (bytes, %32==0) */
     ldp     q10, q11, [x1], #32
     stp     q10, q11, [x0], #32
@@ -1988,6 +1991,12 @@ kernel_main:
 .align 6
 .align 2
 k_inv_sqrt_hd: .word 0x3DB504F3           /* f32(1/sqrt(128)) — phase-1 parity */
+    .align 6                              /* the 4-byte insert above pushed every later
+                                             .data object off its 64B alignment: k_ones
+                                             reached ldr q with addr%16==4 — an
+                                             alignment fault with FAR below the image
+                                             (k_ones is .data, far from bss), which read
+                                             as a mystery. Realign before the vectors. */
 
 k_rope_gold:
     .byte 0,0,0,0,0,0,240,63,112,134,69,142,117,201,233,63
@@ -2022,6 +2031,7 @@ k_rope_gold:
     .byte 45,107,210,254,13,162,206,62,152,213,177,95,117,175,200,62
     .byte 96,100,73,123,124,228,195,62,210,254,15,130,189,7,192,62
     .byte 28,8,15,31,239,213,185,62,249,148,78,127,201,209,180,62
+    .align 6
 k_ones:
     .rept 1024
     .word 0x3F800000                      /* 1.0f x 1024 */
