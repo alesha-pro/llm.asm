@@ -150,7 +150,7 @@ print_u64_raw:
 .bss
     .align 3
 g_timer_irqs: .space 8
-g_dbg1:         .space 64
+g_dbg1:         .space 128              /* +64: token id for position 1 (stage-8 bounce) */
 g_dbg2:         .space 8
     .text
 
@@ -1634,14 +1634,9 @@ kernel_main:
     add     x24, x24, #1
     cmp     x24, #16
     b.lt    .s7_attn_h
-    /* quant att from k_att2 */
+    /* 6. quant att from k_att2 (K=2048), o_proj (W=+4465664), residual 1 */
     adrp    x0, k_att2
     add     x0, x0, :lo12:k_att2
-    mov     x1, #2048
-    bl      quantize_x_q8_0
-        /* 6. quant att (K=2048), o_proj (W=+4465664), residual 1 */
-    adrp    x0, k_att
-    add     x0, x0, :lo12:k_att
     mov     x1, #2048
     bl      quantize_x_q8_0
     mov     x0, x25
@@ -1760,7 +1755,8 @@ kernel_main:
     add     x4, x4, :lo12:g_dbg1
     ldr     x5, [x4]                      /* off_embed */
     ldr     x6, =1088
-    madd    x5, x8, x6, x5                /* x8 = token id for position 1 (set by entry: 872) */
+    ldr     x9, [x4, #64]                 /* tok id */
+    madd    x5, x9, x6, x5                /* row = tok * 1088 */
     add     x0, x5, x19
     adrp    x2, k_buf1
     add     x2, x2, :lo12:k_buf1
@@ -1807,12 +1803,16 @@ kernel_main:
     adrp    x0, k_out
     add     x0, x0, :lo12:k_out
     mov     x1, #4096
-    ldr     w7, =0xF2852243
+    ldr     w7, =0xF2852243               /* tok0 hf golden */
+    cbz     x26, .s8_hfg
+    ldr     w7, =0x8109D06F               /* tok1 hf golden (prefill2.py) */
+.s8_hfg:
     bl      .s3_rotchk
     cbnz    x0, .s7_final_err
     adrp    x0, msg_hfok
     add     x0, x0, :lo12:msg_hfok
     bl      write_cstr_raw
+    cbnz    x26, .s8_tok1_done            /* logits/argmax: tok0 only for now */
     adrp    x0, k_out
     add     x0, x0, :lo12:k_out
     adrp    x4, g_dbg1
@@ -1869,6 +1869,12 @@ kernel_main:
     add     x0, x0, :lo12:msg_nl
     bl      write_cstr_raw
     b       .repl_prompt
+.s8_tok1_done:
+    adrp    x0, msg_t1ok
+    add     x0, x0, :lo12:msg_t1ok
+    bl      write_cstr_raw
+    b       .repl_prompt
+
 .s7_final_err:
     adrp    x0, msg_stg7_err
     add     x0, x0, :lo12:msg_stg7_err
@@ -2106,6 +2112,7 @@ msg_gic0:      .asciz "[dbg] gic init...\n"
 msg_curlel:    .asciz "[dbg] running at EL"
 msg_gic1:      .asciz "[dbg] gic init done, waiting...\n"
 msg_gic:       .asciz "[info] gic timer irqs= "
+msg_t1ok:      .asciz " tok1-hf [ok]\n"
 msg_kern:      .asciz "[test] shared kernels @EL1 (rmsnorm-eps, dot): "
 msg_kern_err:  .asciz "[ERR]\n"
 msg_rms_ok:    .asciz "rmsnorm+eps "
