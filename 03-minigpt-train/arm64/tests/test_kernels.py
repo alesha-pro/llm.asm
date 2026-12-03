@@ -103,4 +103,87 @@ test_rope(4, 8)
 test_rope(2, 32)
 test_swiglu(64)
 test_swiglu(132)
+
+def test_mha(T=4, hd=8, H=2):
+    # mode 4: B=1, H=2, hd=8 (harness-fixed); N=T; in Q,K,V; out = probs then
+    # out — reference: causal rows 0..i of P, and P@V per head.
+    global fails
+    Q = rng.normal(0, 1, T * H * hd).astype(np.float32)
+    K = rng.normal(0, 1, T * H * hd).astype(np.float32)
+    V = rng.normal(0, 1, T * H * hd).astype(np.float32)
+    scale = 0.3536
+    hdr = struct.pack("<IIQQQ", 4, struct.unpack("<I", struct.pack("<f", scale))[0], T, H * hd, 0)
+    out = call(hdr + Q.tobytes() + K.tobytes() + V.tobytes())
+    nbytes = T * H * hd * 4
+    got_out = np.frombuffer(out[:nbytes], np.float32).copy()
+    got_p = np.frombuffer(out[nbytes:nbytes + 2 * T * T * 4], np.float32).copy()
+    sc = np.float64(scale)
+    ref_out = np.zeros((T, H, hd), np.float64)
+    ref_p = np.zeros((H, T, T), np.float64)
+    for h in range(H):
+        qr = Q.reshape(T, H, hd)[:, h, :].astype(np.float64)
+        kr = K.reshape(T, H, hd)[:, h, :].astype(np.float64)
+        vr = V.reshape(T, H, hd)[:, h, :].astype(np.float64)
+        s_m = qr @ kr.T * sc
+        for i in range(T):
+            row = s_m[i, :i + 1]
+            e = np.exp(row - row.max())
+            p = e / e.sum()
+            ref_p[h, i, :i + 1] = p
+            ref_out[i, h, :] = p @ vr[:i + 1]
+    # compare causal triangle of probs and full out
+    e1 = 0.0
+    for h in range(H):
+        for i in range(T):
+            gp = got_p.reshape(H, T, T)[h, i, :i + 1]
+            e1 = max(e1, float(np.max(np.abs(gp - ref_p[h, i, :i + 1]))))
+    e2 = float(np.max(np.abs(got_out.reshape(T, H, hd).astype(np.float64) - ref_out)))
+    ok = e1 < 2e-5 and e2 < 1e-4
+    print(("PASS" if ok else "FAIL") + f" mha T={T} err={e1:.2e}/{e2:.2e}")
+    fails += 0 if ok else 1
+
+def test_adamw(n=64):
+    # mode 5: one fused step; reference is the plain decoupled formula.
+    global fails
+    p = rng.normal(0, 1, n).astype(np.float32)
+    g = rng.normal(0, 1, n).astype(np.float32)
+    m = rng.normal(0, 0.1, n).astype(np.float32)
+    v = (np.abs(rng.normal(0, 0.1, n)) + 1e-6).astype(np.float32)
+    lr, wd = 0.001, 0.01
+    bc1, bc2 = 1.0 / (1 - 0.9), 1.0 / (1 - 0.999)     # t=1 bias corrections
+    hdr = struct.pack("<II", 5, struct.unpack("<I", struct.pack("<f", lr))[0])
+    hdr += struct.pack("<Q", n) + struct.pack("<f", wd) + b"\0" * 4 + struct.pack("<ff", bc1, bc2)
+    out = call(hdr + p.tobytes() + g.tobytes() + m.tobytes() + v.tobytes())
+    got_p = np.frombuffer(out[:n * 4], np.float32).copy()
+    got_m = np.frombuffer(out[n * 4:2 * n * 4], np.float32).copy()
+    got_v = np.frombuffer(out[2 * n * 4:3 * n * 4], np.float32).copy()
+    p64, g64, m64, v64 = (a.astype(np.float64) for a in (p, g, m, v))
+    m1 = 0.9 * m64 + 0.1 * g64
+    v1 = 0.999 * v64 + 0.001 * g64 * g64
+    p1 = p64 * (1 - lr * wd) - (lr * bc1) * m1 / (np.sqrt(v1 * bc2) + 1e-8)
+    e = max(float(np.max(np.abs(got_m - m1.astype(np.float32)))),
+            float(np.max(np.abs(got_v - v1.astype(np.float32)))),
+            float(np.max(np.abs(got_p - p1.astype(np.float32)))))
+    ok = e < 5e-6
+    print(("PASS" if ok else "FAIL") + f" adamw n={n} err={e:.2e}")
+    fails += 0 if ok else 1
+
+def test_vscale(n=64):
+    global fails
+    x = rng.normal(0, 1, n).astype(np.float32)
+    scale = -0.75
+    hdr = struct.pack("<IIQQQ", 6, struct.unpack("<I", struct.pack("<f", scale))[0], n, 1, 0)
+    out = call(hdr + x.tobytes())
+    got = np.frombuffer(out[:n * 4], np.float32).copy()
+    ref = (x.astype(np.float64) * scale).astype(np.float32)
+    e = float(np.max(np.abs(got - ref)))
+    ok = e == 0.0                       # exact scalar mul, no reduction order
+    print(("PASS" if ok else "FAIL") + f" vscale n={n} err={e:.2e}")
+    fails += 0 if ok else 1
+
+test_mha(4, 8, 2)
+test_mha(9, 8, 2)                       # T=9 -> two bh tiles x 9 rows
+test_adamw(64)
+test_adamw(130)
+test_vscale(64)
 sys.exit(1 if fails else 0)

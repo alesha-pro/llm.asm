@@ -552,22 +552,26 @@ swf_worker:                             /* act = g * sig * u, sig = num/(1+e) */
     ldr     x25, [x19, #WJ_U]
 1:  cmp     x21, x22
     b.ge    9f
-    lsl     x2, x21, #4
-    ldr     q6, [x24, x2]
+    lsl     x26, x21, #4              /* CALLEE reg: bl fast_expf eats x0-x8 */
+    ldr     q6, [x24, x26]
     stur    q6, [sp, #WK_G]
-    ldr     q7, [x25, x2]
+    ldr     q7, [x25, x26]
     stur    q7, [sp, #WK_U]
     /* e = expf(-|g|) */
-    adrp    x9, kw_abs
-    ldr     q8, [x9, #:lo12:kw_abs]
-    ldr     q9, [x9, #:lo12:kw_sign]
+    adrp    x9, kw_abs                 /* page-local pairing is a layout */
+    add     x9, x9, :lo12:kw_abs       /* trap — address every constant */
+    ldr     q8, [x9]
+    adrp    x9, kw_sign
+    add     x9, x9, :lo12:kw_sign
+    ldr     q9, [x9]
     and     v0.16b, v6.16b, v8.16b
     eor     v0.16b, v0.16b, v9.16b
     bl      fast_expf_avx2              /* v0 = e */
     ldur    q6, [sp, #WK_G]
     ldur    q7, [sp, #WK_U]
     adrp    x9, kw_one
-    ldr     q10, [x9, #:lo12:kw_one]
+    add     x9, x9, :lo12:kw_one
+    ldr     q10, [x9]
     movi    v11.2d, #0
     fcmgt   v11.4s, v11.4s, v6.4s       /* lanes g < 0 */
     bsl     v11.16b, v0.16b, v10.16b    /* num = g<0 ? e : 1 */
@@ -576,7 +580,7 @@ swf_worker:                             /* act = g * sig * u, sig = num/(1+e) */
     fmul    v11.4s, v11.4s, v1.4s       /* sig */
     fmul    v6.4s, v6.4s, v11.4s        /* silu */
     fmul    v6.4s, v6.4s, v7.4s         /* * u */
-    str     q6, [x23, x2]
+    str     q6, [x23, x26]
     add     x21, x21, #1
     b       1b
 9:  ldp     x29, x30, [sp, #80]
@@ -609,16 +613,19 @@ swb_worker:
     ldr     x27, [x19, #WJ_UP]          /* up in */
 1:  cmp     x21, x22
     b.ge    9f
-    lsl     x2, x21, #4
-    ldr     q6, [x26, x2]               /* g */
+    lsl     x28, x21, #4              /* callee-safe across the expf call */
+    ldr     q6, [x26, x28]
     stur    q6, [sp, #WK_G]
-    ldr     q7, [x25, x2]               /* d_act */
+    ldr     q7, [x25, x28]
     stur    q7, [sp, #WK_DA]
-    ldr     q9, [x27, x2]               /* u */
+    ldr     q9, [x27, x28]
     stur    q9, [sp, #WK_U]
-    adrp    x9, kw_abs
-    ldr     q8, [x9, #:lo12:kw_abs]
-    ldr     q9, [x9, #:lo12:kw_sign]
+    adrp    x9, kw_abs                 /* page-local pairing is a layout */
+    add     x9, x9, :lo12:kw_abs       /* trap — address every constant */
+    ldr     q8, [x9]
+    adrp    x9, kw_sign
+    add     x9, x9, :lo12:kw_sign
+    ldr     q9, [x9]
     and     v0.16b, v6.16b, v8.16b
     eor     v0.16b, v0.16b, v9.16b
     bl      fast_expf_avx2
@@ -626,7 +633,8 @@ swb_worker:
     ldur    q7, [sp, #WK_DA]
     ldur    q9, [sp, #WK_U]
     adrp    x9, kw_one
-    ldr     q10, [x9, #:lo12:kw_one]
+    add     x9, x9, :lo12:kw_one
+    ldr     q10, [x9]
     movi    v11.2d, #0
     fcmgt   v11.4s, v11.4s, v6.4s       /* m = g<0 */
     mov     v12.16b, v0.16b             /* e */
@@ -640,13 +648,13 @@ swb_worker:
     fmul    v2.4s, v2.4s, v13.4s        /* oms = 1 - sig */
     fmul    v3.4s, v6.4s, v1.4s         /* silu */
     fmul    v3.4s, v3.4s, v7.4s         /* d_up = d_act * silu */
-    str     q3, [x24, x2]
+    str     q3, [x24, x28]
     mov     v4.16b, v10.16b
     fmla    v4.4s, v6.4s, v2.4s         /* 1 + g*oms */
     fmul    v4.4s, v4.4s, v1.4s         /* * sig */
     fmul    v4.4s, v4.4s, v9.4s         /* * u */
     fmul    v4.4s, v4.4s, v7.4s         /* * d_act */
-    str     q4, [x23, x2]
+    str     q4, [x23, x28]
     add     x21, x21, #1
     b       1b
 9:  ldp     x29, x30, [sp, #80]
@@ -662,4 +670,351 @@ swb_worker:
 kw_abs:  .word 0x7fffffff, 0x7fffffff, 0x7fffffff, 0x7fffffff
 kw_sign: .word 0x80000000, 0x80000000, 0x80000000, 0x80000000
 kw_one:  .word 0x3f800000, 0x3f800000, 0x3f800000, 0x3f800000
+    .text
+
+/* =====================================================================
+ * wave 2b — tp_vec_scale / tp_adamw_range / tp_mha_fwd.
+ * arm64 ABI note (x86 used stack slots + xmm for the same overflow; the
+ * ported entries take the tail args in x8 / s-registers, documented here):
+ *   tp_vec_scale   (x x0, n x1, s0=scale)
+ *   tp_adamw_range (p x0, g x1, m x2, v x3, n x4, s0=lr, s1=wd,
+ *                   s2=inv_bc1, s3=inv_bc2)
+ *   tp_mha_fwd     (Q x0, K x1, V x2, P x3, out x4, B x5, T x6, H x7,
+ *                   x8=hd, s0=scale)
+ * ===================================================================== */
+    .set VJ_X,  16
+    .set VJ_N,  24
+    .set VJ_SC, 32
+    .set VJ_SZ, 40
+
+    .globl tp_vec_scale
+tp_vec_scale:
+    stp     x29, x30, [sp, #-48]!
+    mov     x29, sp
+    str     x0, [sp, #VJ_X]
+    str     x1, [sp, #VJ_N]
+    str     s0, [sp, #VJ_SC]
+    adrp    x8, vs_worker
+    add     x8, x8, :lo12:vs_worker
+    mov     x0, x8
+    mov     x1, sp
+    bl      tp_run
+    ldp     x29, x30, [sp], #48
+    ret
+
+vs_worker:                              /* x2=job — no bl inside, bare frame */
+    ldr     x3, [x2, #VJ_X]
+    ldr     x4, [x2, #VJ_N]
+    ldr     s0, [x2, #VJ_SC]
+    dup     v1.4s, v0.s[0]
+    mul     x5, x4, x0
+    udiv    x5, x5, x1
+    add     x6, x0, #1
+    mul     x6, x4, x6
+    udiv    x6, x6, x1
+    lsl     x5, x5, #2                  /* byte lo */
+    lsl     x6, x6, #2                  /* byte hi */
+1:  cmp     x5, x6
+    b.ge    9f
+    ldr     q0, [x3, x5]
+    fmul    v0.4s, v0.4s, v1.4s
+    str     q0, [x3, x5]
+    add     x5, x5, #16
+    b       1b
+9:  ret
+
+    .set AJ_P,   0
+    .set AJ_G,   8
+    .set AJ_M,   16
+    .set AJ_V,   24
+    .set AJ_N,   32
+    .set AJ_DEC, 40
+    .set AJ_STP, 44
+    .set AJ_IB2, 48
+    .set AJ_SZ,  64
+
+    .globl tp_adamw_range
+tp_adamw_range:
+    stp     x29, x30, [sp, #-64]!
+    mov     x29, sp
+    sub     sp, sp, #AJ_SZ
+    str     x0, [sp, #AJ_P]
+    str     x1, [sp, #AJ_G]
+    str     x2, [sp, #AJ_M]
+    str     x3, [sp, #AJ_V]
+    str     x4, [sp, #AJ_N]
+    fmul    s4, s0, s1
+    fmov    s5, #1.0
+    fsub    s5, s5, s4                  /* decay_mult = 1 - lr*wd */
+    fmul    s6, s0, s2                  /* step_size  = lr*inv_bc1 */
+    str     s5, [sp, #AJ_DEC]
+    str     s6, [sp, #AJ_STP]
+    str     s3, [sp, #AJ_IB2]
+    adrp    x8, ad_worker
+    add     x8, x8, :lo12:ad_worker
+    mov     x0, x8
+    mov     x1, sp
+    bl      tp_run
+    mov     sp, x29
+    ldp     x29, x30, [sp], #64
+    ret
+
+ad_worker:
+    stp     x21, x22, [sp, #-48]!       /* uses callee regs — save the set */
+    stp     x23, x24, [sp, #16]
+    stp     x25, x26, [sp, #32]
+    ldr     x22, [x2, #AJ_P]
+    ldr     x23, [x2, #AJ_G]
+    ldr     x24, [x2, #AJ_M]
+    ldr     x25, [x2, #AJ_V]
+    ldr     x7,  [x2, #AJ_N]
+    ldr     s0, [x2, #AJ_DEC]
+    ldr     s1, [x2, #AJ_STP]
+    ldr     s2, [x2, #AJ_IB2]
+    dup     v0.4s, v0.s[0]              /* decay */
+    dup     v1.4s, v1.s[0]              /* step  */
+    dup     v2.4s, v2.s[0]              /* inv_bc2 */
+    adrp    x9, ka_c                       /* one page-relative base for a */
+    add     x9, x9, :lo12:ka_c             /* CONTIGUOUS const block — the */
+    ldr     q3, [x9]                       /* +16/+32... stay inside ka_c's */
+    ldr     q4, [x9, #16]                  /* own span, unlike the kw_* */
+    ldr     q5, [x9, #32]                  /* single-symbol adrp cases     */
+    ldr     q6, [x9, #48]
+    ldr     q7, [x9, #64]
+    mul     x5, x7, x0
+    udiv    x5, x5, x1
+    add     x6, x0, #1
+    mul     x6, x7, x6
+    udiv    x6, x6, x1
+    lsl     x5, x5, #2
+    lsl     x6, x6, #2
+1:  cmp     x5, x6
+    b.ge    9f
+    ldr     q8,  [x23, x5]              /* g */
+    ldr     q9,  [x24, x5]              /* m */
+    ldr     q10, [x25, x5]              /* v */
+    ldr     q11, [x22, x5]              /* p */
+    fmul    v12.4s, v3.4s, v9.4s                 /* b1*m */
+    fmla    v12.4s, v4.4s, v8.4s                 /* m' = b1*m + (1-b1)*g */
+    fmul    v14.4s, v8.4s, v8.4s                 /* g^2 */
+    fmul    v13.4s, v5.4s, v10.4s                /* b2*v */
+    fmla    v13.4s, v6.4s, v14.4s                /* v' = b2*v + (1-b2)*g^2 */
+    str     q12, [x24, x5]
+    str     q13, [x25, x5]
+    fmul    v14.4s, v13.4s, v2.4s                /* v_hat */
+    fsqrt   v14.4s, v14.4s
+    fadd    v14.4s, v14.4s, v7.4s       /* sqrt(v_hat) + eps */
+    fdiv    v15.4s, v12.4s, v14.4s      /* m_hat / den */
+    fmul    v15.4s, v15.4s, v1.4s       /* * step */
+    fmul    v11.4s, v11.4s, v0.4s       /* p * decay */
+    fsub    v11.4s, v11.4s, v15.4s
+    str     q11, [x22, x5]
+    add     x5, x5, #16
+    b       1b
+9:  ldp     x25, x26, [sp, #32]
+    ldp     x23, x24, [sp, #16]
+    ldp     x21, x22, [sp], #48
+    ret
+
+/* =====================================================================
+ * tp_mha_fwd — parallel over (b,h); per query row i:
+ *   scores[j<=i] = dot(q_i,k_j)*scale ; softmax ; out_i = sum_j p_j v_j
+ *   (future positions are NOT touched: P is a [T,T] causal row buffer)
+ * ===================================================================== */
+    .set MJ_Q,    0
+    .set MJ_K,    8
+    .set MJ_V,    16
+    .set MJ_P,    24
+    .set MJ_OUT,  32
+    .set MJ_B,    40
+    .set MJ_T,    48
+    .set MJ_H,    56
+    .set MJ_HD,   64
+    .set MJ_SC,   72
+    .set MJ_SZ,   80
+
+    .globl tp_mha_fwd
+tp_mha_fwd:
+    stp     x29, x30, [sp, #-96]!
+    mov     x29, sp
+    sub     sp, sp, #MJ_SZ
+    str     x0, [sp, #MJ_Q]
+    str     x1, [sp, #MJ_K]
+    str     x2, [sp, #MJ_V]
+    str     x3, [sp, #MJ_P]
+    str     x4, [sp, #MJ_OUT]
+    str     x5, [sp, #MJ_B]
+    str     x6, [sp, #MJ_T]
+    str     x7, [sp, #MJ_H]
+    str     x8, [sp, #MJ_HD]
+    str     s0, [sp, #MJ_SC]
+    adrp    x8, mh_worker
+    add     x8, x8, :lo12:mh_worker
+    mov     x0, x8
+    mov     x1, sp
+    bl      tp_run
+    mov     sp, x29
+    ldp     x29, x30, [sp], #96
+    ret
+
+mh_worker:
+    stp     x19, x20, [sp, #-192]!
+    stp     x21, x22, [sp, #16]
+    stp     x23, x24, [sp, #32]
+    stp     x25, x26, [sp, #48]
+    stp     x27, x28, [sp, #64]
+    stp     x29, x30, [sp, #80]
+    /* locals: 96 i | 104 bh1 | 112 D_b | 120 T_b | 128 q_bh | 136 k_bh
+               144 v_bh | 152 out_bh | 160 p_bh */
+    mov     x19, x2
+    ldr     x23, [x19, #MJ_H]
+    ldr     x24, [x19, #MJ_T]
+    ldr     x25, [x19, #MJ_HD]
+    ldr     x9,  [x19, #MJ_B]
+    mul     x26, x9, x23                    /* total_bh */
+    mul     x9, x26, x0
+    udiv    x20, x9, x1                     /* bh */
+    add     x9, x0, #1
+    mul     x9, x26, x9
+    udiv    x9, x9, x1
+    str     x9, [sp, #104]                  /* bh1 */
+    mul     x22, x23, x25
+    lsl     x22, x22, #2                    /* D_bytes */
+    str     x22, [sp, #112]
+    lsl     x9, x24, #2
+    str     x9, [sp, #120]                  /* T_bytes */
+.bh_lp:
+    ldr     x9, [sp, #104]
+    cmp     x20, x9
+    b.ge    .Lmh_done
+    udiv    x9, x20, x23                    /* b */
+    msub    x10, x9, x23, x20               /* h */
+    ldr     x11, [sp, #112]
+    mul     x12, x9, x24
+    mul     x12, x12, x11                   /* b*T*D_b */
+    lsl     x13, x25, #2
+    mul     x13, x10, x13                   /* h*hd*4 */
+    add     x12, x12, x13                   /* head_off */
+    ldr     x14, [x19, #MJ_Q]
+    add     x14, x14, x12
+    str     x14, [sp, #128]
+    ldr     x14, [x19, #MJ_K]
+    add     x14, x14, x12
+    str     x14, [sp, #136]
+    ldr     x14, [x19, #MJ_V]
+    add     x14, x14, x12
+    str     x14, [sp, #144]
+    ldr     x14, [x19, #MJ_OUT]
+    add     x14, x14, x12
+    str     x14, [sp, #152]
+    mul     x14, x24, x24                   /* T*T */
+    lsl     x14, x14, #2                    /* *4 */
+    mul     x14, x14, x20                   /* *bh */
+    ldr     x15, [x19, #MJ_P]
+    add     x14, x14, x15
+    str     x14, [sp, #160]                 /* p_bh */
+    mov     x9, xzr
+    str     x9, [sp, #96]                   /* i = 0 */
+.Lmh_i:
+    ldr     x27, [sp, #96]
+    cmp     x27, x24
+    b.ge    .Lmh_bh_next
+    mul     x28, x27, x22                   /* i*D_b */
+    ldr     x17, [sp, #120]
+    mul     x17, x27, x17
+    ldr     x18, [sp, #160]
+    add     x18, x18, x17                   /* p_row */
+    /* scores */
+    mov     x16, xzr
+    ldr     x14, [sp, #136]
+.Lmh_jsc:
+    cmp     x16, x27
+    b.gt    .Lmh_sm
+    ldr     x1, [sp, #128]
+    add     x1, x1, x28
+    mov     x2, x14
+    lsl     x4, x25, #2                     /* hd bytes */
+    movi    v0.2d, #0
+    mov     x5, xzr
+1:  cmp     x5, x4
+    b.ge    2f
+    ldr     q1, [x1, x5]
+    ldr     q2, [x2, x5]
+    fmla    v0.4s, v1.4s, v2.4s
+    add     x5, x5, #16
+    b       1b
+2:  faddp   v0.4s, v0.4s, v0.4s
+    faddp   v0.4s, v0.4s, v0.4s
+    ldr     w9, [x19, #MJ_SC]
+    fmov    s1, w9
+    fmul    s0, s0, s1
+    str     s0, [x18, x16, lsl #2]
+    add     x14, x14, x22
+    add     x16, x16, #1
+    b       .Lmh_jsc
+.Lmh_sm:
+    str     x18, [sp, #168]                 /* p_row is in a scratch reg — the
+                                               softmax call eats x9..x18 */
+    mov     x0, x18
+    add     x1, x27, #1                     /* len = i+1 */
+    bl      softmax_avx2
+    ldur    x18, [sp, #168]
+    /* zero out_i (hd floats); x27 = i, x28 = i*D_b */
+    ldr     x1, [sp, #152]
+    add     x1, x1, x28
+    lsr     x3, x25, #2                     /* hd/4 blocks */
+    movi    v0.2d, #0
+    mov     x5, xzr
+3:  cmp     x5, x3
+    b.ge    4f
+    str     q0, [x1, x5, lsl #4]
+    add     x5, x5, #1
+    b       3b
+4:  /* PV accumulate */
+    mov     x16, xzr
+    ldr     x14, [sp, #144]
+.Lmh_jv:
+    cmp     x16, x27
+    b.gt    .Lmh_i_next
+    ldr     s2, [x18, x16, lsl #2]
+    dup     v2.4s, v2.s[0]                  /* p_j */
+    ldr     x6, [sp, #152]
+    add     x6, x6, x28
+    lsl     x4, x25, #2
+    mov     x5, xzr
+5:  cmp     x5, x4
+    b.ge    6f
+    ldr     q0, [x6, x5]
+    ldr     q1, [x14, x5]
+    fmla    v0.4s, v1.4s, v2.4s
+    str     q0, [x6, x5]
+    add     x5, x5, #16
+    b       5b
+6:  add     x14, x14, x22
+    add     x16, x16, #1
+    b       .Lmh_jv
+.Lmh_i_next:
+    add     x27, x27, #1
+    str     x27, [sp, #96]
+    b       .Lmh_i
+.Lmh_bh_next:
+    add     x20, x20, #1
+    b       .bh_lp
+.Lmh_done:
+    ldp     x29, x30, [sp, #80]
+    ldp     x27, x28, [sp, #64]
+    ldp     x25, x26, [sp, #48]
+    ldp     x23, x24, [sp, #32]
+    ldp     x21, x22, [sp, #16]
+    ldp     x19, x20, [sp], #192
+    ret
+
+    .section .rodata
+    .align 4
+ka_c:                                     /* b1, 1-b1, b2, 1-b2, eps */
+    .word 0x3f666666, 0x3f666666, 0x3f666666, 0x3f666666
+    .word 0x3dcccccd, 0x3dcccccd, 0x3dcccccd, 0x3dcccccd
+    .word 0x3f7fbe77, 0x3f7fbe77, 0x3f7fbe77, 0x3f7fbe77
+    .word 0x3a83126f, 0x3a83126f, 0x3a83126f, 0x3a83126f
+    .word 0x322bcc77, 0x322bcc77, 0x322bcc77, 0x322bcc77
     .text

@@ -35,7 +35,138 @@ _start:
     cmp     w20, #2
     b.eq    .Lfwd
     cbz     w20, .Lrope
+    cmp     w20, #4
+    b.eq    .Lmha
+    cmp     w20, #5
+    b.eq    .Ladamw
+    cmp     w20, #7
+    b.eq    .Lsm7
+    cmp     w20, #6
+    b.eq    .Lvscale
     b       .Lswiglu
+
+/* mode 4 mha_fwd: B=1,H=2,hd=8 fixed; N=T, scale bits @4.
+   in Q=P0,K=P1,V=P2 (T*16 f each) -> dump probs P=BH*T*T? p layout [bh,T,T]:
+   dump P (2*T*T f from P3) + out (P4). */
+.Lmha:
+    mov     x1, x19
+    mov     x2, x24, lsl #1             /* Q = T*hd*2? N*T * D*hd*H=T*16: x24=T*16 f: lsl#2 */
+    mov     x2, x24, lsl #2
+    bl      rdall
+    add     x1, x19, #P1
+    mov     x2, x24, lsl #2
+    bl      rdall
+    add     x1, x19, #P2
+    mov     x2, x24, lsl #2
+    bl      rdall
+    /* tp_mha_fwd(Q P0, K P1, V P2, P P3, out P4, B=1, T=N field, H=2, x8=hd=8, s0=scale) */
+    adrp    x0, pool
+    add     x0, x0, :lo12:pool
+    adrp    x1, pool
+    add     x1, x1, :lo12:pool
+    add     x1, x1, #P1
+    adrp    x2, pool
+    add     x2, x2, :lo12:pool
+    add     x2, x2, #P2
+    adrp    x3, pool
+    add     x3, x3, :lo12:pool
+    add     x3, x3, #P3
+    adrp    x4, pool
+    add     x4, x4, :lo12:pool
+    add     x4, x4, #P4
+    mov     x5, #1
+    mov     x6, x22                     /* T */
+    mov     x7, #2                      /* H */
+    mov     x8, #8                      /* hd */
+    fmov    s0, w21                     /* scale — from the pre-overwrite save */
+    bl      tp_mha_fwd
+    /* dump out (T*16 f) then probs (2*T*T f) */
+    adrp    x1, pool
+    add     x1, x1, :lo12:pool
+    add     x1, x1, #P4
+    mov     x2, x24, lsl #2
+    bl      wrall
+    adrp    x1, pool
+    add     x1, x1, :lo12:pool
+    add     x1, x1, #P3
+    mul     x2, x22, x22
+    lsl     x2, x2, #3                  /* 2*T*T floats *4 */
+    bl      wrall
+    b       .Lexit
+
+/* mode 5 adamw: hdr mode | lr f32@4 | wd f32@8 | bc1 f32@12 | bc2 f32@16 |
+   N=n | D=0. in p=P0,g=P1,m=P2,v=P3 (n each). dump p,m,v. */
+.Ladamw:
+    ldr     w24, [x19, #16]             /* wd  */
+    ldr     w25, [x19, #24]             /* bc1 */
+    ldr     w26, [x19, #28]             /* bc2 */
+    mov     x1, x19
+    mov     x2, x22, lsl #2
+    bl      rdall
+    add     x1, x19, #P1
+    mov     x2, x22, lsl #2
+    bl      rdall
+    add     x1, x19, #P2
+    mov     x2, x22, lsl #2
+    bl      rdall
+    add     x1, x19, #P3
+    mov     x2, x22, lsl #2
+    bl      rdall
+    adrp    x0, pool
+    add     x0, x0, :lo12:pool          /* p */
+    adrp    x1, pool
+    add     x1, x1, :lo12:pool
+    add     x1, x1, #P1                 /* g */
+    adrp    x2, pool
+    add     x2, x2, :lo12:pool
+    add     x2, x2, #P2                 /* m */
+    adrp    x3, pool
+    add     x3, x3, :lo12:pool
+    add     x3, x3, #P3                 /* v */
+    mov     x4, x22                     /* n */
+    fmov    s0, w21                     /* lr */
+    fmov    s1, w24
+    fmov    s2, w25
+    fmov    s3, w26
+    bl      tp_adamw_range
+    mov     x1, x19
+    mov     x2, x22, lsl #2
+    bl      wrall
+    add     x1, x19, #P2
+    mov     x2, x22, lsl #2
+    bl      wrall
+    add     x1, x19, #P3
+    mov     x2, x22, lsl #2
+    bl      wrall
+    b       .Lexit
+
+.Lsm7:
+    /* mode 7: softmax standalone: N=n floats at P0 -> in place, dump. */
+    mov     x1, x19
+    mov     x2, x22, lsl #2
+    bl      rdall
+    adrp    x0, pool
+    add     x0, x0, :lo12:pool
+    mov     x1, x22
+    bl      softmax_avx2
+    mov     x1, x19
+    mov     x2, x22, lsl #2
+    bl      wrall
+    b       .Lexit
+
+/* mode 6 vec_scale: hdr mode | scale@4 | N=n | D=1. in x=P0. dump. */
+.Lvscale:
+    mov     x1, x19
+    mov     x2, x24, lsl #2
+    bl      rdall
+    mov     x0, x19
+    mov     x1, x22
+    fmov    s0, w21
+    bl      tp_vec_scale
+    mov     x1, x19
+    mov     x2, x24, lsl #2
+    bl      wrall
+    b       .Lexit
 .Lrope:
     /* mode 0: hdr mode|flags(is_bwd)|BT(n64 = B*T with B=1)|hd ; T = D field.
        in: x[BT*H? H=2 heads] cos[T*hd/2] sin[T*hd/2].

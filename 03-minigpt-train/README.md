@@ -305,6 +305,20 @@ tolerance, not x86 bit parity) is ISA-agnostic.
   vectors on the frame across the call. Also: AAPCS64 SP-alignment is not
   decoration — a 72-byte job frame under `tp_run` produced a SIGBUS that
   chased us through the whole worker before `OJ_SZ` went 72 -> 80.
-- Next up: wave 2b (mha fwd/bwd, cross-entropy, grad_norm, adamw, rng/init/
-  compute_lr), then model.asm/main.asm/tui.asm, then the real thread pool and
-  a blocked NEON transpose.
+- `arm64/kernels.S` — **wave 2b, tested**: `tp_vec_scale`, `tp_adamw_range`
+  (decoupled decay + bias-corrected step, one fused NEON pass), `tp_mha_fwd`
+  (parallel over (b,h), per-row causal scores → `softmax_avx2` → PV SAXPY,
+  exact against the numpy reference at T=4 and T=9). `tp_transpose_f32` and
+  the harness (modes 0-7: every kernel judged by an analytic reference, a
+  round-trip law, or exact scalar algebra) complete the suite: 15/15.
+- Three assembly landmines this wave paid for, recorded so nobody pays twice:
+  `ADRP Xn, symA; LDR q, [Xn, #:lo12:symB]` silently assumes symA and symB
+  share a 4 KB page — a +32-byte code insertion moved `kw_abs`/`kw_sign`
+  apart and broke swiglu through its EXP CONSTANTS only; a `bl` into
+  `fast_expf_avx2` eats x0..x8, so a block-offset parked in x2 dies with the
+  wind (use callee regs); and a job struct placed at `[sp,#0]` inside the same
+  frame as an `stp x29, x30` pair overwrites the saved registers — the pair
+  owns the first 16 bytes.
+- Next up: wave 2c (mha backward, cross-entropy, grad_norm, rng/init/compute_lr),
+  then model.asm/main.asm/tui.asm, then the real thread pool and a blocked
+  NEON transpose.
