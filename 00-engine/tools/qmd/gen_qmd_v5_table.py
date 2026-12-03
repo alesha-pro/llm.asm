@@ -88,21 +88,23 @@ def main():
     copy("PROGRAM_PREFETCH_ADDR_LOWER_SHIFTED")
     copy("PROGRAM_PREFETCH_ADDR_UPPER_SHIFTED")
 
-    # RELEASE0 -> RELEASE_*(0) / RELEASE_SEMAPHORE0_*
-    for a, b in [("RELEASE0_ENABLE", "RELEASE_ENABLE"), ("RELEASE0_STRUCTURE_SIZE", "RELEASE_STRUCTURE_SIZE"),
-                 ("RELEASE0_MEMBAR_TYPE", "RELEASE_MEMBAR_TYPE"),
-                 ("RELEASE0_REDUCTION_ENABLE", "RELEASE_REDUCTION_ENABLE"),
-                 ("RELEASE0_REDUCTION_OP", "RELEASE_REDUCTION_OP"),
-                 ("RELEASE0_REDUCTION_FORMAT", "RELEASE_REDUCTION_FORMAT"),
-                 ("RELEASE0_PAYLOAD64B", "RELEASE_PAYLOAD64B")]:
-        (s, w), (d, dw) = at(v3, a), at(v5, b, 0)
-        assert w <= dw
-        rows.append((s, d, w, 0, f"{a} -> {b}(0)"))
-    s, w = joined(v3, "RELEASE0_ADDRESS_LOWER", "RELEASE0_ADDRESS_UPPER")
-    d, _ = joined(v5, "RELEASE_SEMAPHORE0_ADDR_LOWER", "RELEASE_SEMAPHORE0_ADDR_UPPER")
-    rows.append((s, d, w, 0, "RELEASE0_ADDRESS -> RELEASE_SEMAPHORE0_ADDR"))
-    copy("RELEASE0_PAYLOAD_LOWER", "RELEASE_SEMAPHORE0_PAYLOAD_LOWER")
-    copy("RELEASE0_PAYLOAD_UPPER", "RELEASE_SEMAPHORE0_PAYLOAD_UPPER")
+    # RELEASEn -> RELEASE_*(n) / RELEASE_SEMAPHOREn_* (RELEASE1 carries PROFILE_QMD timestamps)
+    for n in (0, 1):
+        for a, b in [("ENABLE", "RELEASE_ENABLE"), ("STRUCTURE_SIZE", "RELEASE_STRUCTURE_SIZE"),
+                     ("MEMBAR_TYPE", "RELEASE_MEMBAR_TYPE"),
+                     ("REDUCTION_ENABLE", "RELEASE_REDUCTION_ENABLE"),
+                     ("REDUCTION_OP", "RELEASE_REDUCTION_OP"),
+                     ("REDUCTION_FORMAT", "RELEASE_REDUCTION_FORMAT"),
+                     ("PAYLOAD64B", "RELEASE_PAYLOAD64B")]:
+            a = f"RELEASE{n}_{a}"
+            (s, w), (d, dw) = at(v3, a), at(v5, b, n)
+            assert w <= dw
+            rows.append((s, d, w, 0, f"{a} -> {b}({n})"))
+        s, w = joined(v3, f"RELEASE{n}_ADDRESS_LOWER", f"RELEASE{n}_ADDRESS_UPPER")
+        d, _ = joined(v5, f"RELEASE_SEMAPHORE{n}_ADDR_LOWER", f"RELEASE_SEMAPHORE{n}_ADDR_UPPER")
+        rows.append((s, d, w, 0, f"RELEASE{n}_ADDRESS -> RELEASE_SEMAPHORE{n}_ADDR"))
+        copy(f"RELEASE{n}_PAYLOAD_LOWER", f"RELEASE_SEMAPHORE{n}_PAYLOAD_LOWER")
+        copy(f"RELEASE{n}_PAYLOAD_UPPER", f"RELEASE_SEMAPHORE{n}_PAYLOAD_UPPER")
 
     # Program address: v03 full byte address, v05 >> 4
     s, w = joined(v3, "PROGRAM_ADDRESS_LOWER", "PROGRAM_ADDRESS_UPPER")

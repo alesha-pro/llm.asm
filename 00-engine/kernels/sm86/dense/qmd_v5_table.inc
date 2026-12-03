@@ -2,7 +2,7 @@
 ; clc6c0qmd.h (QMD v03_00) and clcec0qmd.h (QMD v05_00). Do not edit by hand.
 ; Row: dw src_bit, dw dst_bit, db width, db shift (dst = src >> shift)
 %define QMD5_SIZE               384
-%define QMD5_ROWS               80
+%define QMD5_ROWS               90
 %define QMD5_DEP0_PTR_BIT       384
 %define QMD5_MAJOR_BIT          468   ; width 4, value 5
 %define QMD5_TYPE_BIT           151   ; width 3, GRID_CTA = 2
@@ -102,6 +102,26 @@ qmd5_rows:
     db 32, 0            ; RELEASE0_PAYLOAD_LOWER -> RELEASE_SEMAPHORE0_PAYLOAD_LOWER
     dw  864,  576
     db 32, 0            ; RELEASE0_PAYLOAD_UPPER -> RELEASE_SEMAPHORE0_PAYLOAD_UPPER
+    dw  951,  304
+    db  1, 0            ; RELEASE1_ENABLE -> RELEASE_ENABLE(1)
+    dw  958,  305
+    db  2, 0            ; RELEASE1_STRUCTURE_SIZE -> RELEASE_STRUCTURE_SIZE(1)
+    dw  947,  307
+    db  1, 0            ; RELEASE1_MEMBAR_TYPE -> RELEASE_MEMBAR_TYPE(1)
+    dw  954,  308
+    db  1, 0            ; RELEASE1_REDUCTION_ENABLE -> RELEASE_REDUCTION_ENABLE(1)
+    dw  948,  309
+    db  3, 0            ; RELEASE1_REDUCTION_OP -> RELEASE_REDUCTION_OP(1)
+    dw  952,  312
+    db  2, 0            ; RELEASE1_REDUCTION_FORMAT -> RELEASE_REDUCTION_FORMAT(1)
+    dw  957,  316
+    db  1, 0            ; RELEASE1_PAYLOAD64B -> RELEASE_PAYLOAD64B(1)
+    dw  896,  768
+    db 40, 0            ; RELEASE1_ADDRESS -> RELEASE_SEMAPHORE1_ADDR
+    dw  960,  832
+    db 32, 0            ; RELEASE1_PAYLOAD_LOWER -> RELEASE_SEMAPHORE1_PAYLOAD_LOWER
+    dw  992,  864
+    db 32, 0            ; RELEASE1_PAYLOAD_UPPER -> RELEASE_SEMAPHORE1_PAYLOAD_UPPER
     dw 1536, 1024
     db 49, 4            ; PROGRAM_ADDRESS -> PROGRAM_ADDRESS_SHIFTED4
     dw  640, 1856
