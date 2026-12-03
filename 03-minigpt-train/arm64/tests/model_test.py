@@ -58,6 +58,7 @@ report("init_layout fields", lay_ok, f"np={NP}")
 # ---- 2. numpy reference forward on the dumped params
 HD = D//H
 ln = np.zeros((L, T, D), np.float64)
+FWD = []
 def rows(a): return a.reshape(BT, D)
 Wln1 = params[0*NP:]  # slicing via offset chain below
 off_layers = V*D
@@ -78,6 +79,7 @@ def rope(q):                                # q: (B,T,H,HD)
     c = cos[:T][None,:,None,:]; s = sin[:T][None,:,None,:]
     return np.concatenate([q1*c - q2*s, q2*c + q1*s], -1)
 for l in range(L):
+    X0 = X
     base = off_layers + l*(2*D + 4*D*D + 3*D*FF)
     def gk(ro): return view(base+ro, D) if ro == 0 or ro == D+4*D*D else None
     ln1w = view(base, D)
@@ -104,6 +106,9 @@ for l in range(L):
     gate = xn2 @ wg; up = xn2 @ wu
     act = gate/(1+np.exp(-gate)) * up
     X = X + act @ wd.T
+    FWD.append(dict(X0=X0, xn=xn, wq=wq, wk=wk, wv=wv, Q=Q, K=K, Ve=Ve, Pt=Pt,
+                    O=O, wo=wo, X1=X, xn2=xn2, wg=wg, wu=wu, wd=wd,
+                    gate=gate, up=up, act=act, ln1w=ln1w, ln2w=ln2w))
 finw = view(off_layers + L*(2*D+4*D*D+3*D*FF), D)
 Xn = rms(X, finw)[0]
 lm = view(off_layers + L*(2*D+4*D*D+3*D*FF) + D, V*D).reshape(V, D)
@@ -121,6 +126,67 @@ pref = e/S/BT
 pref[np.arange(BT), yt] -= 1.0/BT
 report("d_logits", float(np.max(np.abs(dlogits - pref))) < 1e-5,
        f"err {np.max(np.abs(dlogits-pref)):.1e}")
+# ---- 3. backward: full analytic gradients vs the dumped grads ----
+def rms_bwd(dy, x, w, r):
+    xh = x * r                       # r: per-row (BT,1) inverse rms
+    dw = (dy * xh).sum(0)
+    dx = r * (dy * w - xh * ((dy * w * xh).sum(-1, keepdims=True) / D))
+    return dx, dw
+LSTRIDE = 2*D + 4*D*D + 3*D*FF
+dXn = dlogits @ lm
+dlm = dlogits.T @ Xn
+rfin = 1/np.sqrt((X*X).mean(-1, keepdims=True) + eps)
+dX, dfinalw = rms_bwd(dXn, X, finw, rfin)     # X = last block output
+GR = {off_layers + L*LSTRIDE: dfinalw,
+      off_layers + L*LSTRIDE + D: dlm.reshape(-1),
+      0: np.zeros_like(emb)}
+dX = dX.reshape(BT, D)
+for li in range(L-1, -1, -1):
+    f = FWD[li]; base = off_layers + li*LSTRIDE
+    dXcur = dX                                  # grad wrt layer output
+    # MLP block: X1 -> X2 = X1 + act @ wd.T
+    GR[base+2*D+4*D*D+2*D*FF] = f['act'].T @ dXcur
+    dact = dXcur @ f['wd']
+    sig = 1/(1+np.exp(-f['gate']))
+    dg = dact * f['up'] * (sig*(1 + f['gate']*(1-sig)))
+    du = dact * f['gate'] * sig
+    GR[base+2*D+4*D*D] = f['xn2'].T @ dg
+    GR[base+2*D+4*D*D+D*FF] = f['xn2'].T @ du
+    dX1 = dg @ f['wg'].T + du @ f['wu'].T + dXcur        # grad wrt X1
+    r2 = 1/np.sqrt((f['X1']*f['X1']).mean(-1,keepdims=True)+eps)
+    dx2, dln2w = rms_bwd(dX1, f['X1'], f['ln2w'], r2)
+    GR[base+D+4*D*D] = dln2w
+    # attention block: X0 -> X1 = X0 + O @ wo.T  (dx2 flows through it)
+    GR[base+D+3*D*D] = f['O'].T @ dx2
+    dO = dx2 @ f['wo']
+    dOh = dO.reshape(B,T,H,HD).transpose(0,2,1,3)
+    dVe = f['Pt'] @ dOh
+    dPt = dOh @ f['Ve'].transpose(0,1,3,2)
+    dsc = (f['Pt'] * (dPt - (dPt*f['Pt']).sum(-1,keepdims=True))) / np.sqrt(HD)
+    dQ = dsc @ f['K']
+    dK = dsc.transpose(0,1,3,2) @ f['Q']
+    def rope_b(d):
+        d1 = d[..., :HD//2]; d2 = d[..., HD//2:]
+        c = cos[:T][None,None,:,:]; s = sin[:T][None,None,:,:]
+        return np.concatenate([d1*c + d2*s, d2*c - d1*s], -1)
+    dQp = rope_b(dQ).transpose(0,2,1,3).reshape(BT,D)
+    dKp = rope_b(dK).transpose(0,2,1,3).reshape(BT,D)
+    dVp = dVe.transpose(0,2,1,3).reshape(BT,D)
+    GR[base+D] = f['xn'].T @ dQp
+    GR[base+D+D*D] = f['xn'].T @ dKp
+    GR[base+D+2*D*D] = f['xn'].T @ dVp
+    dxn1 = dQp @ f['wq'].T + dKp @ f['wk'].T + dVp @ f['wv'].T
+    r1 = 1/np.sqrt((f['X0']*f['X0']).mean(-1,keepdims=True)+eps)
+    dx1, dln1w = rms_bwd(dxn1, f['X0'], f['ln1w'], r1)
+    GR[base] = dln1w
+    dX = dx1 + dX1                              # grad wrt layer input
+GR[0] = np.zeros_like(emb)
+np.add.at(GR[0], xt, dX)
+gref = np.zeros(NP, np.float64)
+for k, v in GR.items(): gref[k:k+v.size] = v.reshape(-1)
+gerr = float(np.max(np.abs(grads - gref.astype(np.float32)) / (1.0 + np.abs(gref))))
+report("backward grads vs analytic ref", gerr < 5e-3, f"max rel err {gerr:.2e}")
+
 report("step: loss2 finite & lr recorded",
        np.isfinite(loss2) and abs(gf32(gt2,656)-1e-3) < 1e-9 and gf32(gt2,652) > 0,
        f"loss2={loss2:.5f} gnorm={gf32(gt2,652):.4f}")

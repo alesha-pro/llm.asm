@@ -349,8 +349,10 @@ tolerance, not x86 bit parity) is ISA-agnostic.
   dumps layout/params/loss/d_logits/grads after one step, and a numpy
   reference consumes the *dumped* params — no RNG re-implementation needed
   because forward runs on exactly the bytes the binary initialised.
-  Result: loss and d_logits err 0.0 (bit-for-bit), adamw sanity via
-  gnorm/loss2.  Four systemic lessons, each invisible in isolation:
+  Result: loss and d_logits err 0.0 (bit-for-bit), every gradient (all
+  layer blocks, ln weights, lm_head, embedding scatter) vs a numpy
+  reverse-mode reference at 8.1e-05 max relative error - f32 noise level;
+  adamw sanity via gnorm/loss2.  Four systemic lessons, each invisible in isolation:
   (1) `tp_sgemm_nt` marshalled A/C/M in x19-x22 across its own
   `tp_transpose_f32` call, and transpose scribbles exactly those — the fix
   moves the doomed args into the frame (wave 1 never linked a caller).
