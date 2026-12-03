@@ -17,6 +17,10 @@
 %define AVX1 0
 %endif
 
+%ifndef AVX_VNNI
+%define AVX_VNNI 1
+%endif
+
 ; dst = dst + a * b            (scratch = tmp, may alias a)
 %macro VFMADD231PS 4
 %if AVX1
