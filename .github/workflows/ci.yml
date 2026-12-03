@@ -29,7 +29,7 @@ jobs:
       - name: Install toolchain
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends nasm binutils file
+          sudo apt-get install -y --no-install-recommends nasm binutils file gcc
       - name: make all
         run: make all
       - name: AVX1 fallback build (AVX-VNNI must be excluded)
@@ -48,6 +48,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends python3-numpy
           python3 scripts/test_math.py
           make test-q4
+          make test-vnni
       - name: Kernel is a valid Multiboot 1 image
         run: |
           sudo apt-get install -y --no-install-recommends grub-common
