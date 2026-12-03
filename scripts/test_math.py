@@ -9,6 +9,7 @@ import numpy as np
 
 def main():
     bin_path = sys.argv[1] if len(sys.argv) > 1 else "build/test_math"
+    compare_bin = sys.argv[2] if len(sys.argv) > 2 else None
     rng = np.random.default_rng(12345)
 
     # 1. expf inputs: cover [-100, +20] including edge cases, negatives, zeros, large neg
@@ -63,6 +64,12 @@ def main():
 
     proc = subprocess.run([bin_path], input=payload, capture_output=True, check=True)
     raw = proc.stdout
+    compare_raw = None
+    if compare_bin:
+        compare_proc = subprocess.run([compare_bin], input=payload, capture_output=True, check=True)
+        compare_raw = compare_proc.stdout
+        if len(compare_raw) != len(raw):
+            raise AssertionError(f"AVX2/VNNI output size differs: {len(raw)} vs {len(compare_raw)}")
 
     off = 0
     def take(dtype, count):
@@ -120,6 +127,17 @@ def main():
     err_mm_q8 = float(np.max(np.abs(out_mm - ref_mm_q8)))
     err_mm16_f32 = float(np.max(np.abs(out_mm16 - ref_mm16_f32)))
     err_mm16_q8 = float(np.max(np.abs(out_mm16 - ref_mm16_q8)))
+
+    if compare_raw is not None:
+        # Compare Q8 matmul outputs: v1 FP32 scales and v2 FP16 scales.
+        cmp_v1 = np.frombuffer(compare_raw, dtype="<f4", count=8, offset=2048)
+        cmp_v2 = np.frombuffer(compare_raw, dtype="<f4", count=8, offset=2080)
+        diff_v1 = float(np.max(np.abs(out_mm - cmp_v1)))
+        diff_v2 = float(np.max(np.abs(out_mm16 - cmp_v2)))
+        print(f"AVX2/VNNI Q8 v1 max_abs_diff = {diff_v1:.3e}")
+        print(f"AVX2/VNNI Q8 v2 max_abs_diff = {diff_v2:.3e}")
+        assert np.allclose(out_mm, cmp_v1, rtol=1e-6, atol=1e-6), "AVX2/VNNI v1 mismatch"
+        assert np.allclose(out_mm16, cmp_v2, rtol=1e-6, atol=1e-6), "AVX2/VNNI v2 mismatch"
 
     fast_mode = err_mm_q8 < err_mm_f32
     mode_str = "FAST_Q8=1 (Q8_0xQ8_0)" if fast_mode else "FAST_Q8=0 (Q8_0xFP32)"
