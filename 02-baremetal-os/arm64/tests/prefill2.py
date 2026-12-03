@@ -190,17 +190,46 @@ def softmax2(sc):
 def _fast_expf_scalar(v):
     return _fast_expf(np.array([v], np.float32))[0]
 
+
+import json as _json
+MCD = _json.loads('''{"ONE":1,"HALF":0.5,"SQRT2":1.4142135623730951,"LN2":0.6931471805599453,"LOG2E":1.4426950408889634,"ELN2_HI":0.6931471805599453,"ELN2_LO":0,"INV_PIO2":0.6366197723675814,"PIO2_HI":1.5707963267341256,"PIO2_LO":6.077100506506192e-11,"SIN_S1":-0.16666666666666666,"SIN_S2":0.008333333333333333,"SIN_S3":-0.0001984126984126984,"SIN_S4":0.00000275573192239859,"SIN_S5":-2.505210838544e-8,"COS_C1":-0.5,"COS_C2":0.041666666666666664,"COS_C3":-0.001388888888888889,"COS_C4":0.0000248015873015873,"COS_C5":-2.7557319223986e-7}''')
+def _fsc_d(x):
+    """fast_sincos_f64 replica — bit-exact vs shared/arm64/math.S (frintn RNE,
+    two fused Cody-Waite steps, Horner with fmadd, quadrant fixups)."""
+    import math as _m
+    n = round(x * MCD["INV_PIO2"])                      # frintn (banker's)
+    r = _m.fma(n, -MCD["PIO2_HI"], x)                   # fnmsub 1
+    r = _m.fma(n, -MCD["PIO2_LO"], r)                   # fnmsub 2
+    r2 = r * r
+    ps = MCD["SIN_S5"]
+    for c in ("SIN_S4","SIN_S3","SIN_S2","SIN_S1","ONE"):
+        ps = _m.fma(ps, r2, MCD[c])
+    sinr = ps * r
+    pc = MCD["COS_C5"]
+    for c in ("COS_C4","COS_C3","COS_C2","COS_C1","ONE"):
+        pc = _m.fma(pc, r2, MCD[c])
+    cosr = pc
+    q = int(n) & 3
+    if q == 0: return sinr, cosr
+    if q == 1: return cosr, -sinr
+    if q == 2: return -sinr, -cosr
+    return -cosr, sinr
+
 def inv_freq():
-    invf = np.empty(HD // 2, np.float32)
+    # kernel k_invf is a FLOAT64 table (init_rope_freqs stores f64; compute_rope_cs
+    # reads it with ldr d / lsl #3). The f32-rounding hypothesis was checked and
+    # rejected against the kernel's own table; keep full f64.
+    invf = np.empty(HD // 2, np.float64)
     for j in range(HD // 2):
-        invf[j] = np.float32(theta ** (-(2.0 * j) / HD))
+        invf[j] = theta ** (-(2.0 * j) / HD)
     return invf
 INVF = inv_freq()
 def rope_cs(pos):
     cosv = np.empty(HD // 2, np.float32); sinv = np.empty(HD // 2, np.float32)
     for j in range(HD // 2):
-        ang = np.float32(float(INVF[j]) * pos)
-        cosv[j] = np.float32(math.cos(float(ang))); sinv[j] = np.float32(math.sin(float(ang)))
+        ang = np.float32(float(INVF[j]) * pos)          # kernel: scvtf d(pos) fmul d(inv) — inv comes from
+        s64, c64 = _fsc_d(float(ang))                   # init_rope_freqs f32 table widened; pos*inv in f64
+        cosv[j] = np.float32(c64); sinv[j] = np.float32(s64)
     return cosv, sinv
 
 TOKS = [int(x) for x in sys.argv[2].split(",")] if len(sys.argv) > 2 else [0, 872]

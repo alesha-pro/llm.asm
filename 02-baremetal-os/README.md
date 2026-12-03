@@ -336,7 +336,14 @@ compute_rope_cs+rope_apply at t>0; token bounce reloads embed row 872. At t=0 th
 provably bit-equal to the gather (softmax of one element is exactly 1.0).
 Status: kernels-smoke + stages 1-6 green again after two insert-caused faults fixed in
 50fb1bd (.data alignment shift; fall-through intercepted by the copy helper).
-LIVE question: tok0 layer-0 h2 = 0x90F49F62 — EXACTLY the stage-6 h2 computed with the
+RESOLVED: that value and its kin were stale-quantization artifacts (see commit 10b4440).
+As of the v8 boot: tok0 completes ALL 28 layers (generic attention body proven bit-equal
+to the gather at t=0), the bounce fires, embed row 872 dequantizes correctly (v1 probe =
+python 0x91A2E63A exact), and the divergence sits precisely AFTER rope-at-pos-1: q1/k1/
+att1 differ while v1 matches. The remaining suspects are exactly two: (a) the kernel's
+cs table at pos 1 (compute_rope_cs via fast_sincos_f64 — python replica ported, agrees on
+samples), (b) the rope_apply fmul/fmls pair order. Next step: dump cos[0..3]/sin[0..3]
+from the kernel and diff against the replica — one boot, definitive. (Old note:) tok0 layer-0 h2 = 0x90F49F62 — EXACTLY the stage-6 h2 computed with the
 GLOBAL final-norm weights, i.e. the layer norms behave as if wbase were off_final.
 Suspects: x25 (wbase) clobbered between the cache copies and postnorm, or a k_att2 vs
 k_att content gap. Next step: att/o/h1n probes at layer 0 (machinery in stage-7 history);

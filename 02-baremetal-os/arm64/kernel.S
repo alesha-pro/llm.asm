@@ -1401,6 +1401,14 @@ kernel_main:
     ldr     x21, [x4, #32]                /* off_layers (64-bit, persistent) */
     ldr     x22, [x4, #40]                /* layer_stride */
     mov     x20, xzr
+    mov     x26, xzr                      /* token position — the tok0 pass appeared to
+                                             work only because x26 happened to be zero:
+                                             an earlier anchor-missed patch silently
+                                             dropped this init AND the id store below. */
+    ldr     x9, =872
+    str     x9, [x4, #64]                 /* position-1 token id, in MEMORY (x8/x23
+                                             victims of the storm; the slot was reading
+                                             zero, so the bounce re-ran embed row 0) */
     b       .s7_loop                      /* (control flow used to fall through into
                                            the copy helper when it was inserted at the
                                            loop label — a wild 4096-byte trampoline) */
@@ -1726,6 +1734,68 @@ kernel_main:
     add     x4, x4, :lo12:g_dbg1
     ldr     w2, [x4, #16]
     bl      vec_add_avx2
+
+    /* TEMP tok1 probes (layer 0): q/k/v/att/o — after resid2, nothing live but callee-saved */
+    cbnz    x20, .s8_tp_end
+    cbz     x26, .s8_tp_end
+    adrp    x0, k_buf4
+    add     x0, x0, :lo12:k_buf4
+    mov     x1, #8192
+    ldr     w7, =0
+    bl      .s3_rotchk
+    adrp    x0, msg_tp1
+    add     x0, x0, :lo12:msg_tp1
+    bl      write_cstr_raw
+    adrp    x0, g_dbg1
+    add     x0, x0, :lo12:g_dbg1
+    ldr     x0, [x0, #56]
+    bl      print_u64_raw
+    adrp    x0, msg_sp
+    add     x0, x0, :lo12:msg_sp
+    bl      write_cstr_raw
+    adrp    x0, k_att2
+    add     x0, x0, :lo12:k_att2
+    mov     x1, #8192
+    ldr     w7, =0
+    bl      .s3_rotchk
+    adrp    x0, msg_tp2
+    add     x0, x0, :lo12:msg_tp2
+    bl      write_cstr_raw
+    adrp    x0, g_dbg1
+    add     x0, x0, :lo12:g_dbg1
+    ldr     x0, [x0, #56]
+    bl      print_u64_raw
+    adrp    x0, msg_sp
+    add     x0, x0, :lo12:msg_sp
+    bl      write_cstr_raw
+    adrp    x0, k_buf5
+    add     x0, x0, :lo12:k_buf5
+    mov     x1, #4096
+    ldr     w7, =0
+    bl      .s3_rotchk
+    adrp    x0, msg_tp3
+    add     x0, x0, :lo12:msg_tp3
+    bl      write_cstr_raw
+    adrp    x0, g_dbg1
+    add     x0, x0, :lo12:g_dbg1
+    ldr     x0, [x0, #56]
+    bl      print_u64_raw
+    adrp    x0, msg_sp
+    add     x0, x0, :lo12:msg_sp
+    bl      write_cstr_raw
+    adrp    x0, k_buf6
+    add     x0, x0, :lo12:k_buf6
+    mov     x1, #4096
+    ldr     w7, =0
+    bl      .s3_rotchk
+    adrp    x0, msg_tp4
+    add     x0, x0, :lo12:msg_tp4
+    bl      write_cstr_raw
+    adrp    x0, g_dbg1
+    add     x0, x0, :lo12:g_dbg1
+    ldr     x0, [x0, #56]
+    bl      print_u64_raw
+.s8_tp_end:
     /* layer checkpoint: k_buf1 (h2) vs the per-layer table */
     adrp    x0, k_buf1
     add     x0, x0, :lo12:k_buf1
@@ -1758,9 +1828,14 @@ kernel_main:
     ldr     x9, [x4, #64]                 /* tok id */
     madd    x5, x9, x6, x5                /* row = tok * 1088 */
     add     x0, x5, x19
-    adrp    x2, k_buf1
-    add     x2, x2, :lo12:k_buf1
-    ldr     w1, [x4, #16]
+    adrp    x1, k_buf1                    /* dequant args: (row x0, OUT x1, K x2) —
+                                             the first bounce pass swapped x1/x2 and
+                                             the kernel read its scale stream from
+                                             row+outptr — an external abort with a
+                                             FAR that looked like nonsense because
+                                             it WAS nonsense (0x88A24180). */
+    add     x1, x1, :lo12:k_buf1
+    ldr     w2, [x4, #16]
     bl      dequant_row_q8_0
     mov     x20, xzr
     mov     x26, #1
@@ -2113,6 +2188,10 @@ msg_curlel:    .asciz "[dbg] running at EL"
 msg_gic1:      .asciz "[dbg] gic init done, waiting...\n"
 msg_gic:       .asciz "[info] gic timer irqs= "
 msg_t1ok:      .asciz " tok1-hf [ok]\n"
+msg_tp1:       .asciz " q1=0x"
+msg_tp2:       .asciz " att1=0x"
+msg_tp3:       .asciz " k1=0x"
+msg_tp4:       .asciz " v1=0x"
 .globl msg_elr
 msg_elr:       .asciz " ELR="
 msg_kern:      .asciz "[test] shared kernels @EL1 (rmsnorm-eps, dot): "
