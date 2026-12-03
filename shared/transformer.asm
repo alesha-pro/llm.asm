@@ -266,6 +266,10 @@ global gqa_attn_range
 ; ----------------------------------------------------------------------------
 model_init:
     mov     dword [rel scrq_failed], 0 ; allow lazy blocked-scratch allocation on each model load
+    mov     qword [rel g_ctx + CTX_ARENA_BASE], 0
+    mov     qword [rel g_ctx + CTX_ARENA_SIZE], 0
+    mov     qword [rel g_ctx + CTX_MMAP_BASE], 0
+    mov     qword [rel g_ctx + CTX_MMAP_SIZE], 0
     push    rbx
     push    rbp
     push    r12
@@ -1528,12 +1532,16 @@ model_free:
 %endif
     mov     rsi, [rbx + CTX_ARENA_SIZE]
     call    sys_munmap
+    mov     qword [rbx + CTX_ARENA_BASE], 0
+    mov     qword [rbx + CTX_ARENA_SIZE], 0
 .unmap_model:
     mov     rdi, [rbx + CTX_MMAP_BASE]
     test    rdi, rdi
     jz      .done
     mov     rsi, [rbx + CTX_MMAP_SIZE]
     call    sys_munmap
+    mov     qword [rbx + CTX_MMAP_BASE], 0
+    mov     qword [rbx + CTX_MMAP_SIZE], 0
 .done:
     pop     rbx
     ret
