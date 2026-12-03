@@ -374,6 +374,19 @@ tolerance, not x86 bit parity) is ISA-agnostic.
   materialises at real weight sizes.
 - CI now has a native `ubuntu-24.04-arm` job: phases 1/2/3 arm64 suites
   plus the v82/v86/v88 build matrix.
-- Next up: main.asm/tui.asm (the trainer front-end + checkpoint I/O),
-  then the real thread pool (clone/futex) — single-thread v1 already
-  keeps the whole engine at 35 ms on the toy shape."
+- `arm64/main.S` — **wave 3c (WIP)**: trainer CLI links and trains;
+  step-0 loss is exact, the cosine LR schedule prints right, argv/ABI
+  bugs (argc from the *stack*; w0 clobbering x0 before str/float arg
+  marshals) all fixed.  Open defect under active investigation: the
+  first `gpt_adamw_step` clip pass sees `tp_grad_norm` return -NaN on
+  a grads buffer that a fresh dump shows finite (20160 non-zero floats,
+  numpy norm 0.9903).  `gn_worker` lane0 accumulates exactly 0 while
+  lane1 goes NaN — smells like the fmla pair-accumulator seeing data
+  the `dump binary memory` snapshot did not (observer effect through
+  gdb, or a stale-gn_part read-before-write ordering under the real
+  caller, where probes ran fine standalone).  Next wave: rerun the
+  faddp breakpoint WITHOUT gdb interference (in-process self-dump via
+  write_file at the adamw entry) to decide between those two.
+- Next up: tui.asm, the self-dump gnorm bisection, then the real thread
+  pool (clone/futex) — single-thread v1 already keeps the whole engine
+  at 35 ms on the toy shape.
