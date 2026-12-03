@@ -7,8 +7,8 @@
 ; to stdout:
 ;   stdin : [64 floats for exp] [64 floats for sincos] [128 floats x + 128 floats w for rmsnorm]
 ;           [64 floats gate + 64 floats up for silu_mul]
-;           [288 floats x_vec + 8x288 Q8_0 v1 fp32-scale rows (8*324=2592B)
-;            + 8x288 Q8_0 v2 fp16-scale rows (8*306=2448B)]
+;           [TEST_K floats x_vec + 8 Q8_0 v1 fp32-scale rows
+;            + 8 Q8_0 v2 fp16-scale rows]
 ;           K = TEST_K, with TEST_NB Q8 blocks (TEST_K must be divisible by 32)
 ;   stdout: [64 exp_out] [64 sin_out] [64 cos_out] [64 rope_inv_freq f64 (512B)]
 ;           [128 rmsnorm_out] [64 silu_out] [8 matmul_v1_out] [8 matmul_v2_out]
@@ -29,6 +29,12 @@ default rel
 
 %ifndef TEST_K
 %define TEST_K 288
+%endif
+%if (TEST_K % 32) != 0
+%error "TEST_K must be a positive multiple of 32"
+%endif
+%if TEST_K < 256
+%error "TEST_K must cover at least two 128-element VNNI bodies"
 %endif
 %define TEST_NB (TEST_K / 32)
 %define MM_X_BYTES (TEST_K * 4)
