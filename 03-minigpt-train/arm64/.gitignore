@@ -4,3 +4,5 @@ test_kernels-a64
 test_model-a64
 model.o
 tests/test_model.o
+main.o
+asm-gpt-a64

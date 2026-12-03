@@ -37,6 +37,12 @@ clean:
 	rm -f *.o tests/*.o test_sgemm-a64 test_kernels-a64 test_model-a64
 .PHONY: all test clean
 
+asm-gpt-a64: main.o model.o kernels.o sgemm.o $(ARM64_SHARED)/math.o $(ARM64_SHARED)/syscalls.o
+	$(LD) -static -o $@ $^
+
+main.o: main.S trainer_constants.S
+	$(AS) $(ASFLAGS) -I. main.S -o $@
+
 test_model-a64: tests/test_model.o model.o kernels.o sgemm.o $(ARM64_SHARED)/math.o $(ARM64_SHARED)/syscalls.o
 	$(LD) -static -o $@ $^
 
