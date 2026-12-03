@@ -1,4 +1,4 @@
-"""Check scheduler control words on every SM86 slot and direct control-flow edge."""
+"""Check scheduler control words on every SM80/SM86 slot and direct control-flow edge."""
 import argparse
 import collections
 from pathlib import Path
@@ -8,6 +8,7 @@ import struct
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--arch", choices=["SM80", "SM86"], default="SM86", type=str.upper)
     parser.add_argument("image", type=Path)
     parser.add_argument("disassembly", type=Path)
     args = parser.parse_args()
@@ -26,12 +27,18 @@ def main():
         live = incoming[idx] & ~((ctrl >> 52) & 63)
         if (ctrl >> 41) & 15 >= 12 and (ctrl >> 45) & 1:
             faults.add((pc, "illegal stall and yield combination"))
+        op0 = opcode.split(".")[0]
+        if args.arch == "SM80" and op0 == "I2FP":
+            faults.add((pc, "SM86-only I2FP instruction illegal on SM80"))
         wr = (ctrl >> 46) & 7
-        if wr < 6 and guard.strip() != "@!PT":
-            if live & (1 << wr):
-                faults.add((pc, f"unwaited XU/SFU barrier {wr}"))
-            if opcode.split(".")[0] in {"F2I", "I2FP", "I2IP", "F2FP", "MUFU", "POPC"}:
-                live |= 1 << wr
+        if guard.strip() != "@!PT":
+            if args.arch == "SM80" and op0 == "I2F" and wr >= 6:
+                faults.add((pc, "SM80 XU I2F missing write barrier"))
+            if wr < 6:
+                if live & (1 << wr):
+                    faults.add((pc, f"unwaited XU/SFU barrier {wr}"))
+                if op0 in {"F2I", "I2F", "I2FP", "I2IP", "F2FP", "MUFU", "POPC"}:
+                    live |= 1 << wr
         dest = []
         if opcode == "BRA" and guard.strip() != "@!PT":
             dest.append(int(operands.strip(), 16) // 16)

@@ -411,7 +411,17 @@ gpu_alloc:
 
     ; VRAM allocation
     mov     dword [rsp + NVMEMALLOC_TYPE], NVOS32_TYPE_IMAGE
+%ifdef GPU_TARGET_GA100
+    ; Clear MAP_NOT_REQUIRED when CPU BAR1 mapping is requested
+    mov     eax, NVOS32_FL_VRAM
+    test    r13d, GPU_ALLOC_CPU
+    jz      .vram_fl_ok
+    mov     eax, NVOS32_FL_VRAM_CPU
+.vram_fl_ok:
+    mov     dword [rsp + NVMEMALLOC_FLAGS], eax
+%else
     mov     dword [rsp + NVMEMALLOC_FLAGS], NVOS32_FL_VRAM
+%endif
     cmp     r14, (2 << 20)
     je      .vram_2m
     mov     eax, NVOS32_ATTR_VRAM_4K
@@ -486,7 +496,10 @@ gpu_alloc:
     test    eax, eax
     jnz     .fail
 
+%ifndef GPU_TARGET_GA100
     ; 2. NV_ESC_RM_MAP_MEMORY_DMA (bind hMemory into virtmem at dmaOffset=va)
+    ;    Skipped on bare-metal R580 GSP-RM (GA100), where 0x57 is vGPU-only
+    ;    and UVM_MAP_EXTERNAL_ALLOCATION below installs the GPU MMU PTEs directly.
     lea     rdi, [rsp + 128]
     mov     rcx, NVOS46_SIZE
     call    zero_mem
@@ -510,6 +523,7 @@ gpu_alloc:
     mov     [rbx + GPU_LAST_ERR], eax
     test    eax, eax
     jnz     .fail
+%endif
 
     ; 3. UVM_MAP_EXTERNAL_ALLOCATION
     lea     rdi, [rel g_uvm_mapext]
@@ -783,8 +797,13 @@ gpu_fill_qmd_base:
     or      ecx, (0x1a << 25)
     mov     [rbx + 17*4], ecx
 
+%ifdef GPU_TARGET_GA100
+    ; dw18: QMDV02_04 (MAJOR=2, MINOR=4 -> 0x24) | (block_x=1 << 16)
+    mov     dword [rbx + 18*4], 0x00010024
+%else
     ; dw18: QMD_MAJOR_VERSION=3 (0x30) | (block_x=1 << 16)
     mov     dword [rbx + 18*4], 0x00010030
+%endif
     ; dw19: (block_y=1) | (block_z=1 << 16)
     mov     dword [rbx + 19*4], 0x00010001
 
@@ -797,8 +816,15 @@ gpu_fill_qmd_base:
     or      ecx, eax
     mov     [rbx + 20*4], ecx
 
+%ifdef GPU_TARGET_GA100
+    ; QMDV02_04 dw29: SHADER_LOCAL_MEM_LOW_SIZE=0 | BARRIER_COUNT=1 (bit 27 -> 0x08000000)
+    mov     dword [rbx + 29*4], (1 << 27)
+    ; QMDV02_04 dw30: SHADER_LOCAL_MEM_HIGH_SIZE = 0
+    mov     dword [rbx + 30*4], 0
+%else
     ; dw23: SHADER_LOCAL_MEM_LOW_SIZE=0 | BARRIER_COUNT=1 (bit 27 -> 0x08000000)
     mov     dword [rbx + 23*4], (1 << 27)
+%endif
 
     ; dw32, dw33: CONSTANT_BUFFER_0 (addr = cbuf0_va, inv=0 static immutable, size_sh4 = 0x30 -> 768B)
     mov     [rbx + 32*4], r12d
@@ -815,10 +841,12 @@ gpu_fill_qmd_base:
     and     eax, 0x1ffff
     mov     [rbx + 49*4], eax
 
+%ifndef GPU_TARGET_GA100
     ; dw50: SHADER_LOCAL_MEM_HIGH_SIZE = 0 (zero local-memory spills in hand-written SASS!)
     mov     dword [rbx + 50*4], 0
+%endif
 
-    ; dw8 & dw51: PROGRAM_PREFETCH_ADDR = prog_va >> 8, PREFETCH_SIZE = max(1, prog_sz >> 8), SASS_VERSION=0x86
+    ; dw8 & dw51 (QMDV03_00) / dw31 (QMDV02_04): PROGRAM_PREFETCH_ADDR = prog_va >> 8, PREFETCH_SIZE = max(1, prog_sz >> 8)
     mov     rax, rsi
     shr     rax, 8
     mov     [rbx + 8*4], eax            ; dw8: prefetch_addr_lo_shifted
@@ -836,6 +864,10 @@ gpu_fill_qmd_base:
 .pf_ok:
     shl     ecx, 9
     or      eax, ecx
+%ifdef GPU_TARGET_GA100
+    or      eax, (QMD_SASS_SM80 << 24)
+    mov     [rbx + 31*4], eax
+%else
     mov     ecx, [rel g_gpu + GPU_SASS_VERSION]
     test    ecx, ecx
     jnz     .sass_ok
@@ -844,6 +876,7 @@ gpu_fill_qmd_base:
     shl     ecx, 24
     or      eax, ecx
     mov     [rbx + 51*4], eax
+%endif
 
     ; Populate cbuf0 driver window headers at +0x18..+0x2c
     mov     rax, GPU_SHARED_MEM_WINDOW
@@ -1156,9 +1189,9 @@ gpu_init:
     jz      .err12
     mov     [rbx + GPU_HVIRTMEM], eax
 
-    ; Alloc TURING_USERMODE_A (0xc461) and map BAR0 doorbell (64KB)
+    ; Alloc USERMODE_A (0xc461 GA10x / 0xc561 GA100) and map BAR0 doorbell (64KB)
     mov     edi, [rbx + GPU_HSUBDEV]
-    mov     esi, TURING_USERMODE_A
+    mov     esi, NV_USERMODE_CLASS
     xor     edx, edx
     xor     ecx, ecx
     mov     r8d, [rbx + GPU_HROOT]
@@ -1327,6 +1360,19 @@ gpu_init:
     jz      .err23
     mov     [rbx + GPU_HCH_COMP], eax
 
+%ifdef GPU_TARGET_GA100
+    ; Attach AMPERE_COMPUTE_A (0xC6C0, SM80) to Compute channel
+    mov     edi, [rbx + GPU_HCH_COMP]
+    mov     esi, AMPERE_COMPUTE_A
+    xor     edx, edx
+    xor     ecx, ecx
+    mov     r8d, [rbx + GPU_HROOT]
+    call    rm_alloc
+    test    eax, eax
+    jz      .err24
+    mov     dword [rbx + GPU_COMPUTE_CLASS], AMPERE_COMPUTE_A
+    mov     dword [rbx + GPU_SASS_VERSION], QMD_SASS_SM80
+%else
     ; Attach compute class: try ADA_COMPUTE_A (0xC9C0, SM89) then fallback to AMPERE_COMPUTE_B (0xC7C0, SM86)
     mov     edi, [rbx + GPU_HCH_COMP]
     mov     esi, ADA_COMPUTE_A
@@ -1351,6 +1397,7 @@ gpu_init:
     mov     dword [rbx + GPU_COMPUTE_CLASS], AMPERE_COMPUTE_B
     mov     dword [rbx + GPU_SASS_VERSION], QMD_SASS_SM86
 .comp_ok:
+%endif
     mov     [rbx + GPU_HOBJ_COMP], eax
 
     ; Get work submit token for Compute channel
@@ -1416,7 +1463,7 @@ gpu_init:
     mov     [rbx + GPU_HCH_COPY], eax
 
     mov     edi, eax
-    mov     esi, AMPERE_DMA_COPY_B
+    mov     esi, NV_DMA_COPY_CLASS
     xor     edx, edx
     xor     ecx, ecx
     mov     r8d, [rbx + GPU_HROOT]
@@ -1505,7 +1552,7 @@ gpu_init:
     mov     r10, [rbx + GPU_SEM_SEQ]
 
     xor     ecx, ecx
-    ; SET_OBJECT(detected compute class: 0xC9C0 on Ada or 0xC7C0 on Ampere)
+    ; SET_OBJECT(compute class: 0xC6C0 GA100 / 0xC7C0 GA10x / 0xC9C0 AD10x)
     mov     dword [r8 + rcx*4], NVM_HDR(1, NVC7C0_SET_OBJECT, 1)
     inc     ecx
     mov     eax, [rbx + GPU_COMPUTE_CLASS]
@@ -1593,7 +1640,7 @@ gpu_init:
     xor     ecx, ecx
     mov     dword [r8 + rcx*4], NVM_HDR(4, NVC7C0_SET_OBJECT, 1)
     inc     ecx
-    mov     dword [r8 + rcx*4], AMPERE_DMA_COPY_B
+    mov     dword [r8 + rcx*4], NV_DMA_COPY_CLASS
     inc     ecx
     mov     dword [r8 + rcx*4], NVM_HDR(0, NVC56F_SEM_ADDR_LO, 5)
     inc     ecx

@@ -459,12 +459,41 @@
 ; 4. FP32 / FP16 ALU, Conversions & SFU (MUFU)
 ; ============================================================================
 
+%define def_ga100_i2f 0
+%ifdef GPU_TARGET_GA100
+%ifndef SM80_ZERO_I2F
+%define def_ga100_i2f 1
+%endif
+%endif
+
+%ifdef SM80_ZERO_I2F
+; S_I2F_S32 Rd, Ra, ctrl [, pred]  (SM80 pure ALU magic-bias: exact for signed 22-bit int32)
+; Zero XU pipe, zero scoreboard barriers: Rd = float((Ra + 0x4b400000) - 12582912.0f)
+; IADD3->FADD cross-pipe RAW requires 6 cycles on SM80; clear wr_bar on FADD (fixed-latency pipe)
+; and clamp stall >= 6 when caller requested a wr_bar (so immediate consumers never beat FADD).
+%macro S_I2F_S32 3-4 PRED_PT
+    S_IADD3_I %1, %2, 0x4b400000, RZ, (((%3) & (63 << 52)) | (6 << 41) | (1 << 45) | (7 << 46) | (7 << 49)), %4
+%if (((%3) >> 46) & 7) < 6 && (((%3) >> 41) & 15) < 6
+    S_FADD_I  %1, %1, 0xcb400000, (((%3) & ~((63 << 52) | (7 << 46) | (15 << 41))) | (7 << 46) | (6 << 41)), %4
+%else
+    S_FADD_I  %1, %1, 0xcb400000, (((%3) & ~((63 << 52) | (7 << 46))) | (7 << 46)), %4
+%endif
+%endmacro
+%elifdef GPU_TARGET_GA100
+; S_I2F_S32 Rd, Ra, ctrl [, pred]  (SM80 I2F Rd, Ra - XU variable-latency pipe)
+; Verified against ptxas -arch=sm_80: I2F R7, R0 => lo=0x0000000000077306, hi=...00201400
+%macro S_I2F_S32 3-4 PRED_PT
+    dq (0x0306 | (((%4) & 15) << 12) | (((%1) & 255) << 16) | (((%2) & 255) << 32))
+    dq (0x0000000000201400 | (%3))
+%endmacro
+%else
 ; S_I2F_S32 Rd, Ra, ctrl [, pred]  (I2FP.F32.S32 Rd, Ra)
 ; Verified: I2FP.F32.S32 R4, R4 => lo=0x0000000400047245, hi=0x004fe20000201400
 %macro S_I2F_S32 3-4 PRED_PT
     dq (0x0245 | (((%4) & 15) << 12) | (((%1) & 255) << 16) | (((%2) & 255) << 32))
     dq (0x0000000000201400 | (%3))
 %endmacro
+%endif
 
 ; S_F2I_S32_RN Rd, Ra, ctrl [, pred]  (F2I.NTZ / round-to-nearest int32 -> variable latency, set wr_bar!)
 ; Verified: F2I.NTZ R17, R15 => lo=0x0000000f00117305, hi=0x000e220000203100

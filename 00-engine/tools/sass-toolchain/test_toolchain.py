@@ -9,7 +9,7 @@ import unittest
 from codec import Control, assemble, instructions
 from hazards import audit
 from images import Image
-from isa import FORMS
+from isa import FORMS, NOT_SM80
 from sass import differential
 
 
@@ -52,6 +52,21 @@ class CodecTests(unittest.TestCase):
             code = assemble(source)
             self.assertEqual(assemble(next(instructions(code)).text()), code)
         self.assertIn("register-bundle", findings("LDG.E.128 R1, [R2.64] | wr=1"))
+
+    def test_ampere_sm80_i2f_gate(self):
+        # ptxas sm_80 I2F R7, R0 (opcode 0x306, XU pipe); I2FP.F32.S32 is SM86+.
+        raw = assemble("I2F R7, R0 | wr=0 stall=2", arch="SM80")
+        op, = instructions(raw, arch="SM80")
+        self.assertEqual(op.form.name, "I2F")
+        self.assertEqual(assemble(op.text(), arch="SM80"), raw)
+        with self.assertRaises(ValueError):
+            assemble("I2FP.F32.S32 R7, R0", arch="SM80")
+        i2fp_raw = assemble("I2FP.F32.S32 R7, R0", arch="SM86")
+        with self.assertRaises(ValueError):
+            list(instructions(i2fp_raw, arch="SM80"))
+        self.assertIn("xu-barrier-reuse",
+                      {f.code for f in audit(list(instructions(assemble(
+                          "I2F R3, R2 | wr=0\nI2F R7, R8 | wr=0", arch="SM80"), arch="SM80")))})
 
     def test_ada_fp8_architecture_gate(self):
         # ptxas 12.8 sm_89 m16n8k32 FP32 accumulator.
@@ -99,10 +114,12 @@ class CodecTests(unittest.TestCase):
         values = dict(D="R16", A="R24", B="R32", C="R40", P="P1", Q="P2", S="SR_TID.Z",
                       I="0x35", F="-3.5", H="0x2104", L="0xea", N="0x4", O="0x40",
                       K="0x160", J="0x8", T="start")
-        for arch in ("SM86","SM89"):
+        for arch in ("SM80","SM86","SM89"):
             with self.subTest(arch=arch):
                 ops = [f.name + " " + f.template.format(**values)
-                       for forms in FORMS.values() for f in forms if arch == "SM89" or not f.ada_only]
+                       for forms in FORMS.values() for f in forms
+                       if (arch == "SM89" or not f.ada_only)
+                       and not (arch == "SM80" and f.name in NOT_SM80)]
                 code = assemble("start: " + "\n".join(ops), arch=arch)
                 image = Image(Path("forms.bin"), code, [(0,"forms")], True)
                 differential(image, arch, os.environ["NVDISASM"])

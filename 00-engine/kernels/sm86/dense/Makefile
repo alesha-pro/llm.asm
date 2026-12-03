@@ -4,8 +4,14 @@
 NASM      := nasm
 LD        := ld
 SHARED    := ../../../../shared
-BUILD     := build
-NASMFLAGS := -Werror -f elf64 -I. -I../../../runtime/http-server -I$(SHARED)
+ARCH ?= sm86
+BUILD     := build$(if $(filter-out sm86,$(ARCH)),-$(ARCH),)
+ifeq ($(ARCH),sm80)
+ARCH_ASMFLAGS := -DGPU_TARGET_GA100 -DSM80_ZERO_I2F
+else
+ARCH_ASMFLAGS :=
+endif
+NASMFLAGS := $(ARCH_ASMFLAGS) $(ASMFLAGS) -Werror -f elf64 -I. -I../../../runtime/http-server -I$(SHARED)
 LDFLAGS   := -static -nostdlib --gc-sections -s -z noexecstack
 
 OBJS := \
@@ -83,4 +89,4 @@ test-hello: $(BUILD)/nvrm.o | $(BUILD)
 	$(BUILD)/test_hello
 
 clean:
-	rm -rf $(BUILD)
+	rm -rf build build-*

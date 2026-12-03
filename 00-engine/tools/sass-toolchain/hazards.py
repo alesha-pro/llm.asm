@@ -35,7 +35,7 @@ def operands(ins):
     tensor = name.startswith(("HMMA.", "IMMA.", "QMMA."))
     load = name.startswith(("LDG.", "LDS"))
     store = name.startswith(("STG.", "STS"))
-    xu = name.startswith(("F2I.", "I2FP.", "I2IP.", "F2FP.", "POPC"))
+    xu = name.startswith(("F2I.", "I2F", "I2IP.", "F2FP.", "POPC"))
     widths = {}
     if tensor:
         widths.update(D=4, A=4, B=2, C=4)
