@@ -593,6 +593,8 @@ def export_model(model_dir: str, out_path: str, max_seq_len: int = 4096, scale_d
         out.write(header)
     ck.close()
 
+    write_check(out_path)
+
     dt = time.time() - t0
     print(f"\nExport complete: {out_path}")
     print(f"  Format       : .asmbin v{version} (scale_dtype={scale_dtype}, flags=0x{flags:x})")
@@ -604,10 +606,30 @@ def export_model(model_dir: str, out_path: str, max_seq_len: int = 4096, scale_d
     print(f"  Elapsed      : {dt:.2f} s")
 
 
+def write_check(path):
+    """HDR_CHECK (u64 @ byte 120): position-weighted sum of every u64 word in
+    the file, this slot counting as 0. model_check (x86 and arm64) recomputes
+    it and refuses the file on mismatch; 0 means 'legacy export, skip'. The
+    transport-integrity layer the structural checks do not provide: bits
+    flipped in the 600 MB of weights are otherwise invisible until the model
+    starts talking nonsense."""
+    with open(path, "r+b") as fh:
+        words = np.frombuffer(fh.read(), dtype=np.uint64).copy()
+        assert words.size % 8 == 0, "asmbin not 64-byte aligned"
+        words[15] = 0
+        weight = np.arange(1, words.size + 1, dtype=np.uint64)
+        check = int(np.sum(words * weight, dtype=np.uint64)) & ((1 << 64) - 1)
+        fh.seek(120)
+        fh.write(struct.pack("<Q", check))
+    return check
+
+
 def main():
     ap = argparse.ArgumentParser(
         description="Export a Qwen3 dense model with tied embeddings (Qwen3-0.6B, 1.7B, 4B) from Hugging Face "
                     "safetensors (one file or shards) to .asmbin Q8_0")
+    ap.add_argument("--set-check", metavar="ASMBIN",
+                    help="recompute HDR_CHECK for an existing .asmbin and exit")
     ap.add_argument("--model-dir", default="models/qwen3-0.6b-bf16",
                     help="Directory with config.json, tokenizer.json and model.safetensors or "
                          "model-0000N-of-0000M.safetensors shards (model.safetensors.index.json optional)")
@@ -615,6 +637,9 @@ def main():
     ap.add_argument("--max-seq-len", type=int, default=4096)
     ap.add_argument("--scale-dtype", choices=["fp16", "fp32"], default="fp16", help="Per-block Q8_0 scale dtype (fp16 -> v2 compact, fp32 -> v1 legacy)")
     args = ap.parse_args()
+    if args.set_check:
+        print(f"HDR_CHECK := 0x{write_check(args.set_check):016x}")
+        return
     try:
         export_model(args.model_dir, args.out, args.max_seq_len, scale_dtype=args.scale_dtype)
     except ExportError as e:

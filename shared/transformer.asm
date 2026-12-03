@@ -568,6 +568,35 @@ model_check:
     jb      .mc_offs
     cmp     rdx, rcx
     ja      .mc_ret
+
+    ; Integrity slot: position-weighted sum of every u64 word of the file,
+    ; word 15 (the slot itself at byte 120) counting as 0. 0 in the slot =
+    ; legacy export, skip. Catches corrupted copies that pass every
+    ; structural check above (weights are never read here, only summed).
+    mov     r10, [rdi + HDR_CHECK]
+    test    r10, r10
+    jz      .mc_ok
+    mov     r9, rdi
+    mov     r11, r14
+    shr     r11, 3                          ; whole 64-byte-aligned file
+    xor     ebx, ebx                        ; acc
+    xor     ecx, ecx                        ; 0-based word index
+.mc_ck_lp:
+    cmp     rcx, r11
+    jae     .mc_ck_fin
+    mov     rax, [r9 + rcx*8]
+    inc     rcx
+    cmp     rcx, 16                         ; HDR_CHECK's own word
+    je      .mc_ck_skip
+    imul    rax, rcx                        ; word * position (wraps mod 2^64)
+    add     rbx, rax
+.mc_ck_skip:
+    jmp     .mc_ck_lp
+.mc_ck_fin:
+    lea     rax, [rel me_cksum]
+    cmp     rbx, r10
+    jne     .mc_ret
+.mc_ok:
     xor     eax, eax
 .mc_ret:
     pop     r15
@@ -1285,6 +1314,7 @@ me_maxk:   db "error: dim, hidden_dim and n_heads*head_dim must be at most 16384
 me_vocab:  db "error: vocab_size is too small for the Qwen3 special tokens", 10, 0
 me_stride: db "error: layer_stride is smaller than one layer's tensors", 10, 0
 me_range:  db "error: a tensor in the model header lies outside the file", 10, 0
+me_cksum:  db "error: model file checksum mismatch (HDR_CHECK) — corrupted or truncated copy", 10, 0
 me_tokhdr: db "error: tokenizer section header lies outside the file", 10, 0
 me_tok:    db "error: a tokenizer table lies outside the file", 10, 0
 me_tokoffs: db "error: tokenizer token offsets descend or run past the token bytes", 10, 0

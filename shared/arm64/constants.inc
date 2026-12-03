@@ -105,6 +105,8 @@
 .equ TOK_B2T_BYTES,       1024        /* uint32 byte_to_tok[256] */
 .equ TOK_HT_BYTES,        8388608     /* (0x7FFFF+1) * 16 */
 .equ HDR_OFF_LM_HEAD,     112
+.equ HDR_CHECK,           120   /* position-weighted u64-word sum of the whole
+                                   file (this slot counts as 0); 0 = legacy */
 
 .equ MAX_THREADS,           64
 .equ WORKER_STACK_SIZE,     65536

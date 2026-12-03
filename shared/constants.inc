@@ -71,6 +71,9 @@
 %define HDR_OFF_FINAL_NORM  96
 %define HDR_FILE_SIZE       104
 %define HDR_OFF_LM_HEAD     112         ; uint64, reserved for an untied LM head; 0 = tied
+%define HDR_CHECK           120         ; uint64 position-weighted word sum over the
+                                          ; whole file (this slot counting as 0);
+                                          ; 0 = legacy file, check skipped
 %define ASMBIN_HEADER_BYTES 128
 
 ; --- Tokenizer Section Header Offsets (relative to base + off_tokenizer) ---

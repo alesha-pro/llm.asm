@@ -17,7 +17,12 @@ import sys
 import tempfile
 import unittest
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from export_weights import write_check          # the one checksum implementation
 
+
+# default: the x86 host build; argv[1] may point at any engine speaking the
+# same CLI (e.g. 01-qwen3-inference/arm64/tests/run-a64.sh under qemu-user)
 BINARY = Path(__file__).resolve().parents[1] / "build/asm-llm"
 
 VOCAB = 151669                  # smallest vocabulary with the Qwen3 special tokens
@@ -46,6 +51,7 @@ MSG_RANGE = "error: a tensor in the model header lies outside the file\n"
 MSG_TOKHDR = "error: tokenizer section header lies outside the file\n"
 MSG_TOK = "error: a tokenizer table lies outside the file\n"
 MSG_TOKOFFS = "error: tokenizer token offsets descend or run past the token bytes\n"
+MSG_CKSUM = "error: model file checksum mismatch (HDR_CHECK) — corrupted or truncated copy\n"
 
 
 def align64(n):
@@ -107,8 +113,8 @@ class ModelCheckTests(unittest.TestCase):
     def run_model(self, data):
         self.path.write_bytes(data)
         return subprocess.run(
-            [BINARY, "-m", self.path, "--tokens", "1,2", "-n", "2", "-t", "1"],
-            capture_output=True, timeout=30,
+            [*BINARY, "-m", self.path, "--tokens", "1,2", "-n", "2", "-t", "1"],
+            capture_output=True, timeout=120,
         )
 
     def refused(self, message, edit=None, version=2, truncate=None):
@@ -218,7 +224,62 @@ class ModelCheckTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
 
 
+class ChecksumTests(unittest.TestCase):
+    """HDR_CHECK: the transport-integrity layer on top of the structural checks.
+    All files above run with the slot zero (legacy mode, check skipped); here the
+    slot is written by the exporter's own function, so asm and python must agree
+    bit-for-bit for the valid file to load at all."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.directory = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls.directory.cleanup)
+        cls.path = Path(cls.directory.name) / "model.ck.asmbin"
+
+    def signed(self, version):
+        self.path.write_bytes(bytes(make_asmbin(version)))
+        write_check(str(self.path))            # patches the slot in place
+        return bytearray(self.path.read_bytes())
+
+    def run_model(self, data):
+        self.path.write_bytes(bytes(data))
+        return subprocess.run(
+            [*BINARY, "-m", self.path, "--tokens", "1,2", "-n", "2", "-t", "1"],
+            capture_output=True, timeout=120,
+        )
+
+    def test_signed_file_loads(self):
+        for version in (1, 2):
+            with self.subTest(version=version):
+                result = self.run_model(self.signed(version))
+                self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_body_bit_flips_refused(self):
+        base = make_asmbin(2)
+        off_embed = get(base, *HDR["off_embed"])
+        off_layers = get(base, *HDR["off_layers"])
+        # deep in the two weight regions: pure payload, nothing structural reads
+        # these bytes at load time — only the checksum can notice the flip
+        for at in (off_embed + 4096, off_embed + DIM * 4 + 8, off_layers + 64):
+            data = self.signed(2)
+            data[at] ^= 0x01
+            with self.subTest(at=at):
+                result = self.run_model(data)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertEqual(result.stderr.decode(), MSG_CKSUM)
+
+    def test_slot_itself_uncounted(self):
+        # flipping a bit IN the stored check value must refuse (it is compared,
+        # not re-summed); this also proves the asm loop skips word 15's value
+        data = self.signed(2)
+        data[120] ^= 0x02
+        result = self.run_model(data)
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(result.stderr.decode(), MSG_CKSUM)
+
+
 if __name__ == "__main__":
     if len(sys.argv) > 1 and not sys.argv[1].startswith("-"):
-        BINARY = Path(sys.argv.pop(1))
-    unittest.main()
+        p = Path(sys.argv.pop(1))
+        BINARY = ["bash", str(p)] if p.suffix == ".sh" else [str(p)]
+    unittest.main(argv=sys.argv)

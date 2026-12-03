@@ -255,7 +255,11 @@ toolchain story as the Phase-1 port).
 - **Shared-kernel smoke test (runs every boot):** `rmsnorm_avx2` on an all-ones row with
   `eps=1e-6` must produce `1/sqrt(1+eps)` bit-exact (validates the eps fix path at EL1), and
   `dot_f32_avx2` must return exactly `64.0f` — prints `[test] ... rmsnorm+eps dot [ok]`.
-- **model_check:** magic, version 1..2, 8 header dims non-zero, `dim<=16384 && dim%32==0`,
+- **model_check:** magic, version 1..2, 8 header dims non-zero, `dim<=16384 && dim%32==0`,  A final integrity stage (HDR_CHECK, u64 @ header byte 120 — position-weighted sum of the
+  file's u64 words) refuses corrupted copies that pass every structural rule; the slot is
+  written by the exporter and verified by both engines. The bare-metal loader does not
+  run it (its tensor walk already reads and rotsums the hottest regions; a full-file
+  scan at EL1 is a known follow-up).
   tied-emb + QK-norm flags, `HT_MASK==0x7FFFF` — each violation prints its own `[ERR]` line.
 - **tensor walk (every boot):** pure-header navigation over the real `.asmbin` — embed/layers/
   final sections must fit each other and the declared file size (within the 896 MiB RAM

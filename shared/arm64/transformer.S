@@ -591,9 +591,37 @@ model_check:
     b.lt    .mc_offs
     cmp     x12, x15
     b.hi    .mc_fail_tokoffs
+
+    /* --- 25. integrity slot: position-weighted sum of every u64 word of
+       the file (word 15 — the slot itself at byte 120 — counting as 0).
+       0 in the slot = legacy export, skip. Mirrors x86 model_check. --- */
+    ldr     x9, [x30, #HDR_CHECK]
+    cbz     x9, .mc_ok
+    ldr     x11, [x30, #HDR_FILE_SIZE]
+    lsr     x11, x11, #3                    /* word count (file is 64B-aligned) */
+    mov     x12, xzr                        /* acc */
+    mov     x16, xzr                        /* 0-based walk */
+.mc_ck_lp:
+    cmp     x16, x11
+    b.hs    .mc_ck_fin
+    ldr     x17, [x30, x16, lsl #3]
+    add     x16, x16, #1                    /* position, 1-based */
+    cmp     x16, #16                        /* HDR_CHECK's own word */
+    b.eq    .mc_ck_skip
+    madd    x12, x17, x16, x12              /* acc += word*position (wraps) */
+.mc_ck_skip:
+    cmp     x16, x11
+    b.lt    .mc_ck_lp
+.mc_ck_fin:
+    cmp     x12, x9
+    b.ne    .mc_fail_cksum
+.mc_ok:
     mov     x0, xzr
     b       .mc_ret
     /* --- error paths --- */
+.mc_fail_cksum:
+    adrl    x0, me_cksum
+    b       .mc_ret
 .mc_fail_trunc:
     adrl    x0, me_trunc
     b       .mc_ret
@@ -1176,6 +1204,7 @@ me_vocab:
 me_stride:
     .asciz "error: layer_stride is smaller than one layer's tensors\n"
 me_range:
+me_cksum:    .asciz "error: model file checksum mismatch (HDR_CHECK) — corrupted or truncated copy\n\0"
     .asciz "error: a tensor in the model header lies outside the file\n"
 me_tokhdr:
     .asciz "error: tokenizer section header lies outside the file\n"
