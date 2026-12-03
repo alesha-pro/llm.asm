@@ -112,14 +112,18 @@ function cmdAudit(files) {
   const known = Object.fromEntries(MATS.map(m => [m.name, m.off]));
   let bad = 0, seen = 0;
   for (const f of files) {
-    fs.readFileSync(f, "utf8").split("\n").forEach((line, i) => {
+    const LINES = fs.readFileSync(f, "utf8").split("\n");
+    LINES.forEach((line, i) => {
+      const ctx = LINES.slice(Math.max(0, i - 3), i + 1).join("\n");  // label may be on the section comment above
       const m = line.match(/ldr\s+x6,=\s*(0x[0-9a-fA-F]+|\s*\d+)|ldr\s+x6,\s*=(0x[0-9a-fA-F]+|\s*\d+)/)
              && line.match(/=\s*(0x[0-9a-fA-F]+|\d+)/);   // only W-base literal loads count
       if (!m) return;
       // the tensor KEY must appear as a label ("wk:" / "wk at" / "gate/up" style) —
       // bare prose mentions (K=3072 lines etc.) do not count
       const key = ["wq","wk","wv","wo","gate","up","down"].find(t =>
-        new RegExp("\\b" + t + "\\b\\s*[:@]").test(line));
+        new RegExp("\\b" + t + "\\b\\s*[:@]").test(ctx))
+        // short tensor words as used in loop-body comments: "q:", "k:", "v:", "o "
+        || (/(^|[\/*\s])(q|k|v|o)[\s]*:/.test(ctx) ? { q: "wq", k: "wk", v: "wv", o: "wo" }[RegExp.$2] : null);
       if (!key) return;
       const raw = m[1];
       const val = /^0x/i.test(raw) ? BigInt(raw) : BigInt(parseInt(raw, 10));

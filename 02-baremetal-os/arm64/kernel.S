@@ -1339,7 +1339,7 @@ kernel_main:
     adrp    x0, msg_nl
     add     x0, x0, :lo12:msg_nl
     bl      write_cstr_raw
-    b       .repl_prompt                 /* stage 7 parked: see README */
+    b       .s7_entry
 .s6_fail:
     b       .repl_prompt
     adrp    x0, msg_stg6_err
@@ -1405,7 +1405,7 @@ kernel_main:
     mul     x10, x20, x22
     add     x10, x21, x10
     add     x25, x10, x19                 /* x25 = wbase VA (pure 64-bit, phase-1 parity) */
-    /* 1. normed = rmsnorm(h, wbase+0) */
+    /* 1. normed = rmsnorm(h, wbase+0, dim, eps) */
     adrp    x0, k_buf2
     add     x0, x0, :lo12:k_buf2
     adrp    x1, k_buf1
@@ -1417,13 +1417,14 @@ kernel_main:
     ldr     w4, [x19, #40]
     fmov    s0, w4
     bl      rmsnorm_avx2
-    /* 2. quantize + q/k/v projections */
+    /* 2. quantize normed (K=dim) */
     adrp    x0, k_buf2
     add     x0, x0, :lo12:k_buf2
     adrp    x4, g_dbg1
     add     x4, x4, :lo12:g_dbg1
     ldr     w1, [x4, #16]
     bl      quantize_x_q8_0
+    /* 3. q/k/v projections (offsets from the layer table: memmap.mjs layout) */
     mov     x0, x25
     ldr     x6, =9216
     add     x0, x0, x6
@@ -1436,7 +1437,7 @@ kernel_main:
     mov     x5, #2048
     bl      matmul_q8_0_range
     mov     x0, x25
-    ldr     x6, =2237440                  /* wk: norms(9216) + wq(2048*1088) */
+    ldr     x6, =2237440
     add     x0, x0, x6
     adrp    x2, k_buf5
     add     x2, x2, :lo12:k_buf5
@@ -1447,7 +1448,7 @@ kernel_main:
     mov     x5, #1024
     bl      matmul_q8_0_range
     mov     x0, x25
-    ldr     x6, =3351552                  /* wv: + wk(1024*1088) */
+    ldr     x6, =3351552
     add     x0, x0, x6
     adrp    x2, k_buf6
     add     x2, x2, :lo12:k_buf6
@@ -1457,9 +1458,134 @@ kernel_main:
     mov     x4, xzr
     mov     x5, #1024
     bl      matmul_q8_0_range
-    /* 3. per-head QK RMSNorm (flags bit2; heads=128 floats; +4096 q, +4608 k)
-       pos-0 note: qn/kn/rope change only scores; att = v at pos 0. Applied for
-       fidelity anyway — the loops mirror transformer.S .tf_qn/.tf_kn. */
+    /* 4. per-head QK RMSNorm: 16 q-heads over k_buf4 (w=+4096), 8 k-heads over
+       k_buf5 (w=+4608); in place, n=128. rope at pos 0 is the identity (proven
+       by stage 4's bit-exact check), so it is skipped here. */
+    adrp    x23, k_buf4
+    add     x23, x23, :lo12:k_buf4
+    mov     x24, xzr
+.s7_qn:
+    mov     x0, x23
+    mov     x1, x23
+    add     x2, x25, #4096
+    mov     w3, #128
+    ldr     w4, [x19, #40]
+    fmov    s0, w4
+    bl      rmsnorm_avx2
+    add     x23, x23, #512
+    add     x24, x24, #1
+    cmp     x24, #16
+    b.lt    .s7_qn
+    adrp    x23, k_buf5
+    add     x23, x23, :lo12:k_buf5
+    mov     x24, xzr
+.s7_kn:
+    mov     x0, x23
+    mov     x1, x23
+    ldr     x7, =4608                     /* 4608 = 0x1200: imm12/shift12 cannot
+                                             encode it (4095 cap / must fit #imm12
+                                             or #imm12<<12 exactly) — register form */
+    add     x2, x25, x7
+    mov     w3, #128
+    ldr     w4, [x19, #40]
+    fmov    s0, w4
+    bl      rmsnorm_avx2
+    add     x23, x23, #512
+    add     x24, x24, #1
+    cmp     x24, #8
+    b.lt    .s7_kn
+    /* 5. GQA gather at pos-0: att[j] = v[((j>>7)>>1)<<7 | (j&127)], j words.
+       softmax over a single position is exactly 1.0 (stage 5 proved it), so the
+       attention output IS the expanded v row — same word-copy loop as stage 5. */
+    adrp    x0, k_att
+    add     x0, x0, :lo12:k_att
+    adrp    x1, k_buf6
+    add     x1, x1, :lo12:k_buf6
+    mov     x2, xzr
+.s7_gth:
+    cmp     x2, #2048
+    b.ge    .s7_gtd
+    lsr     x4, x2, #7                    /* q head */
+    lsr     x5, x4, #1                    /* kv head (16/8 sharing) */
+    lsl     x6, x5, #7                    /* *128 words */
+    and     x7, x2, #127                  /* lane in head */
+    add     x6, x6, x7
+    ldr     w4, [x1, x6, lsl #2]
+    str     w4, [x0, x2, lsl #2]
+    add     x2, x2, #1
+    b       .s7_gth
+.s7_gtd:
+    /* 6. quant att (K=2048), o_proj (W=+4465664), residual 1 */
+    adrp    x0, k_att
+    add     x0, x0, :lo12:k_att
+    mov     x1, #2048
+    bl      quantize_x_q8_0
+    mov     x0, x25
+    ldr     x6, =4465664
+    add     x0, x0, x6
+    adrp    x2, k_buf9
+    add     x2, x2, :lo12:k_buf9
+    mov     x3, #2048
+    mov     x4, xzr
+    mov     x5, #1024
+    bl      matmul_q8_0_range
+    adrp    x0, k_buf1
+    add     x0, x0, :lo12:k_buf1
+    adrp    x1, k_buf9
+    add     x1, x1, :lo12:k_buf9
+    adrp    x4, g_dbg1
+    add     x4, x4, :lo12:g_dbg1
+    ldr     w2, [x4, #16]
+    bl      vec_add_avx2
+    /* 7. postnorm rmsnorm(h, wbase+5120) -> k_out, quantize */
+    adrp    x0, k_out
+    add     x0, x0, :lo12:k_out
+    adrp    x1, k_buf1
+    add     x1, x1, :lo12:k_buf1
+    ldr     x7, =5120
+    add     x2, x25, x7
+    adrp    x4, g_dbg1
+    add     x4, x4, :lo12:g_dbg1
+    ldr     w3, [x4, #16]
+    ldr     w4, [x19, #40]
+    fmov    s0, w4
+    bl      rmsnorm_avx2
+    adrp    x0, k_out
+    add     x0, x0, :lo12:k_out
+    adrp    x4, g_dbg1
+    add     x4, x4, :lo12:g_dbg1
+    ldr     w1, [x4, #16]
+    bl      quantize_x_q8_0
+    /* 8. gate/up MLP halves */
+    mov     x0, x25
+    ldr     x6, =6693888
+    add     x0, x0, x6
+    adrp    x2, k_buf7
+    add     x2, x2, :lo12:k_buf7
+    adrp    x4, g_dbg1
+    add     x4, x4, :lo12:g_dbg1
+    ldr     w3, [x4, #16]
+    mov     x4, xzr
+    mov     x5, #3072
+    bl      matmul_q8_0_range
+    mov     x0, x25
+    ldr     x6, =10036224
+    add     x0, x0, x6
+    adrp    x2, k_buf8
+    add     x2, x2, :lo12:k_buf8
+    adrp    x4, g_dbg1
+    add     x4, x4, :lo12:g_dbg1
+    ldr     w3, [x4, #16]
+    mov     x4, xzr
+    mov     x5, #3072
+    bl      matmul_q8_0_range
+    /* 9. silu_mul in place over k_buf7, quantize at K=3072, down, residual 2 */
+    adrp    x0, k_buf7
+    add     x0, x0, :lo12:k_buf7
+    adrp    x1, k_buf8
+    add     x1, x1, :lo12:k_buf8
+    mov     x2, #3072
+    bl      silu_mul_avx2
     adrp    x0, k_buf7
     add     x0, x0, :lo12:k_buf7
     mov     x1, #3072
@@ -1481,20 +1607,21 @@ kernel_main:
     add     x4, x4, :lo12:g_dbg1
     ldr     w2, [x4, #16]
     bl      vec_add_avx2
-    /* TEMP probe h1 (after res1) — moved below; layer checkpoint */
-    /* layer checkpoint: compare k_buf1 rotsum against the per-layer table */
+    /* layer checkpoint: k_buf1 (h2) vs the per-layer table */
     adrp    x0, k_buf1
     add     x0, x0, :lo12:k_buf1
     mov     x1, #4096
     adrp    x5, k_layer_gold
     add     x5, x5, :lo12:k_layer_gold
     ldr     w7, [x5, x20, lsl #2]
-    /* TEMP: stash counter next to rotsum slots for the fail print */
     adrp    x4, g_dbg1
     add     x4, x4, :lo12:g_dbg1
-    str     w20, [x4, #48]
+    str     w20, [x4, #48]                /* counter for the fail print */
     bl      .s3_rotchk
     cbnz    x0, .s7_lfail
+    adrp    x0, msg_dot
+    add     x0, x0, :lo12:msg_dot
+    bl      write_cstr_raw
     add     x20, x20, #1
     cmp     x20, #28
     b.lt    .s7_loop
@@ -1589,10 +1716,11 @@ kernel_main:
     ldr     x3, =12478
     cmp     x1, x3
     b.ne    .s7_final_err
+    mov     x9, x1                        /* park the token: write_cstr_raw clobbers x0-x4 */
     adrp    x0, msg_tok
     add     x0, x0, :lo12:msg_tok
     bl      write_cstr_raw
-    mov     x0, x1
+    mov     x0, x9
     bl      print_u64_raw
     adrp    x0, msg_nl
     add     x0, x0, :lo12:msg_nl
