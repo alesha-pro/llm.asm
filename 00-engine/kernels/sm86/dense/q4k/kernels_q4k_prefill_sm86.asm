@@ -3,6 +3,21 @@
 %else
 %assign KQ_FRAG 0
 %endif
+; SM120 can read HMMA A/B/C operands after later instructions issue, so a
+; decoupled write (LDG, LDSM, S2R) to an operand register must wait on the
+; HMMA's read scoreboard (NVIDIA SM100 register table, Mesa NAK
+; latencies/sm100/reg_war.csv: hmma -> decoupled = "1 & sb"; SM80 needs 1 cycle).
+; On SM120 every HMMA here sets read barrier 3 and those writers wait on it.
+; Barrier 3 is otherwise only the k1 LDSM write barrier, which the k1 HMMAs
+; already wait on. SM86 bytes are unchanged.
+%ifdef SASS_SM120
+%define KQ_MMA_RD 3
+%define KQ_MMA_WT 8
+%else
+%define KQ_MMA_RD 7
+%define KQ_MMA_WT 0
+%endif
+%define CTRL_MMA(wt, st) SASS_CTRL(st, 1, 7, KQ_MMA_RD, wt)
 ; ============================================================================
 ; kernels_q4k_prefill_sm86.asm - Hand-Assembled Ampere SM86 (GA102) Tensor Core
 ;                                HMMA.16816.F32.F16 Prefill GEMMs for Native
@@ -63,7 +78,7 @@
 %macro KQ_PREFETCH_B 0
 %if KQ_FRAG
     ; Issue both K16 fragments while the cooperative loaders expand A.
-    S_LDG_E_128 R32, R104, 0, CTRL_WR(4,1)
+    S_LDG_E_128 R32, R104, 0, CTRL_WR_WAIT(4, KQ_MMA_WT, 1)
     S_LDG_E_128 R36, R124, 0, CTRL_WR(4,1)
     S_LDG_E_128 R24, R104, 512, CTRL_WR(4,1)
     S_LDG_E_128 R28, R124, 512, CTRL_WR(4,1)
@@ -71,7 +86,7 @@
 %endmacro
 %macro EMIT_HMMA_64x64_BK32_DB 1
     ; Issue k0 (bar 2) and k1 (bar 3) LDSMs back-to-back
-    S_LDSM_16_M88_4     R0,  R96, (%1 + 0x000), CTRL_WR(2, 1)      ; A0_k0
+    S_LDSM_16_M88_4     R0,  R96, (%1 + 0x000), CTRL_WR_WAIT(2, KQ_MMA_WT, 1)      ; A0_k0
     S_LDSM_16_M88_4     R4,  R96, (%1 + 0x400), CTRL_WR(2, 1)      ; A1_k0
 %if !KQ_FRAG
     S_LDSM_16_M88_4     R8,  R98, (%1 + 0x000), CTRL_WR(2, 1)      ; B01_k0
@@ -91,35 +106,35 @@
 
     ; Wait bar 2 (mask=4): 8 independent k0 HMMAs (8 * 4 = 32c spacing before k1!)
 %if KQ_FRAG
-    S_HMMA_16816_F32    R64, R0,  R32,  R64, CTRL_WAIT(20, 4)
-    S_HMMA_16816_F32    R68, R0,  R34, R68, CTRL_ALU(4)
-    S_HMMA_16816_F32    R72, R0,  R36, R72, CTRL_ALU(4)
-    S_HMMA_16816_F32    R76, R0,  R38, R76, CTRL_ALU(4)
-    S_HMMA_16816_F32    R80, R4,  R32,  R80, CTRL_ALU(4)
-    S_HMMA_16816_F32    R84, R4,  R34, R84, CTRL_ALU(4)
-    S_HMMA_16816_F32    R88, R4,  R36, R88, CTRL_ALU(4)
-    S_HMMA_16816_F32    R92, R4,  R38, R92, CTRL_ALU(4)
+    S_HMMA_16816_F32    R64, R0,  R32,  R64, CTRL_MMA(20, 4)
+    S_HMMA_16816_F32    R68, R0,  R34, R68, CTRL_MMA(0, 4)
+    S_HMMA_16816_F32    R72, R0,  R36, R72, CTRL_MMA(0, 4)
+    S_HMMA_16816_F32    R76, R0,  R38, R76, CTRL_MMA(0, 4)
+    S_HMMA_16816_F32    R80, R4,  R32,  R80, CTRL_MMA(0, 4)
+    S_HMMA_16816_F32    R84, R4,  R34, R84, CTRL_MMA(0, 4)
+    S_HMMA_16816_F32    R88, R4,  R36, R88, CTRL_MMA(0, 4)
+    S_HMMA_16816_F32    R92, R4,  R38, R92, CTRL_MMA(0, 4)
 
 %else
-    S_HMMA_16816_F32    R64, R0,  R8,  R64, CTRL_WAIT(4, 4)
-    S_HMMA_16816_F32    R68, R0,  R10, R68, CTRL_ALU(4)
-    S_HMMA_16816_F32    R72, R0,  R12, R72, CTRL_ALU(4)
-    S_HMMA_16816_F32    R76, R0,  R14, R76, CTRL_ALU(4)
-    S_HMMA_16816_F32    R80, R4,  R8,  R80, CTRL_ALU(4)
-    S_HMMA_16816_F32    R84, R4,  R10, R84, CTRL_ALU(4)
-    S_HMMA_16816_F32    R88, R4,  R12, R88, CTRL_ALU(4)
-    S_HMMA_16816_F32    R92, R4,  R14, R92, CTRL_ALU(4)
+    S_HMMA_16816_F32    R64, R0,  R8,  R64, CTRL_MMA(4, 4)
+    S_HMMA_16816_F32    R68, R0,  R10, R68, CTRL_MMA(0, 4)
+    S_HMMA_16816_F32    R72, R0,  R12, R72, CTRL_MMA(0, 4)
+    S_HMMA_16816_F32    R76, R0,  R14, R76, CTRL_MMA(0, 4)
+    S_HMMA_16816_F32    R80, R4,  R8,  R80, CTRL_MMA(0, 4)
+    S_HMMA_16816_F32    R84, R4,  R10, R84, CTRL_MMA(0, 4)
+    S_HMMA_16816_F32    R88, R4,  R12, R88, CTRL_MMA(0, 4)
+    S_HMMA_16816_F32    R92, R4,  R14, R92, CTRL_MMA(0, 4)
 
 %endif
     ; Wait bar 3 (mask=8): 8 independent k1 HMMAs
-    S_HMMA_16816_F32    R64, R16, R24, R64, CTRL_WAIT(8, 4)
-    S_HMMA_16816_F32    R68, R16, R26, R68, CTRL_ALU(4)
-    S_HMMA_16816_F32    R72, R16, R28, R72, CTRL_ALU(4)
-    S_HMMA_16816_F32    R76, R16, R30, R76, CTRL_ALU(4)
-    S_HMMA_16816_F32    R80, R20, R24, R80, CTRL_ALU(4)
-    S_HMMA_16816_F32    R84, R20, R26, R84, CTRL_ALU(4)
-    S_HMMA_16816_F32    R88, R20, R28, R88, CTRL_ALU(4)
-    S_HMMA_16816_F32    R92, R20, R30, R92, CTRL_ALU(4)
+    S_HMMA_16816_F32    R64, R16, R24, R64, CTRL_MMA(8, 4)
+    S_HMMA_16816_F32    R68, R16, R26, R68, CTRL_MMA(0, 4)
+    S_HMMA_16816_F32    R72, R16, R28, R72, CTRL_MMA(0, 4)
+    S_HMMA_16816_F32    R76, R16, R30, R76, CTRL_MMA(0, 4)
+    S_HMMA_16816_F32    R80, R20, R24, R80, CTRL_MMA(0, 4)
+    S_HMMA_16816_F32    R84, R20, R26, R84, CTRL_MMA(0, 4)
+    S_HMMA_16816_F32    R88, R20, R28, R88, CTRL_MMA(0, 4)
+    S_HMMA_16816_F32    R92, R20, R30, R92, CTRL_MMA(0, 4)
 %if KQ_FRAG
     S_IMAD_WIDE_U32_I R104, R112, 1024, R104, CTRL_ALU(1)
     S_IMAD_WIDE_U32_I R124, R112, 1024, R124, CTRL_ALU(6)
@@ -133,34 +148,34 @@
 ; ============================================================================
 %macro EMIT_HMMA_64x64_BK32_SB 1
     ; k0 LDSM (bar 2) -> 8 HMMAs
-    S_LDSM_16_M88_4     R0,  R96, (%1 + 0x000), CTRL_WR(2, 1)
+    S_LDSM_16_M88_4     R0,  R96, (%1 + 0x000), CTRL_WR_WAIT(2, KQ_MMA_WT, 1)
     S_LDSM_16_M88_4     R4,  R96, (%1 + 0x400), CTRL_WR(2, 1)
     S_LDSM_16_M88_4     R8,  R98, (%1 + 0x000), CTRL_WR(2, 1)
     S_LDSM_16_M88_4     R12, R98, (%1 + 0x400), CTRL_WR(2, 2)
 
-    S_HMMA_16816_F32    R64, R0, R8,  R64, CTRL_WAIT(4, 4)
-    S_HMMA_16816_F32    R68, R0, R10, R68, CTRL_ALU(4)
-    S_HMMA_16816_F32    R72, R0, R12, R72, CTRL_ALU(4)
-    S_HMMA_16816_F32    R76, R0, R14, R76, CTRL_ALU(4)
-    S_HMMA_16816_F32    R80, R4, R8,  R80, CTRL_ALU(4)
-    S_HMMA_16816_F32    R84, R4, R10, R84, CTRL_ALU(4)
-    S_HMMA_16816_F32    R88, R4, R12, R88, CTRL_ALU(4)
-    S_HMMA_16816_F32    R92, R4, R14, R92, CTRL_ALU(6)
+    S_HMMA_16816_F32    R64, R0, R8,  R64, CTRL_MMA(4, 4)
+    S_HMMA_16816_F32    R68, R0, R10, R68, CTRL_MMA(0, 4)
+    S_HMMA_16816_F32    R72, R0, R12, R72, CTRL_MMA(0, 4)
+    S_HMMA_16816_F32    R76, R0, R14, R76, CTRL_MMA(0, 4)
+    S_HMMA_16816_F32    R80, R4, R8,  R80, CTRL_MMA(0, 4)
+    S_HMMA_16816_F32    R84, R4, R10, R84, CTRL_MMA(0, 4)
+    S_HMMA_16816_F32    R88, R4, R12, R88, CTRL_MMA(0, 4)
+    S_HMMA_16816_F32    R92, R4, R14, R92, CTRL_MMA(0, 6)
 
     ; k1 LDSM (bar 2, safe: HMMA sources latched before LDSM writes back!) -> 8 HMMAs
-    S_LDSM_16_M88_4     R0,  R97, (%1 + 0x000), CTRL_WR(2, 1)
+    S_LDSM_16_M88_4     R0,  R97, (%1 + 0x000), CTRL_WR_WAIT(2, KQ_MMA_WT, 1)
     S_LDSM_16_M88_4     R8,  R99, (%1 + 0x000), CTRL_WR(2, 1)
     S_LDSM_16_M88_4     R4,  R97, (%1 + 0x400), CTRL_WR(2, 1)
     S_LDSM_16_M88_4     R12, R99, (%1 + 0x400), CTRL_WR(2, 2)
 
-    S_HMMA_16816_F32    R64, R0, R8,  R64, CTRL_WAIT(4, 4)
-    S_HMMA_16816_F32    R68, R0, R10, R68, CTRL_ALU(4)
-    S_HMMA_16816_F32    R72, R0, R12, R72, CTRL_ALU(4)
-    S_HMMA_16816_F32    R76, R0, R14, R76, CTRL_ALU(4)
-    S_HMMA_16816_F32    R80, R4, R8,  R80, CTRL_ALU(4)
-    S_HMMA_16816_F32    R84, R4, R10, R84, CTRL_ALU(4)
-    S_HMMA_16816_F32    R88, R4, R12, R88, CTRL_ALU(4)
-    S_HMMA_16816_F32    R92, R4, R14, R92, CTRL_ALU(6)
+    S_HMMA_16816_F32    R64, R0, R8,  R64, CTRL_MMA(4, 4)
+    S_HMMA_16816_F32    R68, R0, R10, R68, CTRL_MMA(0, 4)
+    S_HMMA_16816_F32    R72, R0, R12, R72, CTRL_MMA(0, 4)
+    S_HMMA_16816_F32    R76, R0, R14, R76, CTRL_MMA(0, 4)
+    S_HMMA_16816_F32    R80, R4, R8,  R80, CTRL_MMA(0, 4)
+    S_HMMA_16816_F32    R84, R4, R10, R84, CTRL_MMA(0, 4)
+    S_HMMA_16816_F32    R88, R4, R12, R88, CTRL_MMA(0, 4)
+    S_HMMA_16816_F32    R92, R4, R14, R92, CTRL_MMA(0, 6)
 %endmacro
 
 ; ============================================================================
@@ -343,7 +358,7 @@
 ; Parameter %1 = unique label prefix!
 ; ============================================================================
 %macro EMIT_GEMM_64x64_EPILOGUE 1
-    S_NOP               CTRL_YLD(12)                        ; ensure final HMMAs >= 24c done
+    S_NOP               SASS_CTRL(12, 0, 7, 7, KQ_MMA_WT)   ; ensure final HMMAs >= 24c done
     S_BAR_SYNC          CTRL_ALU(6)                         ; all warps done reading SMEM!
 
     S_S2R               R0, SR_TID_X, CTRL_WR(0, 1)
