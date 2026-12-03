@@ -9,7 +9,7 @@
 ;           [64 floats gate + 64 floats up for silu_mul]
 ;           [288 floats x_vec + 8x288 Q8_0 v1 fp32-scale rows (8*324=2592B)
 ;            + 8x288 Q8_0 v2 fp16-scale rows (8*306=2448B)]
-;           K = 288 = two 128-byte 4-block bodies plus one 32-byte tail block
+;           K = TEST_K, with TEST_NB Q8 blocks (TEST_K must be divisible by 32)
 ;   stdout: [64 exp_out] [64 sin_out] [64 cos_out] [64 rope_inv_freq f64 (512B)]
 ;           [128 rmsnorm_out] [64 silu_out] [8 matmul_v1_out] [8 matmul_v2_out]
 ; ============================================================================
@@ -27,7 +27,14 @@ default rel
 %define REQUIRE_AVX_VNNI 0
 %endif
 
-%define IN_TOTAL_BYTES (2048 + 1152 + 2592 + 2448)
+%ifndef TEST_K
+%define TEST_K 288
+%endif
+%define TEST_NB (TEST_K / 32)
+%define MM_X_BYTES (TEST_K * 4)
+%define MM_W1_ROW_BYTES (TEST_K + TEST_NB * 4)
+%define MM_W2_ROW_BYTES (TEST_K + TEST_NB * 2)
+%define IN_TOTAL_BYTES (2048 + MM_X_BYTES + 8 * MM_W1_ROW_BYTES + 8 * MM_W2_ROW_BYTES)
 
 extern sys_write_all
 extern sys_exit_group
@@ -132,7 +139,7 @@ _start:
     mov     rdx, 64
     call    silu_mul_avx2
 
-    ; 6. matmul_q8_0_range (8 rows x 288 cols): v1 fp32 scales + v2 fp16 scales
+    ; 6. matmul_q8_0_range (8 rows x TEST_K cols): v1 fp32 scales + v2 fp16 scales
 %if FAST_Q8 && AVX_VNNI && !AVX1
     ; Unit-test binary bypasses tp_init(), so initialize runtime dispatch here.
     call    matmul_init_cpu_features
@@ -146,7 +153,7 @@ _start:
 %endif
 %if FAST_Q8
     lea     rdi, [rel in_mm_x]
-    mov     rsi, 288
+    mov     rsi, TEST_K
     call    quantize_x_q8_0
 %endif
     xor     edi, edi
@@ -155,7 +162,7 @@ _start:
     lea     rdi, [rel in_mm_w]
     lea     rsi, [rel in_mm_x]
     lea     rdx, [rel out_mm]
-    mov     rcx, 288            ; K
+    mov     rcx, TEST_K          ; K
     xor     r8d, r8d            ; r0 = 0
     mov     r9,  5              ; r1 = 5
     call    matmul_q8_0_range
@@ -236,16 +243,16 @@ f_eps:   dd 1.0e-6
 
 section .bss
 alignb 64
-; Contiguous input block (read in one read_all)
+; Contiguous input block (read in one read_all); TEST_K is a multiple of 32
 in_exp:   resb 256              ; 64 f32
 in_sc:    resb 256              ; 64 f32
 in_rms_x: resb 512              ; 128 f32
 in_rms_w: resb 512              ; 128 f32
 in_gate:  resb 256              ; 64 f32
 in_up:    resb 256              ; 64 f32
-in_mm_x:  resb 1152             ; 288 f32
-in_mm_w:  resb 2592             ; 8 * (288 + 36) v1 fp32 scales
-in_mm_w16: resb 2448            ; 8 * (288 + 18) v2 fp16 scales
+in_mm_x:  resb MM_X_BYTES
+in_mm_w:  resb (8 * MM_W1_ROW_BYTES) ; v1 fp32 scales
+in_mm_w16: resb (8 * MM_W2_ROW_BYTES) ; v2 fp16 scales
 
 alignb 64
 out_exp:  resb 256
