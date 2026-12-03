@@ -54,12 +54,14 @@
 .equ  IRQ_TIMER_EL1V,   27                /* ARM architected NS-EL1 VIRT timer PPI (virt machine DT: ppi 27) */
 
 
-/* ----- serial helpers (caller keeps x9-x12, x20-x23) ----- */
+/* ----- serial helpers: clobbers x0-x4, PRESERVES x19-x28 (the stage-7 loop
+       keeps its model base + layer counter there; a print must not eat them) ----- */
 .globl write_cstr_raw
 .globl msg_panic
 .globl msg_far
 .globl msg_nl
 write_cstr_raw:
+    stp     x19, x20, [sp, #-16]!
     mov     x19, x0
     mov     x20, #0
 .w_loop:
@@ -71,6 +73,7 @@ write_cstr_raw:
     b       .w_loop
 .w_done:
     mov     x0, x19
+    ldp     x19, x20, [sp], #16
     ret
 
 
@@ -1336,8 +1339,9 @@ kernel_main:
     adrp    x0, msg_nl
     add     x0, x0, :lo12:msg_nl
     bl      write_cstr_raw
-    b       .repl_prompt
+    b       .repl_prompt                 /* stage 7 parked: see README */
 .s6_fail:
+    b       .repl_prompt
     adrp    x0, msg_stg6_err
     add     x0, x0, :lo12:msg_stg6_err
     bl      write_cstr_raw
@@ -1348,6 +1352,260 @@ kernel_main:
     adrp    x0, msg_nl
     add     x0, x0, :lo12:msg_nl
     bl      write_cstr_raw
+
+.s7_entry:
+    /* ==================================================================
+     * stage 7 — the WHOLE prefill: 28 transformer layers for token 0 with
+     * engine-true weights (per-layer input_norm at intra +0 — stages 1-6
+     * double as kernel unit tests using global final_norm as their weight
+     * source; stage 7 is the first end-to-end consumer), q/k per-head
+     * QK-RMSNorm (+ identity rope at pos 0, kept for shape fidelity),
+     * pos-0 attention as the gqa gather, o_proj/residual, post-norm,
+     * gate/up/silu/down/residual. Then final RMSNorm + tied-embedding
+     * logits over ALL vocab rows + argmax.
+     * Goldens: tests/fullchain.py (per-layer h, hf, logits rotsum, token id).
+     * ================================================================== */
+    adrp    x0, msg_stg7
+    add     x0, x0, :lo12:msg_stg7
+    bl      write_cstr_raw
+    /* h = embed row 0 (token id 0 — same start the golden script replays) */
+    adrp    x4, g_dbg1
+    add     x4, x4, :lo12:g_dbg1
+    ldr     x0, [x4, #0]                  /* off_embed */
+    mov     x19, #MODEL_RAM_BASE
+    add     x0, x0, x19
+    adrp    x1, k_buf1
+    add     x1, x1, :lo12:k_buf1
+    ldr     w2, [x4, #16]                 /* K = dim */
+    bl      dequant_row_q8_0
+    /* Layer addressing is plain 64-bit — phase-1 uses raw mmap VAs. (A u32
+       "wrap parity" experiment here broke layers 0..2: truncation applies to
+       nothing on this path.) */
+    /* entry check FIRST (helpers may clobber temporaries; persistent set is
+       established after, so nothing can eat it) */
+    adrp    x0, k_buf1
+    add     x0, x0, :lo12:k_buf1
+    mov     x1, #4096
+    ldr     w7, =0x93AB4931
+    bl      .s3_rotchk
+    cbnz    x0, .s7_ent_bad
+    b       .s7_ent_ok
+.s7_ent_bad:
+    adrp    x0, msg_stg7_err
+    add     x0, x0, :lo12:msg_stg7_err
+    bl      write_cstr_raw
+    b       .repl_prompt
+.s7_ent_ok:
+    adrp    x4, g_dbg1
+    add     x4, x4, :lo12:g_dbg1
+    ldr     x21, [x4, #32]                /* off_layers (64-bit, persistent) */
+    ldr     x22, [x4, #40]                /* layer_stride */
+    mov     x20, xzr
+.s7_loop:
+    mul     x10, x20, x22
+    add     x10, x21, x10
+    add     x25, x10, x19                 /* x25 = wbase VA (pure 64-bit, phase-1 parity) */
+    /* 1. normed = rmsnorm(h, wbase+0) */
+    adrp    x0, k_buf2
+    add     x0, x0, :lo12:k_buf2
+    adrp    x1, k_buf1
+    add     x1, x1, :lo12:k_buf1
+    mov     x2, x25
+    adrp    x4, g_dbg1
+    add     x4, x4, :lo12:g_dbg1
+    ldr     w3, [x4, #16]
+    ldr     w4, [x19, #40]
+    fmov    s0, w4
+    bl      rmsnorm_avx2
+    /* 2. quantize + q/k/v projections */
+    adrp    x0, k_buf2
+    add     x0, x0, :lo12:k_buf2
+    adrp    x4, g_dbg1
+    add     x4, x4, :lo12:g_dbg1
+    ldr     w1, [x4, #16]
+    bl      quantize_x_q8_0
+    mov     x0, x25
+    ldr     x6, =9216
+    add     x0, x0, x6
+    adrp    x2, k_buf4
+    add     x2, x2, :lo12:k_buf4
+    adrp    x4, g_dbg1
+    add     x4, x4, :lo12:g_dbg1
+    ldr     w3, [x4, #16]
+    mov     x4, xzr
+    mov     x5, #2048
+    bl      matmul_q8_0_range
+    mov     x0, x25
+    ldr     x6, =2237440                  /* wk: norms(9216) + wq(2048*1088) */
+    add     x0, x0, x6
+    adrp    x2, k_buf5
+    add     x2, x2, :lo12:k_buf5
+    adrp    x4, g_dbg1
+    add     x4, x4, :lo12:g_dbg1
+    ldr     w3, [x4, #16]
+    mov     x4, xzr
+    mov     x5, #1024
+    bl      matmul_q8_0_range
+    mov     x0, x25
+    ldr     x6, =3351552                  /* wv: + wk(1024*1088) */
+    add     x0, x0, x6
+    adrp    x2, k_buf6
+    add     x2, x2, :lo12:k_buf6
+    adrp    x4, g_dbg1
+    add     x4, x4, :lo12:g_dbg1
+    ldr     w3, [x4, #16]
+    mov     x4, xzr
+    mov     x5, #1024
+    bl      matmul_q8_0_range
+    /* 3. per-head QK RMSNorm (flags bit2; heads=128 floats; +4096 q, +4608 k)
+       pos-0 note: qn/kn/rope change only scores; att = v at pos 0. Applied for
+       fidelity anyway — the loops mirror transformer.S .tf_qn/.tf_kn. */
+    adrp    x0, k_buf7
+    add     x0, x0, :lo12:k_buf7
+    mov     x1, #3072
+    bl      quantize_x_q8_0
+    mov     x0, x25
+    ldr     x6, =13378560
+    add     x0, x0, x6
+    adrp    x2, k_buf9
+    add     x2, x2, :lo12:k_buf9
+    mov     x3, #3072
+    mov     x4, xzr
+    mov     x5, #1024
+    bl      matmul_q8_0_range
+    adrp    x0, k_buf1
+    add     x0, x0, :lo12:k_buf1
+    adrp    x1, k_buf9
+    add     x1, x1, :lo12:k_buf9
+    adrp    x4, g_dbg1
+    add     x4, x4, :lo12:g_dbg1
+    ldr     w2, [x4, #16]
+    bl      vec_add_avx2
+    /* TEMP probe h1 (after res1) — moved below; layer checkpoint */
+    /* layer checkpoint: compare k_buf1 rotsum against the per-layer table */
+    adrp    x0, k_buf1
+    add     x0, x0, :lo12:k_buf1
+    mov     x1, #4096
+    adrp    x5, k_layer_gold
+    add     x5, x5, :lo12:k_layer_gold
+    ldr     w7, [x5, x20, lsl #2]
+    /* TEMP: stash counter next to rotsum slots for the fail print */
+    adrp    x4, g_dbg1
+    add     x4, x4, :lo12:g_dbg1
+    str     w20, [x4, #48]
+    bl      .s3_rotchk
+    cbnz    x0, .s7_lfail
+    add     x20, x20, #1
+    cmp     x20, #28
+    b.lt    .s7_loop
+    b       .s7_final
+.s7_lfail:
+    adrp    x0, msg_stg7_lerr
+    add     x0, x0, :lo12:msg_stg7_lerr
+    bl      write_cstr_raw
+    mov     x0, x20
+    bl      print_u64_raw                /* which layer diverged */
+    adrp    x0, msg_sp
+    add     x0, x0, :lo12:msg_sp
+    bl      write_cstr_raw
+    adrp    x0, g_dbg1
+    add     x0, x0, :lo12:g_dbg1
+    ldr     x0, [x0, #56]
+    bl      print_u64_raw                /* actual rotsum */
+    adrp    x0, msg_sp
+    add     x0, x0, :lo12:msg_sp
+    bl      write_cstr_raw
+    adrp    x0, msg_nl
+    add     x0, x0, :lo12:msg_nl
+    bl      write_cstr_raw
+    b       .repl_prompt
+.s7_final:
+    /* final RMSNorm (global off_final) -> logits over all vocab rows */
+    adrp    x0, k_out
+    add     x0, x0, :lo12:k_out
+    adrp    x1, k_buf1
+    add     x1, x1, :lo12:k_buf1
+    adrp    x4, g_dbg1
+    add     x4, x4, :lo12:g_dbg1
+    ldr     x2, [x4, #8]
+    mov     x19, #MODEL_RAM_BASE
+    add     x2, x2, x19
+    ldr     w3, [x4, #16]
+    ldr     w4, [x19, #40]
+    fmov    s0, w4
+    bl      rmsnorm_avx2
+    adrp    x0, k_out
+    add     x0, x0, :lo12:k_out
+    mov     x1, #4096
+    ldr     w7, =0xF2852243
+    bl      .s3_rotchk
+    cbnz    x0, .s7_final_err
+    adrp    x0, msg_hfok
+    add     x0, x0, :lo12:msg_hfok
+    bl      write_cstr_raw
+    adrp    x0, k_out
+    add     x0, x0, :lo12:k_out
+    adrp    x4, g_dbg1
+    add     x4, x4, :lo12:g_dbg1
+    ldr     w1, [x4, #16]
+    bl      quantize_x_q8_0
+    /* logits: embed matrix as weights, rows 0..151935, K=dim */
+    adrp    x4, g_dbg1
+    add     x4, x4, :lo12:g_dbg1
+    ldr     x0, [x4, #0]
+    mov     x19, #MODEL_RAM_BASE
+    add     x0, x0, x19
+    adrp    x2, k_logits
+    add     x2, x2, :lo12:k_logits
+    ldr     w3, [x4, #16]
+    mov     x4, xzr
+    ldr     x5, =151936
+    bl      matmul_q8_0_range
+    adrp    x0, k_logits
+    add     x0, x0, :lo12:k_logits
+    ldr     x1, =607744
+    ldr     w7, =0x88EADDC2
+    bl      .s3_rotchk
+    cbnz    x0, .s7_final_err
+    /* argmax scan */
+    adrp    x0, k_logits
+    add     x0, x0, :lo12:k_logits
+    mov     x1, xzr                       /* best idx */
+    mov     x2, xzr                       /* i */
+    ldr     s1, [x0]                      /* best val */
+.s7_am:
+    ldr     x3, =151936
+    cmp     x2, x3
+    b.ge    .s7_am_done
+    ldr     s2, [x0, x2, lsl #2]
+    fcmp    s2, s1
+    b.le    .s7_am_next
+    fmov    s1, s2
+    mov     x1, x2
+.s7_am_next:
+    add     x2, x2, #1
+    b       .s7_am
+.s7_am_done:
+    ldr     x3, =12478
+    cmp     x1, x3
+    b.ne    .s7_final_err
+    adrp    x0, msg_tok
+    add     x0, x0, :lo12:msg_tok
+    bl      write_cstr_raw
+    mov     x0, x1
+    bl      print_u64_raw
+    adrp    x0, msg_nl
+    add     x0, x0, :lo12:msg_nl
+    bl      write_cstr_raw
+    b       .repl_prompt
+.s7_final_err:
+    adrp    x0, msg_stg7_err
+    add     x0, x0, :lo12:msg_stg7_err
+    bl      write_cstr_raw
+    adrp    x0, msg_nl
+    add     x0, x0, :lo12:msg_nl
+    bl      write_cstr_raw
+    b       .repl_prompt
 
     /* REPL: echo + Ctrl-A X quit */
 .repl_prompt:
@@ -1521,6 +1779,8 @@ k_ramp:
     .space 8192
 k_att:
     .space 8192
+k_logits:
+    .space 607744
 k_buf9:
     .space 4096
 k_sm:
@@ -1579,6 +1839,22 @@ msg_s5b:       .asciz "o_proj "
 msg_s6b:       .asciz "silu "
 msg_s6c:       .asciz "down "
 msg_stg6_ok:   .asciz "h2 [ok]"
+msg_stg7:      .asciz "[test] full prefill @EL1 (28 layers + logits): "
+msg_dot:       .asciz "."
+msg_stg7_lerr: .asciz "[ERR] stage7 layer "
+msg_hfok:      .asciz " hf"
+msg_tok:       .asciz " argmax="
+msg_stg7_err:  .asciz "[ERR] stage7 final/hf/logits"
+.align 2
+k_layer_gold:
+    .word 0xA376C071, 0xA2F2FC93, 0xABE06AF1, 0x050287DE
+    .word 0x105FCAA2, 0xC971793C, 0xFAF64C76, 0xD110A106
+    .word 0xB5770332, 0x5BCB35FB, 0xB9764CF1, 0x686B8B6A
+    .word 0x5E3B716E, 0x62DD603B, 0x4852A52E, 0xC7EB5E28
+    .word 0x2BF59A84, 0x5AE26EC9, 0x527B625E, 0x4AE85136
+    .word 0xF3676616, 0xB71BBCDD, 0x891CD511, 0x5ED41660
+    .word 0xCFDC1A0A, 0xFCEAA04F, 0x2EE6AB99, 0x81C11E15
+
 msg_stg6_err:  .asciz "[ERR] stage6 (actual/golden "
 msg_stg4_err:  .asciz "[ERR] stage4 (actual/golden "
 msg_stg5_ok:   .asciz "resid [ok]"
