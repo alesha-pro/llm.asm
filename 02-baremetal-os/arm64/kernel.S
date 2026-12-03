@@ -1401,6 +1401,12 @@ kernel_main:
     ldr     x21, [x4, #32]                /* off_layers (64-bit, persistent) */
     ldr     x22, [x4, #40]                /* layer_stride */
     mov     x20, xzr
+.s8_copy:                               /* dst x0, src x1, n x2 (bytes, %32==0) */
+    ldp     q10, q11, [x1], #32
+    stp     q10, q11, [x0], #32
+    subs    x2, x2, #32
+    b.ne    .s8_copy
+    ret
 .s7_loop:
     mul     x10, x20, x22
     add     x10, x21, x10
@@ -1494,28 +1500,143 @@ kernel_main:
     add     x24, x24, #1
     cmp     x24, #8
     b.lt    .s7_kn
-    /* 5. GQA gather at pos-0: att[j] = v[((j>>7)>>1)<<7 | (j&127)], j words.
-       softmax over a single position is exactly 1.0 (stage 5 proved it), so the
-       attention output IS the expanded v row — same word-copy loop as stage 5. */
-    adrp    x0, k_att
-    add     x0, x0, :lo12:k_att
+    /* 4b. rope at pos x26 (identity at 0 — skipped then) and write the K/V caches
+       at (l*2 + t); kv-head byte offsets match the attention reads below. */
+    cbz     x26, .s7_no_cs
+    adrp    x0, k_cos
+    add     x0, x0, :lo12:k_cos
+    adrp    x1, k_sin
+    add     x1, x1, :lo12:k_sin
+    adrp    x2, k_invf
+    add     x2, x2, :lo12:k_invf
+    mov     x3, #64
+    mov     x4, x26
+    bl      compute_rope_cs
+    adrp    x0, k_buf4
+    add     x0, x0, :lo12:k_buf4
+    adrp    x1, k_cos
+    add     x1, x1, :lo12:k_cos
+    adrp    x2, k_sin
+    add     x2, x2, :lo12:k_sin
+    mov     x3, #16
+    mov     x4, #128
+    bl      rope_apply_avx2
+    adrp    x0, k_buf5
+    add     x0, x0, :lo12:k_buf5
+    adrp    x1, k_cos
+    add     x1, x1, :lo12:k_cos
+    adrp    x2, k_sin
+    add     x2, x2, :lo12:k_sin
+    mov     x3, #8
+    mov     x4, #128
+    bl      rope_apply_avx2
+.s7_no_cs:
+    mov     x13, x20
+    lsl     x13, x13, #1
+    add     x13, x13, x26
+    lsl     x13, x13, #12
+    adrp    x0, k_kc
+    add     x0, x0, :lo12:k_kc
+    add     x0, x0, x13
+    adrp    x1, k_buf5
+    add     x1, x1, :lo12:k_buf5
+    mov     x2, #4096
+    bl      .s8_copy
+    adrp    x0, k_vc
+    add     x0, x0, :lo12:k_vc
+    add     x0, x0, x13
     adrp    x1, k_buf6
     add     x1, x1, :lo12:k_buf6
-    mov     x2, xzr
-.s7_gth:
-    cmp     x2, #2048
-    b.ge    .s7_gtd
-    lsr     x4, x2, #7                    /* q head */
-    lsr     x5, x4, #1                    /* kv head (16/8 sharing) */
-    lsl     x6, x5, #7                    /* *128 words */
-    and     x7, x2, #127                  /* lane in head */
-    add     x6, x6, x7
-    ldr     w4, [x1, x6, lsl #2]
-    str     w4, [x0, x2, lsl #2]
-    add     x2, x2, #1
-    b       .s7_gth
-.s7_gtd:
-    /* 6. quant att (K=2048), o_proj (W=+4465664), residual 1 */
+    mov     x2, #4096
+    bl      .s8_copy
+    /* 5. general GQA attention over positions 0..x26 (x26 = token index):
+       scores_hh[p] = fmul(dot_f32(q_hh, k_row(l,p,kv)), 1/sqrt(128))
+       prob = softmax(scores, x26+1)
+       att_hh = Σ_p fmaf(prob[p], v_row[j], att_hh)         (scalar FMA, fused)
+       At x26=0 this is bit-identical to the old gather: softmax of one element is
+       exactly 1.0 (stage 5) and fma(1.0, v, +0.0) = v. */
+    adrp    x27, k_buf4
+    add     x27, x27, :lo12:k_buf4
+    mov     x24, xzr                      /* hh */
+.s7_attn_h:
+    lsl     x9, x24, #9
+    add     x10, x27, x9                  /* q head */
+    lsr     x15, x24, #1
+    lsl     x15, x15, #9                  /* kv head byte offset */
+    adrp    x11, k_smh
+    add     x11, x11, :lo12:k_smh
+    mov     x12, xzr                      /* p */
+.s7_sc_p:
+    mov     x13, x20
+    lsl     x13, x13, #1
+    add     x13, x13, x12
+    lsl     x13, x13, #12                 /* (l*2 + p) * 4096 */
+    adrp    x14, k_kc
+    add     x14, x14, :lo12:k_kc
+    add     x14, x14, x15
+    add     x1, x14, x13                  /* k row */
+    mov     x0, x10
+    mov     x2, #128
+    bl      dot_f32_avx2
+    adrp    x14, k_inv_sqrt_hd
+    ldr     s1, [x14, #:lo12:k_inv_sqrt_hd]
+    fmul    s0, s0, s1
+    str     s0, [x11, x12, lsl #2]
+    add     x12, x12, #1
+    cmp     x12, x26
+    b.le    .s7_sc_p
+    adrp    x1, k_smh
+    add     x1, x1, :lo12:k_smh            /* softmax needs its own x0: scores base (row 0) */
+    add     x0, x1, xzr
+    add     x1, x26, #1
+    bl      softmax_avx2
+    /* zero att head dst (k_att2 + hh*512), then per-position fused accumulate */
+    adrp    x16, k_att2
+    add     x16, x16, :lo12:k_att2
+    lsl     x9, x24, #9
+    add     x16, x16, x9                  /* att head out */
+    movi    v9.2d, #0
+    mov     x9, xzr
+.s7_az:
+    add     x18, x16, x9
+    stp     q9, q9, [x18]
+    add     x9, x9, #32
+    cmp     x9, #512
+    b.lt    .s7_az
+    mov     x12, xzr
+.s7_av_p:
+    adrp    x17, k_smh
+    add     x17, x17, :lo12:k_smh
+    ldr     s5, [x17, x12, lsl #2]        /* prob[p] */
+    mov     x13, x20
+    lsl     x13, x13, #1
+    add     x13, x13, x12
+    lsl     x13, x13, #12
+    adrp    x14, k_vc
+    add     x14, x14, :lo12:k_vc
+    add     x14, x14, x15
+    add     x14, x14, x13                 /* v row */
+    mov     x9, xzr
+.s7_ai:
+    ldr     s6, [x14, x9]
+    ldr     s7, [x16, x9]
+    fmadd   s7, s5, s6, s7
+    str     s7, [x16, x9]
+    add     x9, x9, #4
+    cmp     x9, #512
+    b.lt    .s7_ai
+    add     x12, x12, #1
+    cmp     x12, x26
+    b.le    .s7_av_p
+    add     x24, x24, #1
+    cmp     x24, #16
+    b.lt    .s7_attn_h
+    /* quant att from k_att2 */
+    adrp    x0, k_att2
+    add     x0, x0, :lo12:k_att2
+    mov     x1, #2048
+    bl      quantize_x_q8_0
+        /* 6. quant att (K=2048), o_proj (W=+4465664), residual 1 */
     adrp    x0, k_att
     add     x0, x0, :lo12:k_att
     mov     x1, #2048
@@ -1613,6 +1734,10 @@ kernel_main:
     mov     x1, #4096
     adrp    x5, k_layer_gold
     add     x5, x5, :lo12:k_layer_gold
+    cbz     x26, .s8_tbl1
+    adrp    x5, k_layer_gold2
+    add     x5, x5, :lo12:k_layer_gold2
+.s8_tbl1:
     ldr     w7, [x5, x20, lsl #2]
     adrp    x4, g_dbg1
     add     x4, x4, :lo12:g_dbg1
@@ -1625,7 +1750,22 @@ kernel_main:
     add     x20, x20, #1
     cmp     x20, #28
     b.lt    .s7_loop
-    b       .s7_final
+    cbnz    x26, .s7_final
+    /* token 0 complete: cache holds 28x(1) — reload embed for token index 1, reset
+       layer counter, set x26=1 and run the whole stack again. */
+    adrp    x4, g_dbg1
+    add     x4, x4, :lo12:g_dbg1
+    ldr     x5, [x4]                      /* off_embed */
+    ldr     x6, =1088
+    madd    x5, x8, x6, x5                /* x8 = token id for position 1 (set by entry: 872) */
+    add     x0, x5, x19
+    adrp    x2, k_buf1
+    add     x2, x2, :lo12:k_buf1
+    ldr     w1, [x4, #16]
+    bl      dequant_row_q8_0
+    mov     x20, xzr
+    mov     x26, #1
+    b       .s7_loop
 .s7_lfail:
     adrp    x0, msg_stg7_lerr
     add     x0, x0, :lo12:msg_stg7_lerr
@@ -1846,6 +1986,9 @@ kernel_main:
 
 .section .data
 .align 6
+.align 2
+k_inv_sqrt_hd: .word 0x3DB504F3           /* f32(1/sqrt(128)) — phase-1 parity */
+
 k_rope_gold:
     .byte 0,0,0,0,0,0,240,63,112,134,69,142,117,201,233,63
     .byte 15,198,199,252,187,199,228,63,20,166,242,200,221,190,224,63
@@ -1906,6 +2049,14 @@ k_buf8:
 k_ramp:
     .space 8192
 k_att:
+    .space 8192
+k_kc:
+    .space 229376
+k_vc:
+    .space 229376
+k_smh:
+    .space 1024
+k_att2:
     .space 8192
 k_logits:
     .space 607744
@@ -1974,6 +2125,36 @@ msg_hfok:      .asciz " hf"
 msg_tok:       .asciz " argmax="
 msg_stg7_err:  .asciz "[ERR] stage7 final/hf/logits"
 .align 2
+k_layer_gold2:                        /* position-1 per-layer h rotsums (prefill2.py tok1) */
+    .word 0xc25d95ec
+    .word 0x76e424fe
+    .word 0x730e2381
+    .word 0x477011e5
+    .word 0xcc1a72fc
+    .word 0x67020df8
+    .word 0xdceea4be
+    .word 0x579908e4
+    .word 0x2dfa74de
+    .word 0x70a714b7
+    .word 0xb22ae30a
+    .word 0x82093d94
+    .word 0x332be1ae
+    .word 0x9b533872
+    .word 0x588514df
+    .word 0xad24eedd
+    .word 0x6abd14e3
+    .word 0xd1d4daae
+    .word 0xbd612832
+    .word 0x8b837132
+    .word 0xbc33f569
+    .word 0x2dff297c
+    .word 0x61ec72cf
+    .word 0xc6ab23b4
+    .word 0x12643150
+    .word 0x505e5130
+    .word 0xce56b78b
+    .word 0x221db291
+
 k_layer_gold:
     .word 0xA376C071, 0xA2F2FC93, 0xABE06AF1, 0x050287DE
     .word 0x105FCAA2, 0xC971793C, 0xFAF64C76, 0xD110A106
