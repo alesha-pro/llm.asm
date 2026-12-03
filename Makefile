@@ -43,6 +43,7 @@ FAST_Q8 ?= 1
 AVX1    ?= 0
 AVX_VNNI ?= 1  # Runtime-dispatched 256-bit AVX-VNNI kernel (AVX2 fallback)
 REQUIRE_AVX_VNNI ?= 0  # Fail the dedicated kernel test if runtime dispatch is unavailable
+TEST_K ?= 288  # Q8 test width; positive multiple of 32
 # SSE2=1: x86-64 BASELINE build of the bare-metal OS only (`make os`): no AVX/AVX2/FMA/F16C/
 # SSSE3 at all, so it runs on any x86-64 CPU (Core 2, Athlon 64/Phenom, ...). Implies
 # FAST_Q8=1 and uses shared/matmul_sse2.asm. The Linux phases are not ported:
@@ -78,12 +79,12 @@ $(error CHAT_SESSIONS must be an integer from 1 to 4)
 endif
 
 # Stamp file tracks FAST_Q8 / AVX1 / SSE2 compile-time toggles so toggling rebuilds cleanly
-FAST_Q8_STAMP := $(BUILD)/.cfg_q8_$(FAST_Q8)_avx1_$(AVX1)_sse2_$(SSE2)_avxvnni_$(AVX_VNNI)_requirevnni_$(REQUIRE_AVX_VNNI)
+FAST_Q8_STAMP := $(BUILD)/.cfg_q8_$(FAST_Q8)_avx1_$(AVX1)_sse2_$(SSE2)_avxvnni_$(AVX_VNNI)_requirevnni_$(REQUIRE_AVX_VNNI)_testk_$(TEST_K)
 CHAT_SESSIONS_STAMP := $(BUILD)/.chat_sessions_$(CHAT_SESSIONS)
 
 # --- Shared x86-64 NASM modules ---
 SHARED_DIR := shared
-AFLAGS     := -f elf64 -DFAST_Q8=$(FAST_Q8) -DAVX1=$(AVX1) -DAVX_VNNI=$(AVX_VNNI) -DREQUIRE_AVX_VNNI=$(REQUIRE_AVX_VNNI) -I$(SHARED_DIR)/
+AFLAGS     := -f elf64 -DFAST_Q8=$(FAST_Q8) -DAVX1=$(AVX1) -DAVX_VNNI=$(AVX_VNNI) -DREQUIRE_AVX_VNNI=$(REQUIRE_AVX_VNNI) -DTEST_K=$(TEST_K) -I$(SHARED_DIR)/
 
 # --- Phase 1: Qwen3-0.6B Linux Inference Engine (12 KB static ELF) ---
 P1_DIR  := 01-qwen3-inference
@@ -164,11 +165,14 @@ inference: $(TARGET)
 
 test-math: $(TEST)
 
-# Build both Q8 matmul variants and compare FP32/FP16-scale outputs on one input.
+# Exercise exact two-block K and all possible Q8_0 residual sizes (0/32/64/96).
 test-avx-vnni:
-	$(MAKE) BUILD=build-avx2 AVX_VNNI=0 test-math
-	$(MAKE) BUILD=build-vnni AVX_VNNI=1 REQUIRE_AVX_VNNI=1 test-math
-	python3 scripts/test_math.py build-vnni/test_math build-avx2/test_math
+	@set -e; for k in 256 288 320 352; do \
+		echo "===== AVX2/VNNI differential test: K=$k ====="; \
+		$(MAKE) --no-print-directory BUILD=build-avx2-k$k TEST_K=$k AVX_VNNI=0 test-math; \
+		$(MAKE) --no-print-directory BUILD=build-vnni-k$k TEST_K=$k AVX_VNNI=1 REQUIRE_AVX_VNNI=1 test-math; \
+		python3 scripts/test_math.py build-vnni-k$k/test_math build-avx2-k$k/test_math $k; \
+	done
 
 $(BUILD):
 	mkdir -p $(BUILD)
