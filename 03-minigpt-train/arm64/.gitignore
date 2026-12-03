@@ -1,3 +1,6 @@
 test_sgemm-a64
 *.o
 test_kernels-a64
+test_model-a64
+model.o
+tests/test_model.o
