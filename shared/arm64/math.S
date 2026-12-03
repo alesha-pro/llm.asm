@@ -353,6 +353,14 @@ compute_rope_cs:
     fcvt    s1, d1
     str     s0, [x20, x23, lsl #2]          /* sin_out[i] */
     str     s1, [x19, x23, lsl #2]          /* cos_out[i] */
+    add     x5, x23, x22
+    str     s0, [x20, x5, lsl #2]           /* sin[i + half] — rope_apply reads a full
+                                             hd-float block per head; the replication
+                                             is part of the table contract (see the
+                                             stage-4 comment). The x86 host-side table
+                                             came pre-replicated from the .bin; the ARM
+                                             bare-metal builder must replicate too. */
+    str     s1, [x19, x5, lsl #2]           /* cos[i + half] */
     add     x23, x23, #1
     b       .Lcr_lp
 .Lcr_done:
@@ -376,8 +384,8 @@ rope_apply_avx2:
 .Lra_dim:
     cmp     x16, x9
     b.hs    .Lra_next
-    ldr     q0, [x0, x16]
-    ldr     q1, [x11, x16]
+    ldr     q0, [x0, x16]                   /* orig lo */
+    ldr     q1, [x11, x16]                  /* orig hi */
     ldr     q2, [x1, x16]
     ldr     q3, [x2, x16]
     fmul    v4.4s, v0.4s, v2.4s
