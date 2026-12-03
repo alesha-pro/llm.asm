@@ -10,6 +10,9 @@ import numpy as np
 def main():
     bin_path = sys.argv[1] if len(sys.argv) > 1 else "build/test_math"
     compare_bin = sys.argv[2] if len(sys.argv) > 2 else None
+    K = int(sys.argv[3]) if len(sys.argv) > 3 else 288
+    if K <= 0 or K % 32:
+        raise ValueError("K must be a positive multiple of 32")
     rng = np.random.default_rng(12345)
 
     # 1. expf inputs: cover [-100, +20] including edge cases, negatives, zeros, large neg
@@ -35,9 +38,9 @@ def main():
     ])
     in_up = rng.normal(0.0, 2.0, size=64).astype(np.float32)
 
-    # 5. matmul Q8_0 (8 rows x 288 cols): v1 fp32 scales + v2 fp16 scales
-    #    K = 288 runs two 128-byte 4-block bodies and one 32-byte tail block
-    K, NB = 288, 9
+    # 5. matmul Q8_0 (8 rows x K cols): v1 fp32 scales + v2 fp16 scales
+    #    The Makefile sweeps K=256/288/320/352 to cover all 32-byte tails.
+    NB = K // 32
     in_mm_x = rng.normal(0.0, 1.5, size=K).astype(np.float32)
     w_f32 = rng.normal(0.0, 0.5, size=(8, K)).astype(np.float32)
     wb = w_f32.reshape(8, NB, 32)
