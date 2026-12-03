@@ -10,7 +10,7 @@ This note documents the Linux-static `00-engine` port (`qwen35-moe`, `dense`, `m
    - Copy: `0xC6B5` (`AMPERE_DMA_COPY_A`, replacing `0xC7B5`)
 2. **Unified R615 / R580 Runtime NVRM ABI:**
    - `NV_CHANNEL_ALLOC_PARAMS` is `376` bytes in R610/R615+ (`hUserdMemory` at `+36`, `userdOffset` at `+72`, `engineType` at `+136`) and `368` bytes in R580 (`+32`, `+64`, `+128`).
-   - Under `ARCH=sm80`, `nvrm.asm` tries R615 (`376` bytes) first and automatically falls back to R580 (`368` bytes) at runtime, so a single static binary works unmodified on both R615 and R580 drivers (Stock NVIDIA and `nvidia_rs.ko`).
+   - `nvrm.asm` (`alloc_gpfifo_channel`) tries R610/R615 (`376` bytes) first and falls back to the `368`-byte R580/R595 layout on `NV_ERR_INVALID_ARGUMENT` (`0x1f`) / `NV_ERR_INVALID_PARAM_STRUCT` (`0x20`), so a single static binary works unmodified across R615, R595, and R580 drivers (Stock NVIDIA and `nvidia_rs.ko`).
    - Skip vGPU-only `NV_ESC_RM_MAP_MEMORY_DMA` (`0x57`), which bare-metal GSP-RM rejects with `NV_ERR_INVALID_FUNCTION` (`0x2a`); `UVM_MAP_EXTERNAL_ALLOCATION` installs the GPU MMU PTEs directly.
    - Clear `NVOS32_ALLOC_FLAGS_MAP_NOT_REQUIRED` (`0x00014101`) when allocating CPU BAR1-mappable VRAM.
 3. **QMD Format (`NVC6C0_QMDV02_04`, not `QMDV03_00`):**
@@ -38,8 +38,11 @@ This note documents the Linux-static `00-engine` port (`qwen35-moe`, `dense`, `m
 ## Build & Verify
 
 ```sh
-# Build static GA100 (SM80) qwen35-moe engine (zero libc, zero libcuda.so)
-make -C 00-engine TARGET=nvidia-ga100 bin/qwen35
+# Build all Linux-static GA100 (SM80) binaries into 00-engine/bin/ (skips UEFI EFI)
+make -C 00-engine TARGET=nvidia-ga100
+
+# Verify SM80 SASS encodings across dense and qwen35-moe:
+make -C 00-engine TARGET=nvidia-ga100 verify-sass
 
 # Or directly with full SM80 SASS & hazard verification:
 make -C 00-engine/kernels/sm86/qwen35-moe ARCH=sm80 verify
@@ -50,7 +53,7 @@ make -C 00-engine/kernels/sm86/multi-arch ARCH=sm80
 make -C 00-engine/runtime/http-server
 
 # Build standalone 256-thread GA100 QMDV02_04 + I2F hardware smoke test:
-make -C 00-engine/kernels/sm86/qwen35-moe ARCH=sm80 build/smoke_sm80
+make -C 00-engine/kernels/sm86/qwen35-moe ARCH=sm80 smoke_sm80
 ```
 
 Default `ARCH=sm86` builds of `qwen35-moe`, `dense`, and `multi-arch` keep `.text`, `.rodata`, and `.data` byte-for-byte identical to upstream.

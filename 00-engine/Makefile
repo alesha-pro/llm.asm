@@ -7,6 +7,8 @@ include targets/$(TARGET).mk
 BIN     := bin
 GPU_KERNEL_DIR ?= $(GPU_ISA)
 SASS_ARCH      ?= $(shell echo $(GPU_ISA) | tr a-z A-Z)
+KERNEL_ARCH    ?= sm86
+KERNEL_BUILD   := build$(if $(filter-out sm86,$(KERNEL_ARCH)),-$(KERNEL_ARCH),)
 KERNELS := kernels/$(GPU_KERNEL_DIR)
 RUNTIME := runtime
 
@@ -35,16 +37,16 @@ $(BIN):
 	mkdir -p $(BIN)
 
 $(BIN)/asm-llm-gpu: FORCE | $(BIN)
-	$(MAKE) -C $(KERNELS)/dense
-	cp -f $(KERNELS)/dense/build/asm-llm-gpu $@
+	$(MAKE) -C $(KERNELS)/dense ARCH=$(KERNEL_ARCH)
+	cp -f $(KERNELS)/dense/$(KERNEL_BUILD)/asm-llm-gpu $@
 
 $(BIN)/qwen35: FORCE | $(BIN)
-	$(MAKE) -C $(KERNELS)/qwen35-moe $(if $(QWEN35_ARCH),ARCH=$(QWEN35_ARCH),)
-	cp -f $(KERNELS)/qwen35-moe/build/qwen35 $@
+	$(MAKE) -C $(KERNELS)/qwen35-moe ARCH=$(KERNEL_ARCH)
+	cp -f $(KERNELS)/qwen35-moe/$(KERNEL_BUILD)/qwen35 $@
 
 $(BIN)/multi-arch: FORCE | $(BIN)
-	$(MAKE) -C $(KERNELS)/multi-arch
-	cp -f $(KERNELS)/multi-arch/build/multi-arch $@
+	$(MAKE) -C $(KERNELS)/multi-arch ARCH=$(KERNEL_ARCH)
+	cp -f $(KERNELS)/multi-arch/$(KERNEL_BUILD)/multi-arch $@
 
 $(BIN)/asm-llm-server: FORCE | $(BIN)
 	$(MAKE) -C $(RUNTIME)/http-server
@@ -85,8 +87,8 @@ endif
 
 verify-sass: $(BIN)/asm-llm-gpu $(BIN)/qwen35
 	python3 tools/sass-toolchain/sass.py verify --arch $(SASS_ARCH) $(if $(NVDISASM),--nvdisasm "$(NVDISASM)",) \
-		$(KERNELS)/dense/build/kernels_sm86.o \
-		$(KERNELS)/qwen35-moe/build/kernels.o
+		$(KERNELS)/dense/$(KERNEL_BUILD)/kernels_sm86.o \
+		$(KERNELS)/qwen35-moe/$(KERNEL_BUILD)/kernels.o
 
 test-cpu: engine
 	$(MAKE) -C $(RUNTIME)/http-server test

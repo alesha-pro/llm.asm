@@ -66,7 +66,7 @@ make iso MODEL=/path/to/Qwen3.5-0.8B-Q8_0.gguf TARGET=<your-target>
 ## 3. Architecture Notes by Upcoming Target
 
 ### NVIDIA Ampere GA100 (`SM80` - A100 / CMP 170HX)
-- **Linux-Static Path:** Supported for `qwen35-moe` via `TARGET=nvidia-ga100` (`ARCH=sm80`). See [`PORTING_GA100.md`](PORTING_GA100.md) for the `0xC6C0`/`0xC6B5`/`0xC561` classes, `QMDV02_04` descriptor layout, and `SM80` `I2F` XU scoreboard schedule.
+- **Linux-Static Path:** Supported for `qwen35-moe`, `dense`, and `multi-arch` via `TARGET=nvidia-ga100` (`ARCH=sm80`). See [`PORTING_GA100.md`](PORTING_GA100.md) for the `0xC6C0`/`0xC6B5`/`0xC561` classes, `QMDV02_04` descriptor layout, and `SM80` `I2F` XU scoreboard schedule.
 
 ### NVIDIA Ada Lovelace (`SM89` — RTX 4090 / 4080 / 4070 / L40S) — Linux-Static Verified!
 - **Linux-Static NVRM Path (unified binary):** Already supported out of the box with zero compile-time flags (`make TARGET=nvidia-ad10x` or default `make`). `kernels/sm86/dense/nvrm.asm` auto-detects `ADA_COMPUTE_A` (`0xC9C0`, QMD DW51 `SASS_VERSION=0x89`) vs `AMPERE_COMPUTE_B` (`0xC7C0`, `SASS_VERSION=0x86`) and both R610 (376 B) and R595 (368 B) `NV_CHANNEL_ALLOC_PARAMS` at runtime. See [`PORTING_SM89.md`](PORTING_SM89.md) for live L40S verification and benchmarks.

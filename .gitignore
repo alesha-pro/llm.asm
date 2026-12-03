@@ -10,6 +10,7 @@
 *.r1m
 *.sqlite*
 build/
+build-*/
 00-engine/bin/
 runs/
 models/

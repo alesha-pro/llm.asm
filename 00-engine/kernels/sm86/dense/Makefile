@@ -4,8 +4,8 @@
 NASM      := nasm
 LD        := ld
 SHARED    := ../../../../shared
-BUILD     := build
 ARCH ?= sm86
+BUILD     := build$(if $(filter-out sm86,$(ARCH)),-$(ARCH),)
 ifeq ($(ARCH),sm80)
 ARCH_ASMFLAGS := -DGPU_TARGET_GA100 -DSM80_ZERO_I2F
 else
@@ -89,4 +89,4 @@ test-hello: $(BUILD)/nvrm.o | $(BUILD)
 	$(BUILD)/test_hello
 
 clean:
-	rm -rf $(BUILD)
+	rm -rf build build-*

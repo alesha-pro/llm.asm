@@ -31,8 +31,15 @@ _start:
     cmp     qword [rsp], 2
     jb      .gpu_idx_ok
     mov     rax, [rsp + 16]
-    movzx   r15d, byte [rax]
-    sub     r15d, "0"
+.parse_gpu:
+    movzx   edx, byte [rax]
+    sub     edx, "0"
+    cmp     edx, 9
+    ja      .gpu_idx_ok
+    imul    r15d, r15d, 10
+    add     r15d, edx
+    inc     rax
+    jmp     .parse_gpu
 .gpu_idx_ok:
     lea     rdi, [rel msg_banner]
     call    sys_write_str

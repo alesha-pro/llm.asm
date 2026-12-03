@@ -1,7 +1,7 @@
 BASE := ../dense
 SHARED := ../../../../shared
-BUILD := build
 ARCH ?= sm86
+BUILD := build$(if $(filter-out sm86,$(ARCH)),-$(ARCH),)
 ifeq ($(ARCH),sm80)
 ARCH_UPPER := SM80
 ARCH_ASMFLAGS := -DGPU_TARGET_GA100 -DSM80_ZERO_I2F -DGA100_DELTA_1W -DGA100_Q8_PIPE -DGA100_FUSE_DECODE
@@ -12,10 +12,10 @@ endif
 ASM := nasm $(ARCH_ASMFLAGS) $(ASMFLAGS) -Werror -f elf64 -I./ -I$(BUILD)/ -I../../../runtime/http-server/ -I$(BASE)/ -I$(SHARED)/
 DISASM ?= nvdisasm
 OBJS := $(addprefix $(BUILD)/,main.o kernels.o nvrm.o math.o syscalls.o tokenizer.o pretok.o)
-.PHONY: all verify clean
+.PHONY: all verify clean smoke_sm80
 all: $(BUILD)/qwen35
 clean:
-	rm -rf $(BUILD)
+	rm -rf build build-*
 $(BUILD):
 	mkdir -p $@
 $(BUILD)/main.o: main.asm $(wildcard *.inc) gguf_qwen35.asm $(wildcard host_*.asm) | $(BUILD)
@@ -40,8 +40,11 @@ $(BUILD)/qwen35: $(OBJS)
 	ld -static -nostdlib -z noexecstack -o $@ $^
 $(BUILD)/smoke_sm80.o: smoke_sm80.asm $(BASE)/nvrm_consts.inc $(BASE)/sass_sm86.inc | $(BUILD)
 	nasm -DGPU_TARGET_GA100 $(ASMFLAGS) -Werror -f elf64 -I./ -I$(BASE)/ -I$(SHARED)/ -o $@ $<
-$(BUILD)/smoke_sm80: $(BUILD)/smoke_sm80.o $(BUILD)/nvrm.o $(BUILD)/syscalls.o
+$(BUILD)/nvrm_sm80.o: $(BASE)/nvrm.asm $(BASE)/nvrm_consts.inc | $(BUILD)
+	nasm -DGPU_TARGET_GA100 $(ASMFLAGS) -Werror -f elf64 -I./ -I$(BASE)/ -I$(SHARED)/ -o $@ $<
+$(BUILD)/smoke_sm80: $(BUILD)/smoke_sm80.o $(BUILD)/nvrm_sm80.o $(BUILD)/syscalls.o
 	ld -static -nostdlib -z noexecstack -o $@ $^
+smoke_sm80: $(BUILD)/smoke_sm80
 verify: $(BUILD)/qwen35
 	objcopy -O binary -j .rodata $(BUILD)/kernels.o $(BUILD)/$(ARCH).bin
 	$(DISASM) -b $(ARCH_UPPER) $(BUILD)/$(ARCH).bin >$(BUILD)/$(ARCH).dis

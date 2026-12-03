@@ -5,8 +5,10 @@
 
 TARGET_NAME       := nvidia-ga100
 GPU_VENDOR        := nvidia
-GPU_ISA           := sm86
-QWEN35_ARCH       := sm80
+GPU_ISA           := sm80
+GPU_KERNEL_DIR    := sm86
+SASS_ARCH         := SM80
+KERNEL_ARCH       := sm80
 GPU_DRIVER        := nvidia_ga100
 GSP_FIRMWARE      ?= /lib/firmware/nvidia/580.178.04/gsp_ga10x.bin
 BAREMETAL_DEFINES := -DQWEN35_ENGINE -DGPU_TARGET_GA100
