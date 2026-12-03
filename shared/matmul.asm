@@ -1536,6 +1536,7 @@ matmul_detect_vnni:
     cmp     eax, 7
     jb      .dno
     mov     eax, 1
+    xor     ecx, ecx
     cpuid
     bt      ecx, 27                     ; OSXSAVE
     jnc     .dno
