@@ -422,32 +422,45 @@ enable_avx_fpu:
     or      eax, (1 << 9) | (1 << 10) | (1 << 18) ; OSFXSR | OSXMMEXCPT | OSXSAVE
     mov     cr4, rax
 
-    ; AVX-512 state (opmask, ZMM_Hi256, Hi16_ZMM) too when the CPU has it:
-    ; EVEX instructions (the AVX512-VNNI batched matmul) #UD without it
+    ; Enable AVX-512 XCR0 state only when the CPU advertises AVX512F and
+    ; CPUID leaf 0xD reports all opmask/ZMM state components. Never query
+    ; leaf 0xD on processors whose maximum basic leaf is lower.
 %ifndef VNNI
 %define VNNI 1
 %endif
 %if VNNI && AVX1 == 0
     push    rbx
-    mov     eax, 0x0D                   ; XSAVE leaf: supported XCR0 bits
+    xor     ebx, ebx
+    xor     eax, eax
+    cpuid
+    cmp     eax, 0x0D
+    jb      .xcr_no_zmm
+    mov     eax, 7
+    xor     ecx, ecx
+    cpuid
+    test    ebx, (1 << 16)             ; AVX512F
+    jz      .xcr_no_zmm
+    mov     eax, 0x0D
     xor     ecx, ecx
     cpuid
     mov     ebx, eax
-    and     ebx, 0xE0                   ; opmask | ZMM_Hi256 | Hi16_ZMM
+    and     ebx, 0xE0                  ; opmask | ZMM_Hi256 | Hi16_ZMM
     cmp     ebx, 0xE0
-    je      .xcr_avx512
+    jne     .xcr_no_zmm
+    jmp     .xcr_set
+.xcr_no_zmm:
     xor     ebx, ebx
-.xcr_avx512:
-    xor     ecx, ecx                    ; XCR0
+.xcr_set:
+    xor     ecx, ecx                  ; XCR0
     xgetbv
-    or      eax, 7                      ; x87 (bit 0) | SSE (bit 1) | AVX (bit 2)
-    or      eax, ebx                    ; + AVX-512 state if supported
+    or      eax, 7                     ; x87 | SSE | AVX
+    or      eax, ebx                   ; add AVX-512 state only when supported
     xsetbv
     pop     rbx
 %else
-    xor     ecx, ecx                    ; XCR0
+    xor     ecx, ecx
     xgetbv
-    or      eax, 7                      ; x87 (bit 0) | SSE (bit 1) | AVX (bit 2)
+    or      eax, 7
     xsetbv
 %endif
 %endif
