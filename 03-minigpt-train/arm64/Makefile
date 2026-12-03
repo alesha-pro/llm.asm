@@ -28,12 +28,13 @@ $(ARM64_SHARED)/syscalls.o:
 tests/test_sgemm.o: tests/test_sgemm.S sgemm.S
 	$(AS) $(ASFLAGS) -I. tests/test_sgemm.S -o tests/test_sgemm.o
 
-test: test_sgemm-a64 test_kernels-a64
+test: test_sgemm-a64 test_kernels-a64 test_model-a64
 	python3 tests/test_sgemm.py
 	python3 tests/test_kernels.py
+	python3 tests/model_test.py
 
 clean:
-	rm -f *.o tests/*.o test_sgemm-a64 test_kernels-a64
+	rm -f *.o tests/*.o test_sgemm-a64 test_kernels-a64 test_model-a64
 .PHONY: all test clean
 
 test_model-a64: tests/test_model.o model.o kernels.o sgemm.o $(ARM64_SHARED)/math.o $(ARM64_SHARED)/syscalls.o

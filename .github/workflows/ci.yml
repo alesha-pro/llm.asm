@@ -141,3 +141,32 @@ jobs:
           name: serial-logs-${{ matrix.size }}
           path: build/ci-logs/
           if-no-files-found: ignore
+
+  # AArch64: the Pi4 (ARMv8.0 / Cortex-A72) baseline.  Native arm runner,
+  # no emulation for the unit suites; builds every ISA variant too.
+  arm64:
+    name: arm64 (Pi4 baseline + ISA variants)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            binutils-aarch64-linux-gnu python3-numpy \
+            qemu-user
+      - name: Phase 1 arm64 (inference core + math selftest)
+        run: make -C 01-qwen3-inference/arm64 test
+      - name: Phase 3 arm64 (sgemm, kernels, trainer model)
+        run: make -C 03-minigpt-train/arm64 test
+      - name: Phase 2 arm64 bare-metal kernel builds
+        run: make -C 02-baremetal-os/arm64
+      - name: ISA variants build clean (v82 / v86 / v88)
+        run: |
+          for isa in v82 v86 v88; do
+            make -C 03-minigpt-train/arm64 clean >/dev/null
+            make -C 03-minigpt-train/arm64 test_model-a64 ISA=${isa}
+            make -C 01-qwen3-inference/arm64 all ISA=${isa}
+          done
+          echo "ISA matrix OK"
