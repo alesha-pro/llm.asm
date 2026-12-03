@@ -144,6 +144,16 @@ jobs:
             --expect-quant "$EXPECT_QUANT" \
             $REPLY_CHECK --max-tokens 8 --min-decode-toks 1.0 \
             --log "build/ci-logs/gen-$SIZE-$QUANT.log"
+      - name: Batched prefill at 128-token boundary (Q8_0)
+        if: matrix.quant == 'q8_0'
+        run: |
+          mkdir -p build/ci-logs
+          PROMPT="$(python3 -c 'print(("the quick brown fox jumps over the lazy dog. " * 24).strip())')"
+          python3 scripts/test_qemu_boot.py gen --accel kvm \
+            --model "$MODEL" --ram "$RAM" --expect-model "$EXPECT_MODEL" \
+            --expect-quant "$EXPECT_QUANT" --prompt "$PROMPT" \
+            --max-tokens 8 --min-prefill-toks 128 \
+            --log "build/ci-logs/batch-prefill-$SIZE.log"
 
       - name: Build the GRUB ISO and boot it
         if: matrix.size == '0.6b' && matrix.quant == 'q8_0'
