@@ -906,6 +906,19 @@ gpu_qmd_to_v5:
 
     or      qword [r12 + (QMD5_MAJOR_BIT >> 3)], (5 << (QMD5_MAJOR_BIT & 7))
     or      qword [r12 + (QMD5_TYPE_BIT >> 3)], (2 << (QMD5_TYPE_BIT & 7))   ; GRID_CTA
+    ; SM120 keeps two registers per thread for itself: a kernel that uses R0..R(n-1)
+    ; needs REGISTER_COUNT n + 2, or its top two registers read as zero.
+    movzx   eax, word [r12 + (QMD5_REGS_BIT >> 3)]
+    mov     ecx, eax
+    and     eax, 0x1ff
+    add     eax, 2
+    cmp     eax, 255
+    jbe     .regs_ok
+    mov     eax, 255
+.regs_ok:
+    and     ecx, ~0x1ff
+    or      ecx, eax
+    mov     [r12 + (QMD5_REGS_BIT >> 3)], cx
     test    byte [rbx + QMD_DEP0_CTRL_OFF], 1                                 ; v03 DEPENDENT_QMD0_ENABLE
     jz      .done
     mov     rax, r13

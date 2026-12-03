@@ -6,6 +6,7 @@
 %define QMD5_DEP0_PTR_BIT       384
 %define QMD5_MAJOR_BIT          468   ; width 4, value 5
 %define QMD5_TYPE_BIT           151   ; width 3, GRID_CTA = 2
+%define QMD5_REGS_BIT           1128  ; width 9
 qmd5_rows:
     dw  128,  144
     db  6, 0            ; QMD_GROUP_ID -> QMD_GROUP_ID
