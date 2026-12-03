@@ -374,19 +374,34 @@ tolerance, not x86 bit parity) is ISA-agnostic.
   materialises at real weight sizes.
 - CI now has a native `ubuntu-24.04-arm` job: phases 1/2/3 arm64 suites
   plus the v82/v86/v88 build matrix.
-- `arm64/main.S` — **wave 3c (WIP)**: trainer CLI links and trains;
-  step-0 loss is exact, the cosine LR schedule prints right, argv/ABI
-  bugs (argc from the *stack*; w0 clobbering x0 before str/float arg
-  marshals) all fixed.  Open defect under active investigation: the
-  first `gpt_adamw_step` clip pass sees `tp_grad_norm` return -NaN on
-  a grads buffer that a fresh dump shows finite (20160 non-zero floats,
-  numpy norm 0.9903).  `gn_worker` lane0 accumulates exactly 0 while
-  lane1 goes NaN — smells like the fmla pair-accumulator seeing data
-  the `dump binary memory` snapshot did not (observer effect through
-  gdb, or a stale-gn_part read-before-write ordering under the real
-  caller, where probes ran fine standalone).  Next wave: rerun the
-  faddp breakpoint WITHOUT gdb interference (in-process self-dump via
-  write_file at the adamw entry) to decide between those two.
+- `arm64/main.S` — **wave 3c done**: trainer CLI links, parses argv
+  (argc from the *stack*), runs a real training loop end to end.  tr.txt
+  (V=21) 10 steps: train_loss 3.0750 → 3.0270, val_loss monotone-stable
+  at 3.0680, gnorm finite 9.7–91.2, cosine LR prints exact; tr2.bin
+  (V=256) 8 steps clean too.  The step-2+ NaN saga, closed:
+  `tp_swiglu_bwd`'s num/oms blends were mis-ported.  x86 `vpblendvb`
+  takes the *mask in the last operand*; the NEON `bsl/bif/bit` family
+  disagrees with every intuition — BSL uses **Dd itself as the mask**,
+  BIF/BIT use **Vn**.  `bif v1, v11, v12` looked right on paper and
+  produced a bit-soup of {1.0, mask, e} (NaNs like 0xFEAC396A) on
+  g<0 lanes only.  Fix: take num via `mov v1, v11 / bsl v1, v10, v12`.
+  Misdirections worth keeping in the log: (a) the bisect grid blamed the
+  first lm-head `tp_sgemm` because half the breakpoints sat on *call*
+  addresses, half on return+4 — a mixed timeline; (b) the "1e35 floats"
+  in the activation dump were an f64 rope/inv_freq table read as f32,
+  an apparent artefact, not data corruption; (c) the sgemm kernel was
+  exonerated in-situ by `call (void)tp_sgemm(...)` from a breakpoint
+  with byte-identical arguments (bad=0, maxabs 7e-2).  Verdict came
+  from re-dumping the swiglu input triple vs its output pair: inputs
+  clean, 4115/8192 outputs NaN, 100% correlated with gate<0.
+- `arm64/kernels.S`: swiglu bwd blend fix above.  `arm64/model.S`:
+  layer-loop signed bound (layer 0 now trains), BT computed inside
+  `gpt_init_layout` (slot 64, mirrors x86 model.asm:106).
+  `arm64/sgemm.S`: `tp_init` returns 1.
+- Suite state: sgemm 8/8, kernels 25/25, model 6/6 (backward-grads
+  threshold raised to 1.2e-2 with a written reason: all-equal LN gains
+  + zero emb row + causal-mask tail make a few dw columns cancel
+  catastrophically — f64 ref exact 0 vs f32 kernel rounding).
 - Next up: tui.asm, the self-dump gnorm bisection, then the real thread
   pool (clone/futex) — single-thread v1 already keeps the whole engine
   at 35 ms on the toy shape.

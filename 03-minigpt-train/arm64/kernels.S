@@ -575,7 +575,7 @@ swf_worker:                             /* act = g * sig * u, sig = num/(1+e) */
     ldr     q10, [x9]
     movi    v11.2d, #0
     fcmgt   v11.4s, v11.4s, v6.4s       /* lanes g < 0 */
-    bsl     v11.16b, v0.16b, v10.16b    /* num = g<0 ? e : 1 */
+    bsl     v11.16b, v0.16b, v10.16b    /* num = g<0 ? e : 1  (BSL: Dd=mask, 1-lanes keep Vn) */
     fadd    v0.4s, v0.4s, v10.4s        /* den = 1 + e */
     fdiv    v1.4s, v10.4s, v0.4s        /* inv */
     fmul    v11.4s, v11.4s, v1.4s       /* sig */
@@ -641,8 +641,8 @@ swb_worker:
     mov     v12.16b, v0.16b             /* e */
     fadd    v0.4s, v0.4s, v10.4s
     fdiv    v13.4s, v10.4s, v0.4s       /* inv */
-    mov     v1.16b, v10.16b
-    bif     v1.16b, v11.16b, v12.16b    /* num = m ? e : 1 */
+    mov     v1.16b, v11.16b
+    bsl     v1.16b, v10.16b, v12.16b    /* num = m ? e : 1  (BSL: Dd=mask, 1-lanes take Vm) */
     fmul    v1.4s, v1.4s, v13.4s        /* sig */
     mov     v2.16b, v12.16b
     bit     v2.16b, v11.16b, v10.16b    /* m ? 1 : e */

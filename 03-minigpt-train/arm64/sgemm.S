@@ -33,6 +33,7 @@
 
     .globl tp_init
 tp_init:
+    mov     x0, #1                      /* v1 pool: 1 worker slot (the caller) */
     ret
     .globl tp_shutdown
 tp_shutdown:

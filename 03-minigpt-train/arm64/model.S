@@ -140,6 +140,11 @@ gpt_init_layout:
     ldr     d0, [x8, #MD_ONE]
     str     d0, [x19, #TRN_B1_POW]
     str     d0, [x19, #TRN_B2_POW]
+    /* BT = SEQ*BATCH (x86 model.asm:106 counterpart) */
+    ldr     x8, [x19, #TRN_SEQ]
+    ldr     x10, [x19, #TRN_BATCH]
+    mul     x8, x8, x10
+    str     x8, [x19, #TRN_BT]
     /* per-layer activation offsets (cursor x0) */
     ldr     x8, [x19, #TRN_BT]   /* BT */
     mov     x9, x8
@@ -987,7 +992,8 @@ gpt_backward:
     stur    x9, [sp, #176]
 .gb_lp:
     ldur    x0, [sp, #176]
-    cbz     x0, .gb_after_layers
+    cmp     x0, #0
+    b.lt    .gb_after_layers
     /* cur_w 184, cur_dw 192, cur_a 200, cur_xin 208 */
     ldr     x2, [x19, #TRN_LAYER_PARAMS]
     mul     x2, x0, x2
