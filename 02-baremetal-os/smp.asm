@@ -30,6 +30,9 @@ extern q8b_n
 %if FAST_Q8
 extern quantize_x_q8_0
 extern gqa_attn_range
+%if !AVX1 && AVX_VNNI
+extern matmul_init_cpu_features
+%endif
 %endif
 %ifdef QWEN35
 extern deltanet_heads_range
@@ -104,6 +107,10 @@ smp_init:
     push    r15
 
     mov     r12, rdi                    ; requested max_threads (0 = all)
+%if FAST_Q8 && !AVX1 && AVX_VNNI
+    ; Bare metal uses smp_init rather than Linux tp_init: detect on BSP before APs start.
+    call    matmul_init_cpu_features
+%endif
 
     ; Initialize thread pool state
     mov     qword [rel tp_n_threads], 1
