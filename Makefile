@@ -154,7 +154,7 @@ TRAIN_OBJS := \
 	$(TRAIN_BUILD)/tui.o \
 	$(TRAIN_BUILD)/main.o
 
-.PHONY: all inference test-math test-q4 check os os-qwen35 os-check os-iso os-iso-dual os-run isa-check train train-check check-all export-check qwen3-8b-check pretok-check clean
+.PHONY: all inference test-math test-q4 check os os-qwen35 os-check os-iso os-iso-dual os-run isa-check train train-check check-all export-check qwen3-8b-check pretok-check long-prompt-check clean
 
 all: inference $(TEST) os train
 
@@ -328,6 +328,12 @@ export-check: $(TARGET) qwen3-8b-check
 # without it) and the default against plain BPE, on a fabricated model.
 pretok-check: $(TARGET)
 	python3 scripts/test_pretok.py $(TARGET)
+
+# Prompts of more than 8192 bytes (MAX_PROMPT_TOKENS) against a BPE in Python
+# on the model's merge table, with and without --pretok; prompts of more than
+# 8192 tokens refused. On a fabricated model.
+long-prompt-check: $(TARGET)
+	python3 scripts/test_long_prompt.py $(TARGET)
 
 clean:
 	rm -rf $(BUILD)
