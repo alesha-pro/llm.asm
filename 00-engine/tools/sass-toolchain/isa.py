@@ -164,6 +164,9 @@ for code, name in enumerate(("COS", "SIN", "EX2", "LG2", "RCP", "RSQ")):
 for name, opcode in [("SEL",0x207), ("FSEL",0x208)]:
     form(name, opcode, 0, "{D}, {A}, {B}, {Q}")
 form("VOTE.ANY", 0x806, 0x100, "{D}, {P}, {Q}")
+# SM80: I2F (XU pipe, variable latency); I2FP.F32.S32 is SM86+.
+form("I2F", 0x306, 0x201400, "{D}, {B}")
+NOT_SM80 = {"I2FP.F32.S32"}
 
 for name, opcode, hi in [("FADD",0x221,0), ("FMUL",0x220,0x400000)]:
     form(name, opcode, hi, "{D}, {A}, {B}")

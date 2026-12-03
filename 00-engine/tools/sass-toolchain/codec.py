@@ -2,7 +2,7 @@
 from dataclasses import dataclass
 import re
 
-from isa import FIELDS, FORMS, OPCODES, Form
+from isa import FIELDS, FORMS, NOT_SM80, OPCODES, Form
 
 
 @dataclass(frozen=True)
@@ -78,7 +78,8 @@ class Instruction:
 
 def decode(word, pc, arch="SM86"):
     for form in OPCODES.get(word & 0xfff, ()):
-        if (arch == "SM89" or not form.ada_only) and word & form.fixed == form.base:
+        if (arch == "SM89" or not form.ada_only) and not (arch == "SM80" and form.name in NOT_SM80) \
+                and word & form.fixed == form.base:
             fields = {k: (word & FIELDS[k].mask) >> FIELDS[k].pos for k in form.keys}
             return Instruction(pc, form, fields, word >> 12 & 15, Control.decode(word))
     raise ValueError(f"{pc:#x}: unknown encoding {word:032x}")
@@ -133,6 +134,8 @@ def encode(op, pc, labels, control, arch="SM86"):
     for form in forms:
         if form.ada_only and arch != "SM89":
             raise ValueError(f"{name} requires SM89")
+        if arch == "SM80" and form.name in NOT_SM80:
+            raise ValueError(f"{name} requires SM86 or later")
         match = form.operands.fullmatch(operands)
         if match is None:
             continue
