@@ -18,6 +18,7 @@ extern sys_openat_wr
 extern sys_close
 extern sys_write_all
 extern sys_clock_ns
+extern q8_prompt
 extern sys_exit_group
 extern str_len
 extern str_eq
@@ -330,13 +331,22 @@ _start:
 
 .chk_fast:
     ; --fast: block-total matmul arithmetic (matmul_fast.inc); --exact: the
-    ; FAST_Q8 kernels' (the default, FAST_DEFAULT)
+    ; FAST_Q8 kernels' (the default, FAST_DEFAULT); --fast-prompt: fast
+    ; arithmetic while reading a prompt, exact while generating
     mov     rdi, r14
     lea     rsi, [rel flg_fast]
     call    str_eq
     test    eax, eax
-    jz      .chk_exact
+    jz      .chk_fastp
     mov     dword [rel opt_fast], 1
+    jmp     .arg_next
+.chk_fastp:
+    mov     rdi, r14
+    lea     rsi, [rel flg_fastp]
+    call    str_eq
+    test    eax, eax
+    jz      .chk_exact
+    mov     dword [rel opt_fast], 2
     jmp     .arg_next
 .chk_exact:
     mov     rdi, r14
@@ -732,6 +742,8 @@ run_tokens:
     call    sys_openat_wr
     mov     [rel dump_all_fd], rax
 .prefill_init:
+    mov     edi, 1
+    call    q8_prompt                   ; --fast-prompt: fast kernels while reading
     mov     r13, [rel g_chat_pos]       ; pos = g_chat_pos
     xor     ebx, ebx                    ; i = 0
     mov     r14, [rbp + CTX_BUF_PROMPT]
@@ -774,6 +786,8 @@ run_tokens:
     jmp     .prefill_lp
 
 .prefill_done:
+    xor     edi, edi
+    call    q8_prompt                   ; exact kernels for generating
     call    sys_clock_ns
     mov     [rel tm_prefill_end], rax
 
@@ -1141,7 +1155,8 @@ kn_avx2:        db "avx2", 0
 kn_vnni:        db "vnni", 0
 flg_fast:       db "--fast", 0
 flg_exact:      db "--exact", 0
-msg_err_fast:   db "error: --fast needs AVX-512 VNNI (AVX512F, DQ, BW, VL and AVX512_VNNI) and no --kernel avx2", 10, 0
+flg_fastp:      db "--fast-prompt", 0
+msg_err_fast:   db "error: --fast and --fast-prompt need AVX-512 VNNI (AVX512F, DQ, BW, VL and AVX512_VNNI) and no --kernel avx2", 10, 0
 flg_h:          db "-h", 0
 flg_help:       db "--help", 0
 
@@ -1204,7 +1219,11 @@ msg_usage:
     db "  --dump-all-logits <path> Dump float32 logits of every prompt position", 10
     db "  --print-tokens       Print prompt & generated token IDs to stderr", 10
     db "  --pretok             Split the prompt like the Qwen tokenizer before BPE", 10
-    db "  --no-batch           Prefill token by token (default: batches of 128)", 10, 0
+    db "  --no-batch           Prefill token by token (default: batches of 128)", 10
+    db "  --kernel <avx2|vnni> avx2: the AVX2 kernels only; vnni: AVX-512 VNNI on any vendor, no AMX", 10
+    db "  --exact              FAST_Q8 matmul arithmetic (default)", 10
+    db "  --fast               Block-total arithmetic: AMX-INT8 / AVX-512 VNNI (other bytes)", 10
+    db "  --fast-prompt        --fast while reading the prompt, --exact while generating", 10, 0
 
 section .bss
 alignb 8
@@ -1214,7 +1233,7 @@ opt_max_tok:      resq 1
 opt_threads:      resq 1
 opt_ctx_len:      resq 1
 opt_isa_mode:     resd 1                  ; --kernel: 0 auto, 1 avx2, 2 vnni
-opt_fast:         resd 1                  ; --fast / --exact (FAST_DEFAULT)
+opt_fast:         resd 1                  ; 0 --exact, 1 --fast, 2 --fast-prompt (FAST_DEFAULT)
 opt_tokens_csv:   resq 1
 opt_dump_logits:  resq 1
 opt_dump_all:     resq 1

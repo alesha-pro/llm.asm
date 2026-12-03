@@ -52,6 +52,7 @@ default rel
 %endif
 
 %ifndef BARE_METAL
+extern q8_prompt
 extern sys_openat_ro
 extern sys_close
 extern sys_fstat
@@ -2374,6 +2375,11 @@ transformer_prefill:
     mov     r12, rdi                    ; tokens
     mov     r13, rsi                    ; remaining
     mov     r14, rdx                    ; pos
+%ifndef BARE_METAL
+    mov     edi, 1
+    call    q8_prompt                   ; --fast-prompt: fast kernels from here
+    mov     [rel pf_q8prev], eax
+%endif
     lea     rbx, [rel g_ctx]
 %if PREFILL_BATCHED
     mov     r15d, [rel g_prefill_batch]
@@ -2432,6 +2438,10 @@ transformer_prefill:
     jmp     .per_token
 
 .done:
+%ifndef BARE_METAL
+    mov     edi, [rel pf_q8prev]
+    call    q8_prompt
+%endif
     pop     r15
     pop     r14
     pop     r13
@@ -3612,6 +3622,7 @@ g_model_err: resq 1                    ; message of the last model_init -5
 g_kv_free_head:   resq 1               ; free-list head (0 = empty)
 g_kv_pool_blocks: resq 1               ; blocks ever carved from the arena
 g_kv_free_blocks: resq 1               ; blocks currently on the free list
+pf_q8prev: resd 1                       ; transformer_prefill: q8_prompt's previous state
 bb_n:  resq 1                           ; tokens in the current batched forward
 g_prefill_batch: resd 1                 ; prefill chunk size: 0 = PREFILL_BATCH_MAX, 1 = per token
 %if SSE2 == 0
