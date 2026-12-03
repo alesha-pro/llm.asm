@@ -879,20 +879,42 @@ model_init:
     add     rax, rcx
     mov     [rbx + CTX_BB_SIN], rax
     ; Attention score rows of each thread: MAX_THREADS x 2 x max_seq x 4
+    mov     qword [rbx + CTX_BB_SCR], 0
     mov     rdi, [rbx + CTX_MAX_SEQ]
     shl     rdi, 3
     imul    rdi, rdi, MAX_THREADS
-%ifdef BARE_METAL
     call    sys_mmap_anon
-%else
-    call    sys_mmap_anon
-%endif
     test    rax, rax
     js      .bb_noscr
     mov     [rbx + CTX_BB_SCR], rax
     jmp     .bb_skip
 .bb_noscr:
-    mov     qword [rbx + CTX_BB_X], 0   ; no batched prefill
+    ; The activation arena was already mapped. Release it before disabling
+    ; batched prefill, otherwise an allocation failure leaks that mapping.
+    mov     rdi, [rbx + CTX_BB_X]
+    test    rdi, rdi
+    jz      .bb_no_arena
+    mov     qword [rbx + CTX_BB_X], 0
+    mov     rsi, [rbx + CTX_DIM]
+    shl     rsi, 3
+    mov     rax, [rbx + CTX_Q_DIM]
+    add     rax, [rbx + CTX_KV_DIM]
+    add     rax, [rbx + CTX_KV_DIM]
+    shl     rax, 2
+    add     rsi, rax
+    mov     rax, [rbx + CTX_Q_DIM]
+    shl     rax, 2
+    add     rsi, rax
+    mov     rax, [rbx + CTX_HIDDEN_DIM]
+    shl     rax, 3
+    add     rsi, rax
+    mov     rax, [rbx + CTX_HEAD_DIM]
+    shl     rax, 2
+    add     rsi, rax
+    imul    rsi, PREFILL_BATCH_MAX
+    call    sys_munmap
+.bb_no_arena:
+    mov     qword [rbx + CTX_BB_SCR], 0
 .bb_skip:
 %endif
 
