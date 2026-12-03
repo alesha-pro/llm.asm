@@ -75,6 +75,9 @@ default rel
 section .text
 
 global matmul_set_fp16
+%if FAST_Q8 && !AVX1 && AVX_VNNI
+global matmul_init_cpu_features
+%endif
 %if FAST_Q8
 global quantize_x_q8_0
 global matmul_set_wq4
@@ -111,6 +114,45 @@ matmul_set_fp16:
     setnz   al
     mov     [rel g_fp16_scales], eax
     ret
+
+%if FAST_Q8 && !AVX1 && AVX_VNNI
+; Detect AVX-VNNI (256-bit VEX form). AVX2 is already the build baseline;
+; check OSXSAVE/AVX, XMM+YMM state, and CPUID.7.1:EAX[4] before dispatch.
+matmul_init_cpu_features:
+    push    rbx
+    mov     dword [rel g_has_avx_vnni], 0
+    xor     eax, eax
+    cpuid
+    cmp     eax, 7
+    jb      .done
+    mov     eax, 1
+    xor     ecx, ecx
+    cpuid
+    bt      ecx, 27                    ; OSXSAVE
+    jnc     .done
+    bt      ecx, 28                    ; AVX
+    jnc     .done
+    xor     ecx, ecx
+    xgetbv
+    and     eax, 6                     ; XMM + YMM state
+    cmp     eax, 6
+    jne     .done
+    mov     eax, 7
+    xor     ecx, ecx
+    cpuid
+    cmp     eax, 1                     ; maximum supported subleaf
+    jb      .done
+    mov     eax, 7
+    mov     ecx, 1
+    cpuid
+    bt      eax, 4                     ; AVX-VNNI
+    jnc     .done
+    mov     dword [rel g_has_avx_vnni], 1
+.done:
+    mov     eax, [rel g_has_avx_vnni]
+    pop     rbx
+    ret
+%endif
 
 %if FAST_Q8
 ; ----------------------------------------------------------------------------
@@ -407,6 +449,55 @@ quantize_x_q8_0_to:
 ; In: rax = row weights, r8 = row scales, r11 = xq, rbp = xs, r13 = K & ~127,
 ;     r15 = K, ymm15 = 16x int16(1) (AVX1: xmm15 = 8x int16(1)).
 ;     Clobbers rbx, r9, ecx, ymm0..ymm13.
+; AVX-VNNI: exact u8(abs(x)) x s8(sign-adjusted weight) dot products.
+; Four independent int32 accumulators preserve the AVX2 block boundaries/scales.
+%if AVX_VNNI && !AVX1
+%macro INT8_1ROW_4BLK_VNNI 0
+    Q8_PREFETCH [r8 + rbx]
+    Q8_PREFETCH [r8 + rbx + 64]
+
+    vmovdqa    ymm4, [r11 + rbx]
+    vpabsb     ymm5, ymm4
+    vmovdqu    ymm6, [rax + rbx]
+    vpsignb    ymm6, ymm6, ymm4
+    vpxor      ymm7, ymm7, ymm7
+    db 0xc4, 0xe2, 0x55, 0x50, 0xfe ; vpdpbusd ymm7, ymm5, ymm6
+    vcvtdq2ps  ymm7, ymm7
+    vpermilps  ymm8, ymm12, 0x00
+    vfmadd231ps ymm0, ymm7, ymm8
+
+    vmovdqa    ymm4, [r11 + rbx + 32]
+    vpabsb     ymm5, ymm4
+    vmovdqu    ymm6, [rax + rbx + 32]
+    vpsignb    ymm6, ymm6, ymm4
+    vpxor      ymm13, ymm13, ymm13
+    db 0xc4, 0x62, 0x55, 0x50, 0xee ; vpdpbusd ymm13, ymm5, ymm6
+    vcvtdq2ps  ymm13, ymm13
+    vpermilps  ymm8, ymm12, 0x55
+    vfmadd231ps ymm1, ymm13, ymm8
+
+    vmovdqa    ymm4, [r11 + rbx + 64]
+    vpabsb     ymm5, ymm4
+    vmovdqu    ymm6, [rax + rbx + 64]
+    vpsignb    ymm6, ymm6, ymm4
+    vpxor      ymm14, ymm14, ymm14
+    db 0xc4, 0x62, 0x55, 0x50, 0xf6 ; vpdpbusd ymm14, ymm5, ymm6
+    vcvtdq2ps  ymm14, ymm14
+    vpermilps  ymm8, ymm12, 0xAA
+    vfmadd231ps ymm2, ymm14, ymm8
+
+    vmovdqa    ymm4, [r11 + rbx + 96]
+    vpabsb     ymm5, ymm4
+    vmovdqu    ymm6, [rax + rbx + 96]
+    vpsignb    ymm6, ymm6, ymm4
+    vpxor      ymm15, ymm15, ymm15
+    db 0xc4, 0x62, 0x55, 0x50, 0xfe ; vpdpbusd ymm15, ymm5, ymm6
+    vcvtdq2ps  ymm15, ymm15
+    vpermilps  ymm8, ymm12, 0xFF
+    vfmadd231ps ymm3, ymm15, ymm8
+%endmacro
+%endif
+
 %macro ROWDOT_F32 0
     vxorps  ymm0, ymm0, ymm0
     vxorps  ymm1, ymm1, ymm1
@@ -416,6 +507,10 @@ quantize_x_q8_0_to:
     xor     r9d, r9d                    ; b_s: 0, 16, ... (fp32 scale & xs offset)
     test    r13, r13
     jz      %%tail
+%if AVX_VNNI && !AVX1
+    cmp     dword [rel g_has_avx_vnni], 0
+    jne     %%blk4_vnni
+%endif
 
 align 16
 %%blk4:
@@ -433,6 +528,20 @@ align 16
     add     r9, 16
     cmp     rbx, r13
     jb      %%blk4
+%if AVX_VNNI && !AVX1
+    jmp     %%tail
+align 16
+%%blk4_vnni:
+    vmovups    xmm12, [r8 + r9]
+    vmulps     xmm12, xmm12, [rbp + r9]
+    vinsertf128 ymm12, ymm12, xmm12, 1
+    INT8_1ROW_4BLK_VNNI
+    add     rbx, 128
+    add     r9, 16
+    cmp     rbx, r13
+    jb      %%blk4_vnni
+    vpbroadcastw ymm15, [rel q8_one16] ; restore AVX2 constant for tails/next token
+%endif
 
 %%tail:
     cmp     rbx, r15
@@ -485,6 +594,10 @@ align 16
     xor     r9d, r9d                    ; b_s: 0, 8, ... (fp16 scale offset; xs = r9*2)
     test    r13, r13
     jz      %%tail
+%if AVX_VNNI && !AVX1
+    cmp     dword [rel g_has_avx_vnni], 0
+    jne     %%blk4_vnni
+%endif
 
 align 16
 %%blk4:
@@ -503,6 +616,21 @@ align 16
     add     r9, 8
     cmp     rbx, r13
     jb      %%blk4
+%if AVX_VNNI && !AVX1
+    jmp     %%tail
+align 16
+%%blk4_vnni:
+    vmovq      xmm12, qword [r8 + r9]
+    CVTPH2PS4  xmm12, xmm13
+    vmulps     xmm12, xmm12, [rbp + r9*2]
+    vinsertf128 ymm12, ymm12, xmm12, 1
+    INT8_1ROW_4BLK_VNNI
+    add     rbx, 128
+    add     r9, 8
+    cmp     rbx, r13
+    jb      %%blk4_vnni
+    vpbroadcastw ymm15, [rel q8_one16] ; restore AVX2 constant for tails/next token
+%endif
 
 %%tail:
     cmp     rbx, r15
@@ -1489,6 +1617,10 @@ f16_magic:     times 4 dd 0x77800000    ; 2^112
 section .bss
 alignb 64
 g_fp16_scales: resd 1
+%if FAST_Q8 && !AVX1 && AVX_VNNI
+alignb 4
+g_has_avx_vnni: resd 1
+%endif
 g_wq4:        resd 1                    ; 0 = Q8_0, 1 = Q4_0, 2 = Q4_K (FAST_Q8 only)
 %if FAST_Q8
 alignb 64
