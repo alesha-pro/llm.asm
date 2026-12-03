@@ -180,7 +180,7 @@ _start:
     lea     rdi, [rel in_mm_w16]
     lea     rsi, [rel in_mm_x]
     lea     rdx, [rel out_mm16]
-    mov     rcx, 160            ; K
+    mov     rcx, 288            ; K
     mov     r8,  5              ; r0 = 5
     mov     r9,  8              ; r1 = 8
     call    matmul_q8_0_range
