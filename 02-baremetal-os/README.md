@@ -328,3 +328,16 @@ toolchain story as the Phase-1 port).
   the REPL polls RDR in a plain loop (the UART IRQ only wakes WFI — an RX ring in the handler
   is the next step); `Ctrl-A X` needs a real UART terminal (piped stdin shows the hard-cap
   exit instead).
+
+## stage 8 (two-token prefill) — coded, parked, under debug
+Generic GQA attention (scores via dot_f32 + fmul 1/sqrt(128), softmax over t+1, per-position
+FMADD into k_att2) replaces the pos-0 gather; KV caches (28x2) in bss; rope via
+compute_rope_cs+rope_apply at t>0; token bounce reloads embed row 872. At t=0 the body is
+provably bit-equal to the gather (softmax of one element is exactly 1.0).
+Status: kernels-smoke + stages 1-6 green again after two insert-caused faults fixed in
+50fb1bd (.data alignment shift; fall-through intercepted by the copy helper).
+LIVE question: tok0 layer-0 h2 = 0x90F49F62 — EXACTLY the stage-6 h2 computed with the
+GLOBAL final-norm weights, i.e. the layer norms behave as if wbase were off_final.
+Suspects: x25 (wbase) clobbered between the cache copies and postnorm, or a k_att2 vs
+k_att content gap. Next step: att/o/h1n probes at layer 0 (machinery in stage-7 history);
+tok1 goldens are ready (tests/layer_goldens.txt t1 rows; p1l0 att=0x73546449; hf=0x8109d06f).
