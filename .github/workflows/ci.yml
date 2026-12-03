@@ -32,6 +32,10 @@ jobs:
           sudo apt-get install -y --no-install-recommends nasm binutils file
       - name: make all
         run: make all
+      - name: AVX1 fallback build (AVX-VNNI must be excluded)
+        run: make BUILD=build-avx1 AVX1=1 AVX_VNNI=1 inference
+      - name: SSE2 bare-metal compatibility build
+        run: make BUILD=build-sse2 SSE2=1 AVX_VNNI=1 os
       - name: make check-all
         run: make check-all
       - name: Build Phase 6 (06-zero-app-os, pure NASM)
