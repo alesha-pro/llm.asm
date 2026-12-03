@@ -17,18 +17,23 @@
     .set IN_MMX,    2048
     .set IN_MMW,    2688
     .set IN_MMW16,  4128
-    .set IN_TOTAL,  5488
     .set OUT_SIN,   256
     .set OUT_COS,   512
     .set OUT_ROPE,  768
     .set OUT_RMS,   1280
     .set OUT_MM,    1792
     .set OUT_MM16,  1824
+    .set IN_ROPEX,  5488
+    .set IN_TOTAL,  13680
+    .set OUT_CS1,   1856
+    .set OUT_SN1,   2368
+    .set OUT_ROPEX, 2880
 
     .extern sys_write_all, sys_exit_group
     .extern fast_expf_avx2, fast_sincosf, init_rope_freqs
     .extern rmsnorm_avx2, silu_mul_avx2
     .extern quantize_x_q8_0, matmul_q8_0_range, matmul_set_fp16
+    .extern compute_rope_cs, rope_apply_avx2
 
     .text
     .globl _start
@@ -152,6 +157,29 @@ _start:
     add     x1, x1, #4
     mov     x2, #1
     bl      sys_write_all
+    /* 8. rope@pos1: table contract + head-major apply (ARM-only section; the
+       x86 engine builds tables on the host). Guards the two stage-8 killers:
+       missing back-half replication and head-stride errors — both O(1) wrong,
+       both invisible to pos-0 identity (stage 4). */
+    add     x0, x22, #OUT_CS1
+    add     x1, x22, #OUT_SN1
+    add     x2, x22, #OUT_ROPE                  /* f64 inv_freq from section 3 */
+    mov     x3, #64
+    mov     x4, #1                              /* pos = 1 */
+    bl      compute_rope_cs
+    mov     x8, #IN_ROPEX
+    add     x0, x19, x8
+    add     x1, x22, #OUT_CS1
+    add     x2, x22, #OUT_SN1
+    mov     x3, #16
+    mov     x4, #128
+    bl      rope_apply_avx2
+    mov     x0, #2
+    adrp    x1, tags
+    add     x1, x1, :lo12:tags
+    add     x1, x1, #6
+    mov     x2, #1
+    bl      sys_write_all
     /* 7. matmul v2 */
     mov     x0, #1
     bl      matmul_set_fp16
@@ -204,6 +232,19 @@ _start:
     add     x1, x22, #OUT_MM16
     mov     x2, #32
     bl      sys_write_all
+    mov     x0, #1
+    add     x1, x22, #OUT_CS1
+    mov     x2, #512
+    bl      sys_write_all
+    mov     x0, #1
+    add     x1, x22, #OUT_SN1
+    mov     x2, #512
+    bl      sys_write_all
+    mov     x0, #1
+    mov     x8, #IN_ROPEX
+    add     x1, x19, x8
+    mov     x2, #8192
+    bl      sys_write_all
     mov     x0, xzr
     bl      sys_exit_group
 
@@ -211,10 +252,10 @@ _start:
     .align 2
 f_theta: .float 1000000.0
 f_eps:   .float 1.0e-6
-tags:    .ascii "rscqmv"
+tags:    .ascii "rscqmvx"
 
     .section .bss
     .align 6
-in_block:  .space 5488
+in_block:  .space 13680
     .align 6
-out_block: .space 1856
+out_block: .space 11072
