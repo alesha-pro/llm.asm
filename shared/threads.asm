@@ -50,6 +50,9 @@ extern q8b_n
 %if FAST_Q8
 extern quantize_x_q8_0
 extern gqa_attn_range
+%if !AVX1 && AVX_VNNI
+extern matmul_init_cpu_features
+%endif
 %endif
 
 section .text
@@ -127,6 +130,12 @@ tp_init:
     inc     rcx
     jmp     .clr_lp
 .clr_done:
+
+%if FAST_Q8 && !AVX1 && AVX_VNNI
+    ; Detect AVX-VNNI once before workers start; AVX2 remains the fallback.
+    call    matmul_init_cpu_features
+    mov     rdi, [rel tp_n_threads]    ; rdi is caller-saved across the call
+%endif
 
     cmp     rdi, 1
     jle     .set_spin
