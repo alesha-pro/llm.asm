@@ -1336,8 +1336,21 @@ xhci_cfgdesc:                           ; rdi = dev -> rax = descriptors, edx = 
 
 xhci_ctrl:                              ; rdi = dev, rsi = setup, rdx = buf, ecx = len, r8d = in
     push    rbx
+    push    r14
+    mov     r14, rdi
     mov     rbx, [rdi + D_CTRL]
     call    ctrl_xfer
+    test    eax, eax
+    jz      .r
+    cmp     eax, 0xFF                   ; no answer at all: nothing to recover
+    je      .r
+    push    rax                         ; the request failed (a STALL halts endpoint 0 until it is
+    mov     r11d, eax                   ; reset): put the control ring back in working order
+    lea     rdi, [r14 + D_EP0R]
+    mov     ecx, 1
+    call    ep_recover
+    pop     rax
+.r: pop     r14
     pop     rbx
     ret
 
