@@ -1515,3 +1515,207 @@ kd_half:  .double 0.5
 kd_0p9:   .double 0.9
 kd_0p1:   .double 0.1
     .text
+
+/* =====================================================================
+ * wave 2d — tp_cross_entropy_fwd_bwd.
+ *   tp_cross_entropy_fwd_bwd(logits x0, losses x1, targets x2, N x3,
+ *                            V x4, x5=write_dlogits) -> s0 = mean loss
+ * Per row n: t=targets[n], tlog=row[t] (read BEFORE overwrite);
+ * max scan; in-place e=expf(x-max) (vector 4 + scalar tail, same
+ * fast_expf call sites as x86); loss = max + log_f64(sum) - tlog;
+ * if write_dlogits: row = e*(inv_N/sum) then row[t] -= inv_N.
+ * Entry then takes the deterministic sequential f64 mean over losses.
+ * Live values ride worker locals — fast_expf eats v0-v5/v8-v11/x9.
+ * ===================================================================== */
+    .set XJ_L,    0
+    .set XJ_LO,   8
+    .set XJ_TG,   16
+    .set XJ_N,    24
+    .set XJ_V,    32
+    .set XJ_WD,   40
+    .set XJ_SZ,   48
+
+    .globl tp_cross_entropy_fwd_bwd
+tp_cross_entropy_fwd_bwd:
+    stp     x29, x30, [sp, #-64]!
+    str     x0, [sp, #16 + XJ_L]
+    str     x1, [sp, #16 + XJ_LO]
+    str     x2, [sp, #16 + XJ_TG]
+    str     x3, [sp, #16 + XJ_N]
+    str     x4, [sp, #16 + XJ_V]
+    str     x5, [sp, #16 + XJ_WD]
+    adrp    x8, ce_worker
+    add     x8, x8, :lo12:ce_worker
+    mov     x0, x8
+    add     x1, sp, #16
+    bl      tp_run
+    /* f64 mean over losses[0..N) — x8/x9 scratch ONLY: the entry must not
+       touch callee regs it has not saved (x19 is main's pool base) */
+    ldr     x8, [sp, #16 + XJ_LO]
+    ldr     x9, [sp, #16 + XJ_N]
+    mov     x2, xzr
+    fmov    d0, xzr
+1:  cmp     x2, x9
+    b.ge    2f
+    ldr     s1, [x8, x2, lsl #2]
+    fcvt    d1, s1
+    fadd    d0, d0, d1
+    add     x2, x2, #1
+    b       1b
+2:  ucvtf   d2, x9
+    fdiv    d0, d0, d2
+    fcvt    s0, d0
+    ldp     x29, x30, [sp], #64
+    ret
+
+ce_worker:                              /* x0 tid x1 nt x2 job */
+    stp     x19, x20, [sp, #-208]!
+    stp     x21, x22, [sp, #16]
+    stp     x23, x24, [sp, #32]
+    stp     x25, x26, [sp, #48]
+    stp     x27, x28, [sp, #64]
+    stp     x29, x30, [sp, #80]
+    /* locals: 96 job | 104 n1 | 112 V_bytes | 120 inv_N |
+       128 sum spill (q) | 144 maxb spill (q) | 160 row | 168 t | 176 tlog */
+    mov     x19, x2
+    str     x2, [sp, #96]
+    ldr     x20, [x19, #XJ_N]
+    ldr     x21, [x19, #XJ_V]
+    mul     x9, x20, x0
+    udiv    x23, x9, x1                 /* n0 */
+    add     x9, x0, #1
+    mul     x9, x20, x9
+    udiv    x9, x9, x1
+    str     x9, [sp, #104]
+    lsl     x24, x21, #2
+    str     x24, [sp, #112]
+    ucvtf   s1, x20
+    fmov    s0, #1.0
+    fdiv    s0, s0, s1
+    str     s0, [sp, #120]
+.Lce_tok:
+    ldr     x9, [sp, #104]
+    cmp     x23, x9
+    b.ge    .Lce_done
+    ldr     x10, [x19, #XJ_L]
+    mul     x11, x23, x24
+    add     x10, x10, x11
+    str     x10, [sp, #160]
+    ldr     x12, [x19, #XJ_TG]
+    ldr     w13, [x12, x23, lsl #2]
+    str     x13, [sp, #168]
+    ldr     s14, [x10, x13, lsl #2]
+    /* max over the row */
+    ldr     q3, [x10]
+    mov     x2, #16
+1:  cmp     x2, x24
+    b.ge    2f
+    ldr     q4, [x10, x2]
+    fmax    v3.4s, v3.4s, v4.4s
+    add     x2, x2, #16
+    b       1b
+2:  fmaxp   v3.4s, v3.4s, v3.4s
+    fmaxp   v3.4s, v3.4s, v3.4s
+    dup     v3.4s, v3.s[0]
+    stur    q3, [sp, #144]
+    mov     x2, xzr
+    movi    v6.2d, #0
+    stur    q6, [sp, #128]
+3:  add     x4, x2, #16
+    cmp     x4, x24
+    b.gt    5f
+    ldr     q0, [x10, x2]
+    ldur    q7, [sp, #144]
+    fsub    v0.4s, v0.4s, v7.4s
+    bl      fast_expf_avx2              /* v0 out; everything else rides the
+                                           spill slots */
+    ldur    q6, [sp, #128]
+    fadd    v6.4s, v6.4s, v0.4s
+    stur    q6, [sp, #128]
+    ldur    x10, [sp, #160]             /* x9-x12 scratch died in the call */
+    str     q0, [x10, x2]
+    mov     x2, x4
+    b       3b
+5:  ldur    q6, [sp, #128]
+    ldur    q3, [sp, #144]
+    faddp   v6.4s, v6.4s, v6.4s
+    faddp   v6.2s, v6.2s, v6.2s         /* sum_exp scalar in s6 */
+    mov     s7, v3.s[0]                 /* max scalar */
+    str     s6, [sp, #176]
+    str     s7, [sp, #180]
+    str     s14, [sp, #184]
+    lsr     x26, x2, #2                 /* byte -> float index; x26 survives
+                                           the call (expf_scalar eats x0-x4) */
+6:  cmp     x26, x21
+    b.ge    7f
+    ldr     x10, [sp, #160]
+    ldr     s7, [sp, #180]
+    ldr     s0, [x10, x26, lsl #2]
+    fsub    s0, s0, s7
+    bl      fast_expf_scalar            /* it tail-calls the vector expf —
+                                           same x0-x8/v-reg clobbers */
+    ldr     s6, [sp, #176]              /* the REDUCED sum lives at 176 */
+    fadd    s6, s6, s0
+    str     s6, [sp, #176]
+    ldur    x10, [sp, #160]
+    str     s0, [x10, x26, lsl #2]
+    add     x26, x26, #1
+    b       6b
+7:  ldr     s6, [sp, #176]
+    fcvt    d0, s6
+    bl      log_f64                     /* ln(sum); the call eats d1-d5/x0/x9
+                                           — everything live is callee-held */
+    ldr     s7, [sp, #180]
+    fcvt    d1, s7
+    fadd    d0, d0, d1
+    ldr     s14, [sp, #184]
+    fcvt    d2, s14
+    fsub    d0, d0, d2
+    fcvt    s0, d0
+    ldr     x1, [x19, #XJ_LO]
+    str     s0, [x1, x23, lsl #2]
+    /* d_logits = e * (inv_N/sum) ; [t] -= inv_N */
+    ldr     x5, [x19, #XJ_WD]
+    cbnz    x5, .Lce_wd
+    b       .Lce_tnext
+.Lce_wd:
+    ldr     s1, [sp, #120]
+    ldr     s6, [sp, #176]              /* sum scalar */
+    fdiv    s2, s1, s6                  /* scale = inv_N / sum */
+    dup     v2.4s, v2.s[0]
+    mov     x2, xzr
+8:  add     x4, x2, #16
+    cmp     x4, x24
+    b.gt    91f
+    ldr     q0, [x10, x2]
+    fmul    v0.4s, v0.4s, v2.4s
+    str     q0, [x10, x2]
+    mov     x2, x4
+    b       8b
+91: lsr     x2, x2, #2                  /* byte -> float index — from EVERY
+                                           8: exit, so the scalar loop can
+                                           never start on a byte cursor */
+9:  cmp     x2, x21
+    b.ge    .Lce_sub
+    ldr     s0, [x10, x2, lsl #2]
+    fmul    s0, s0, s2
+    str     s0, [x10, x2, lsl #2]
+    add     x2, x2, #1
+    b       9b
+.Lce_sub:
+    ldr     x13, [sp, #168]
+    ldr     s0, [x10, x13, lsl #2]
+    ldr     s1, [sp, #120]
+    fsub    s0, s0, s1
+    str     s0, [x10, x13, lsl #2]
+.Lce_tnext:
+    add     x23, x23, #1
+    b       .Lce_tok
+.Lce_done:
+    ldp     x29, x30, [sp, #80]
+    ldp     x27, x28, [sp, #64]
+    ldp     x25, x26, [sp, #48]
+    ldp     x23, x24, [sp, #32]
+    ldp     x21, x22, [sp, #16]
+    ldp     x19, x20, [sp], #208
+    ret

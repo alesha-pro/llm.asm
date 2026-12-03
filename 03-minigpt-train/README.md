@@ -327,7 +327,22 @@ tolerance, not x86 bit parity) is ISA-agnostic.
   `init_ones_f32` and `compute_lr` (warmup-linear + cosine-decay to
   0.1·max, all four schedule points agree with the closed form to 5e-8).
   Harness modes 0-12, suite 21/21.
-- Next up: wave 2d (cross-entropy with fused dlogits — the last kernels.S
-  file), then model.asm/main.asm/tui.asm,
+- `arm64/kernels.S` — **wave 2d, tested**: `tp_cross_entropy_fwd_bwd`
+  (fused fwd+bwd: stable row softmax → f32 loss via `log_f64`, d_logits in
+  place, sequential f64 mean over rows at the entry). The dP row and the
+  exp/sum bookkeeping ride dedicated spill slots because `fast_expf_avx2`
+  eats v0-v5/v8-v11 and `fast_expf_scalar` eats x0-x4 — the tail-sum slot
+  had to move off the pre-reduction q spill for the tail to be counted. A
+  third bite hid in the d_logits pass: its vector loop exits with a BYTE
+  cursor straight into the scalar loop's cmp, skipping the byte->float shift
+  that sat on the fall-through path — V=17 rows multiplied nothing. Four
+  traps this wave, all variants of "a register's units/identity changed
+  under a live reader": aliased header reads, call-clobbered shuttle regs,
+  callee regs borrowed by a prologue that only pairs x29/x30, and now a
+  cursor whose scale depends on which edge of a loop you arrive from.
+  Suite: 25/25 (modes 0-13, four CE shapes), sgemm 8/8.
+- Next up: model.asm/main.asm/tui.asm (the trainer's assembly body — all of
+  kernels.S and sgemm.S are now ported), then the real thread pool, then a
+  blocked NEON transpose.
   then model.asm/main.asm/tui.asm, then the real thread pool and a blocked
   NEON transpose.

@@ -42,6 +42,8 @@ _start:
     b.eq    .Lmha
     cmp     w20, #5
     b.eq    .Ladamw
+    cmp     w20, #13
+    b.eq    .Lce
     cmp     w20, #8
     b.eq    .Lmhabwd
     cmp     w20, #9
@@ -513,3 +515,47 @@ seed8:   .space 8
 s_dump:  .space 8
 rng_out: .space 32
     .set P4x, 0
+
+    .text
+
+/* mode 13 cross-entropy: N rows @ P0 (logits, N*V f32), targets (u32) @ P1;
+   losses @ P2; dump losses + in-place dlogits(P0) + mean(f32). */
+.Lce:
+    and     x26, x21, #1                /* write_dlogits = flags bit0 — grab
+                                           BEFORE x21 is reused for V; keep it
+                                           in a callee reg across rdall/marsh */
+    ldr     x21, [x19, #16]             /* V = D field */
+    mov     x1, x19
+    mov     x2, x24, lsl #2
+    bl      rdall                       /* logits (N*V) */
+    add     x1, x19, #P1
+    mov     x2, x22, lsl #2
+    bl      rdall                       /* targets u32 */
+    adrp    x0, pool
+    add     x0, x0, :lo12:pool
+    adrp    x1, pool
+    add     x1, x1, :lo12:pool
+    add     x1, x1, #P2                 /* losses out */
+    adrp    x2, pool
+    add     x2, x2, :lo12:pool
+    add     x2, x2, #P1                 /* targets */
+    mov     x3, x22                     /* N */
+    mov     x4, x21                     /* V */
+    mov     x5, x26                     /* write_dlogits (saved below) */
+    bl      tp_cross_entropy_fwd_bwd
+.Lce_go:
+    adrp    x1, s_dump
+    add     x1, x1, :lo12:s_dump
+    str     s0, [x1]
+    mov     x1, x19
+    add     x1, x1, #P2
+    mov     x2, x22, lsl #2
+    bl      wrall                       /* losses */
+    mov     x1, x19
+    mov     x2, x24, lsl #2
+    bl      wrall                       /* dlogits in place */
+    adrp    x1, s_dump
+    add     x1, x1, :lo12:s_dump
+    mov     x2, #4
+    bl      wrall                       /* mean */
+    b       .Lexit

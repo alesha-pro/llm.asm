@@ -302,4 +302,34 @@ test_gnorm()
 test_rng()
 test_lr()
 test_initnormal()
+
+def test_ce(N=3, V=17):
+    # mode 13: logits @P0, targets @P1; harness dumps losses(P2), then the
+    # in-place d_logits(P0), then the f64-mean scalar
+    global fails
+    L = np.array([(i * 7 + j) % 13 - 6 for i in range(N) for j in range(V)], np.float32)
+    tg = np.array([0, V - 1, V // 2][:N] + [3] * max(0, N - 3), np.uint32)
+    def f32b(v): return struct.unpack("<I", struct.pack("<f", v))[0]
+    hdr = struct.pack("<IIQQQ", 13, 1, N, V, 0)
+    out = call(hdr + L.tobytes() + tg.tobytes())
+    n = N * V * 4
+    lo = np.frombuffer(out[:N * 4], np.float32).copy()
+    dl = np.frombuffer(out[N * 4:N * 4 + n], np.float32).copy().reshape(N, V)
+    mean = struct.unpack("<f", out[N * 4 + n:N * 4 + n + 4])[0]
+    A = L.reshape(N, V).astype(np.float64)
+    m = A.max(1, keepdims=True); e = np.exp(A - m); S = e.sum(1, keepdims=True)
+    refo = m.squeeze(1) + np.log(S.squeeze(1)) - A[np.arange(N), tg]
+    eref = e / S / N
+    for i in range(N): eref[i, tg[i]] -= 1.0 / N
+    e1 = float(np.max(np.abs(lo - refo)))
+    e2 = float(np.max(np.abs(dl - eref.astype(np.float32))))
+    e3 = abs(mean - float(refo.mean()))
+    ok = e1 < 5e-4 and e2 < 5e-4 and e3 < 5e-4
+    print(("PASS" if ok else "FAIL") + f" cross_entropy {N}x{V} loss={e1:.1e} dlog={e2:.1e} mean={e3:.1e}")
+    fails += 0 if ok else 1
+
+test_ce()
+test_ce(5, 64)          # V%4==0: vector-only rows, no scalar tail anywhere
+test_ce(2, 67)          # two tail elements per row
+test_ce(1, 4)           # single row, single vector pass
 sys.exit(1 if fails else 0)
