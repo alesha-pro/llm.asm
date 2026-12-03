@@ -4,7 +4,11 @@ export TMPDIR := $(CURDIR)/build
 TARGET ?= nvidia-ga10x
 include ../targets/$(TARGET).mk
 
-DRV_DIR := drivers/$(GPU_DRIVER)
+# Ada (AD10x) shares the Ampere driver sources; only its PCI table lives in drivers/nvidia_ad10x.
+GPU_DRIVER_SRC ?= $(GPU_DRIVER)
+GSP_CHIP ?= GA102
+TARGET_DEFINES := $(filter -DGPU_TARGET_%,$(BAREMETAL_DEFINES))
+DRV_DIR := drivers/$(GPU_DRIVER_SRC)
 GPU := r610_rpc radix3 vbios_fwsec gmmu_v2
 OBJECTS := $(addprefix build/,$(addsuffix .o,$(GPU)))
 FIRMWARE ?= $(GSP_FIRMWARE)
@@ -23,18 +27,23 @@ build:
 build/manifest.inc: tests/fixtures.py $(MODEL) $(FIRMWARE) | build
 	python3 $< "$(MODEL)" "$(FIRMWARE)"
 
-build/ga102_blobs.inc: tests/extract_ga102_blobs.py | build
-	python3 $< "$(NVIDIA)" $@
+# Stamp so that switching TARGET (GA102 <-> AD102 bindata) regenerates the blobs and the EFI.
+build/.gsp-chip-$(GSP_CHIP): | build
+	rm -f build/.gsp-chip-*
+	touch $@
+
+build/ga102_blobs.inc: tests/extract_ga102_blobs.py build/.gsp-chip-$(GSP_CHIP) | build
+	python3 $< "$(NVIDIA)" $@ $(GSP_CHIP)
 
 NET_DEPS := $(wildcard hal/*.inc drivers/net_e1000/*.inc net/*.inc)
 
-build/BOOTX64.EFI: loader.asm $(wildcard *.inc ui/*.inc $(DRV_DIR)/* tests/*.inc) $(NET_DEPS) build/manifest.inc build/ga102_blobs.inc
-	nasm -Wall -Werror $(NASMFLAGS) -f bin $< -o $@
+build/BOOTX64.EFI: loader.asm $(wildcard *.inc ui/*.inc $(DRV_DIR)/* drivers/$(GPU_DRIVER)/* tests/*.inc) $(NET_DEPS) build/manifest.inc build/ga102_blobs.inc
+	nasm -Wall -Werror $(TARGET_DEFINES) $(NASMFLAGS) -f bin $< -o $@
 
 qwen35/build/qwen35_bm.bin: qwen35/bm_qwen35_main.asm qwen35/bm_qwen35.ld
-	$(MAKE) -C qwen35 GPU_ISA=$(GPU_ISA)
+	$(MAKE) -C qwen35 GPU_ISA=$(or $(GPU_KERNEL_DIR),$(GPU_ISA))
 
-build/BOOTX64_QWEN35.EFI: loader.asm $(wildcard *.inc ui/*.inc $(DRV_DIR)/* tests/*.inc) $(NET_DEPS) qwen35/build/qwen35_bm.bin build/manifest.inc build/ga102_blobs.inc
+build/BOOTX64_QWEN35.EFI: loader.asm $(wildcard *.inc ui/*.inc $(DRV_DIR)/* drivers/$(GPU_DRIVER)/* tests/*.inc) $(NET_DEPS) qwen35/build/qwen35_bm.bin build/manifest.inc build/ga102_blobs.inc
 	nasm -Wall -Werror $(BAREMETAL_DEFINES) $(NASMFLAGS) -f bin $< -o $@
 
 qwen35-efi: build/BOOTX64_QWEN35.EFI
