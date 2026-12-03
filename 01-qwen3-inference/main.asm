@@ -373,6 +373,8 @@ _start:
     mov     ecx, [rel opt_raw]
     mov     r8d, [rel opt_think]
     call    tok_build_chat_prompt
+    test    rax, rax
+    js      .err_prompt_long            ; TOK_TOO_LONG
     mov     r12, rax                    ; r12 = n_prompt
     jmp     .have_prompt
 
@@ -433,6 +435,7 @@ _start:
     mov     r8d, [rel opt_think]
     call    tok_build_chat_prompt
     test    rax, rax
+    js      .err_prompt_long            ; TOK_TOO_LONG
     jz      .chat_loop
     mov     rdi, rax
     call    run_tokens
@@ -566,8 +569,14 @@ _start:
     call    tok_build_chat_prompt
     test    rax, rax
     jz      .chat_loop
+    js      .chat_long                  ; TOK_TOO_LONG (not with a line of g_line_buf)
     mov     rdi, rax
     call    run_tokens
+    jmp     .chat_loop
+.chat_long:
+    mov     edi, 2
+    lea     rsi, [rel msg_err_prompt_long]
+    call    write_cstr
     jmp     .chat_loop
 
 .shutdown:
@@ -597,6 +606,13 @@ _start:
 .err_prompt:
     mov     edi, 2
     lea     rsi, [rel msg_err_prompt]
+    call    write_cstr
+    mov     edi, 3
+    call    sys_exit_group
+
+.err_prompt_long:
+    mov     edi, 2
+    lea     rsi, [rel msg_err_prompt_long]
     call    write_cstr
     mov     edi, 3
     call    sys_exit_group
@@ -1107,6 +1123,7 @@ msg_think_on:   db "[mode] think=1", 10, 0
 msg_think_off:  db "[mode] think=0", 10, 0
 msg_err_model:  db "error: failed to load .asmbin model", 10, 0
 msg_err_prompt: db "error: empty prompt", 10, 0
+msg_err_prompt_long: db "error: prompt too long: its tokens do not fit in 8192 (MAX_PROMPT_TOKENS)", 10, 0
 %if AVX1
 msg_err_cpu:    db "error: CPU lacks AVX, SSSE3 or SSE4.1 support", 10, 0
 %else
