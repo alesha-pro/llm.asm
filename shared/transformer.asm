@@ -265,7 +265,9 @@ global gqa_attn_range
 ; Returns 0 on success, negative error code on failure.
 ; ----------------------------------------------------------------------------
 model_init:
+%if PREFILL_BATCHED
     mov     dword [rel scrq_failed], 0 ; allow lazy blocked-scratch allocation on each model load
+%endif
     push    rbx
     push    rbp
     push    r12
