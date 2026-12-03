@@ -58,7 +58,7 @@ boot: media
 	python3 tests/boot.py img reboot
 	python3 tests/boot.py img corrupt
 
-build/native: tests/native.asm tests/shared.inc $(OBJECTS)
+build/native: tests/native.asm tests/shared.inc crc32.inc $(OBJECTS)
 	nasm -Wall -Werror -f elf64 $< -o build/native.o
 	ld -z noexecstack -o $@ build/native.o $(OBJECTS)
 

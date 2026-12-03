@@ -460,19 +460,7 @@ check_model:
     ja fail
     ret
 
-crc32:
-    lea r8,[crc_table]
-    mov eax,-1
-.byte:
-    movzx edx,byte [rsi]
-    inc rsi
-    xor dl,al
-    shr eax,8
-    xor eax,[r8+rdx*4]
-    dec rcx
-    jnz .byte
-    not eax
-    ret
+%include "crc32.inc"
 
 %include "discovery.inc"
 %include "runtime.inc"

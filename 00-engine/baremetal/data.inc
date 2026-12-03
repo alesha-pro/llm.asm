@@ -217,21 +217,6 @@ gsp_reg_tbl_default_end:
 GSP_REG_TBL_BYTES equ gsp_reg_tbl_default_end - gsp_reg_tbl_default
 k_model: db 'Loaded ASML v2 MODEL.DAT',0
 k_firmware: db 'Loaded R610 ELF GSP.DAT',0
-align 4, db 0
-crc_table:
-%assign i 0
-%rep 256
-    %assign v i
-    %rep 8
-        %if v & 1
-            %assign v (v >> 1) ^ 0xedb88320
-        %else
-            %assign v v >> 1
-        %endif
-    %endrep
-    dd v
-    %assign i i+1
-%endrep
 pci_io_guid: dd 0x4cf5b200
     dw 0x68b8,0x4ca5
     db 0x9e,0xec,0xb2,0x3e,0x3f,0x50,0x02,0x9a
