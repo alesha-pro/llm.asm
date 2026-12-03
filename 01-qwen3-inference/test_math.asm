@@ -27,7 +27,7 @@ default rel
 %define REQUIRE_AVX_VNNI 0
 %endif
 
-%define IN_TOTAL_BYTES (2048 + 640 + 1440 + 1360)
+%define IN_TOTAL_BYTES (2048 + 1152 + 2592 + 2448)
 
 extern sys_write_all
 extern sys_exit_group
@@ -132,7 +132,7 @@ _start:
     mov     rdx, 64
     call    silu_mul_avx2
 
-    ; 6. matmul_q8_0_range (8 rows x 160 cols): v1 fp32 scales + v2 fp16 scales
+    ; 6. matmul_q8_0_range (8 rows x 288 cols): v1 fp32 scales + v2 fp16 scales
 %if FAST_Q8 && AVX_VNNI && !AVX1
     ; Unit-test binary bypasses tp_init(), so initialize runtime dispatch here.
     call    matmul_init_cpu_features
@@ -146,7 +146,7 @@ _start:
 %endif
 %if FAST_Q8
     lea     rdi, [rel in_mm_x]
-    mov     rsi, 160
+    mov     rsi, 288
     call    quantize_x_q8_0
 %endif
     xor     edi, edi
@@ -155,7 +155,7 @@ _start:
     lea     rdi, [rel in_mm_w]
     lea     rsi, [rel in_mm_x]
     lea     rdx, [rel out_mm]
-    mov     rcx, 160            ; K
+    mov     rcx, 288            ; K
     xor     r8d, r8d            ; r0 = 0
     mov     r9,  5              ; r1 = 5
     call    matmul_q8_0_range
@@ -243,9 +243,9 @@ in_rms_x: resb 512              ; 128 f32
 in_rms_w: resb 512              ; 128 f32
 in_gate:  resb 256              ; 64 f32
 in_up:    resb 256              ; 64 f32
-in_mm_x:  resb 640              ; 160 f32
-in_mm_w:  resb 1440             ; 8 * (160 + 20) v1 fp32 scales
-in_mm_w16: resb 1360            ; 8 * (160 + 10) v2 fp16 scales
+in_mm_x:  resb 1152             ; 288 f32
+in_mm_w:  resb 2592             ; 8 * (288 + 36) v1 fp32 scales
+in_mm_w16: resb 2448            ; 8 * (288 + 18) v2 fp16 scales
 
 alignb 64
 out_exp:  resb 256
