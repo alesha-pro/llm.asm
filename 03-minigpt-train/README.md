@@ -319,6 +319,15 @@ tolerance, not x86 bit parity) is ISA-agnostic.
   wind (use callee regs); and a job struct placed at `[sp,#0]` inside the same
   frame as an `stp x29, x30` pair overwrites the saved registers — the pair
   owns the first 16 bytes.
-- Next up: wave 2c (mha backward, cross-entropy, grad_norm, rng/init/compute_lr),
+- `arm64/kernels.S` — **wave 2c, tested**: `tp_mha_bwd` (three-pass:
+  dP=dO·Vᵀ with dV fused, softmax-backward into dS, then dQ/dK — exact
+  against the chain-rule reference at T=2/5), `tp_grad_norm` (f64 pair
+  accumulation, rel err 1e-8), `rng_next_u64` (xorshift64* bit-exact),
+  `init_normal_f32` (Box-Muller over the shared f64 log/sincos),
+  `init_ones_f32` and `compute_lr` (warmup-linear + cosine-decay to
+  0.1·max, all four schedule points agree with the closed form to 5e-8).
+  Harness modes 0-12, suite 21/21.
+- Next up: wave 2d (cross-entropy with fused dlogits — the last kernels.S
+  file), then model.asm/main.asm/tui.asm,
   then model.asm/main.asm/tui.asm, then the real thread pool and a blocked
   NEON transpose.

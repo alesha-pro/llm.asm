@@ -186,4 +186,120 @@ test_mha(9, 8, 2)                       # T=9 -> two bh tiles x 9 rows
 test_adamw(64)
 test_adamw(130)
 test_vscale(64)
+
+def test_mhab(T=2, hd=8, H=2):
+    # mode 8: fwd runs inside the harness (P, out scratch), then bwd against
+    # the injected d_out. Reference: chain-rule recompute in numpy.
+    global fails
+    Q = rng.normal(0, 1, T * H * hd).astype(np.float32)
+    K = rng.normal(0, 1, T * H * hd).astype(np.float32)
+    V = rng.normal(0, 1, T * H * hd).astype(np.float32)
+    DO = rng.normal(0, 1, T * H * hd).astype(np.float32)
+    scale = 0.35
+    hdr = struct.pack("<IIQQQ", 8, struct.unpack("<I", struct.pack("<f", scale))[0], T, H * hd, 0)
+    out = call(hdr + Q.tobytes() + K.tobytes() + V.tobytes() + DO.tobytes())
+    n = T * H * hd * 4
+    dq = np.frombuffer(out[0*n:1*n], np.float32).copy()
+    dk = np.frombuffer(out[1*n:2*n], np.float32).copy()
+    dv = np.frombuffer(out[2*n:3*n], np.float32).copy()   # dump order: dq, dk, dv
+    qr = Q.reshape(T, H, hd).astype(np.float64); kr = K.reshape(T, H, hd).astype(np.float64)
+    vr = V.reshape(T, H, hd).astype(np.float64); dr = DO.reshape(T, H, hd).astype(np.float64)
+    gdq = np.zeros((T, H, hd)); gdk = np.zeros((T, H, hd)); gdv = np.zeros((T, H, hd))
+    for h in range(H):
+        sc = qr[:, h, :] @ kr[:, h, :].T * scale
+        Pm = np.zeros((T, T)); Sm = np.zeros((T, T))
+        for i in range(T):
+            e = np.exp(sc[i, :i + 1] - sc[i, :i + 1].max())
+            Pm[i, :i + 1] = e / e.sum()
+            Sm[i, :i + 1] = scale
+        o = np.einsum('ij,jd->id', Pm, vr[:, h, :])
+        dP = dr[:, h, :] @ vr[:, h, :].T                    # dL/dscores pre-scale
+        dV = Pm.T @ dr[:, h, :]
+        dotp = (Pm * dP).sum(1, keepdims=True)
+        dS = np.where(Pm > 0, Pm * (dP - dotp) * scale, 0.0)
+        # causal-masked rows only where P nonzero
+        dQ = dS @ kr[:, h, :]
+        dK = dS.T @ qr[:, h, :]
+        gdq[:, h, :] = dQ; gdk[:, h, :] = dK; gdv[:, h, :] = dV
+    e = max(float(np.max(np.abs(dq.reshape(T, H, hd) - gdq))),
+            float(np.max(np.abs(dk.reshape(T, H, hd) - gdk))),
+            float(np.max(np.abs(dv.reshape(T, H, hd) - gdv))))
+    ok = e < 5e-4
+    print(("PASS" if ok else "FAIL") + f" mha_bwd T={T} err={e:.2e}")
+    fails += 0 if ok else 1
+
+def test_gnorm(n=1000):
+    global fails
+    x = rng.normal(0, 3, n).astype(np.float32)
+    hdr = struct.pack("<IIQQQ", 9, 0, n, 1, 0)
+    out = call(hdr + x.tobytes())
+    got = struct.unpack("<f", out[:4])[0]
+    ref = float(np.linalg.norm(x.astype(np.float64)))
+    e = abs(got - ref) / ref
+    ok = e < 1e-6
+    print(("PASS" if ok else "FAIL") + f" grad_norm n={n} rel={e:.2e}")
+    fails += 0 if ok else 1
+
+def test_rng():
+    global fails
+    seed = 0x12345678
+    hdr = struct.pack("<IIQQQ", 12, seed, 0, 0, 0)
+    out = call(hdr)
+    got = struct.unpack("<4Q", out[:32])
+    st = seed
+    def step(st):
+        st ^= (st >> 12) & ((1 << 64) - 1); st &= (1 << 64) - 1
+        st ^= (st << 25) & ((1 << 64) - 1); st &= (1 << 64) - 1
+        st ^= (st >> 27) & ((1 << 64) - 1)
+        return st, (st * 0x2545F4914F6CDD1D) & (1 << 64) - 1
+    exp = []
+    for _ in range(4):
+        st, r = step(st); exp.append(r)
+    ok = list(got) == exp
+    print(("PASS" if ok else "FAIL") + " rng xorshift64* bit-exact")
+    fails += 0 if ok else 1
+
+def test_lr():
+    global fails
+    import math
+    def lr(step_, total_, warm_, mx):
+        if warm_ > 0 and step_ < warm_:
+            return mx * step_ / warm_
+        p = min(1.0, (step_ - warm_) / (total_ - warm_))
+        return mx * (0.1 + 0.9 * 0.5 * (1 + math.cos(math.pi * p)))
+    cases = [(5, 100, 10, 0.001), (50, 100, 10, 0.001), (100, 100, 0, 0.002), (99, 100, 10, 0.005)]
+    worst = 0.0
+    for st_, tt, wu, mx in cases:
+        hdr = struct.pack("<IIQQ", 11, st_, tt, 0)
+        hdr2 = struct.pack("<f", mx)
+        # warmup@12 needs 4B: rebuild: mode,step(4B),total u64@8? layout: step@4,total@8,warmup@12,max@16
+        blob = struct.pack("<II", 11, st_) + struct.pack("<Q", tt) + struct.pack("<If", wu, mx) + b"\0" * 8
+        out = call(blob) 
+        got = struct.unpack("<f", out[:4])[0]
+        ref = lr(st_, tt, wu, mx)
+        worst = max(worst, abs(got - ref) / max(ref, 1e-9))
+    ok = worst < 1e-6
+    print(("PASS" if ok else "FAIL") + f" compute_lr rel={worst:.2e}")
+    fails += 0 if ok else 1
+
+def test_initnormal():
+    global fails
+    n = 512
+    blob = struct.pack("<II", 10, 0xC0FFEE) + struct.pack("<Q", n) + struct.pack("<f", 0.02) + b"\0" * 12
+    out = call(blob)
+    got = np.frombuffer(out[:n * 4], np.float32)
+    m, sd = float(got.mean()), float(got.std())
+    ok = abs(sd - 0.02) < 0.004 and abs(m) < 0.004 and np.all(np.isfinite(got))
+    # determinism: same seed same bytes
+    out2 = call(blob)
+    ok = ok and np.array_equal(got, np.frombuffer(out2[:n * 4], np.float32))
+    print(("PASS" if ok else "FAIL") + f" init_normal mean={m:.4f} std={sd:.4f} deterministic")
+    fails += 0 if ok else 1
+
+test_mhab(2)
+test_mhab(5)
+test_gnorm()
+test_rng()
+test_lr()
+test_initnormal()
 sys.exit(1 if fails else 0)

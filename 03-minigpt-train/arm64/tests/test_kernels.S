@@ -16,6 +16,9 @@
     .set P3, 196608
     .set P4, 229376
     .set P5, 262144
+    .set P6, 327680
+    .set P7, 393216
+    .set P8, 458752
 
     .text
     .globl _start
@@ -39,6 +42,16 @@ _start:
     b.eq    .Lmha
     cmp     w20, #5
     b.eq    .Ladamw
+    cmp     w20, #8
+    b.eq    .Lmhabwd
+    cmp     w20, #9
+    b.eq    .Lgnorm
+    cmp     w20, #10
+    b.eq    .Lnorm4
+    cmp     w20, #11
+    b.eq    .Llr
+    cmp     w20, #12
+    b.eq    .Lrng
     cmp     w20, #7
     b.eq    .Lsm7
     cmp     w20, #6
@@ -344,4 +357,159 @@ wrall:                                  /* x1=buf x2=len */
 
     .bss
     .align 6
-pool:   .space 327680
+pool:   .space 1048576
+
+    .text
+
+/* mode 8 mha_bwd: N=T, D=H*hd(16); scale@4. in Q P0, K P1, V P2, d_out P3.
+   run fwd (P P4, out P5), then bwd(dq P6? — layout below); dump dq,dk,dv. */
+.Lmhabwd:
+    mov     x1, x19
+    mov     x2, x24, lsl #2
+    bl      rdall                       /* Q */
+    add     x1, x19, #P1
+    mov     x2, x24, lsl #2
+    bl      rdall                       /* K */
+    add     x1, x19, #P2
+    mov     x2, x24, lsl #2
+    bl      rdall                       /* V */
+    add     x1, x19, #P3
+    mov     x2, x24, lsl #2
+    bl      rdall                       /* d_out */
+    /* fwd: Q P0 K P1 V P2 -> P=P4, out=P5 */
+    mov     x0, x19
+    add     x1, x19, #P1
+    add     x2, x19, #P2
+.Lmha_b_cont:
+    adrp    x3, pool
+    add     x3, x3, :lo12:pool
+    add     x3, x3, #P4                 /* P scratch */
+    adrp    x4, pool
+    add     x4, x4, :lo12:pool
+    add     x4, x4, #P5                 /* out scratch */
+    mov     x5, #1
+    mov     x6, x22
+    mov     x7, #2
+    mov     x8, #8
+    fmov    s0, w21
+    bl      tp_mha_fwd
+    /* bwd: do P3, Q P0, K P1, V P2, P P4 -> dQ P6, dK P7, dV P8 */
+    adrp    x0, pool
+    add     x0, x0, :lo12:pool
+    add     x0, x0, #P3
+    adrp    x1, pool
+    add     x1, x1, :lo12:pool
+    adrp    x2, pool
+    add     x2, x2, :lo12:pool
+    add     x2, x2, #P1
+    adrp    x3, pool
+    add     x3, x3, :lo12:pool
+    add     x3, x3, #P2
+    adrp    x4, pool
+    add     x4, x4, :lo12:pool
+    add     x4, x4, #P4
+    adrp    x5, pool
+    add     x5, x5, :lo12:pool
+    add     x5, x5, #P6
+    adrp    x6, pool
+    add     x6, x6, :lo12:pool
+    add     x6, x6, #P7
+    adrp    x7, pool
+    add     x7, x7, :lo12:pool
+    add     x7, x7, #P8
+    mov     x8, #1
+    mov     x9, x22                     /* T */
+    mov     x10, #2                     /* H */
+    mov     x11, #8                     /* hd */
+    fmov    s0, w21
+    bl      tp_mha_bwd
+    mov     x1, x19
+    add     x1, x1, #P6
+    mov     x2, x24, lsl #2
+    bl      wrall
+    mov     x1, x19
+    add     x1, x1, #P7
+    mov     x2, x24, lsl #2
+    bl      wrall
+    mov     x1, x19
+    add     x1, x1, #P8
+    mov     x2, x24, lsl #2
+    bl      wrall
+    b       .Lexit
+
+/* mode 9 grad_norm: N=n, x@P0; dump s0 (4B). */
+.Lgnorm:
+    mov     x1, x19
+    mov     x2, x24, lsl #2
+    bl      rdall
+    mov     x0, x19
+    mov     x1, x22
+    bl      tp_grad_norm
+    adrp    x1, s_dump
+    add     x1, x1, :lo12:s_dump
+    str     s0, [x1]
+    mov     x2, #4
+    bl      wrall
+    b       .Lexit
+
+/* mode 10 init_normal: seed@4(u32), N=n, std@16; dump dst (n floats). */
+.Lnorm4:
+    adrp    x0, pool
+    add     x0, x0, :lo12:pool
+    mov     x1, x22
+    ldr     w9, [x19, #16]
+    fmov    s0, w9
+    adrp    x2, seed8
+    add     x2, x2, :lo12:seed8
+    ldr     w8, [x19, #4]
+    str     x8, [x2]
+    bl      init_normal_f32             /* x2 arg dies inside — fine here:
+                                           the callee only re-reads x2 */
+    mov     x1, x19
+    mov     x2, x22, lsl #2
+    bl      wrall
+    b       .Lexit
+
+/* mode 11 compute_lr: step@4, total@8(u64? — 4 low), warmup@12, max@16; dump 4B */
+.Llr:
+    ldr     w0, [x19, #4]                     /* step (u32) */
+    ldr     x1, [x19, #8]                     /* total */
+    ldr     w2, [x19, #16]                    /* warmup */
+    ldr     w9, [x19, #20]
+    fmov    s0, w9
+    bl      compute_lr
+    adrp    x1, s_dump
+    add     x1, x1, :lo12:s_dump
+    str     s0, [x1]
+    mov     x2, #4
+    bl      wrall
+    b       .Lexit
+
+/* mode 12 rng: seed lo@4 hi@8; dump 4 u64 = 32B */
+.Lrng:
+    adrp    x20, seed8
+    add     x20, x20, :lo12:seed8      /* rng_next eats x0-x3 — hold state
+                                         pointer in a callee-saved reg */
+    ldr     x8, [x19, #4]
+    str     x8, [x20]
+    adrp    x19, rng_out
+    add     x19, x19, :lo12:rng_out   /* output cursor across the calls —
+                                         x1 dies inside rng_next */
+    mov     x4, #4
+1:  mov     x0, x20
+    bl      rng_next_u64
+    str     x0, [x19], #8
+    subs    x4, x4, #1
+    b.ne    1b
+    mov     x1, x19
+    sub     x1, x1, #32
+    mov     x2, #32
+    bl      wrall
+    b       .Lexit
+
+    .bss
+    .align 6
+seed8:   .space 8
+s_dump:  .space 8
+rng_out: .space 32
+    .set P4x, 0

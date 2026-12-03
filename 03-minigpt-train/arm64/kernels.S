@@ -1018,3 +1018,500 @@ ka_c:                                     /* b1, 1-b1, b2, 1-b2, eps */
     .word 0x3a83126f, 0x3a83126f, 0x3a83126f, 0x3a83126f
     .word 0x322bcc77, 0x322bcc77, 0x322bcc77, 0x322bcc77
     .text
+
+/* =====================================================================
+ * wave 2c — tp_mha_bwd, tp_grad_norm, rng_next_u64, init_normal_f32,
+ * init_ones_f32, compute_lr.
+ * ABI (x86 used stack slots for the same overflow):
+ *   tp_mha_bwd(do x0, Q x1, K x2, V x3, P x4, dQ x5, dK x6, dV x7,
+ *              x8=B, x9=T, x10=H, x11=hd, s0=scale)
+ *   tp_grad_norm(grads x0, n x1) -> s0
+ *   rng_next_u64(state x0) -> x0
+ *   init_normal_f32(dst x0, n x1, s0=std, x2=rng)
+ *   init_ones_f32(dst x0, n x1)
+ *   compute_lr(step x0, total x1, warmup x2, s0=max_lr) -> s0
+ * The dP scratch row lives in .bss (single-threaded v1 pool; the parallel
+ * pool must move it to a per-worker stack allocation like x86 does).
+ * ===================================================================== */
+    .set NJ_DO,   0
+    .set NJ_Q,    8
+    .set NJ_K,    16
+    .set NJ_V,    24
+    .set NJ_P,    32
+    .set NJ_DQ,   40
+    .set NJ_DK,   48
+    .set NJ_DV,   56
+    .set NJ_B,    64
+    .set NJ_T,    72
+    .set NJ_H,    80
+    .set NJ_HD,   88
+    .set NJ_SC,   96
+    .set NJ_SZ,   104
+
+    .globl tp_mha_bwd
+tp_mha_bwd:
+    stp     x29, x30, [sp, #-128]!
+    mov     x29, sp
+    str     x0, [sp, #16 + NJ_DO]
+    str     x1, [sp, #16 + NJ_Q]
+    str     x2, [sp, #16 + NJ_K]
+    str     x3, [sp, #16 + NJ_V]
+    str     x4, [sp, #16 + NJ_P]
+    str     x5, [sp, #16 + NJ_DQ]
+    str     x6, [sp, #16 + NJ_DK]
+    str     x7, [sp, #16 + NJ_DV]
+    str     x8, [sp, #16 + NJ_B]
+    str     x9, [sp, #16 + NJ_T]
+    str     x10, [sp, #16 + NJ_H]
+    str     x11, [sp, #16 + NJ_HD]
+    str     s0, [sp, #16 + NJ_SC]
+    adrp    x8, mb_worker
+    add     x8, x8, :lo12:mb_worker
+    mov     x0, x8
+    add     x1, sp, #16
+    bl      tp_run
+    ldp     x29, x30, [sp], #128
+    ret
+
+mb_worker:                              /* x0 tid x1 nt x2 job */
+    stp     x19, x20, [sp, #-224]!
+    stp     x21, x22, [sp, #16]
+    stp     x23, x24, [sp, #32]
+    stp     x25, x26, [sp, #48]
+    stp     x27, x28, [sp, #64]
+    stp     x29, x30, [sp, #80]
+    /* locals: 96 job | 112 bh1 | 120 D_b | 128 T_b | 136 i | 144 do_bh
+       152 q_bh | 160 k_bh | 168 v_bh | 176 p_bh | 184 dq_bh | 192 dk_bh
+       200 dv_bh  — dP scratch: .bss dp_scratch (v1, one T-row) */
+    mov     x19, x2
+    str     x2, [sp, #96]
+    ldr     x23, [x19, #NJ_H]
+    ldr     x24, [x19, #NJ_T]
+    ldr     x25, [x19, #NJ_HD]
+    ldr     x9, [x19, #NJ_B]
+    mul     x26, x9, x23
+    mul     x9, x26, x0
+    udiv    x20, x9, x1                 /* bh */
+    add     x9, x0, #1
+    mul     x9, x26, x9
+    udiv    x9, x9, x1
+    str     x9, [sp, #112]
+    mul     x22, x23, x25
+    lsl     x22, x22, #2                /* D_bytes */
+    str     x22, [sp, #120]
+    lsl     x9, x24, #2
+    str     x9, [sp, #128]              /* T_bytes */
+.Lmb_bh:
+    ldr     x9, [sp, #112]
+    cmp     x20, x9
+    b.ge    .Lmb_done
+    udiv    x9, x20, x23                /* b */
+    msub    x10, x9, x23, x20           /* h */
+    ldr     x11, [sp, #120]
+    mul     x12, x9, x24
+    mul     x12, x12, x11
+    lsl     x13, x25, #2
+    mul     x13, x10, x13
+    add     x12, x12, x13               /* head_off */
+    ldr     x14, [x19, #NJ_DO]
+    add     x14, x14, x12
+    str     x14, [sp, #144]
+    ldr     x14, [x19, #NJ_Q]
+    add     x14, x14, x12
+    str     x14, [sp, #152]
+    ldr     x14, [x19, #NJ_K]
+    add     x14, x14, x12
+    str     x14, [sp, #160]
+    ldr     x14, [x19, #NJ_V]
+    add     x14, x14, x12
+    str     x14, [sp, #168]
+    ldr     x14, [x19, #NJ_DQ]
+    add     x14, x14, x12
+    str     x14, [sp, #184]
+    ldr     x14, [x19, #NJ_DK]
+    add     x14, x14, x12
+    str     x14, [sp, #192]
+    ldr     x14, [x19, #NJ_DV]
+    add     x14, x14, x12
+    str     x14, [sp, #200]
+    /* p_bh = P + bh * T*T*4 */
+    ldr     x14, [x19, #NJ_P]
+    mul     x9, x24, x24
+    lsl     x9, x9, #2
+    mul     x9, x9, x20
+    add     x9, x14, x9
+    str     x9, [sp, #176]
+    /* zero dk_bh/dv_bh rows */
+    ldr     x0, [sp, #120]              /* row stride */
+    mov     x1, xzr                     /* j row */
+.Lmb_z:
+    cmp     x1, x24
+    b.ge    .Lmb_i0
+    mul     x2, x1, x0
+    ldr     x4, [sp, #192]
+    ldr     x5, [sp, #200]
+    add     x4, x4, x2
+    add     x5, x5, x2
+    mov     x3, xzr
+    lsl     x6, x25, #2
+    movi    v0.2d, #0
+1:  cmp     x3, x6
+    b.ge    2f
+    str     q0, [x4, x3]
+    str     q0, [x5, x3]
+    add     x3, x3, #16
+    b       1b
+2:  add     x1, x1, #1
+    b       .Lmb_z
+.Lmb_i0:
+    mov     x9, xzr
+    str     x9, [sp, #136]
+.Lmb_i:
+    ldr     x27, [sp, #136]             /* i */
+    cmp     x27, x24
+    b.ge    .Lmb_bh_next
+    ldr     x22, [sp, #120]             /* D_b (x22 clobbered above) */
+    mul     x28, x27, x22               /* i*D_b */
+    ldr     x17, [sp, #128]
+    mul     x17, x27, x17               /* i*T_b */
+    ldr     x16, [sp, #176]
+    add     x16, x16, x17               /* p_row */
+    adrp    x15, dp_scratch
+    add     x15, x15, :lo12:dp_scratch  /* dP row */
+    /* pass 1: for j<=i: dP[j]=dot(do_i,v_j); dv_j += p_row[j]*do_i */
+    mov     x1, xzr                     /* j */
+    ldr     x2, [sp, #168]              /* v_j */
+    mul     x4, x1, x22
+    add     x2, x2, x4
+    ldr     x5, [sp, #200]              /* dv_j */
+    mul     x4, x1, x22
+    add     x5, x5, x4
+    ldr     x7, [sp, #144]
+    add     x7, x7, x28                 /* do_i */
+    lsl     x12, x25, #2                /* hd bytes */
+.Lmb_p1:
+    cmp     x1, x27
+    b.gt    .Lmb_p2
+    mov     x3, xzr
+    movi    v0.2d, #0
+1:  cmp     x3, x12
+    b.ge    2f
+    ldr     q1, [x7, x3]
+    ldr     q2, [x2, x3]
+    fmla    v0.4s, v1.4s, v2.4s
+    add     x3, x3, #16
+    b       1b
+2:  faddp   v0.4s, v0.4s, v0.4s
+    faddp   v0.4s, v0.4s, v0.4s
+    str     s0, [x15, x1, lsl #2]       /* dP[j] */
+    ldr     s3, [x16, x1, lsl #2]       /* p_row[j] */
+    dup     v3.4s, v3.s[0]
+    mov     x3, xzr
+3:  cmp     x3, x12
+    b.ge    4f
+    ldr     q1, [x7, x3]                /* do_i */
+    ldr     q4, [x5, x3]                /* dv_j */
+    fmla    v4.4s, v1.4s, v3.4s
+    str     q4, [x5, x3]
+    add     x3, x3, #16
+    b       3b
+4:  add     x2, x2, x22
+    add     x5, x5, x22
+    add     x1, x1, #1
+    b       .Lmb_p1
+    /* pass 2: dot_p_dp = sum p*dP; dS[j] = p*(dP - dot)*scale -> dP[j] */
+.Lmb_p2:
+    mov     x3, xzr
+    fmov    s3, wzr                     /* SCALAR accumulator — a vector fmla
+                                           would ingest stale lanes after an
+                                           ldr s (upper lanes are not zeroed) */
+1:  cmp     x3, x27
+    b.gt    2f
+    ldr     s1, [x16, x3, lsl #2]
+    ldr     s2, [x15, x3, lsl #2]
+    fmul    s1, s1, s2
+    fadd    s3, s3, s1
+    add     x3, x3, #1
+    b       1b
+2:  fmov    s4, s3                 /* dot_p_dp */
+    ldr     w9, [x19, #NJ_SC]
+    fmov    s5, w9                      /* scale */
+    mov     x3, xzr
+3:  cmp     x3, x27
+    b.gt    .Lmb_p3
+    ldr     s1, [x15, x3, lsl #2]       /* dP[j] */
+    ldr     s2, [x16, x3, lsl #2]       /* p[j] */
+    fsub    s1, s1, s4
+    fmul    s1, s2, s1
+    fmul    s1, s1, s5
+    str     s1, [x15, x3, lsl #2]       /* dS[j] */
+    add     x3, x3, #1
+    b       3b
+    /* pass 3: dq_i = 0; for j<=i: dq_i += dS[j]*k_j ; dk_j += dS[j]*q_i */
+.Lmb_p3:
+    ldr     x6, [sp, #184]
+    add     x6, x6, x28                 /* dq_i */
+    mov     x3, xzr
+    movi    v0.2d, #0
+1:  cmp     x3, x12
+    b.ge    2f
+    str     q0, [x6, x3]
+    add     x3, x3, #16
+    b       1b
+2:  mov     x1, xzr                     /* j — was left clobbered by pass 2 */
+    ldr     x2, [sp, #160]
+    mul     x4, x1, x22
+    add     x2, x2, x4                  /* k_j */
+    ldr     x5, [sp, #192]
+    mul     x4, x1, x22
+    add     x5, x5, x4                  /* dk_j */
+    ldr     x7, [sp, #152]
+    add     x7, x7, x28                 /* q_i */
+.Lmb_p3j:
+    cmp     x1, x27
+    b.gt    .Lmb_i_next
+    ldr     s3, [x15, x1, lsl #2]
+    dup     v3.4s, v3.s[0]              /* dS[j] */
+    mov     x3, xzr
+1:  cmp     x3, x12
+    b.ge    2f
+    ldr     q1, [x2, x3]                /* k_j */
+    ldr     q4, [x6, x3]                /* dq_i */
+    fmla    v4.4s, v1.4s, v3.4s
+    str     q4, [x6, x3]
+    ldr     q1, [x7, x3]                /* q_i */
+    ldr     q4, [x5, x3]                /* dk_j */
+    fmla    v4.4s, v1.4s, v3.4s
+    str     q4, [x5, x3]
+    add     x3, x3, #16
+    b       1b
+2:  add     x2, x2, x22
+    add     x5, x5, x22
+    add     x1, x1, #1
+    b       .Lmb_p3j
+.Lmb_i_next:
+    add     x27, x27, #1
+    str     x27, [sp, #136]
+    b       .Lmb_i
+.Lmb_bh_next:
+    add     x20, x20, #1
+    b       .Lmb_bh
+.Lmb_done:
+    ldp     x29, x30, [sp, #80]
+    ldp     x27, x28, [sp, #64]
+    ldp     x25, x26, [sp, #48]
+    ldp     x23, x24, [sp, #32]
+    ldp     x21, x22, [sp, #16]
+    ldp     x19, x20, [sp], #224
+    ret
+
+    .globl rng_next_u64
+rng_next_u64:
+    ldr     x1, [x0]
+    mov     x2, x1
+    lsr     x2, x2, #12
+    eor     x1, x1, x2
+    mov     x2, x1
+    lsl     x2, x2, #25
+    eor     x1, x1, x2
+    mov     x2, x1
+    lsr     x2, x2, #27
+    eor     x1, x1, x2
+    str     x1, [x0]
+    ldr     x3, =0x2545F4914F6CDD1D
+    mul     x1, x1, x3
+    mov     x0, x1
+    ret
+
+    .globl init_ones_f32
+init_ones_f32:
+    fmov    s0, #1.0
+    dup     v0.4s, v0.s[0]
+    mov     x2, xzr
+    lsl     x1, x1, #2
+1:  cmp     x2, x1
+    b.ge    9f
+    str     q0, [x0, x2]
+    add     x2, x2, #16
+    b       1b
+9:  ret
+
+    .globl init_normal_f32
+init_normal_f32:                        /* dst x0, n x1, s0=std, x2=rng */
+    stp     x19, x20, [sp, #-64]!
+    stp     x21, x22, [sp, #16]
+    stp     x23, x24, [sp, #32]
+    stp     x29, x30, [sp, #48]
+    mov     x19, x0                     /* dst */
+    mov     x20, x1                     /* n */
+    mov     x21, x2                     /* rng state */
+    fcvt    d16, s0                     /* std (f64) */
+    mov     x22, xzr                    /* i */
+.Lin_lp:
+    cmp     x22, x20
+    b.ge    .Lin_done
+    adrp    x23, kd_tab
+    add     x23, x23, :lo12:kd_tab      /* constant block base */
+    mov     x0, x21
+    bl      rng_next_u64
+    lsr     x0, x0, #11
+    add     x0, x0, #1
+    ucvtf   d0, x0
+    ldr     d9, [x23]                   /* 2^-53 */
+    fmul    d0, d0, d9
+    bl      log_f64                     /* ln u1 in d0 */
+    ldr     d9, [x23, #8]               /* -2.0 */
+    fmul    d0, d0, d9
+    fsqrt   d17, d0                     /* r */
+    fmul    d17, d17, d16               /* r * std (d17 survives sincos) */
+    mov     x0, x21
+    bl      rng_next_u64
+    lsr     x0, x0, #11
+    ucvtf   d0, x0
+    ldr     d9, [x23]
+    fmul    d0, d0, d9
+    ldr     d9, [x23, #16]              /* 2*pi */
+    fmul    d0, d0, d9                  /* angle */
+    bl      fast_sincos_f64             /* d0 = sin, d1 = cos */
+    fmul    d1, d1, d17                 /* z0 = r*std*cos */
+    fcvt    s1, d1
+    str     s1, [x19, x22, lsl #2]
+    add     x22, x22, #1
+    cmp     x22, x20
+    b.ge    .Lin_done
+    fmul    d0, d0, d17                 /* z1 = r*std*sin */
+    fcvt    s0, d0
+    str     s0, [x19, x22, lsl #2]
+    add     x22, x22, #1
+    b       .Lin_lp
+.Lin_done:
+    ldp     x29, x30, [sp, #48]
+    ldp     x23, x24, [sp, #32]
+    ldp     x21, x22, [sp, #16]
+    ldp     x19, x20, [sp], #64
+    ret
+
+    .set GJ_G, 0
+    .set GJ_N, 8
+    .globl tp_grad_norm
+tp_grad_norm:                           /* grads x0, n x1 -> s0 */
+    stp     x29, x30, [sp, #-48]!
+    str     x0, [sp, #16 + GJ_G]        /* job starts past the saved pair */
+    str     x1, [sp, #16 + GJ_N]
+    adrp    x8, gn_worker
+    add     x8, x8, :lo12:gn_worker
+    mov     x0, x8
+    add     x1, sp, #16                 /* job at sp+16 — past the saved pair */
+    bl      tp_run
+    adrp    x9, gn_part
+    ldr     d0, [x9, #:lo12:gn_part]
+    fsqrt   d0, d0
+    fcvt    s0, d0
+    ldp     x29, x30, [sp], #48
+    ret
+
+gn_worker:                              /* f64 pair-accum; partial to gn_part */
+    ldr     x3, [x2, #GJ_G]
+    ldr     x4, [x2, #GJ_N]
+    mul     x5, x4, x0
+    udiv    x5, x5, x1
+    add     x6, x0, #1
+    mul     x6, x4, x6
+    udiv    x6, x6, x1                  /* [i0,i1) floats */
+    lsl     x5, x5, #2
+    lsl     x6, x6, #2
+    movi    v0.2d, #0
+1:  cmp     x5, x6
+    b.ge    2f
+    ldr     q1, [x3, x5]
+    fcvtl   v2.2d, v1.2s                /* low 2 floats -> f64 */
+    mov     v1.d[0], v1.d[1]            /* high half down */
+    fcvtl   v3.2d, v1.2s
+    fmla    v0.2d, v2.2d, v2.2d
+    fmla    v0.2d, v3.2d, v3.2d
+    add     x5, x5, #16
+    b       1b
+2:  faddp   v0.2d, v0.2d, v0.2d
+    adrp    x9, gn_part
+    str     d0, [x9, #:lo12:gn_part]
+    ret
+
+    .set CJ_SP, 16
+    .set CJ_TT, 24
+    .set CJ_WU, 32
+    .set CJ_ML, 40
+    .globl compute_lr
+compute_lr:                             /* step x0, total x1, warmup x2, s0=max -> s0 */
+    stp     x29, x30, [sp, #-64]!
+    str     x0, [sp, #CJ_SP]
+    str     x1, [sp, #CJ_TT]
+    str     x2, [sp, #CJ_WU]
+    fcvt    d8, s0
+    str     d8, [sp, #CJ_ML]
+    cbz     x2, .Lcl_cos
+    cmp     x0, x2
+    b.ge    .Lcl_cos
+    ucvtf   d0, x0
+    ucvtf   d1, x2
+    fdiv    d0, d0, d1
+    ldr     d8, [sp, #CJ_ML]
+    fmul    d0, d0, d8
+    b       .Lcl_out
+.Lcl_cos:
+    ldr     x9, [sp, #CJ_TT]
+    ldr     x10, [sp, #CJ_WU]
+    cmp     x9, x10
+    b.le    .Lcl_max
+    cmp     x9, #1
+    b.le    .Lcl_max
+    sub     x9, x9, x10                 /* decay steps */
+    ldr     x11, [sp, #CJ_SP]
+    sub     x11, x11, x10
+    ucvtf   d0, x11
+    ucvtf   d1, x9
+    fdiv    d0, d0, d1
+    adrp    x9, kd_tab
+    add     x9, x9, :lo12:kd_tab
+    ldr     d2, [x9]                    /* unused 2^-53 */
+    ldr     d3, [x9, #24]               /* 1.0 */
+    fmin    d0, d0, d3
+    ldr     d4, [x9, #32]               /* pi */
+    fmul    d0, d0, d4
+    bl      fast_sincos_f64             /* d1 = cos */
+    adrp    x9, kd_tab
+    add     x9, x9, :lo12:kd_tab
+    ldr     d3, [x9, #24]
+    fadd    d1, d1, d3
+    ldr     d4, [x9, #40]               /* 0.5 */
+    fmul    d1, d1, d4
+    ldr     d5, [x9, #48]               /* 0.9 */
+    fmul    d1, d1, d5
+    ldr     d6, [x9, #56]               /* 0.1 */
+    fadd    d1, d1, d6
+    ldr     d8, [sp, #CJ_ML]
+    fmul    d0, d1, d8
+.Lcl_out:
+    fcvt    s0, d0
+    ldp     x29, x30, [sp], #64
+    ret
+.Lcl_max:
+    ldr     d0, [sp, #CJ_ML]
+    b       .Lcl_out
+
+    .bss
+    .align 6
+    .globl dp_scratch
+dp_scratch: .space 16384                /* dP row: T <= 4096 (v1 pool only) */
+gn_part:    .space 64
+    .section .rodata
+    .balign 8
+kd_tab:
+kd_inv53: .double 1.0842021724855044e-16
+kd_neg2:  .double -2.0
+kd_2pi:   .double 6.283185307179586
+kd_one:   .double 1.0
+kd_pi:    .double 3.141592653589793
+kd_half:  .double 0.5
+kd_0p9:   .double 0.9
+kd_0p1:   .double 0.1
+    .text
