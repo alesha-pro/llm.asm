@@ -41,9 +41,12 @@ endif
 # Portable defaults (override on CLI, e.g. make inference FAST_Q8=0)
 FAST_Q8 ?= 1
 AVX1    ?= 0
-AVX_VNNI ?= 1  # Runtime-dispatched 256-bit AVX-VNNI kernel (AVX2 fallback)
-REQUIRE_AVX_VNNI ?= 0  # Fail the dedicated kernel test if runtime dispatch is unavailable
-TEST_K ?= 288  # Q8 test width; positive multiple of 32
+# Runtime-dispatched 256-bit AVX-VNNI kernel (AVX2 fallback)
+AVX_VNNI ?= 1
+# Fail the dedicated kernel test if runtime dispatch is unavailable
+REQUIRE_AVX_VNNI ?= 0
+# Q8 test width; positive multiple of 32
+TEST_K ?= 288
 # AVX-512-VNNI batched-prefill kernel (runtime dispatched independently of AVX-VNNI 256).
 VNNI ?= 1
 # SSE2=1: x86-64 BASELINE build of the bare-metal OS only (`make os`): no AVX/AVX2/FMA/F16C/
