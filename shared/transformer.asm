@@ -907,9 +907,9 @@ model_init:
     jmp     .ret
 
 .err_arena:
-    mov     rdi, r15
-    mov     rsi, r14
-    call    sys_munmap
+    ; The arena, KV mapping, batched buffers and file mapping may all exist.
+    ; model_free knows which were successfully created and releases each once.
+    call    model_free
     mov     rax, -4
     jmp     .ret
 .err_shape:
@@ -1469,6 +1469,30 @@ model_free:
     jz      .unmap_model
 %ifndef BARE_METAL
 %ifndef QWEN35
+    ; Release the separate batched activation arena (X, XB, QKV, ATT, GU, COS, SIN).
+    mov     rdi, [rbx + CTX_BB_X]
+    test    rdi, rdi
+    jz      .no_bb
+    mov     qword [rbx + CTX_BB_X], 0
+    mov     rsi, [rbx + CTX_DIM]
+    shl     rsi, 3
+    mov     rax, [rbx + CTX_Q_DIM]
+    add     rax, [rbx + CTX_KV_DIM]
+    add     rax, [rbx + CTX_KV_DIM]
+    shl     rax, 2
+    add     rsi, rax
+    mov     rax, [rbx + CTX_Q_DIM]
+    shl     rax, 2
+    add     rsi, rax
+    mov     rax, [rbx + CTX_HIDDEN_DIM]
+    shl     rax, 3
+    add     rsi, rax
+    mov     rax, [rbx + CTX_HEAD_DIM]
+    shl     rax, 2
+    add     rsi, rax
+    imul    rsi, PREFILL_BATCH_MAX
+    call    sys_munmap
+.no_bb:
     ; Batch attention scratch mappings are independent of the model arena.
     mov     rdi, [rbx + CTX_BB_SCRQ]
     test    rdi, rdi
