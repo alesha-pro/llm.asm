@@ -103,6 +103,8 @@ g_uvm_mapext:   resb UVM_MAPEXT_SIZE            ; 9264 bytes
 alignb 64
 g_tmp_params:   resb 512                        ; generic params scratch
 g_dev_path:     resb 32                         ; "/dev/nvidiaX\0"
+alignb 64
+g_qmd5_stage:   resb QMD_SIZE + QMD5_SIZE + 8   ; cached v03 copy + v05 build (gpu_qmd_to_v5)
 
 section .text
 global gpu_init
@@ -866,17 +868,25 @@ gpu_fill_qmd_base:
 ; field through an unaligned qword (width <= 56 bits). rdx is added (>> 8) to
 ; DEPENDENT_QMD0_POINTER when that dependency is enabled, so a chain of v03
 ; QMDs maps onto a chain of v05 shadows at a fixed byte offset.
+; QMDs live in uncached sysmem, so the work happens in a cached staging copy:
+; one 256 B read and one 384 B write per QMD reach the mapping.
 ; ============================================================================
 gpu_qmd_to_v5:
     push    rbx
     push    r12
     push    r13
-    mov     rbx, rdi
-    mov     r12, rsi
+    push    rsi
     mov     r13, rdx
-    mov     rdi, rsi
-    mov     rcx, QMD5_SIZE
-    call    zero_mem
+    mov     rsi, rdi
+    lea     rbx, [rel g_qmd5_stage]
+    mov     rdi, rbx
+    mov     ecx, QMD_SIZE / 8
+    rep     movsq
+    lea     r12, [rbx + QMD_SIZE]
+    mov     rdi, r12
+    xor     eax, eax
+    mov     ecx, (QMD5_SIZE + 8) / 8
+    rep     stosq
     lea     r8, [rel qmd5_rows]
     mov     r9d, QMD5_ROWS
 .row:
@@ -925,6 +935,10 @@ gpu_qmd_to_v5:
     sar     rax, 8
     add     [r12 + (QMD5_DEP0_PTR_BIT >> 3)], eax
 .done:
+    pop     rdi
+    mov     rsi, r12
+    mov     ecx, QMD5_SIZE / 8
+    rep     movsq
     pop     r13
     pop     r12
     pop     rbx
