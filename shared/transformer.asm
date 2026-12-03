@@ -2615,146 +2615,54 @@ transformer_forward_batch:
     add     rax, [rbx + CTX_KV_DIM]
     call    bb_matmul
 
-    ; 2c. Per token: QK-norm, RoPE, KV store at pos0 + b, causal attention
-    mov     qword [rsp + 144], 0
-.att_tok_lp:
-    mov     rax, [rsp + 144]
-    cmp     rax, [rsp + 136]
-    jae     .att_tok_done
-    imul    rax, [rsp + 160]
-    add     rax, [rbx + CTX_BB_QKV]
-    mov     rbp, rax                    ; rbp = q_b (k_b, v_b follow)
+    ; 2c. QK-norm, RoPE and paged-KV writes for the whole batch, then
+    ; causal attention grouped by head pair and token block.
+    mov     rax, [rsp + 32]
+    mov     [rel fb_qn], rax
+    mov     rax, [rsp + 40]
+    mov     [rel fb_kn], rax
+    mov     rax, [rsp + 120]
+    mov     [rel fb_kv], rax
+    lea     rdi, [rel fb_qk]
+    mov     rsi, [rsp + 136]
+    call    tp_run
 
-    mov     r12, rbp
-    mov     r13, [rbx + CTX_N_HEADS]
-    mov     r14, [rbx + CTX_HEAD_DIM]
-    shl     r14, 2                      ; head_bytes
-.qn_lp:
-    mov     rdi, r12
-    mov     rsi, r12
-    mov     rdx, [rsp + 32]
-    mov     rcx, [rbx + CTX_HEAD_DIM]
-    vmovss  xmm0, [rbx + CTX_RMS_EPS]
-    call    rmsnorm_avx2
-    add     r12, r14
-    dec     r13
-    jnz     .qn_lp
-
-    mov     r12, [rbx + CTX_Q_DIM]
-    shl     r12, 2
-    add     r12, rbp                    ; k_b
-    mov     r13, [rbx + CTX_N_KV_HEADS]
-.kn_lp:
-    mov     rdi, r12
-    mov     rsi, r12
-    mov     rdx, [rsp + 40]
-    mov     rcx, [rbx + CTX_HEAD_DIM]
-    vmovss  xmm0, [rbx + CTX_RMS_EPS]
-    call    rmsnorm_avx2
-    add     r12, r14
-    dec     r13
-    jnz     .kn_lp
-
-    mov     rsi, [rsp + 144]
-    imul    rsi, [rsp + 184]
-    mov     rdx, rsi
-    add     rsi, [rbx + CTX_BB_COS]
-    add     rdx, [rbx + CTX_BB_SIN]
-    mov     rdi, rbp
-    mov     rcx, [rbx + CTX_N_HEADS]
-    mov     r8,  [rbx + CTX_HEAD_DIM]
-    call    rope_apply_avx2
-
-    mov     rsi, [rsp + 144]
-    imul    rsi, [rsp + 184]
-    mov     rdx, rsi
-    add     rsi, [rbx + CTX_BB_COS]
-    add     rdx, [rbx + CTX_BB_SIN]
-    mov     rdi, [rbx + CTX_Q_DIM]
-    shl     rdi, 2
-    add     rdi, rbp                    ; k_b
-    mov     rcx, [rbx + CTX_N_KV_HEADS]
-    mov     r8,  [rbx + CTX_HEAD_DIM]
-    call    rope_apply_avx2
-
-    ; KV store into the paged cache (the caller mapped every position of the
-    ; chunk, see kv_reserve): dst = table[pos >> SHIFT] + layer_off
-    ;                               + (pos & MASK) * head_bytes, pos = pos0 + b
-    mov     r14, [rbx + CTX_HEAD_DIM]
-    shl     r14, 2                      ; head_bytes
-    mov     r15, [rbx + CTX_KV_HEAD_BYTES] ; per-kv-head stride inside a block
-    mov     rcx, [rsp + 0]
-    add     rcx, [rsp + 144]            ; pos
-    mov     rdx, rcx
-    shr     rdx, KV_BLOCK_SHIFT
-    mov     rdi, [rbx + CTX_KV_TABLE]
-    mov     rdi, [rdi + rdx*8]          ; physical block
-    add     rdi, [rsp + 120]
-    and     ecx, KV_BLOCK_MASK
-    imul    rcx, r14
-    add     rdi, rcx                    ; K dst for kv_h = 0
-    mov     rdx, rdi
-    add     rdx, [rbx + CTX_KV_V_OFF]   ; V dst for kv_h = 0
-    mov     rsi, [rbx + CTX_Q_DIM]
-    shl     rsi, 2
-    add     rsi, rbp                    ; k_b
-    mov     r8,  [rbx + CTX_KV_DIM]
-    shl     r8,  2
-    add     r8,  rsi                    ; v_b
-    mov     r12, [rbx + CTX_N_KV_HEADS]
-.kvh_lp:
-    xor     r9d, r9d
-.kvc_lp:
-    cmp     r9, r14
-    jae     .kvh_next
-    vmovups ymm0, [rsi + r9]
-    vmovups ymm1, [r8 + r9]
-    vmovups [rdi + r9], ymm0
-    vmovups [rdx + r9], ymm1
-    add     r9, 32
-    jmp     .kvc_lp
-.kvh_next:
-    add     rsi, r14
-    add     r8,  r14
-    add     rdi, r15
-    add     rdx, r15
-    dec     r12
-    jnz     .kvh_lp
-
-    ; Attention reads q from CTX_BUF_Q and writes CTX_BUF_ATT_OUT: point
-    ; both at this token's slots (restored after the token loop).
-    mov     [rbx + CTX_BUF_Q], rbp
-    mov     rax, [rsp + 144]
-    imul    rax, [rsp + 168]
-    add     rax, [rbx + CTX_BB_ATT]
-    mov     [rbx + CTX_BUF_ATT_OUT], rax
-    mov     rdi, [rsp + 120]
-    mov     rsi, [rsp + 0]
-    add     rsi, [rsp + 144]            ; pos0 + b
     mov     edx, [rsp + 116]
     shl     rdx, 32
     mov     eax, [rsp + 112]
     or      rdx, rax
+    mov     [rel fb_packed], rdx
     mov     rcx, [rbx + CTX_N_HEADS]
-    ; an even GQA ratio: each item is two query heads of one KV head, as
-    ; transformer_forward (the same bytes as one head at a time)
+    ; An even GQA ratio: each item is two query heads of one KV head.
     mov     eax, [rsp + 116]
     not     eax
-    and     eax, 1                      ; 1: pairs
+    and     eax, 1
     mov     [rel ga_pair], rax
-    jz      .att_single
+    jz      .fb_single
     shr     rcx, 1
-.att_single:
-    call    tp_gqa_attn
+.fb_single:
+    mov     [rel fb_items], rcx
+    cmp     qword [rel ga_pair], 0
+    je      .att_items
+    call    attn_scrq
+    test    rax, rax
+    jz      .att_items
+    mov     rax, [rsp + 136]
+    add     rax, ATT_Q - 1
+    shr     rax, 3
+    mov     [rel fb_groups], rax
+    lea     rdi, [rel fb_attn_blk]
+    mov     rsi, [rel fb_items]
+    imul    rsi, rax
+    call    tp_run
+    jmp     .att_done
+.att_items:
+    lea     rdi, [rel fb_attn]
+    mov     rsi, [rel fb_items]
+    imul    rsi, [rsp + 136]
+    call    tp_run
+.att_done:
     mov     qword [rel ga_pair], 0
-
-    inc     qword [rsp + 144]
-    jmp     .att_tok_lp
-.att_tok_done:
-    mov     rax, [rsp + 192]
-    mov     [rbx + CTX_BUF_Q], rax
-    mov     rax, [rsp + 200]
-    mov     [rbx + CTX_BUF_ATT_OUT], rax
 
     ; 2d. Output projection BXB[b] = Wo @ BATT[b]; BX[b] += BXB[b]
     mov     rdi, [rsp + 80]
