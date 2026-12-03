@@ -22,6 +22,7 @@ extern gpu_submit_compute
 extern gpu_wait_u64
 extern gpu_fill_qmd_base
 extern gpu_dma_copy
+extern gpu_qmd_to_v5
 extern sys_write_str
 extern sys_print_u64
 extern sys_print_hex64
@@ -40,17 +41,18 @@ section .rodata
 msg_banner:      db "=== llm.asm Phase 07: Pure NASM + Hand-Assembled SM86/SM89 SASS (0 libcuda) ===", 10, 0
 msg_initok_sm86: db "[OK] NVRM/UVM + GPFIFO + Compute(0xC7C0 / SM86) + Copy(0xC7B5) online!", 10, 0
 msg_initok_sm89: db "[OK] NVRM/UVM + GPFIFO + Compute(0xC9C0 / SM89) + Copy(0xC7B5) online!", 10, 0
+msg_initok_sm120: db "[OK] NVRM/UVM + GPFIFO + Compute(0xCEC0 / SM120) + Copy(0xCAB5) online!", 10, 0
 msg_initfl:      db "[FAIL] gpu_init failed with step=", 0
 msg_rmstat:      db " rmStatus=", 0
 msg_nl:          db 10, 0
-msg_launch:      db "[..] Launching hand-assembled SASS kernel (256 threads) via QMDv03_00 + BAR0 doorbell...", 10, 0
+msg_launch:      db "[..] Launching hand-assembled SASS kernel (256 threads) via QMD + BAR0 doorbell...", 10, 0
 msg_done:        db "[OK] GPU QMD semaphore signaled! Verifying 256 outputs from GPU VRAM...", 10, 0
 msg_pass:        db "[PASS] ALL 256/256 GPU threads matched exact expected values! out[0]=", 0
 msg_out255:      db " out[255]=", 0
 msg_fail:        db "[FAIL] Mismatch at tid=", 0
 msg_got:         db " got=", 0
 msg_exp:         db " exp=", 0
-msg_dmaok:       db "[PASS] DMA Copy Engine (0xC7B5) VRAM<->Sysmem roundtrip verified!", 10, 0
+msg_dmaok:       db "[PASS] DMA Copy Engine VRAM<->Sysmem roundtrip verified!", 10, 0
 
 ; ============================================================================
 ; Hand-assembled NVIDIA Ampere SM86 (GA102) SASS Kernel!
@@ -78,6 +80,29 @@ sass_hello_kernel:
     S_END_KERNEL
 sass_hello_end:
 %define SASS_HELLO_SIZE (sass_hello_end - sass_hello_kernel)
+
+; ============================================================================
+; The same kernel for Blackwell SM120 (RTX 5090). Encodings are ptxas 13.1
+; output for `out[tid] = tid * 3 + add` (-arch=sm_120) with the constant-bank
+; offsets moved onto this file's ABI: args at c[0x0][0x160]/[0x168], STG
+; memory descriptor from the zeroed c[0x0][0x170], R1 from zeroed c[0x0][0x174].
+; Checked with `nvdisasm -b SM120` (see 00-engine/PORTING_SM120.md).
+; ============================================================================
+align 128
+sass_hello_sm120:
+    dq 0x00005d00ff017b82, 0x000fe20000000800   ; LDC R1, c[0x0][0x174]
+    dq 0x0000000000077919, 0x000e2e0000002100   ; S2R R7, SR_TID.X
+    dq 0x00005a00ff007b82, 0x000e220000000800   ; LDC R0, c[0x0][0x168]
+    dq 0x00002e00ff0477ac, 0x000e6e0008000a00   ; LDCU.64 UR4, c[0x0][0x170]
+    dq 0x00005800ff027b82, 0x000ea20000000a00   ; LDC.64 R2, c[0x0][0x160]
+    dq 0x0000000307057824, 0x001fc400078e0200   ; IMAD R5, R7, 0x3, R0
+    dq 0x0000000407027825, 0x004fca00078e0002   ; IMAD.WIDE.U32 R2, R7, 0x4, R2
+    dq 0x0000000502007986, 0x002fe2000c101904   ; STG.E desc[UR4][R2.64], R5
+    dq 0x000000000000794d, 0x000fea0003800000   ; EXIT
+    dq 0xfffffffc00fc7947, 0x000fc0000383ffff   ; BRA 0x90
+sass_hello_sm120_end:
+%define SASS_HELLO_SM120_SIZE (sass_hello_sm120_end - sass_hello_sm120)
+%define QMD5_OFF        0x500           ; v05 shadow of the v03 QMD at +0x000 (after cbuf0 0x100..0x3ff)
 
 section .text
 global _start
@@ -131,8 +156,12 @@ _start:
     lea     rdi, [rel msg_initok_sm86]
     lea     rax, [rel g_gpu]
     cmp     dword [rax + GPU_COMPUTE_CLASS], ADA_COMPUTE_A
-    jne     .print_initok
+    jne     .not_sm89
     lea     rdi, [rel msg_initok_sm89]
+.not_sm89:
+    cmp     dword [rax + GPU_COMPUTE_CLASS], BLACKWELL_COMPUTE_B
+    jne     .print_initok
+    lea     rdi, [rel msg_initok_sm120]
 .print_initok:
     call    sys_write_str
 
@@ -146,6 +175,12 @@ _start:
     mov     rdi, r12
     lea     rsi, [rel sass_hello_kernel]
     mov     rcx, SASS_HELLO_SIZE
+    lea     rax, [rel g_gpu]
+    cmp     dword [rax + GPU_SASS_VERSION], QMD_SASS_SM120
+    jne     .copy_sass
+    lea     rsi, [rel sass_hello_sm120]
+    mov     rcx, SASS_HELLO_SM120_SIZE
+.copy_sass:
     rep     movsb
     sfence
 
@@ -189,6 +224,18 @@ _start:
     mov     dword [r13 + 26*4], 0x12345678      ; PAYLOAD_LO
     mov     dword [r13 + 27*4], 0xcafebabe      ; PAYLOAD_HI
 
+    ; Blackwell: launch the v05_00 translation of the finished v03 QMD
+    mov     r15, r13                            ; r15 = QMD VA to launch
+    lea     rax, [rel g_gpu]
+    cmp     dword [rax + GPU_SASS_VERSION], QMD_SASS_SM120
+    jne     .qmd_ready
+    mov     rdi, r13
+    lea     rsi, [r13 + QMD5_OFF]
+    xor     edx, edx
+    call    gpu_qmd_to_v5
+    lea     r15, [r13 + QMD5_OFF]
+.qmd_ready:
+
     ; Build Compute Pushbuffer at r13 + 0x1000
     lea     r8, [r13 + 0x1000]
     xor     ecx, ecx
@@ -200,7 +247,7 @@ _start:
     ; SEND_PCAS_A(qmd_va >> 8)
     mov     dword [r8 + rcx*4], NVM_HDR(1, NVC7C0_SEND_PCAS_A, 1)
     inc     ecx
-    mov     rax, r13
+    mov     rax, r15
     shr     rax, 8
     mov     [r8 + rcx*4], eax
     inc     ecx

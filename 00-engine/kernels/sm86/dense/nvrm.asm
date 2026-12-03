@@ -85,6 +85,7 @@ default rel
 %define GPFIFO_COPY_USERD   0x180000
 
 section .rodata
+%include "qmd_v5_table.inc"
 str_dev_ctl:    db "/dev/nvidiactl", 0
 str_dev_uvm:    db "/dev/nvidia-uvm", 0
 str_dev_pfx:    db "/dev/nvidia", 0
@@ -110,6 +111,7 @@ global gpu_submit_compute
 global gpu_submit_copy
 global gpu_wait_u64
 global gpu_fill_qmd_base
+global gpu_qmd_to_v5
 global gpu_dma_copy
 global sys_write_str
 global sys_print_u64
@@ -856,6 +858,65 @@ gpu_fill_qmd_base:
     pop     rbx
     ret
 
+; ============================================================================
+; gpu_qmd_to_v5(rdi = v03_qmd, rsi = v05_dst, rdx = dependent-pointer delta in bytes)
+; Blackwell (0xCEC0) only accepts QMD v05_00 (384 B). Callers keep authoring
+; v03_00 (256 B); this walks the generated qmd_v5_table.inc and rewrites a
+; finished v03 QMD into the v05 shadow just before launch. Each row moves one
+; field through an unaligned qword (width <= 56 bits). rdx is added (>> 8) to
+; DEPENDENT_QMD0_POINTER when that dependency is enabled, so a chain of v03
+; QMDs maps onto a chain of v05 shadows at a fixed byte offset.
+; ============================================================================
+gpu_qmd_to_v5:
+    push    rbx
+    push    r12
+    push    r13
+    mov     rbx, rdi
+    mov     r12, rsi
+    mov     r13, rdx
+    mov     rdi, rsi
+    mov     rcx, QMD5_SIZE
+    call    zero_mem
+    lea     r8, [rel qmd5_rows]
+    mov     r9d, QMD5_ROWS
+.row:
+    movzx   eax, word [r8]              ; src bit
+    movzx   edx, word [r8 + 2]          ; dst bit
+    mov     ecx, eax
+    shr     ecx, 3
+    mov     rsi, [rbx + rcx]
+    mov     ecx, eax
+    and     ecx, 7
+    shr     rsi, cl
+    movzx   ecx, byte [r8 + 4]          ; width
+    mov     eax, 1
+    shl     rax, cl
+    dec     rax
+    and     rsi, rax
+    movzx   ecx, byte [r8 + 5]          ; shift
+    shr     rsi, cl
+    mov     ecx, edx
+    and     ecx, 7
+    shl     rsi, cl
+    shr     edx, 3
+    or      [r12 + rdx], rsi
+    add     r8, 6
+    dec     r9d
+    jnz     .row
+
+    or      qword [r12 + (QMD5_MAJOR_BIT >> 3)], (5 << (QMD5_MAJOR_BIT & 7))
+    or      qword [r12 + (QMD5_TYPE_BIT >> 3)], (2 << (QMD5_TYPE_BIT & 7))   ; GRID_CTA
+    test    byte [rbx + QMD_DEP0_CTRL_OFF], 1                                 ; v03 DEPENDENT_QMD0_ENABLE
+    jz      .done
+    mov     rax, r13
+    sar     rax, 8
+    add     [r12 + (QMD5_DEP0_PTR_BIT >> 3)], eax
+.done:
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
 ; alloc_gpfifo_channel(edi = hObjError, rsi = gpfifo_off, rdx = userd_off) -> eax = hChannel (0 on fail)
 ; Tries R610+ 376-byte NV_CHANNEL_ALLOC_PARAMS first; if RM rejects with
 ; NV_ERR_INVALID_ARGUMENT (0x1f) or NV_ERR_INVALID_PARAM_STRUCT (0x20),
@@ -1327,7 +1388,20 @@ gpu_init:
     jz      .err23
     mov     [rbx + GPU_HCH_COMP], eax
 
-    ; Attach compute class: try ADA_COMPUTE_A (0xC9C0, SM89) then fallback to AMPERE_COMPUTE_B (0xC7C0, SM86)
+    ; Attach compute class: try BLACKWELL_COMPUTE_B (0xCEC0, SM120), then ADA_COMPUTE_A (0xC9C0, SM89),
+    ; then AMPERE_COMPUTE_B (0xC7C0, SM86). RM only lists the class native to the chip.
+    mov     edi, [rbx + GPU_HCH_COMP]
+    mov     esi, BLACKWELL_COMPUTE_B
+    xor     edx, edx
+    xor     ecx, ecx
+    mov     r8d, [rbx + GPU_HROOT]
+    call    rm_alloc
+    test    eax, eax
+    jz      .try_sm89_comp
+    mov     dword [rbx + GPU_COMPUTE_CLASS], BLACKWELL_COMPUTE_B
+    mov     dword [rbx + GPU_SASS_VERSION], QMD_SASS_SM120
+    jmp     .comp_ok
+.try_sm89_comp:
     mov     edi, [rbx + GPU_HCH_COMP]
     mov     esi, ADA_COMPUTE_A
     xor     edx, edx
@@ -1415,14 +1489,26 @@ gpu_init:
     jz      .err28
     mov     [rbx + GPU_HCH_COPY], eax
 
+    ; Copy class: BLACKWELL_DMA_COPY_B (0xCAB5) on GB20x, else AMPERE_DMA_COPY_B (0xC7B5)
     mov     edi, eax
+    mov     esi, BLACKWELL_DMA_COPY_B
+    xor     edx, edx
+    xor     ecx, ecx
+    mov     r8d, [rbx + GPU_HROOT]
+    call    rm_alloc
+    mov     dword [rbx + GPU_COPY_CLASS], BLACKWELL_DMA_COPY_B
+    test    eax, eax
+    jnz     .copy_ok
+    mov     edi, [rbx + GPU_HCH_COPY]
     mov     esi, AMPERE_DMA_COPY_B
     xor     edx, edx
     xor     ecx, ecx
     mov     r8d, [rbx + GPU_HROOT]
     call    rm_alloc
+    mov     dword [rbx + GPU_COPY_CLASS], AMPERE_DMA_COPY_B
     test    eax, eax
     jz      .err29
+.copy_ok:
     mov     [rbx + GPU_HOBJ_COPY], eax
 
     lea     rdx, [rel g_tmp_params]
@@ -1593,7 +1679,8 @@ gpu_init:
     xor     ecx, ecx
     mov     dword [r8 + rcx*4], NVM_HDR(4, NVC7C0_SET_OBJECT, 1)
     inc     ecx
-    mov     dword [r8 + rcx*4], AMPERE_DMA_COPY_B
+    mov     eax, [rbx + GPU_COPY_CLASS]
+    mov     [r8 + rcx*4], eax
     inc     ecx
     mov     dword [r8 + rcx*4], NVM_HDR(0, NVC56F_SEM_ADDR_LO, 5)
     inc     ecx
