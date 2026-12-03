@@ -55,10 +55,45 @@ extern matmul_init_cpu_features
 %endif
 %endif
 
+; TP_CHUNKS (rbx = n_threads, tp_M set): dynamic row/task chunk size.
+; Matmul chunks are capped to a 256 KiB weight working set; callback jobs
+; and attention jobs use balanced chunks. Clobbers rax, rcx, rdx.
+%macro TP_CHUNKS 0
+    mov     rax, [rel tp_M]
+    lea     rcx, [rbx*4]
+    add     rax, rcx
+    dec     rax
+    xor     edx, edx
+    div     rcx
+    mov     rcx, [rel tp_K]
+    test    rcx, rcx
+    jle     %%nocap
+    push    rax
+    mov     eax, TP_CHUNK_BYTES
+    xor     edx, edx
+    div     rcx
+    mov     rcx, rax
+    pop     rax
+    cmp     rax, rcx
+    cmova   rax, rcx
+%%nocap:
+%if FAST_Q8 == 0
+    add     rax, 3
+    and     rax, -4
+%endif
+    mov     ecx, 1
+    cmp     rax, rcx
+    cmovb   rax, rcx
+    mov     [rel tp_chunk], rax
+    mov     qword [rel tp_next], 0
+%endmacro
+
 section .text
 
 global tp_init
 global tp_shutdown
+global tp_run
+global tp_n_threads
 global tp_matmul_q8_0
 %if FAST_Q8
 global tp_gqa_attn
