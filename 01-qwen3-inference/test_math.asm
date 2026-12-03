@@ -23,6 +23,10 @@ default rel
 %define FAST_Q8 1
 %endif
 
+%ifndef REQUIRE_AVX_VNNI
+%define REQUIRE_AVX_VNNI 0
+%endif
+
 %define IN_TOTAL_BYTES (2048 + 640 + 1440 + 1360)
 
 extern sys_write_all
@@ -132,6 +136,13 @@ _start:
 %if FAST_Q8 && AVX_VNNI && !AVX1
     ; Unit-test binary bypasses tp_init(), so initialize runtime dispatch here.
     call    matmul_init_cpu_features
+%if REQUIRE_AVX_VNNI
+    test    eax, eax
+    jnz     .vnni_ready
+    mov     edi, 1
+    call    sys_exit_group
+.vnni_ready:
+%endif
 %endif
 %if FAST_Q8
     lea     rdi, [rel in_mm_x]
