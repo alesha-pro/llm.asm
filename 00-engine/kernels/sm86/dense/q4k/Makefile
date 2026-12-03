@@ -7,6 +7,7 @@ PARENT    := ..
 SHARED    := ../../../../../shared
 BUILD     := build
 NASMFLAGS := -Werror -f elf64 -I. -I$(PARENT) -I$(SHARED)
+NASMFLAGS += $(SASS_DEFINES)
 LDFLAGS   := -static -nostdlib --gc-sections -s -z noexecstack
 
 OBJS := \
@@ -16,12 +17,16 @@ OBJS := \
 	$(BUILD)/kernels_q4k_sm86.o \
 	$(BUILD)/test_q4k_bench.o
 
-.PHONY: all clean verify-disasm
+.PHONY: all clean verify-disasm FORCE
 
 all: $(BUILD)/test_q4k_bench
 
 $(BUILD):
 	mkdir -p $(BUILD)
+
+# Rebuild when SASS_DEFINES (e.g. -DSASS_SM120) changes.
+$(BUILD)/sass.flags: FORCE | $(BUILD)
+	@echo '$(SASS_DEFINES)' | cmp -s - $@ || echo '$(SASS_DEFINES)' > $@
 
 $(BUILD)/nvrm.o: $(PARENT)/nvrm.asm $(PARENT)/nvrm_consts.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
@@ -32,10 +37,10 @@ $(BUILD)/syscalls.o: $(SHARED)/syscalls.asm $(SHARED)/constants.inc | $(BUILD)
 $(BUILD)/math.o: $(SHARED)/math.asm $(SHARED)/isa.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
-$(BUILD)/kernels_q4k_sm86.o: kernels_q4k_sm86.asm kernels_q4k_prefill_sm86.asm kernels_q4k_imma_sm86.inc sass_q4k_ext.inc $(PARENT)/sass_sm86.inc | $(BUILD)
+$(BUILD)/kernels_q4k_sm86.o: kernels_q4k_sm86.asm $(BUILD)/sass.flags kernels_q4k_prefill_sm86.asm kernels_q4k_imma_sm86.inc sass_q4k_ext.inc $(PARENT)/sass_sm86.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
-$(BUILD)/test_q4k_bench.o: test_q4k_bench.asm $(PARENT)/nvrm_consts.inc $(SHARED)/constants.inc | $(BUILD)
+$(BUILD)/test_q4k_bench.o: test_q4k_bench.asm $(BUILD)/sass.flags $(PARENT)/nvrm_consts.inc $(SHARED)/constants.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
 $(BUILD)/test_q4k_bench: $(OBJS)
