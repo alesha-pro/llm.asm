@@ -342,8 +342,21 @@ to the gather at t=0), the bounce fires, embed row 872 dequantizes correctly (v1
 python 0x91A2E63A exact), and the divergence sits precisely AFTER rope-at-pos-1: q1/k1/
 att1 differ while v1 matches. The remaining suspects are exactly two: (a) the kernel's
 cs table at pos 1 (compute_rope_cs via fast_sincos_f64 — python replica ported, agrees on
-samples), (b) the rope_apply fmul/fmls pair order. Next step: dump cos[0..3]/sin[0..3]
-from the kernel and diff against the replica — one boot, definitive. (Old note:) tok0 layer-0 h2 = 0x90F49F62 — EXACTLY the stage-6 h2 computed with the
+samples), (b) the rope_apply fmul/fmls pair order. DONE: cs/sn tables match the replica BIT-EXACTLY (v13/v14 dumps — and note the
+  probe's own trap: an adrp without its lo12 add reads the page base and "decodes"
+  garbage). The dump moved earlier: POST-qn/PRE-rope q0/k0 are ALREADY wrong
+  (kernel 2.688/1.361 vs reference 0.884/-1.014) — so the bug is the per-head QK
+  norm loop itself, not rope. It went unnoticed for the whole stage-7 life because
+  at t=0 the attention ignores q/k entirely (softmax-of-one washes all scores);
+  tok1 is the first consumer. tok0's q/k were never golden-checked in-loop (stage 3
+  checks pre-qn mm outputs). Next boot v15: dump pre-qn (right after the q mm) to
+  split "q mm broken" from "qn loop broken" — the loop body text reviewed above is
+  argument-correct (rmsnorm(out,x,w=x25+4096|+4608, n=128, eps)), so prime suspects:
+  x19 (eps source) or x25 (wbase) not holding their promise at that point on tok1 —
+  note tok1 shares the exact loop text with tok0, and tok0-layer-N qn ALSO cannot be
+  verified from any golden yet. A cheap tiebreaker: force the loop to run qn/kn at
+  t=0 only (skip them at tok1) — if tok1 then matches a no-QK-norm reference, the
+  loop is the sole diverger. (Old note:) tok0 layer-0 h2 = 0x90F49F62 — EXACTLY the stage-6 h2 computed with the
 GLOBAL final-norm weights, i.e. the layer norms behave as if wbase were off_final.
 Suspects: x25 (wbase) clobbered between the cache copies and postnorm, or a k_att2 vs
 k_att content gap. Next step: att/o/h1n probes at layer 0 (machinery in stage-7 history);
