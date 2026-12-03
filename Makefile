@@ -225,8 +225,14 @@ test-q4: $(TEST_Q4)
 test-vnni: $(BUILD)/matmul.o
 	@test "$(VNNI)" != 0 -a "$(AVX1)" != 1 || { echo "test-vnni needs VNNI=1 and AVX1=0" >&2; exit 2; }
 	$(CC) -O2 -no-pie -o $(BUILD)/matmul_vnni tests/kernels/matmul_vnni.c $(BUILD)/matmul.o
-	@for a in "64 1024 25" "33 1024 1" "7 2048 30" "4096 1024 25 28" "1024 3072 25 28" "256 12288 32" "64 1024 127" "33 1024 128"; do \
-		$(BUILD)/matmul_vnni $a || exit 1; done
+	@$(BUILD)/matmul_vnni 64 1024 25
+	@$(BUILD)/matmul_vnni 33 1024 1
+	@$(BUILD)/matmul_vnni 7 2048 30
+	@$(BUILD)/matmul_vnni 4096 1024 25 28
+	@$(BUILD)/matmul_vnni 1024 3072 25 28
+	@$(BUILD)/matmul_vnni 256 12288 32
+	@$(BUILD)/matmul_vnni 64 1024 127
+	@$(BUILD)/matmul_vnni 33 1024 128
 
 check: $(TARGET)
 	ls -la $(TARGET)
