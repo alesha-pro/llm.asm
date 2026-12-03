@@ -65,7 +65,7 @@ run_one() {
     end="$(date +%s)"
     grep -E 'prefill:|decode[[:space:]]*:' "$log" || true
     echo "wall_seconds=$((end-start))"
-    sed -E '/prefill:|decode[[:space:]]*:/d' "$log" >"$normalized"
+    sed -E -e '/prefill:|decode[[:space:]]*:/d' -e 's/@ 0x[[:xdigit:]]+/@ <addr>/g' "$log" >"$normalized"
     if [[ -z "$BASELINE" ]]; then
         BASELINE="$normalized"
     else
