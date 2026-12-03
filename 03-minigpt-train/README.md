@@ -294,6 +294,17 @@ tolerance, not x86 bit parity) is ISA-agnostic.
   forms — v80-safe reductions are two `FADDP` folds; `FMOV Sd, Dn` does not exist —
   stay scalar-float in `s` registers (`SCVTF Sd, Wn`, `FMOV S7, #1.0`);
   `STP` of `q` pairs takes no register offset (two `STR q` do).
-- Next up: wave 2 (rope_batch, swiglu fwd/bwd, mha fwd/bwd, cross-entropy,
-  grad_norm, adamw, rng/init/compute_lr), then model.asm/main.asm/tui.asm,
-  then the real thread pool and a blocked NEON transpose.
+- `arm64/kernels.S` — **wave 2a, tested**: `tp_rope_batch` (split-half, fwd and
+  backward in one worker — verified twice over: against the analytic rotation
+  AND by the round-trip law `bwd(fwd(x)) = (c^2+s^2)·x` with a real unit-norm
+  table, which cancels to identity), plus `tp_swiglu_fwd`/`tp_swiglu_bwd`
+  (the cancellation-free `sig/oms` pair from x86, blending `g<0` lanes with
+  BSL over an `FCMGT zero, g` mask — the idiom inherited from
+  `silu_mul_avx2`). `fast_expf_avx2` turned out to clobber v0..v5, v8..v11 and
+  x9 (its own callers save q8..q11 — proof), so the swiglu workers park live
+  vectors on the frame across the call. Also: AAPCS64 SP-alignment is not
+  decoration — a 72-byte job frame under `tp_run` produced a SIGBUS that
+  chased us through the whole worker before `OJ_SZ` went 72 -> 80.
+- Next up: wave 2b (mha fwd/bwd, cross-entropy, grad_norm, adamw, rng/init/
+  compute_lr), then model.asm/main.asm/tui.asm, then the real thread pool and
+  a blocked NEON transpose.

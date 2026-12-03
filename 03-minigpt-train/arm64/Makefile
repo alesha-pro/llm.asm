@@ -7,11 +7,14 @@ all: test_sgemm-a64 test_kernels-a64
 test_sgemm-a64: tests/test_sgemm.o sgemm.o
 	$(LD) -static -o $@ $^
 
-test_kernels-a64: tests/test_kernels.o sgemm.o kernels.o
+test_kernels-a64: tests/test_kernels.o sgemm.o kernels.o $(ARM64_SHARED)/math.o
 	$(LD) -static -o $@ $^
 
 tests/test_kernels.o: tests/test_kernels.S
 	$(AS) $(ASFLAGS) tests/test_kernels.S -o tests/test_kernels.o
+
+$(ARM64_SHARED)/math.o:
+	$(AS) $(ASFLAGS) -I$(ARM64_SHARED) $(ARM64_SHARED)/math.S -o $@
 
 sgemm.o: sgemm.S
 kernels.o: kernels.S

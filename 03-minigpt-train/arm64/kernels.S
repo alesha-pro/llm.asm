@@ -351,3 +351,315 @@ bw_worker:                              /* dw: parallel over 4-float blocks */
     ldp     x21, x22, [sp, #16]
     ldp     x19, x20, [sp], #96
     ret
+
+/* =====================================================================
+ * void tp_rope_batch(x x0, cos x1, sin x2, B x3, T x4, H x5, hd x6,
+ *                    is_bwd x7)  — parallel over BT tokens (x86 parity).
+ *   fwd:  x1' = x1*c - x2*s ; x2' = x2*c + x1*s
+ *   bwd:  x1' = x1*c + x2*s ; x2' = x2*c - x1*s
+ * ===================================================================== */
+    .set OJ_X,    0
+    .set OJ_COS,  8
+    .set OJ_SIN,  16
+    .set OJ_BT,   24
+    .set OJ_T,    32
+    .set OJ_HD,   40
+    .set OJ_H,    56
+    .set OJ_BWD,  48
+    .set OJ_SZ,   80              /* keep the sp 16-aligned through tp_run (AAPCS64) */
+
+    .globl tp_rope_batch
+tp_rope_batch:
+    stp     x29, x30, [sp, #-96]!
+    mov     x29, sp
+    sub     sp, sp, #OJ_SZ
+    str     x0, [sp, #OJ_X]
+    str     x1, [sp, #OJ_COS]
+    str     x2, [sp, #OJ_SIN]
+    mul     x9, x3, x4
+    str     x9, [sp, #OJ_BT]
+    str     x4, [sp, #OJ_T]
+    str     x6, [sp, #OJ_HD]
+    str     x7, [sp, #OJ_BWD]
+    lsl     x10, x5, #2                 /* head_bytes = H*4 floats? no: keep H raw */
+    mov     x10, x5
+    str     x10, [sp, #OJ_H]
+    adrp    x8, ob_worker
+    add     x8, x8, :lo12:ob_worker
+    mov     x0, x8
+    mov     x1, sp
+    bl      tp_run
+    mov     sp, x29
+    ldp     x29, x30, [sp], #96
+    ret
+
+ob_worker:
+    stp     x19, x20, [sp, #-112]!
+    stp     x21, x22, [sp, #16]
+    stp     x23, x24, [sp, #32]
+    stp     x25, x26, [sp, #48]
+    stp     x27, x28, [sp, #64]
+    stp     x29, x30, [sp, #80]
+    mov     x19, x2                     /* job */
+    ldr     x20, [x19, #OJ_BT]
+    mul     x9, x20, x0
+    udiv    x9, x9, x1
+    mov     x21, x9                     /* n */
+    add     x10, x0, #1
+    mul     x10, x20, x10
+    udiv    x10, x10, x1
+    mov     x22, x10                    /* n1 */
+    ldr     x23, [x19, #OJ_BWD]
+    ldr     x6, [x19, #OJ_HD]
+    lsr     x24, x6, #1
+    lsl     x24, x24, #2                /* half_bytes */
+    lsl     x25, x6, #2                 /* head_bytes */
+    ldr     x26, [x19, #OJ_H]           /* H */
+    ldr     x4, [x19, #OJ_T]
+    mul     x27, x26, x25               /* tok_bytes */
+    ldr     x28, [x19, #OJ_X]
+1:  cmp     x21, x22
+    b.ge    9f
+    udiv    x9, x21, x4
+    msub    x9, x9, x4, x21             /* t = n % T */
+    mul     x9, x9, x24
+    ldr     x10, [x19, #OJ_COS]
+    add     x10, x10, x9
+    ldr     x11, [x19, #OJ_SIN]
+    add     x11, x11, x9
+    stp     x10, x11, [sp, #96]
+    mul     x9, x21, x27
+    add     x12, x28, x9                /* x_tok walk */
+    mov     x13, x26
+2:  ldr     x10, [sp, #96]              /* cos_t — reload (inner walk clobbers none of x10/x11? it uses x14/x15/v-regs; hoist-safe, reload anyway) */
+    ldr     x11, [sp, #104]
+    add     x14, x12, x24
+    mov     x15, xzr
+3:  cmp     x15, x24
+    b.ge    5f
+    ldr     q0, [x12, x15]
+    ldr     q1, [x14, x15]
+    ldr     q2, [x10, x15]
+    ldr     q3, [x11, x15]
+    fmul    v4.4s, v0.4s, v2.4s
+    fmul    v5.4s, v1.4s, v2.4s
+    cbnz    x23, 4f
+    fmls    v4.4s, v1.4s, v3.4s
+    fmla    v5.4s, v0.4s, v3.4s
+    b       6f
+4:  fmla    v4.4s, v1.4s, v3.4s
+    fmls    v5.4s, v0.4s, v3.4s
+6:  str     q4, [x12, x15]
+    str     q5, [x14, x15]
+    add     x15, x15, #16
+    b       3b
+5:  add     x12, x12, x25
+    subs    x13, x13, #1
+    b.ne    2b
+    add     x21, x21, #1
+    b       1b
+9:  ldp     x29, x30, [sp, #80]
+    ldp     x27, x28, [sp, #64]
+    ldp     x25, x26, [sp, #48]
+    ldp     x23, x24, [sp, #32]
+    ldp     x21, x22, [sp, #16]
+    ldp     x19, x20, [sp], #112
+    ret
+
+/* =====================================================================
+ * tp_swiglu_fwd(act x0, gate x1, up x2, n x3): act = silu(gate)*up
+ * tp_swiglu_bwd(dg x0, du x1, da x2, gate x3, up x4, n x5)
+ *   x86 formulas with e=exp(-|g|), inv=1/(1+e), sig=(g<0?e:1)*inv,
+ *   oms=(g<0?1:e)*inv:  d_up = da*g*sig ; d_gate = da*u*sig*(1+g*oms)
+ * Parallel over 4-float blocks. fast_expf_avx2: v0 in/out, clobbers
+ * v1..v5, v15, x9 — live values live in v6..v12 and callee regs.
+ * ===================================================================== */
+    .set WJ_A,   0
+    .set WJ_G,   8
+    .set WJ_U,   16
+    .set WJ_DA,  24
+    .set WJ_UP,  32
+    .set WJ_N,   40
+    .set WJ_SZ,  48
+
+    .globl tp_swiglu_fwd
+tp_swiglu_fwd:
+    stp     x29, x30, [sp, #-80]!
+    mov     x29, sp
+    sub     sp, sp, #WJ_SZ
+    str     x0, [sp, #WJ_A]
+    str     x1, [sp, #WJ_G]
+    str     x2, [sp, #WJ_U]
+    str     xzr, [sp, #WJ_DA]
+    str     xzr, [sp, #WJ_UP]
+    str     x3, [sp, #WJ_N]
+    adrp    x8, swf_worker
+    add     x8, x8, :lo12:swf_worker
+    mov     x0, x8
+    mov     x1, sp
+    bl      tp_run
+    mov     sp, x29
+    ldp     x29, x30, [sp], #80
+    ret
+
+    .globl tp_swiglu_bwd
+tp_swiglu_bwd:
+    stp     x29, x30, [sp, #-80]!
+    mov     x29, sp
+    sub     sp, sp, #WJ_SZ
+    str     x0, [sp, #WJ_A]
+    str     x1, [sp, #WJ_G]
+    str     x2, [sp, #WJ_U]
+    str     x3, [sp, #WJ_DA]
+    str     x4, [sp, #WJ_UP]
+    str     x5, [sp, #WJ_N]
+    adrp    x8, swb_worker
+    add     x8, x8, :lo12:swb_worker
+    mov     x0, x8
+    mov     x1, sp
+    bl      tp_run
+    mov     sp, x29
+    ldp     x29, x30, [sp], #80
+    ret
+
+/* live-value discipline: fast_expf_avx2 clobbers v0..v5, v8..v11, v15 and
+   x9 (silu_mul_avx2's own q8..q11 frame saves prove it). Both workers park
+   the live vectors on the frame across the call and reload every iteration;
+   constants come from this file's rodata (mc_f is math.o-internal).
+   Blend idiom (from silu_mul_avx2, battle-tested): mask = fcmgt zero, g —
+   i.e. lanes where g < 0; bsl mask, A, B picks A on g<0 lanes, B elsewhere. */
+    .set WK_G,    112
+    .set WK_DA,   128
+    .set WK_U,    144
+
+swf_worker:                             /* act = g * sig * u, sig = num/(1+e) */
+    stp     x19, x20, [sp, #-176]!
+    stp     x21, x22, [sp, #16]
+    stp     x23, x24, [sp, #32]
+    stp     x25, x26, [sp, #48]
+    stp     x27, x28, [sp, #64]
+    stp     x29, x30, [sp, #80]
+    mov     x19, x2
+    ldr     x20, [x19, #WJ_N]
+    lsr     x9, x20, #2
+    mul     x10, x9, x0
+    udiv    x21, x10, x1                /* b0 */
+    add     x10, x0, #1
+    mul     x10, x9, x10
+    udiv    x22, x10, x1                /* b1 */
+    ldr     x23, [x19, #WJ_A]
+    ldr     x24, [x19, #WJ_G]
+    ldr     x25, [x19, #WJ_U]
+1:  cmp     x21, x22
+    b.ge    9f
+    lsl     x2, x21, #4
+    ldr     q6, [x24, x2]
+    stur    q6, [sp, #WK_G]
+    ldr     q7, [x25, x2]
+    stur    q7, [sp, #WK_U]
+    /* e = expf(-|g|) */
+    adrp    x9, kw_abs
+    ldr     q8, [x9, #:lo12:kw_abs]
+    ldr     q9, [x9, #:lo12:kw_sign]
+    and     v0.16b, v6.16b, v8.16b
+    eor     v0.16b, v0.16b, v9.16b
+    bl      fast_expf_avx2              /* v0 = e */
+    ldur    q6, [sp, #WK_G]
+    ldur    q7, [sp, #WK_U]
+    adrp    x9, kw_one
+    ldr     q10, [x9, #:lo12:kw_one]
+    movi    v11.2d, #0
+    fcmgt   v11.4s, v11.4s, v6.4s       /* lanes g < 0 */
+    bsl     v11.16b, v0.16b, v10.16b    /* num = g<0 ? e : 1 */
+    fadd    v0.4s, v0.4s, v10.4s        /* den = 1 + e */
+    fdiv    v1.4s, v10.4s, v0.4s        /* inv */
+    fmul    v11.4s, v11.4s, v1.4s       /* sig */
+    fmul    v6.4s, v6.4s, v11.4s        /* silu */
+    fmul    v6.4s, v6.4s, v7.4s         /* * u */
+    str     q6, [x23, x2]
+    add     x21, x21, #1
+    b       1b
+9:  ldp     x29, x30, [sp, #80]
+    ldp     x27, x28, [sp, #64]
+    ldp     x25, x26, [sp, #48]
+    ldp     x23, x24, [sp, #32]
+    ldp     x21, x22, [sp, #16]
+    ldp     x19, x20, [sp], #176
+    ret
+
+swb_worker:
+    stp     x19, x20, [sp, #-176]!
+    stp     x21, x22, [sp, #16]
+    stp     x23, x24, [sp, #32]
+    stp     x25, x26, [sp, #48]
+    stp     x27, x28, [sp, #64]
+    stp     x29, x30, [sp, #80]
+    mov     x19, x2
+    ldr     x20, [x19, #WJ_N]
+    lsr     x9, x20, #2
+    mul     x10, x9, x0
+    udiv    x21, x10, x1
+    add     x10, x0, #1
+    mul     x10, x9, x10
+    udiv    x22, x10, x1
+    ldr     x23, [x19, #WJ_A]           /* d_gate out */
+    ldr     x24, [x19, #WJ_G]           /* d_up out */
+    ldr     x25, [x19, #WJ_U]           /* d_act in */
+    ldr     x26, [x19, #WJ_DA]          /* gate in */
+    ldr     x27, [x19, #WJ_UP]          /* up in */
+1:  cmp     x21, x22
+    b.ge    9f
+    lsl     x2, x21, #4
+    ldr     q6, [x26, x2]               /* g */
+    stur    q6, [sp, #WK_G]
+    ldr     q7, [x25, x2]               /* d_act */
+    stur    q7, [sp, #WK_DA]
+    ldr     q9, [x27, x2]               /* u */
+    stur    q9, [sp, #WK_U]
+    adrp    x9, kw_abs
+    ldr     q8, [x9, #:lo12:kw_abs]
+    ldr     q9, [x9, #:lo12:kw_sign]
+    and     v0.16b, v6.16b, v8.16b
+    eor     v0.16b, v0.16b, v9.16b
+    bl      fast_expf_avx2
+    ldur    q6, [sp, #WK_G]
+    ldur    q7, [sp, #WK_DA]
+    ldur    q9, [sp, #WK_U]
+    adrp    x9, kw_one
+    ldr     q10, [x9, #:lo12:kw_one]
+    movi    v11.2d, #0
+    fcmgt   v11.4s, v11.4s, v6.4s       /* m = g<0 */
+    mov     v12.16b, v0.16b             /* e */
+    fadd    v0.4s, v0.4s, v10.4s
+    fdiv    v13.4s, v10.4s, v0.4s       /* inv */
+    mov     v1.16b, v10.16b
+    bif     v1.16b, v11.16b, v12.16b    /* num = m ? e : 1 */
+    fmul    v1.4s, v1.4s, v13.4s        /* sig */
+    mov     v2.16b, v12.16b
+    bit     v2.16b, v11.16b, v10.16b    /* m ? 1 : e */
+    fmul    v2.4s, v2.4s, v13.4s        /* oms = 1 - sig */
+    fmul    v3.4s, v6.4s, v1.4s         /* silu */
+    fmul    v3.4s, v3.4s, v7.4s         /* d_up = d_act * silu */
+    str     q3, [x24, x2]
+    mov     v4.16b, v10.16b
+    fmla    v4.4s, v6.4s, v2.4s         /* 1 + g*oms */
+    fmul    v4.4s, v4.4s, v1.4s         /* * sig */
+    fmul    v4.4s, v4.4s, v9.4s         /* * u */
+    fmul    v4.4s, v4.4s, v7.4s         /* * d_act */
+    str     q4, [x23, x2]
+    add     x21, x21, #1
+    b       1b
+9:  ldp     x29, x30, [sp, #80]
+    ldp     x27, x28, [sp, #64]
+    ldp     x25, x26, [sp, #48]
+    ldp     x23, x24, [sp, #32]
+    ldp     x21, x22, [sp, #16]
+    ldp     x19, x20, [sp], #176
+    ret
+
+    .section .rodata
+    .align 4
+kw_abs:  .word 0x7fffffff, 0x7fffffff, 0x7fffffff, 0x7fffffff
+kw_sign: .word 0x80000000, 0x80000000, 0x80000000, 0x80000000
+kw_one:  .word 0x3f800000, 0x3f800000, 0x3f800000, 0x3f800000
+    .text

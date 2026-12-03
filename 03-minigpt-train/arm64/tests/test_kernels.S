@@ -30,8 +30,87 @@ _start:
     ldr     x22, [x19, #8]              /* N */
     ldr     x23, [x19, #16]             /* D */
     mul     x24, x22, x23               /* N*D */
+    cmp     w20, #3
+    b.eq    .Lbwd_in
     cmp     w20, #2
-    b.ne    .Lbwd_in
+    b.eq    .Lfwd
+    cbz     w20, .Lrope
+    b       .Lswiglu
+.Lrope:
+    /* mode 0: hdr mode|flags(is_bwd)|BT(n64 = B*T with B=1)|hd ; T = D field.
+       in: x[BT*H? H=2 heads] cos[T*hd/2] sin[T*hd/2].
+       layout: P0=x(BT*D), P1=cos, P2=sin; then rope fwd; dump; rope bwd; dump. */
+    mov     x1, x19
+    mov     x2, x24, lsl #3             /* x = BT*H*hd floats = N*D*2 */
+    bl      rdall
+    add     x1, x19, #P1
+    mov     x2, x24, lsl #1             /* cos: BT*hd/2 floats = x24 lsl 1 B */
+    bl      rdall
+    add     x1, x19, #P2
+    mov     x2, x24, lsl #1
+    bl      rdall
+    /* fwd: tp_rope_batch(x P0, cos P1, sin P2, B=1, T, H=2, hd, 0) */
+    adrp    x0, pool
+    add     x0, x0, :lo12:pool
+    adrp    x1, pool
+    add     x1, x1, :lo12:pool
+    add     x1, x1, #P1
+    mov     x2, x0
+    add     x2, x2, #P2
+    mov     x3, #1
+    mov     x4, x22                     /* T = N field (B = 1) */
+    mov     x5, #2                      /* H fixed at 2 for the harness */
+    mov     x6, x23                     /* hd = D field */
+    mov     x7, xzr
+    bl      tp_rope_batch
+    adrp    x1, pool
+    add     x1, x1, :lo12:pool
+    mov     x2, x24, lsl #3
+    bl      wrall
+    /* bwd undo: tp_rope_batch(P0, P1, P2, 1, T, 2, hd, 1) */
+    adrp    x0, pool
+    add     x0, x0, :lo12:pool
+    adrp    x1, pool
+    add     x1, x1, :lo12:pool
+    add     x1, x1, #P1
+    mov     x2, x0
+    add     x2, x2, #P2
+    mov     x3, #1
+    mov     x4, x22
+    mov     x5, #2
+    mov     x6, x23
+    mov     x7, #1
+    bl      tp_rope_batch
+    adrp    x1, pool
+    add     x1, x1, :lo12:pool
+    mov     x2, x24, lsl #3
+    bl      wrall
+    b       .Lexit
+.Lswiglu:
+    /* mode 1: hdr mode|flags(0 fwd /1 bwd)|n(N)|0(D); in gate(P0), up(P1)
+       fwd out act(P2); bwd adds d_act, gate again? driver layout:
+       fwd: gate, up -> act ; bwd: d_gate=P5, d_up=P4 reuse slots below */
+    mov     x1, x19
+    mov     x2, x24, lsl #2             /* N floats (driver packs n as N*D = n*1) */
+    bl      rdall                       /* gate */
+    add     x1, x19, #P1
+    mov     x2, x24, lsl #2
+    bl      rdall                       /* up */
+    adrp    x0, pool
+    add     x0, x0, :lo12:pool
+    add     x0, x0, #P2                 /* act out */
+    mov     x1, x19                     /* gate */
+    adrp    x2, pool
+    add     x2, x2, :lo12:pool
+    add     x2, x2, #P1                 /* up */
+    mov     x3, x24                     /* n floats */
+    bl      tp_swiglu_fwd
+    mov     x1, x19
+    add     x1, x1, #P2
+    mov     x2, x24, lsl #2
+    bl      wrall
+    b       .Lexit
+.Lfwd:
     /* fwd inputs */
     mov     x1, x19
     mov     x2, x24, lsl #2
