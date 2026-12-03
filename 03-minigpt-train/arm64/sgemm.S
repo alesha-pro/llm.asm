@@ -113,39 +113,41 @@ tp_sgemm:
     ldp     x29, x30, [sp], #112
     ret
 
-/* tp_sgemm_nt(A x0, B x1, C x2, M x3, N x4, K x5, beta x6, scratch x7) */
+/* tp_sgemm_nt(A x0, B x1, C x2, M x3, N x4, K x5, beta x6, scratch x7)
+ * NOTE: tp_transpose_f32 clobbers x19-x22 without deeper save, so A/C/M
+ * live in the frame across that call (caught by gpt_forward layer loop). */
     .globl tp_sgemm_nt
 tp_sgemm_nt:
-    stp     x19, x20, [sp, #-80]!
+    stp     x19, x20, [sp, #-112]!
     stp     x21, x22, [sp, #16]
     stp     x23, x24, [sp, #32]
-    stp     x25, x29, [sp, #48]
+    stp     x25, x26, [sp, #48]
     stp     x29, x30, [sp, #64]
-    mov     x19, x0                     /* A */
-    mov     x21, x2                     /* C */
-    mov     x22, x3                     /* M */
+    str     x0, [sp, #80]               /* A */
+    str     x2, [sp, #88]               /* C */
+    str     x3, [sp, #96]               /* M */
     mov     x23, x4                     /* N */
     mov     x24, x5                     /* K */
     mov     x25, x6                     /* beta */
-    mov     x20, x7                     /* scratch_bt */
-    mov     x0, x1                      /* B */
-    mov     x1, x20
-    mov     x2, x23                     /* rows = N */
-    mov     x3, x24                     /* cols = K */
+    mov     x26, x7                     /* scratch */
+    mov     x0, x1
+    mov     x1, x26
+    mov     x2, x23
+    mov     x3, x24
     bl      tp_transpose_f32
-    mov     x0, x19
-    mov     x1, x20
-    mov     x2, x21
-    mov     x3, x22
+    ldr     x0, [sp, #80]
+    mov     x1, x26
+    ldr     x2, [sp, #88]
+    ldr     x3, [sp, #96]
     mov     x4, x23
     mov     x5, x24
     mov     x6, x25
     bl      tp_sgemm
     ldp     x29, x30, [sp, #64]
-    ldp     x25, x29, [sp, #48]
+    ldp     x25, x26, [sp, #48]
     ldp     x23, x24, [sp, #32]
     ldp     x21, x22, [sp, #16]
-    ldp     x19, x20, [sp], #80
+    ldp     x19, x20, [sp], #112
     ret
 
 /* ---------------- worker ---------------- */

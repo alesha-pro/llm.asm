@@ -11,7 +11,8 @@ zero_f32_avx2:
     cmp     x3, x1
     b.gt    2f
     str     q0, [x0, x2]
-    str     q0, [x3, #-16]
+    add     x9, x2, #16
+    str     q0, [x0, x9]
     mov     x2, x3
     b       1b
 2:  add     x3, x2, #16
@@ -196,7 +197,7 @@ rf_worker:                              /* x0=tid x1=n x2=job */
     .set BJ_W,   40
     .set BJ_N,   48
     .set BJ_D,   56
-    .set BJ_SZ,  72
+    .set BJ_SZ,  80   /* 16-aligned: SP alignment check */
 
     .globl tp_rmsnorm_bwd
 tp_rmsnorm_bwd:
