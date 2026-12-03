@@ -337,10 +337,10 @@ k_rmsnorm_q8_1:
     S_IMAD_WIDE_U32_I   R8,  R21, (256 * %2),             R8,  CTRL_ALU(1)
     S_IMAD_WIDE_U32_I   R12, R21, (64  * %2),             R12, CTRL_ALU(1)
 %if %2 == 1
-    S_IADD3_I           %1, %1, -1, RZ, CTRL_ALU(4)
+    S_IADD3_I           %1, %1, -1, RZ, CTRL_ALU(PAD120(4, 1))
     S_ISETP_U32_I       CMP_NE, P1, %1, 0, CTRL_YLD(13)
 %else
-    S_IADD3_I           %1, %1, 4, RZ, CTRL_ALU(4)
+    S_IADD3_I           %1, %1, 4, RZ, CTRL_ALU(PAD120(4, 1))
     S_ISETP_U32_R       CMP_LT, P1, %1, R22, CTRL_YLD(13)
 %endif
 %endmacro
@@ -722,10 +722,10 @@ k_matvec_swiglu_q4_k_q8_1:
     S_IMAD_WIDE_U32_I   R8,  R28, (256 * %2),             R8,  CTRL_ALU(1)
     S_IMAD_WIDE_U32_I   R22, R28, (64  * %2),             R22, CTRL_ALU(1)
 %if %2 == 1
-    S_IADD3_I           %1, %1, -1, RZ, CTRL_ALU(4)
+    S_IADD3_I           %1, %1, -1, RZ, CTRL_ALU(PAD120(4, 1))
     S_ISETP_U32_I       CMP_NE, P1, %1, 0, CTRL_YLD(13)
 %else
-    S_IADD3_I           %1, %1, 4, RZ, CTRL_ALU(4)
+    S_IADD3_I           %1, %1, 4, RZ, CTRL_ALU(PAD120(4, 1))
     S_ISETP_U32_R       CMP_LT, P1, %1, R45, CTRL_YLD(13)
 %endif
 %endmacro
