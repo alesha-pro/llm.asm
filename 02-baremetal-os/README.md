@@ -329,35 +329,44 @@ toolchain story as the Phase-1 port).
   is the next step); `Ctrl-A X` needs a real UART terminal (piped stdin shows the hard-cap
   exit instead).
 
-## stage 8 (two-token prefill) — coded, parked, under debug
+## stage 8 (two-token prefill) — GREEN
+
 Generic GQA attention (scores via dot_f32 + fmul 1/sqrt(128), softmax over t+1, per-position
 FMADD into k_att2) replaces the pos-0 gather; KV caches (28x2) in bss; rope via
 compute_rope_cs+rope_apply at t>0; token bounce reloads embed row 872. At t=0 the body is
-provably bit-equal to the gather (softmax of one element is exactly 1.0).
-Status: kernels-smoke + stages 1-6 green again after two insert-caused faults fixed in
-50fb1bd (.data alignment shift; fall-through intercepted by the copy helper).
-RESOLVED: that value and its kin were stale-quantization artifacts (see commit 10b4440).
-As of the v8 boot: tok0 completes ALL 28 layers (generic attention body proven bit-equal
-to the gather at t=0), the bounce fires, embed row 872 dequantizes correctly (v1 probe =
-python 0x91A2E63A exact), and the divergence sits precisely AFTER rope-at-pos-1: q1/k1/
-att1 differ while v1 matches. The remaining suspects are exactly two: (a) the kernel's
-cs table at pos 1 (compute_rope_cs via fast_sincos_f64 — python replica ported, agrees on
-samples), (b) the rope_apply fmul/fmls pair order. DONE: cs/sn tables match the replica BIT-EXACTLY (v13/v14 dumps — and note the
-  probe's own trap: an adrp without its lo12 add reads the page base and "decodes"
-  garbage). The dump moved earlier: POST-qn/PRE-rope q0/k0 are ALREADY wrong
-  (kernel 2.688/1.361 vs reference 0.884/-1.014) — so the bug is the per-head QK
-  norm loop itself, not rope. It went unnoticed for the whole stage-7 life because
-  at t=0 the attention ignores q/k entirely (softmax-of-one washes all scores);
-  tok1 is the first consumer. tok0's q/k were never golden-checked in-loop (stage 3
-  checks pre-qn mm outputs). Next boot v15: dump pre-qn (right after the q mm) to
-  split "q mm broken" from "qn loop broken" — the loop body text reviewed above is
-  argument-correct (rmsnorm(out,x,w=x25+4096|+4608, n=128, eps)), so prime suspects:
-  x19 (eps source) or x25 (wbase) not holding their promise at that point on tok1 —
-  note tok1 shares the exact loop text with tok0, and tok0-layer-N qn ALSO cannot be
-  verified from any golden yet. A cheap tiebreaker: force the loop to run qn/kn at
-  t=0 only (skip them at tok1) — if tok1 then matches a no-QK-norm reference, the
-  loop is the sole diverger. (Old note:) tok0 layer-0 h2 = 0x90F49F62 — EXACTLY the stage-6 h2 computed with the
-GLOBAL final-norm weights, i.e. the layer norms behave as if wbase were off_final.
-Suspects: x25 (wbase) clobbered between the cache copies and postnorm, or a k_att2 vs
-k_att content gap. Next step: att/o/h1n probes at layer 0 (machinery in stage-7 history);
-tok1 goldens are ready (tests/layer_goldens.txt t1 rows; p1l0 att=0x73546449; hf=0x8109d06f).
+provably bit-equal to the gather (softmax of one element is exactly 1.0). Boot now prints
+56 per-layer dots (tok0 x28, tok1 x28 — goldens re-baked from the FIXED reference, see
+below), then final-norm and the tok1 hf check ([ok]); logits + argmax remain tok0-only.
+
+Post-mortem — it took 38 boots because there were TWO bugs and the second hid behind the
+first, in the reference, not the kernel:
+
+1. **compute_rope_cs never replicated the cos/sin table's back half** (fixed in bac6c2d):
+   rope_apply reads a full head_dim block, so the contract is front-half frequencies +
+   back-half replication. The x86 engine got pre-replicated tables from the host-side .bin
+   builder; the ARM runtime builder wrote only the first half. Invisible at pos 0 (rope
+   skipped) — everything pos>0 touched was poisoned: the hi half of every roped q/k head
+   computed hi'*0 + lo*0 = 0.
+2. **The Python reference rounded the rope angle to f32 before the f64 sincos** (fixed in
+   74e9fe7): the kernel multiplies the f64 pos by the f64 inv_freq row and calls
+   fast_sincos_f64 on the exact product; the replica did float32(inv*pos) first, moving
+   ~35% of the 128 pos-1 table entries by 1 ulp. That is 34 q-words and 12 k-words of
+   layer-0 bit flips, and every tok1 golden baked from it was stale — the kernel's
+   "wrong-looking" h2 (0xD31806AF) had been RIGHT since v19.
+
+Probe discipline earned the hard way (all four are traps in kernel.S comments):
+- anchors in text patches must span the COMPLETE instruction group they move — twice a
+  probe insert swallowed the k-mm "mov x0, x25 / ldr x6, =2237440" pair and the dangling
+  "add x0, x0, x6" read a matmul-clobbered x6 (external abort at layer 0, FAR just past
+  the model window).
+- write_cstr_raw clobbers x0-x4; print_u64_raw also clobbers x8 and x20; the per-head walk
+  must not live in x21/x22 (off_layers/layer_stride) — a dump block in them corrupts every
+  LATER layer silently and looks like a data bug.
+- any probe register save/restore must execute on EVERY path through its guard: the v20
+  panic was a tok0 fall-through hitting "ldr x20, [g_dbg1+48]" before any tok1 store had
+  initialized the slot (rotchk scratch from stage 2 made x13 blow the 40-bit VA).
+- rotsum dumps must zero the full 64-bit accumulator ("mov x6, xzr", not "mov w6, wzr")
+  and re-establish their base registers AFTER write_cstr_raw, not before.
+
+The tok1 per-layer table and hf golden now come from tests/prefill2.py after both fixes:
+layer 0 h=0xd31806af ... layer 27 h=0x7b9a6ce0, hf=0x1c1919b9.

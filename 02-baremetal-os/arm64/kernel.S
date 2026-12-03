@@ -1353,6 +1353,7 @@ kernel_main:
     add     x0, x0, :lo12:msg_nl
     bl      write_cstr_raw
 
+
 .s7_entry:
     /* ==================================================================
      * stage 7 — the WHOLE prefill: 28 transformer layers for token 0 with
@@ -1514,21 +1515,6 @@ kernel_main:
     /* 4b. rope at pos x26 (identity at 0 — skipped then) and write the K/V caches
        at (l*2 + t); kv-head byte offsets match the attention reads below. */
     cbz     x26, .s8_rd_end               /* t=0: no rope (identity) — straight to caches */
-    /* TEMP: pre-rope dump (q0/k0 first words) */
-    adrp    x0, msg_rd3
-    add     x0, x0, :lo12:msg_rd3
-    bl      write_cstr_raw
-    adrp    x0, k_buf4
-    add     x0, x0, :lo12:k_buf4
-    ldr     x0, [x0]
-    bl      print_u64_raw
-    adrp    x0, msg_rd4
-    add     x0, x0, :lo12:msg_rd4
-    bl      write_cstr_raw
-    adrp    x0, k_buf5
-    add     x0, x0, :lo12:k_buf5
-    ldr     x0, [x0]
-    bl      print_u64_raw
     adrp    x0, k_cos
     add     x0, x0, :lo12:k_cos
     adrp    x1, k_sin
@@ -1556,37 +1542,10 @@ kernel_main:
     mov     x3, #8
     mov     x4, #128
     bl      rope_apply_avx2
-    /* TEMP rope-zone dump (tok1 only): q0,k0,cs,sn pairs */
     cbz     x26, .s8_rd_end
-    adrp    x0, msg_rd1
-    add     x0, x0, :lo12:msg_rd1
-    bl      write_cstr_raw
-    adrp    x0, k_buf4
-    add     x0, x0, :lo12:k_buf4
-    ldr     x0, [x0]
-    bl      print_u64_raw
-    adrp    x0, msg_rd2
-    add     x0, x0, :lo12:msg_rd2
-    bl      write_cstr_raw
-    adrp    x0, k_buf5
-    add     x0, x0, :lo12:k_buf5
-    ldr     x0, [x0]
-    bl      print_u64_raw
-    adrp    x0, msg_tp5
-    add     x0, x0, :lo12:msg_tp5
-    bl      write_cstr_raw
-    adrp    x0, k_cos
-    add     x0, x0, :lo12:k_cos
-    ldr     x0, [x0]
-    bl      print_u64_raw
-    adrp    x0, msg_tp6
-    add     x0, x0, :lo12:msg_tp6
-    bl      write_cstr_raw
-    adrp    x0, k_sin
-    add     x0, x0, :lo12:k_sin
-    ldr     x0, [x0]
-    bl      print_u64_raw
+    /* (t=1 falls through: rope already applied to q and k above) */
 .s8_rd_end:
+
     mov     x13, x20
     lsl     x13, x13, #1
     add     x13, x13, x26
@@ -1864,7 +1823,7 @@ kernel_main:
     mov     x1, #4096
     ldr     w7, =0xF2852243               /* tok0 hf golden */
     cbz     x26, .s8_hfg
-    ldr     w7, =0x8109D06F               /* tok1 hf golden (prefill2.py) */
+    ldr     w7, =0x1C1919B9               /* tok1 hf golden (prefill2.py) */
 .s8_hfg:
     bl      .s3_rotchk
     cbnz    x0, .s7_final_err
@@ -2177,12 +2136,6 @@ msg_tp1b:      .asciz " q1=0x"
 msg_tp2:       .asciz " att1=0x"
 msg_tp3:       .asciz " k1=0x"
 msg_tp4:       .asciz " v1=0x"
-msg_tp5:       .asciz " cs=0x"
-msg_rd1:       .asciz "\nROPE q0=0x"
-msg_rd3:       .asciz "\nPREROPE q0=0x"
-msg_rd4:       .asciz " k0=0x"
-msg_rd2:       .asciz " k0=0x"
-msg_tp6:       .asciz " sn=0x"
 .globl msg_elr
 msg_elr:       .asciz " ELR="
 msg_kern:      .asciz "[test] shared kernels @EL1 (rmsnorm-eps, dot): "
@@ -2215,34 +2168,34 @@ msg_tok:       .asciz " argmax="
 msg_stg7_err:  .asciz "[ERR] stage7 final/hf/logits"
 .align 2
 k_layer_gold2:                        /* position-1 per-layer h rotsums (prefill2.py tok1) */
-    .word 0xc25d95ec
-    .word 0x76e424fe
-    .word 0x730e2381
-    .word 0x477011e5
-    .word 0xcc1a72fc
-    .word 0x67020df8
-    .word 0xdceea4be
-    .word 0x579908e4
-    .word 0x2dfa74de
-    .word 0x70a714b7
-    .word 0xb22ae30a
-    .word 0x82093d94
-    .word 0x332be1ae
-    .word 0x9b533872
-    .word 0x588514df
-    .word 0xad24eedd
-    .word 0x6abd14e3
-    .word 0xd1d4daae
-    .word 0xbd612832
-    .word 0x8b837132
-    .word 0xbc33f569
-    .word 0x2dff297c
-    .word 0x61ec72cf
-    .word 0xc6ab23b4
-    .word 0x12643150
-    .word 0x505e5130
-    .word 0xce56b78b
-    .word 0x221db291
+    .word 0xd31806af
+    .word 0x939e8873
+    .word 0x9a487da3
+    .word 0x67d3bc36
+    .word 0x668ac4d8
+    .word 0x25c83970
+    .word 0x3bf643fd
+    .word 0x6658ff86
+    .word 0x727f4619
+    .word 0x91118d0b
+    .word 0x5fcf9207
+    .word 0xfdbaa9f1
+    .word 0xe2cf37c9
+    .word 0xc0764923
+    .word 0x33ce5197
+    .word 0x0d3eae59
+    .word 0xf9351e71
+    .word 0x8f67a144
+    .word 0x97f2c078
+    .word 0xc5979973
+    .word 0x718482f6
+    .word 0x8f6fb75f
+    .word 0xd359f6ea
+    .word 0x3282ff89
+    .word 0xc0682095
+    .word 0x86f3a3a9
+    .word 0xc974ff25
+    .word 0x7b9a6ce0
 
 k_layer_gold:
     .word 0xA376C071, 0xA2F2FC93, 0xABE06AF1, 0x050287DE
