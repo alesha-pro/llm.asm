@@ -268,8 +268,12 @@ matmul_q8_0_range:
     /* ---- int8 dot of block ---- */
     add     x10, x25, x3
     add     x11, x24, x3
-    prfm    pldl1strm, [x10, #64]         /* prefetch next 2 blocks of xq */
-    prfm    pldl1strm, [x11, #64]         /* prefetch next 2 blocks of w */
+    prfm    pldl1strm, [x10, #32]         /* xq rows are only K bytes: 1 block ahead */
+    prfm    pldl1strm, [x11, #128]        /* w streams across rows: 4 blocks ahead.
+                                             Measured on Pi4 (A72): prefill +4%, decode
+                                             neutral; scale-hoisting variant REGRESSED
+                                             decode -32% (kills h2f-under-load-latency
+                                             overlap) — see 05-perf-tuning §5. */
     ld1     {v0.16b, v1.16b}, [x10]       /* xq 32B */
     ld1     {v2.16b, v3.16b}, [x11]       /* w  32B */
 .if ISA_DOTPROD
