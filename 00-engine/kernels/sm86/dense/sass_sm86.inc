@@ -286,9 +286,18 @@
 %endmacro
 
 ; S_BAR_SYNC [ctrl] - CTA-wide thread barrier (BAR.SYNC 0x0)
+; ptxas emits bar.sync as BAR.SYNC.DEFER_BLOCKING (high-word bit 16) for sm_86 and
+; sm_120. SM86 runs the plain form correctly. On SM120 the plain form gave wrong
+; Qwen3-4B-Q4_K_M batched-prefill tokens in ~20% of runs (~5% with the bit), so
+; SM120 sets it.
+%ifdef SASS_SM120
+%define BAR_SYNC_DEFER (1 << 16)
+%else
+%define BAR_SYNC_DEFER 0
+%endif
 %macro S_BAR_SYNC 0-1 CTRL_ALU(6)
     dq 0x0000000000007b1d
-    dq (%1)
+    dq (%1) | BAR_SYNC_DEFER
 %endmacro
 
 ; S_S2R Rd, SR_*, ctrl [, pred]  (variable latency -> set write barrier!)
