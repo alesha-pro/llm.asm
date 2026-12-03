@@ -83,6 +83,19 @@ def stage4(normed, f, u64):
     u = _mm_rows(xq, xs, u64[2] + 10036224, 3072, K, f, rs)
     return g, u
 
+def stage5(normed, s3, f, u64):
+    """Causal attention at pos 0: single-key softmax = 1.0 -> att is a pure
+    gather of v by gqa head map (kv = head // 2); then o_proj (K=2048 rows of
+    wo, intra-layer 4465664, row stride 2176) and the residual add."""
+    q_all, k_all, v = s3
+    att = np.empty(2048, dtype=np.float32)
+    for h in range(16):
+        att[h*128:(h+1)*128] = v[(h//2)*128:(h//2+1)*128]
+    xq, xs = _quant(att)
+    o_out = _mm_rows(xq, xs, u64[2] + 4465664, 1024, 2048, f, 2048 + 128)
+    resid = (normed + o_out).astype(np.float32)
+    return o_out, resid
+
 def stage3(normed, f, u64):
     """Full layer-0 q/k/v projections (2048 + 1024 + 1024 rows)."""
     xq, xs = _quant(normed)
@@ -103,6 +116,8 @@ def rot(a, arr):
 qkv = stage2(out, f, u64, nrows=16)
 s3 = stage3(out, f, u64)
 g, u = stage4(out, f, u64)
+o_out, resid = stage5(out, s3, f, u64)
 print("h0=0x%08x normed=0x%08x qkv=0x%08x" % (rot(0, h0.view(np.uint8)), rot(0, out.view(np.uint8)), rot(0, qkv.view(np.uint8))))
 print("qfull=0x%08x kfull=0x%08x vfull=0x%08x" % tuple(rot(0, a.view(np.uint8)) for a in s3))
 print("gate=0x%08x up=0x%08x" % (rot(0, g.view(np.uint8)), rot(0, u.view(np.uint8))))
+print("o_out=0x%08x resid=0x%08x" % (rot(0, o_out.view(np.uint8)), rot(0, resid.view(np.uint8))))

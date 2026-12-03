@@ -284,6 +284,17 @@ toolchain story as the Phase-1 port).
   10036224 — the running sum of all nine tensors equals `layer_stride` exactly).
   Goldens `gate=0x46BA1ADC up=0x5FD62F11`.
   → `[test] prefill stage4 @EL1 (rope-id@pos0, gate, up): identity gate up [ok]`.
+- **attention for token 0 (every boot):** causal attention degenerates to a gather at pos 0 —
+  `softmax_avx2` over one score must yield exactly 1.0 (checked), then `att[h*128:]=v[(h/2)*128:]`
+  under the GQA head map, quantized at K=2048 and projected through wo (intra-layer 4465664,
+  row stride 2176), plus the `vec_add_avx2` residual. Goldens `o_out=0x7BA6EFD1 resid=0xDFF3A5B2`.
+  → `[test] attention@0 @EL1 (softmax1, gqa, o_proj, resid): sm o_proj resid [ok]`.
+- **MMU:** TCR.T0SZ=39 makes L1 the walk start; TTBR0 = the 4 KiB-aligned L1 block table;
+  37 identity 1 GiB entries; IPS=40 bits (A72 PARange). TCR.IPS=0 means 32-bit PA: every
+  4 GiB+ block (qemu RAM base!) faults as address-size-L1 — found via AT S1E1R self-test.
+- **MMU bring-up is self-checked:** the boot code runs `AT S1E1R` on a 4 GiB and a low VA
+  right after enabling translation and hard-hangs unless both translate — because a broken
+  table can look alive for a while (TLB-cached) and die only at the first cold address.
 - **Known gaps (vs the x86 Phase 2):** PSCI/SMP unavailable at EL1 under qemu virt (SMC traps
   to the vector table — no EL2/EL3 firmware in this test config); no framebuffer, chat loop,
   or the attention/FFN body yet — stages 3+4 produced real Q/K/V + gate/up for token 0 and

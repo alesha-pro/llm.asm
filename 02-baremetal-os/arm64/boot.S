@@ -83,10 +83,28 @@ vector_table:
 stack_start:
     .fill   0x10000, 1, 0
 stack_end:
-    .align 16
-pagetab_pgd:
+
+/* Page tables live in their own NOLOAD section OUTSIDE the boot zero-loop's
+   [bss_start,bss_end) range: they are written by the identity-map builder, and
+   a NOBITS .bss zeroing pass (which runs BEFORE the builder, but whose end
+   symbol moves every time a buffer is added) must not reach them. Placing them
+   inside .bss after a 64 KiB stack used to be "just fine" — until the kernel
+   bss grew: the tables then sat at the loop's far edge and got wiped mid-flight,
+   which the TLB hid until an unmapped page was touched. Lesson: no live tables
+   in a region whose bounds depend on unrelated allocation growth. */
+.section .pgtab, "aw", %nobits
+    .align 12
+pagetab_pgd:      /* spare: T0SZ=39 starts the walk at L1 */
     .space  4096
-pagetab_l1:
+.globl par_t4g
+par_t4g:
+    .space  8
+.globl par_low
+par_low:
+    .space  8
+    .align 12
+pagetab_l1:                       /* TTBR0 base: MUST stay 4 KiB aligned — the
+                                      walker ignores low TTBR bits */
     .space  4096
     .section .text
 
@@ -105,33 +123,58 @@ _start:
     str     x2, [x0], #8
     b       .bss_loop
 1:
-
-    /* ===- 4-level page tables (identity map) === */
-    /* L1[0] = 1GB page at 0x00000000 (covers UART 0x09000000) */
+    /* === 4-level page tables (identity, 1 GiB blocks) ===
+       TCR.T0SZ=39 (VA = bits[38:0]) makes L1 the WALK START, so
+       TTBR0 points at the L1 block table directly: L1[i] = (i<<30)|AF|AP_EL1rw|
+       AttrIndx1|block(0b01) = (i<<30)|0x445, 37 entries -> 0..37 GiB identity.
+       (The previous hand-written 0x44 descriptors had bit0=0 — technically
+       invalid encodings that qemu TCG happened to walk; and the 2-entry table
+       left every address above 2 GiB translation-faulted, with the TLB masking
+       it until a new buffer grew into that hole.)  PGD page now spare. */
     ldr     x0, =pagetab_l1
-    mov     x1, #0x44
-    str     x1, [x0]
-    /* L1[1] = 1GB page at 0x40000000 (covers RAM + kernel) */
-    ldr     x0, =pagetab_l1
-    add     x0, x0, #8
-    mov     x1, #0x40000
-    add     x1, x1, #0x44
-    str     x1, [x0]
-    /* PGD[0] = L1 table | Table (0x03) */
-    ldr     x0, =pagetab_pgd
-    ldr     x1, =pagetab_l1
-    orr     x1, x1, #0x03
-    str     x1, [x0]
+    mov     x1, #0x445                    /* AF | AP(EL1 only) | AttrIndx=1 | block */
+    mov     x2, xzr
+.pt_fill:
+    lsl     x3, x2, #30                   /* i * 1 GiB */
+    orr     x3, x3, x1
+    str     x3, [x0, x2, lsl #3]
+    add     x2, x2, #1
+    cmp     x2, #37                       /* 0..37 GiB: covers RAM, model, slack */
+    b.lt    .pt_fill
 
     /* MMU setup */
+/* MMU setup */
+    /* self-test: translate 0x100000000 (4 GiB) and 0x400C0000 through the new
+       tables via AT S1E1R and stash results for kernel_main to print */
+    ldr     x0, =0x100000000
+    at      s1e1r, x0
+    mrs     x1, PAR_EL1
+    tbz     x1, #0, 2f                    /* F=0 -> translated OK */
+    b       .panic_idle
+2:
+    ldr     x0, =0x400c0000
+    at      s1e1r, x0
+    mrs     x1, PAR_EL1
+    tbz     x1, #0, 3f
+    b       .panic_idle
+3:
+
     ldr     x0, =0x100404000F00
     msr     MAIR_EL1, x0
-    ldr     x0, =0x81000000
+    ldr     x0, =0x280270027              /* IPS=0b0010 (40-bit PA; A72 PARange=40) |
+                                             EPD1 | T1SZ=39 | T0SZ=39.
+                                             NOTE: IPS=0 means 32-bit PA — with it,
+                                             the identity walk "worked" only under the
+                                             legacy 44-bit-table accident; real 4 GiB+
+                                             blocks (model @0x48000000) raise an
+                                             address size fault level 1 (DFSC=0b100001). */
     msr     TCR_EL1, x0
-    ldr     x0, =pagetab_pgd
+    ldr     x0, =pagetab_l1
     msr     TTBR0_EL1, x0
     ldr     x0, =0x1000
     msr     SCTLR_EL1, x0
+    isb
+
 
     /* enable FP/NEON at EL1 (CPACR_EL1.FPEN=0b11; reset default traps: EC=0x07) */
     mov     x0, #(3 << 20)

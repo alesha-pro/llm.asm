@@ -157,9 +157,22 @@ g_dbg2:         .space 8
  * ====================================================================== */
 .globl irq_handler
 irq_handler:
-    sub     sp, sp, #32
+    /* The engine kernels are leaf-hot: rope_apply keeps loop state in x9-x16
+       with NO stack frame; the timer IRQ can land between any two of its
+       instructions. A handler that lives in EL1 with the kernel must save
+       EVERY caller-saved GPR (AAPCS64 x0-x18) — anything else is a data race
+       against the interrupted instruction stream. */
+    sub     sp, sp, #152
     stp     x0, x1, [sp]
-    stp     x2, x30, [sp, #16]
+    stp     x2, x3, [sp, #16]
+    stp     x4, x5, [sp, #32]
+    stp     x6, x7, [sp, #48]
+    stp     x8, x9, [sp, #64]
+    stp     x10, x11, [sp, #80]
+    stp     x12, x13, [sp, #96]
+    stp     x14, x15, [sp, #112]
+    stp     x16, x17, [sp, #128]
+    str     x30, [sp, #144]
     ldr     x0, =GICC
     ldr     w0, [x0, #GICC_IAR]           /* acknowledge (also fetches id) */
     mov     w2, w0                        /* keep the id for EOI */
@@ -193,8 +206,16 @@ irq_handler:
     ldr     x0, =GICC
     str     w2, [x0, #GICC_EOIR]
     ldp     x0, x1, [sp]
-    ldp     x2, x30, [sp, #16]
-    add     sp, sp, #32
+    ldp     x2, x3, [sp, #16]
+    ldp     x4, x5, [sp, #32]
+    ldp     x6, x7, [sp, #48]
+    ldp     x8, x9, [sp, #64]
+    ldp     x10, x11, [sp, #80]
+    ldp     x12, x13, [sp, #96]
+    ldp     x14, x15, [sp, #112]
+    ldp     x16, x17, [sp, #128]
+    ldr     x30, [sp, #144]
+    add     sp, sp, #152
     eret
 
 /* ======================================================================
@@ -765,6 +786,28 @@ kernel_main:
     add     x2, x2, #1
     cmp     x2, #64
     b.lt    .s3_rope
+    /* rope_apply indexes cos/sin PER HEAD (slot i*hd*4), so every one of the
+       16 head slots must hold a valid table: pre-fill both 4 KiB tables with
+       the pos-0 identity constants (1.0f / 0.0f), then compute_rope_cs
+       overwrites the first half (64 f32) with the real kernel values — which
+       for pos 0 are the same constants anyway. */
+    adrp    x0, k_cos
+    add     x0, x0, :lo12:k_cos
+    mov     w1, #0x3F800000
+    mov     x2, xzr
+.s3_pre1:
+    str     w1, [x0, x2, lsl #2]
+    add     x2, x2, #1
+    cmp     x2, #1024
+    b.lt    .s3_pre1
+    adrp    x0, k_sin
+    add     x0, x0, :lo12:k_sin
+    mov     x2, xzr
+.s3_pre2:
+    str     wzr, [x0, x2, lsl #2]
+    add     x2, x2, #1
+    cmp     x2, #1024
+    b.lt    .s3_pre2
     /* compute_rope_cs(cos, sin, inv_freq, half=64, pos=0) */
     adrp    x0, k_cos
     add     x0, x0, :lo12:k_cos
@@ -944,7 +987,11 @@ kernel_main:
     ldr     w7, =0x7D9ADDE3
     bl      .s3_rotchk
     cbnz    x0, .s4_fail
-    /* rope_apply(vec, cos, sin, 16 heads, 128) — pos-0 cos/sin from stage 3 */
+    /* rope_apply(vec, cos, sin, heads, head_dim). Kernel contract (shared/transformer.asm
+       too): ONE call covers a span whose heads all share the cos block; the block is
+       hd*4 bytes (front half = frequencies, back half = replication — pos-0 cs is 1.0/0.0
+       everywhere, so the holes read valid values). Identity therefore holds over the full
+       2048-float vector in a single (16, 128) call. */
     adrp    x0, k_ramp
     add     x0, x0, :lo12:k_ramp
     adrp    x1, k_cos
@@ -1022,7 +1069,7 @@ kernel_main:
     adrp    x0, msg_nl
     add     x0, x0, :lo12:msg_nl
     bl      write_cstr_raw
-    b       .s4_done
+    b       .s5_start
 .s4_fail:
     adrp    x0, msg_stg4_err
     add     x0, x0, :lo12:msg_stg4_err
@@ -1035,6 +1082,117 @@ kernel_main:
     add     x0, x0, :lo12:msg_nl
     bl      write_cstr_raw
 .s4_done:
+
+.s5_start:
+    /* ==================================================================
+     * stage 5 — causal attention for token 0 (pos 0):
+     *   softmax over a single score == 1.0 exactly (checked),
+     *   att_out = gather of v by the gqa head map (kv = head/2),
+     *   o_proj (K=2048, wo at intra-layer 4465664, row stride 2176),
+     *   residual add into k_buf2 (normed += o_out) — completing the
+     *   attention half of layer 0 for the first token.
+     * ================================================================== */
+    adrp    x0, msg_stg5
+    add     x0, x0, :lo12:msg_stg5
+    bl      write_cstr_raw
+    /* softmax([0.25], 1) -> [1.0f] */
+    adrp    x0, k_sm
+    add     x0, x0, :lo12:k_sm
+    ldr     w1, =0x3E800000               /* 0.25f */
+    str     w1, [x0]
+    mov     x1, #1
+    bl      softmax_avx2
+    adrp    x0, k_sm
+    add     x0, x0, :lo12:k_sm
+    ldr     w1, [x0]
+    ldr     w2, =0x3F800000
+    cmp     w1, w2
+    b.ne    .s5_fail
+    adrp    x0, msg_s5a
+    add     x0, x0, :lo12:msg_s5a
+    bl      write_cstr_raw
+    /* gather att[h*128 ..] = v[(h/2)*128 ..] for 16 heads (gqa_ratio 2) */
+    adrp    x0, k_att
+    add     x0, x0, :lo12:k_att
+    adrp    x1, k_buf6
+    add     x1, x1, :lo12:k_buf6
+    mov     x2, xzr                       /* dst word idx 0..2047 */
+.s5_gather:
+    lsr     x4, x2, #7                    /* head index h = word / 128 */
+    lsr     x5, x4, #1                    /* kv head = h / 2 (gqa_ratio 2) */
+    lsl     x6, x5, #7                    /* * 128 */
+    and     x7, x2, #127
+    add     x6, x6, x7                    /* src word idx */
+    ldr     w7, [x1, x6, lsl #2]
+    str     w7, [x0, x2, lsl #2]
+    add     x2, x2, #1
+    cmp     x2, #2048
+    b.lt    .s5_gather
+    /* quantize att (K=2048) + o_proj */
+    adrp    x0, k_att
+    add     x0, x0, :lo12:k_att
+    mov     x1, #2048
+    bl      quantize_x_q8_0
+    adrp    x4, g_dbg1
+    add     x4, x4, :lo12:g_dbg1
+    ldr     x0, [x4, #32]
+    ldr     x6, =4465664                  /* wo after wq+wk+wv rows */
+    add     x0, x0, x6
+    mov     x19, #MODEL_RAM_BASE
+    add     x0, x0, x19
+    adrp    x2, k_buf9
+    add     x2, x2, :lo12:k_buf9
+    mov     x3, #2048
+    mov     x4, xzr
+    mov     x5, #1024
+    bl      matmul_q8_0_range
+    adrp    x0, k_buf9
+    add     x0, x0, :lo12:k_buf9
+    mov     x1, #4096
+    ldr     w7, =0x7BA6EFD1
+    bl      .s3_rotchk
+    cbnz    x0, .s5_fail
+    adrp    x0, msg_s5b
+    add     x0, x0, :lo12:msg_s5b
+    bl      write_cstr_raw
+    /* residual: k_buf2 (normed) += k_buf9 (o_out) */
+    adrp    x0, k_buf2
+    add     x0, x0, :lo12:k_buf2
+    adrp    x1, k_buf9
+    add     x1, x1, :lo12:k_buf9
+    adrp    x4, g_dbg1
+    add     x4, x4, :lo12:g_dbg1
+    ldr     w2, [x4, #16]                 /* 32-bit load! the slot holds dim in
+                                             [+16,+20) and flags in [+20,+24) —
+                                             a 64-bit ldr would drag flags into
+                                             the upper half and vec_add would
+                                             add 2^31+ words (faulted @0x80000000) */
+    bl      vec_add_avx2
+    adrp    x0, k_buf2
+    add     x0, x0, :lo12:k_buf2
+    mov     x1, #4096
+    ldr     w7, =0xDFF3A5B2
+    bl      .s3_rotchk
+    cbnz    x0, .s5_fail
+    adrp    x0, msg_stg5_ok
+    add     x0, x0, :lo12:msg_stg5_ok
+    bl      write_cstr_raw
+    adrp    x0, msg_nl
+    add     x0, x0, :lo12:msg_nl
+    bl      write_cstr_raw
+    b       .s5_done
+.s5_fail:
+    adrp    x0, msg_stg5_err
+    add     x0, x0, :lo12:msg_stg5_err
+    bl      write_cstr_raw
+    adrp    x0, g_dbg1
+    add     x0, x0, :lo12:g_dbg1
+    ldr     x0, [x0, #56]
+    bl      print_u64_raw
+    adrp    x0, msg_nl
+    add     x0, x0, :lo12:msg_nl
+    bl      write_cstr_raw
+.s5_done:
 
     /* REPL: echo + Ctrl-A X quit */
     adrp    x0, msg_echo_help
@@ -1205,12 +1363,22 @@ k_buf8:
     .space 12288
 k_ramp:
     .space 8192
+k_att:
+    .space 8192
+k_buf9:
+    .space 4096
+k_sm:
+    .space 8
 k_invf:
     .space 512
+    .align 4                            /* ldr q needs 16B — SCTLR.M enables the
+                                           alignment check once the (correct)
+                                           tables stop papering over faults */
 k_cos:
-    .space 512
+    .space 4096
+    .align 4
 k_sin:
-    .space 512
+    .space 4096
     .section .rodata
 msg_banner:    .asciz "ARM64 bare-metal Qwen3 OS (Phase 2)\n"
 msg_banner2:    .asciz "boot ok, MMU + GIC + timer IRQs on, no SMP yet\n"
@@ -1221,6 +1389,7 @@ msg_echo_help: .asciz "(bare-metal REPL — echoing back; Ctrl-A then X to quit)
 msg_quit:     .asciz "bye\n"
 msg_diag:     .asciz "\n"
 msg_uptime:    .asciz "[info] uptime= "
+
 msg_ms:        .asciz " ms\n"
 msg_dim:       .asciz "[info] dim= "
 msg_bad_hdr:    .asciz "[ERR] model header invalid/missing\n"
@@ -1250,7 +1419,12 @@ msg_stg3_err:  .asciz "[ERR] stage3 (actual/golden "
 msg_stg4:      .asciz "[test] prefill stage4 @EL1 (rope-id@pos0, gate, up): "
 msg_s4a:       .asciz "identity "
 msg_stg4_ok:   .asciz "gate up [ok]"
+msg_s5b:       .asciz "o_proj "
 msg_stg4_err:  .asciz "[ERR] stage4 (actual/golden "
+msg_stg5_ok:   .asciz "resid [ok]"
+msg_stg5_err:  .asciz "[ERR] stage5 (actual/golden "
+msg_stg5:      .asciz "[test] attention@0 @EL1 (softmax1, gqa, o_proj, resid): "
+msg_s5a:       .asciz "sm "
 msg_stg2_err:  .asciz "[ERR] stage2"
 msg_qkv_lbl:   .asciz " (actual "
 msg_stg1_err:  .asciz "[ERR] stage1\n"
