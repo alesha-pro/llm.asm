@@ -154,7 +154,7 @@ TRAIN_OBJS := \
 	$(TRAIN_BUILD)/tui.o \
 	$(TRAIN_BUILD)/main.o
 
-.PHONY: all inference test-math test-q4 check os os-qwen35 os-check os-iso os-iso-dual os-run isa-check train train-check check-all export-check pretok-check clean
+.PHONY: all inference test-math test-avx-vnni test-q4 check os os-qwen35 os-check os-iso os-iso-dual os-run isa-check train train-check check-all export-check pretok-check clean
 
 all: inference $(TEST) os train
 
@@ -162,6 +162,12 @@ all: inference $(TEST) os train
 inference: $(TARGET)
 
 test-math: $(TEST)
+
+# Build both Q8 matmul variants and compare FP32/FP16-scale outputs on one input.
+test-avx-vnni:
+	$(MAKE) BUILD=build-avx2 AVX_VNNI=0 test-math
+	$(MAKE) BUILD=build-vnni AVX_VNNI=1 test-math
+	python3 scripts/test_math.py build-vnni/test_math build-avx2/test_math
 
 $(BUILD):
 	mkdir -p $(BUILD)
