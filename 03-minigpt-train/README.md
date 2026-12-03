@@ -262,3 +262,26 @@ Measured with `--eval-every 0 --sample-every 0`:
 | 8 | 304.70 | 300.71 | 13,442.92 | 13,621.23 | 7.51x | **Bit-exact** |
 | 16 | 204.95 | 197.00 | 19,985.09 | 20,791.95 | 11.17x | **Bit-exact** |
 | **24** | **157.33** | **152.56** *(peak 148.07)* | **26,034.64** | **26,848.36** *(peak 27,662)* | **14.55x** | **Bit-exact** |
+
+
+## arm64 port (in progress)
+
+`arm64/` mirrors the Phase-3 engine for AArch64. The port starts bottom-up:
+kernel layer first, since the trainer's acceptance bar (numpy/PyTorch
+tolerance, not x86 bit parity) is ISA-agnostic.
+
+- `arm64/sgemm.S` — **v1, tested**: the 6x16 AVX2 microkernel as a 4x8 NEON
+  one (eight vector accumulators, k-serial `fmla`, zero stack traffic in the
+  inner loop; layout unified by one A-advance parameter: NN walks 4 B/k,
+  TRANS_A walks lda·4). Partial tiles take a scalar triple loop.
+  `tp_*` exports keep the x86 signatures; the thread pool is currently a
+  single-threaded pass-through (tiles are disjoint, so the
+  bit-exact-across-thread-counts determinism contract holds trivially and a
+  clone/futex pool can replace it without touching the kernels).
+  `tp_transpose_f32` is scalar v1.
+  Test: `make -C 03-minigpt-train/arm64 test` — random jobs (NN beta 0/1, TN,
+  edge shapes, 8x16x16, transpose) against numpy under qemu cortex-a72, plus
+  native Pi 4 runs (128^3 in 11.8 ms ≈ 353 MFLOP/s single core).
+- Next up: the kernels.asm port (backward/AdamW/loss; several primitives
+  already exist in `../shared/arm64/math.S`), then model.asm/main.asm/tui.asm,
+  then the real thread pool and a blocked NEON transpose.
