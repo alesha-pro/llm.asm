@@ -235,7 +235,8 @@ All 5 parity prompts (English technical, English concise, Russian UTF-8, arithme
 
 ## arm64 port (`arm64/`)
 
-Bare-metal AArch64 kernel (Phase-2 port, in progress): boots on `qemu -M virt` at EL1,
+Bare-metal AArch64 kernel (Phase-2 port, in progress — the two-token prefill core is done,
+see "stage 8" below; what remains vs x86 is listed in the known-gaps bullet): boots on `qemu -M virt` at EL1,
 flat ET_EXEC at `0x40080000`, zero libc, GAS/`armv8-a` (see
 [`../shared/arm64/Makefile.defs`](../shared/arm64/Makefile.defs) for ISA variants — same
 toolchain story as the Phase-1 port).

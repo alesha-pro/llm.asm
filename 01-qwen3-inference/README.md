@@ -295,6 +295,9 @@ Zero-libc static AArch64 ELF — a complete port of this phase, token-identical 
   All four variants run the same `sshll+smlal` int8 dot: `sdot` miscomputes under qemu-user
   10.0.13 (verified — matmul output diverges), so the DotProd path is left as a real-hardware
   follow-up. `make test ISA=vXX` picks the matching `QEMU_CPU` automatically.
+  v82 is additionally verified end to end on qemu `cortex-a76`: `test_math` (incl. the
+  rope@pos-1 section) passes, and the bare-metal stage-8 prefill reproduces every v80
+  golden bit-for-bit — the ISA matrix is semantics-preserving by construction.
 - **Acceptance:** `bash 01-qwen3-inference/arm64/tests/selftest.sh` — kernel unit tests +
   e2e greedy parity vs the x86 oracle at `-t 1/2/4/8` (all pass on every ISA variant).
 - **Pi 4 deploy:** see [`PI4-DEPLOY.md`](PI4-DEPLOY.md); chat launcher [`pi_run.sh`](pi_run.sh)
