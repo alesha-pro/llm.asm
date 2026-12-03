@@ -97,6 +97,16 @@ extern tp_deltanet
 %endif
 %if PREFILL_BATCHED
 extern quantize_x_q8_0_to
+; bb_matmul quantizes through matmul.asm's q8v_quant where that file has the
+; AVX-512 VNNI kernel (Q8V there: Linux, not AVX1)
+%define Q8V_QUANT 0
+%if AVX1 == 0
+%ifndef BARE_METAL
+%undef Q8V_QUANT
+%define Q8V_QUANT 1
+extern q8v_quant
+%endif
+%endif
 extern q8b_xq
 extern q8b_xs
 extern q8b_n
@@ -2461,6 +2471,10 @@ bb_matmul:
     imul    rdi, r14
     add     rdi, r13                    ; src_b
     mov     rsi, r15                    ; K
+%if Q8V_QUANT
+    mov     rdx, rbx
+    call    q8v_quant                   ; the same, plus the VNNI kernel's rows
+%else
     imul    rdx, rbx, Q8B_XQ_STRIDE
     lea     rax, [rel q8b_xq]
     add     rdx, rax
@@ -2468,6 +2482,7 @@ bb_matmul:
     lea     rax, [rel q8b_xs]
     add     rcx, rax
     call    quantize_x_q8_0_to
+%endif
     inc     rbx
     jmp     .q_lp
 .q_done:

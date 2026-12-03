@@ -38,6 +38,7 @@ extern model_free
 extern transformer_forward
 extern transformer_prefill
 extern g_prefill_batch
+extern matmul_isa_init
 
 ; CPUID.1:ECX bits the build needs; OSXSAVE(27) and AVX(28) in both builds
 %if AVX1
@@ -320,8 +321,24 @@ _start:
     lea     rsi, [rel flg_nobatch]
     call    str_eq
     test    eax, eax
-    jz      .chk_help
+    jz      .chk_kernel
     mov     dword [rel g_prefill_batch], 1   ; per token
+    jmp     .arg_next
+
+.chk_kernel:
+    ; --kernel avx2: the AVX2 matmul kernels even where AVX-512 VNNI is there
+    mov     rdi, r14
+    lea     rsi, [rel flg_kernel]
+    call    str_eq
+    test    eax, eax
+    jz      .chk_help
+    inc     rbx
+    cmp     rbx, r12
+    jae     .usage
+    mov     rdi, [r13 + rbx*8]
+    lea     rsi, [rel kn_avx2]
+    call    str_eq
+    mov     [rel opt_isa_avx2], eax
     jmp     .arg_next
 
 .chk_help:
@@ -341,6 +358,8 @@ _start:
     jmp     .arg_lp
 
 .args_done:
+    mov     edi, [rel opt_isa_avx2]
+    call    matmul_isa_init
     mov     rdi, [rel opt_model]
     test    rdi, rdi
     jz      .usage
@@ -1073,6 +1092,8 @@ flg_ptoks:      db "--print-tokens", 0
 flg_chat:       db "--chat", 0
 flg_pretok:     db "--pretok", 0
 flg_nobatch:    db "--no-batch", 0
+flg_kernel:     db "--kernel", 0
+kn_avx2:        db "avx2", 0
 flg_h:          db "-h", 0
 flg_help:       db "--help", 0
 
@@ -1144,6 +1165,7 @@ opt_prompt:       resq 1
 opt_max_tok:      resq 1
 opt_threads:      resq 1
 opt_ctx_len:      resq 1
+opt_isa_avx2:     resd 1                  ; --kernel avx2
 opt_tokens_csv:   resq 1
 opt_dump_logits:  resq 1
 opt_dump_all:     resq 1
