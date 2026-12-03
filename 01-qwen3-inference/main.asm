@@ -11,6 +11,8 @@ default rel
 %include "constants.inc"
 %include "isa.inc"
 
+%define FAST_DEFAULT        0           ; 1: fast mode unless --exact (0: unless --fast)
+
 extern g_ctx
 extern sys_openat_wr
 extern sys_close
@@ -87,6 +89,7 @@ _start:
 %endif
 
     ; Initialize default CLI options
+    mov     dword [rel opt_fast], FAST_DEFAULT
     mov     qword [rel opt_model], 0
     lea     rax, [rel def_prompt]
     mov     [rel opt_prompt], rax
@@ -321,8 +324,27 @@ _start:
     lea     rsi, [rel flg_nobatch]
     call    str_eq
     test    eax, eax
-    jz      .chk_kernel
+    jz      .chk_fast
     mov     dword [rel g_prefill_batch], 1   ; per token
+    jmp     .arg_next
+
+.chk_fast:
+    ; --fast: block-total matmul arithmetic (matmul_fast.inc); --exact: the
+    ; FAST_Q8 kernels' (the default, FAST_DEFAULT)
+    mov     rdi, r14
+    lea     rsi, [rel flg_fast]
+    call    str_eq
+    test    eax, eax
+    jz      .chk_exact
+    mov     dword [rel opt_fast], 1
+    jmp     .arg_next
+.chk_exact:
+    mov     rdi, r14
+    lea     rsi, [rel flg_exact]
+    call    str_eq
+    test    eax, eax
+    jz      .chk_kernel
+    mov     dword [rel opt_fast], 0
     jmp     .arg_next
 
 .chk_kernel:
@@ -371,7 +393,10 @@ _start:
 
 .args_done:
     mov     edi, [rel opt_isa_mode]
+    mov     esi, [rel opt_fast]
     call    matmul_isa_init
+    test    eax, eax
+    js      .err_fast
     mov     rdi, [rel opt_model]
     test    rdi, rdi
     jz      .usage
@@ -635,6 +660,13 @@ _start:
 .err_cpu:
     mov     edi, 2
     lea     rsi, [rel msg_err_cpu]
+    call    write_cstr
+    mov     edi, 4
+    call    sys_exit_group
+
+.err_fast:
+    mov     edi, 2
+    lea     rsi, [rel msg_err_fast]
     call    write_cstr
     mov     edi, 4
     call    sys_exit_group
@@ -1107,6 +1139,9 @@ flg_nobatch:    db "--no-batch", 0
 flg_kernel:     db "--kernel", 0
 kn_avx2:        db "avx2", 0
 kn_vnni:        db "vnni", 0
+flg_fast:       db "--fast", 0
+flg_exact:      db "--exact", 0
+msg_err_fast:   db "error: --fast needs AVX-512 VNNI (AVX512F, DQ, BW, VL and AVX512_VNNI) and no --kernel avx2", 10, 0
 flg_h:          db "-h", 0
 flg_help:       db "--help", 0
 
@@ -1179,6 +1214,7 @@ opt_max_tok:      resq 1
 opt_threads:      resq 1
 opt_ctx_len:      resq 1
 opt_isa_mode:     resd 1                  ; --kernel: 0 auto, 1 avx2, 2 vnni
+opt_fast:         resd 1                  ; --fast / --exact (FAST_DEFAULT)
 opt_tokens_csv:   resq 1
 opt_dump_logits:  resq 1
 opt_dump_all:     resq 1
