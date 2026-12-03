@@ -107,7 +107,7 @@ smp_init:
     push    r15
 
     mov     r12, rdi                    ; requested max_threads (0 = all)
-%if FAST_Q8 && !AVX1 && AVX_VNNI
+%if FAST_Q8 && !AVX1 && !SSE2 && AVX_VNNI
     ; Bare metal uses smp_init rather than Linux tp_init: detect on BSP before APs start.
     call    matmul_init_cpu_features
 %endif
