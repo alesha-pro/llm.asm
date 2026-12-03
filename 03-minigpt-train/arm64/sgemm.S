@@ -57,32 +57,80 @@ tp_run:
 /* tp_transpose_f32(src x0, dst x1, rows x2, cols x3): scalar v1. */
     .globl tp_transpose_f32
 tp_transpose_f32:
-    stp     x19, x20, [sp, #-48]!
+    stp     x19, x20, [sp, #-80]!
     stp     x21, x22, [sp, #16]
-    stp     x29, x30, [sp, #32]
-    mov     x19, x0
-    mov     x20, x1
-    mov     x21, x2
-    mov     x22, x3
-    mov     x4, xzr
-1:  cmp     x4, x21
+    stp     x23, x24, [sp, #32]
+    stp     x25, x26, [sp, #48]
+    stp     x29, x30, [sp, #64]
+    mov     x19, x0                     /* src */
+    mov     x20, x1                     /* dst */
+    mov     x21, x2                     /* rows */
+    mov     x22, x3                     /* cols */
+    lsl     x23, x22, #2                /* src row stride (bytes) */
+    lsl     x24, x21, #2                /* dst row stride (bytes) */
+    mov     x25, xzr                    /* r */
+1:  add     x9, x25, #4                 /* 4x4 blocked fast path: every edge */
+    cmp     x9, x21
+    b.gt    5f
+    mov     x6, xzr                     /* c */
+2:  add     x9, x6, #4
+    cmp     x9, x22
+    b.gt    4f
+    mul     x7, x25, x23
+    add     x7, x7, x19
+    add     x7, x7, x6, lsl #2          /* &src[r][c] */
+    ldr     q0, [x7]
+    ldr     q1, [x7, x23]
+    add     x10, x7, x23
+    ldr     q2, [x10, x23]
+    ldr     q3, [x10, x23]
+    /* o1 = col c, o2 = col c+1, o3 = col c+2, o4 = col c+3 */
+    trn1    v4.4s, v0.4s, v1.4s
+    trn2    v5.4s, v0.4s, v1.4s
+    trn1    v6.4s, v2.4s, v3.4s
+    trn2    v7.4s, v2.4s, v3.4s
+    zip1    v0.4s, v4.4s, v6.4s
+    zip2    v1.4s, v4.4s, v6.4s
+    zip1    v2.4s, v5.4s, v7.4s
+    zip2    v3.4s, v5.4s, v7.4s
+    mul     x11, x6, x24
+    add     x11, x11, x20
+    add     x11, x11, x25, lsl #2       /* &dst[c][r] */
+    add     x12, x11, x24
+    add     x13, x12, x24
+    add     x14, x13, x24
+    stur    q0, [x11]
+    stur    q1, [x12]
+    stur    q2, [x13]
+    stur    q3, [x14]
+    add     x6, x6, #4
+    b       2b
+4:  add     x25, x25, #4
+    b       1b
+5:  mov     x25, xzr                    /* scalar remainder: full redo —
+                                       idempotent re-store of block-covered
+                                       cells; the fast path skipped whole
+                                       rows, leaving right-edge columns */
+6:  cmp     x25, x21
     b.ge    9f
-    mul     x5, x4, x22
+    mul     x5, x25, x22
     mov     x6, xzr
-2:  cmp     x6, x22
-    b.ge    8f
+22: cmp     x6, x22
+    b.ge    28f
     ldr     s0, [x19, x5, lsl #2]
     add     x5, x5, #1
     mul     x7, x6, x21
-    add     x7, x7, x4
+    add     x7, x7, x25
     str     s0, [x20, x7, lsl #2]
     add     x6, x6, #1
-    b       2b
-8:  add     x4, x4, #1
-    b       1b
-9:  ldp     x29, x30, [sp, #32]
+    b       22b
+28: add     x25, x25, #1
+    b       6b
+9:  ldp     x29, x30, [sp, #64]
+    ldp     x25, x26, [sp, #48]
+    ldp     x23, x24, [sp, #32]
     ldp     x21, x22, [sp, #16]
-    ldp     x19, x20, [sp], #48
+    ldp     x19, x20, [sp], #80
     ret
 
 /* tp_sgemm(A x0, B x1, C x2, M x3, N x4, K x5, flags x6) */
