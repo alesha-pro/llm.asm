@@ -507,6 +507,7 @@ model_init:
     mov     [rbx + CTX_VAL_DIM], rax            ; Hv * Dv
     mov     edx, [r15 + HDR_N_LIN_K_HEADS]
     imul    edx, [r15 + HDR_LIN_K_DIM]          ; Hk * Dk
+    mov     [rbx + CTX_KEY_DIM], rdx
     lea     rdx, [rax + rdx*2]
     mov     [rbx + CTX_CONV_DIM], rdx           ; 2*Hk*Dk + Hv*Dv
     mov     eax, [r15 + HDR_ARGMAX_LIMIT]
@@ -600,7 +601,7 @@ model_init:
 %endif
     ; Compute single anonymous mmap arena size for all activation buffers + KV cache
     ; No sum or product below can wrap: model_check bounds dim, hidden_dim, q_dim
-    ; and kv_dim by MODEL_MAX_K (2^14) and n_layers by 255, and vocab_size and
+    ; and kv_dim by MODEL_MAX_K (2^14, or 2^15 with QWEN35) and n_layers by 255, and vocab_size and
     ; max_seq are 32-bit, so the largest term (one KV cache) is below 2^56 bytes.
     ; An arena the machine cannot provide fails in sys_mmap_anon (-4).
     ; First pass: compute exact aligned offsets (stored temporarily as relative offsets!)
@@ -1156,7 +1157,7 @@ model_check:
     cmp     esi, HDR_TOK_NL2
     jbe     .mc_tokid
     ; DeltaNet dims: all zero (then no DeltaNet layer may appear), or the one
-    ; shape the kernel runs: Hk == Hv in 1..32, Dk == Dv == 128, conv kernel 4
+    ; shape the kernel runs: Hv = r * Hk <= 64, Dk == Dv == 128, conv kernel 4
     lea     rax, [rel me_lin]
     mov     edx, [rdi + HDR_N_LIN_K_HEADS]
     or      edx, [rdi + HDR_N_LIN_V_HEADS]
@@ -1164,13 +1165,20 @@ model_check:
     or      edx, [rdi + HDR_LIN_V_DIM]
     or      edx, [rdi + HDR_CONV_K]
     jz      .mc_lin_ok
-    mov     edx, [rdi + HDR_N_LIN_V_HEADS]
-    cmp     edx, [rdi + HDR_N_LIN_K_HEADS]
-    jne     .mc_ret
-    test    edx, edx
+    mov     ecx, [rdi + HDR_N_LIN_K_HEADS]
+    test    ecx, ecx
     jz      .mc_ret
-    cmp     edx, 32
+    mov     esi, [rdi + HDR_N_LIN_V_HEADS]
+    cmp     esi, 64
     ja      .mc_ret
+    mov     eax, esi
+    xor     edx, edx
+    div     ecx
+    lea     rax, [rel me_lin]
+    test    edx, edx
+    jnz     .mc_ret
+    cmp     esi, ecx
+    jb      .mc_ret
     cmp     dword [rdi + HDR_LIN_K_DIM], 128
     jne     .mc_ret
     cmp     dword [rdi + HDR_LIN_V_DIM], 128
@@ -1309,7 +1317,8 @@ model_check:
     test    esi, esi
     jz      .mc_ret
     lea     rax, [rel me_lrange]
-    shl     rsi, 9                      ; [qkv | z]: 2*Hk*Dk + 2*Hv*Dv = 512*Hv rows
+    add     esi, [rdi + HDR_N_LIN_K_HEADS]
+    shl     rsi, 8                      ; [qkv | z]: 2*Hk*Dk + 2*Hv*Dv = 256*(Hk+Hv) rows
     mov     edx, 2*2
     call    .mc_mat
     mov     rdx, [r14 + DSLOT_W_PROJ]
@@ -1320,7 +1329,10 @@ model_check:
     call    .mc_mat
     mov     rdx, [r14 + DSLOT_W_OUT]
     call    .mc_in
-    imul    esi, [rdi + HDR_N_LIN_V_HEADS], 4 * 384 * 4   ; conv_w f32 [4][2*Hk*Dk + Hv*Dv]
+    mov     esi, [rdi + HDR_N_LIN_K_HEADS]
+    add     esi, esi
+    add     esi, [rdi + HDR_N_LIN_V_HEADS]
+    shl     esi, 11                     ; conv_w f32 [4][2*Hk*Dk + Hv*Dv]
     mov     rdx, [r14 + DESC_OFFS + 6*8]
     call    .mc_in
     mov     esi, [rdi + HDR_N_LIN_V_HEADS]
@@ -3057,7 +3069,7 @@ deltanet_layer:
     mov     rdx, [rbx + CTX_DIM]
     call    dot_f32_avx2
     mov     rax, [rbx + CTX_BUF_MISC]
-    vmovss  [rax + 128 + r12*4], xmm0
+    vmovss  [rax + 256 + r12*4], xmm0
     add     r14, [rsp + 48]
     add     r15, [rsp + 48]
     inc     r12
@@ -3078,7 +3090,25 @@ deltanet_layer:
     mov     rdx, [rbx + CTX_CONV_DIM]
     call    silu_mul_avx2
 
-    ; heads are independent: l2norm, g/beta, recurrence, gated rmsnorm -> BUF_ATT_OUT (SMP job kind K=1)
+    ; l2norm q (then scale) and k once per key head: Hv / Hk value heads share each
+    mov     r12, [rbx + CTX_BUF_Q]
+    mov     r15, [rbx + CTX_KEY_DIM]
+    lea     r15, [r12 + r15*4]          ; k region = end of the q region
+.qk_lp:
+    mov     rdi, r12
+    call    l2norm128
+    mov     rdi, r12
+    mov     esi, 128
+    vmovss  xmm0, [rsp + 40]
+    call    scale_f32_avx2
+    mov     rax, [rbx + CTX_KEY_DIM]
+    lea     rdi, [r12 + rax*4]
+    call    l2norm128
+    add     r12, 512
+    cmp     r12, r15
+    jb      .qk_lp
+
+    ; heads are independent: g/beta, recurrence, gated rmsnorm -> BUF_ATT_OUT (SMP job kind K=1)
     lea     rax, [rel g_dn_job]
     mov     [rax + 0], r13              ; lin_ord
     mov     rcx, [rbp + 8*7]
@@ -3087,8 +3117,6 @@ deltanet_layer:
     mov     [rax + 16], rcx             ; dt_bias
     mov     rcx, [rbp + 8*9]
     mov     [rax + 24], rcx             ; gnorm_w
-    mov     ecx, [rsp + 40]
-    mov     [rax + 32], ecx             ; q scale
     mov     rdi, [rbx + CTX_LIN_HEADS]
 %ifdef BARE_METAL
     call    tp_deltanet
@@ -3125,7 +3153,8 @@ deltanet_layer:
 
 ; ----------------------------------------------------------------------------
 ; void deltanet_heads_range(uint64 h0 /*rdi*/, uint64 h1 /*rsi*/)   (thread-safe, heads are independent)
-; Per head h in [h0,h1): l2norm q,k ; g, beta ; state recurrence ; gated-norm rmsnorm -> BUF_ATT_OUT[h*128].
+; Per value head h in [h0,h1): g, beta ; state recurrence with key head h*Hk/Hv (q, k l2-normed by
+; deltanet_layer) ; gated-norm rmsnorm -> BUF_ATT_OUT[h*128].
 ; Job parameters from g_dn_job (written by deltanet_layer), the rest from g_ctx.
 ; ----------------------------------------------------------------------------
 deltanet_heads_range:
@@ -3145,20 +3174,16 @@ deltanet_heads_range:
 .hd_lp:
     cmp     r12, [rsp + 8]
     jae     .hd_done
-    mov     r14, r12
-    shl     r14, 9                      ; h * 128 * 4
-    add     r14, [rbx + CTX_BUF_Q]      ; q_h
-    mov     r15, [rbx + CTX_VAL_DIM]    ; key_dim == value_dim
+    mov     rax, r12
+    imul    rax, [rbx + CTX_KEY_DIM]
+    xor     edx, edx
+    div     qword [rbx + CTX_VAL_DIM]   ; key head = h * Hk / Hv
+    mov     r14, rax
+    shl     r14, 9
+    add     r14, [rbx + CTX_BUF_Q]      ; q of the key head
+    mov     r15, [rbx + CTX_KEY_DIM]
     shl     r15, 2
-    add     r15, r14                    ; k_h
-    mov     rdi, r14
-    call    l2norm128
-    mov     rdi, r14
-    mov     esi, 128
-    vmovss  xmm0, [rbp + 32]
-    call    scale_f32_avx2
-    mov     rdi, r15
-    call    l2norm128
+    add     r15, r14                    ; k of the key head
 
     ; sp = a + dt_bias ; softplus = sp > 20 ? sp : log(1 + exp(sp))  (f64)
     mov     rax, [rbx + CTX_BUF_MISC]
@@ -3182,7 +3207,7 @@ deltanet_heads_range:
     vcvtsd2ss xmm0, xmm0, xmm0
     vmovss  [rsp + 0], xmm0             ; dec = exp(g)
     mov     rax, [rbx + CTX_BUF_MISC]
-    vmovss  xmm0, [rax + 128 + r12*4]
+    vmovss  xmm0, [rax + 256 + r12*4]
     vcvtss2sd xmm0, xmm0, xmm0
     vxorpd  xmm0, xmm0, [rel d_signmask]
     call    exp_f64                     ; exp(-b)
@@ -3199,9 +3224,12 @@ deltanet_heads_range:
     add     rdi, [rbx + CTX_BUF_DN_STATE]
     mov     rsi, r14                    ; q
     mov     rdx, r15                    ; k
-    mov     rcx, [rbx + CTX_VAL_DIM]
-    shl     rcx, 2
-    add     rcx, r15                    ; v_h
+    mov     rcx, [rbx + CTX_KEY_DIM]
+    shl     rcx, 3
+    add     rcx, [rbx + CTX_BUF_Q]
+    mov     rax, r12
+    shl     rax, 9
+    add     rcx, rax                    ; v_h (after q | k)
     mov     r8, r12
     shl     r8, 9
     add     r8, [rbx + CTX_BUF_ATT_OUT]
@@ -3640,7 +3668,11 @@ me_layers: db "error: model has more than 255 layers", 10, 0
 me_mul32:  db "error: dim and hidden_dim must be multiples of 32", 10, 0
 me_hd:     db "error: head_dim must be a multiple of 32", 10, 0
 me_gqa:    db "error: n_heads must be a multiple of n_kv_heads", 10, 0
+%ifdef QWEN35
+me_maxk:   db "error: dim, hidden_dim and n_heads*head_dim must be at most 32768", 10, 0
+%else
 me_maxk:   db "error: dim, hidden_dim and n_heads*head_dim must be at most 16384", 10, 0
+%endif
 me_vocab:  db "error: vocab_size is too small for the Qwen3 special tokens", 10, 0
 me_stride: db "error: layer_stride is smaller than one layer's tensors", 10, 0
 me_range:  db "error: a tensor in the model header lies outside the file", 10, 0
@@ -3652,7 +3684,7 @@ me_short3: db "error: model file is shorter than the 256-byte .asmbin v3 header"
 me_flags:  db "error: model header has unknown bits in flags or flags2", 10, 0
 me_rot:    db "error: rot_dim must be 0 or a multiple of 16 up to head_dim", 10, 0
 me_tokid:  db "error: a chat token id or the argmax limit in the v3 header is outside the vocabulary", 10, 0
-me_lin:    db "error: DeltaNet layers need Hk == Hv in 1..32, Dk == Dv == 128 and conv kernel 4", 10, 0
+me_lin:    db "error: DeltaNet layers need Hv = r * Hk <= 64, Dk == Dv == 128 and conv kernel 4", 10, 0
 me_ltab:   db "error: layer descriptor table lies outside the file", 10, 0
 me_ltype:  db "error: unknown layer type in the descriptor table", 10, 0
 me_lrange: db "error: a layer tensor in the descriptor table lies outside the file", 10, 0

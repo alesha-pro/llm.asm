@@ -1,7 +1,7 @@
 # .asmbin v3: Qwen3.5-2B layout
 
 Written by `scripts/export_weights.py` when `config.json` describes a Qwen3.5 text decoder (hybrid Gated DeltaNet + gated full attention). Qwen3 models keep producing the original v1 (fp32 scales) and v2 (fp16 scales, default) files, byte for byte. The v1/v2 layout is the 128-byte-header, uniform-layer-stride one described in the docstring of `export_weights.py`.
-Version 3 is reserved for this Qwen3.5 hybrid DeltaNet layout. The writer only supports tied embeddings (`tie_word_embeddings=true`): there is no separate `lm_head` slot, so an untied config is rejected before any output is written.
+Version 3 is reserved for this Qwen3.5 hybrid DeltaNet layout. An untied `lm_head` (`tie_word_embeddings=false`, e.g. Qwen3.8-27B) is written Q8_0 right after the embedding and located by header offset 112, as in v1/v2/v4. DeltaNet value heads may be a multiple of the key heads (Qwen3.8-27B: 48 V, 16 K); value head h reads key head h*Hk/Hv.
 `scripts/verify_export_qwen35.py` re-reads a v3 file through the header and descriptor table and compares every tensor with the Hugging Face weights.
 
 All integers are little endian. Every tensor and section start is 64-byte aligned. Offsets are absolute from the start of the file. The values in the last column are those of Qwen3.5-2B.
@@ -32,7 +32,8 @@ All integers are little endian. Every tensor and section start is 64-byte aligne
 | 88 | u64 | layer_stride | 0 (layers are NOT uniform; use the table) |
 | 96 | u64 | off_final_norm | 2015737984 |
 | 104 | u64 | file_size | 2015746176 |
-| 112..127 | | reserved | 0 |
+| 112 | u64 | off_lm_head | 0 (tied; untied: Q8_0 [vocab][dim], 64-byte aligned) |
+| 120..127 | | reserved | 0 |
 | 128 | u64 | off_layer_table | 256 |
 | 136 | u64 | layer_type_mask | 0x777777 (bit l = 1 -> layer l is type 1/DeltaNet; i.e. full attn at 3,7,11,15,19,23) |
 | 144 | u32 | n_lin_k_heads | 16 |
