@@ -30,6 +30,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends nasm binutils file gcc
+      - name: Validate MSI script syntax
+        run: bash -n scripts/validate_avx_vnni_integration_msi.sh
       - name: make all
         run: make all
       - name: AVX2-only fallback build (both VNNI kernels disabled)
