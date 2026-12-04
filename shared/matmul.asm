@@ -38,9 +38,13 @@
 ;   matmul_q4_0_range while matmul_set_wq4(1) is in effect; the BSP sets it
 ;   before waking workers, so every core sees the same weight type.
 ;
+; Q1_0 weights (.asmbin v4, Phase 1 AVX2 FAST_Q8=1):
+;   Each 128-weight block is [FP16 d][16 sign bytes], in GGML order. Bit j
+;   (LSB first) selects +d if set or -d otherwise. No padding between blocks.
+;
 ; Functions:
 ;   matmul_set_fp16   : (uint64 is_fp16)
-;   matmul_set_wq4    : (uint64 is_q4)            [FAST_Q8=1]
+;   matmul_set_wq4    : (uint64 wtype)            [FAST_Q8=1]
 ;   dequant_row_q4_0  : (const void *row_ptr, float *out, uint64 K) [FAST_Q8=1]
 ;   matmul_q4_0_range : same args as matmul_q8_0_range [FAST_Q8=1]
 ;   quantize_x_q8_0   : (const float *x, uint64 K)  [FAST_Q8=1]
@@ -86,6 +90,9 @@ global q8_xs_ptr
 global q8_xsum_ptr
 global matmul_q4k_range
 %endif
+%ifdef Q1_CPU
+global dequant_row_q1_0
+%endif
 global quantize_x_q8_0_to
 %ifndef QWEN35
 global matmul_q8_0_batch_range
@@ -115,11 +122,11 @@ matmul_set_fp16:
 %if FAST_Q8
 ; ----------------------------------------------------------------------------
 ; void matmul_set_wq4(uint64 wtype)
-; rdi = 0 for Q8_0, 1 for Q4_0, 2 for Q4_K weights (applies to all following
-; matmul_q8_0_range calls on every core)
+; rdi = 0 for Q8_0, 1 for Q4_0, 2 for Q4_K, 3 for Q1_0. Applies to all
+; following matmul_q8_0_range calls on every core.
 ; ----------------------------------------------------------------------------
 matmul_set_wq4:
-    mov     [rel g_wq4], edi
+    mov     [rel g_wtype], edi
     ret
 %endif
 
@@ -400,6 +407,16 @@ quantize_x_q8_0_to:
     vfmadd231ps ymm3, ymm7, ymm9
 %endmacro
 
+%macro REDUCE_4_ACCUMS_AVX2 0
+    vaddps  ymm0, ymm0, ymm1
+    vaddps  ymm2, ymm2, ymm3
+    vaddps  ymm0, ymm0, ymm2
+    vhaddps ymm0, ymm0, ymm0
+    vhaddps ymm0, ymm0, ymm0
+    vextractf128 xmm1, ymm0, 1
+    vaddss  xmm0, xmm0, xmm1
+%endmacro
+
 ; Macros: full dot product of one weight row with one quantized activation
 ; vector -> xmm0 (scalar). Shared by matmul_q8_0_range (1 token) and
 ; matmul_q8_0_batch_range (B tokens), so both execute the exact same FP
@@ -466,13 +483,7 @@ align 16
     vhaddps xmm0, xmm0, xmm0
     vhaddps xmm0, xmm0, xmm0
 %else
-    vaddps  ymm0, ymm0, ymm1
-    vaddps  ymm2, ymm2, ymm3
-    vaddps  ymm0, ymm0, ymm2
-    vhaddps ymm0, ymm0, ymm0
-    vhaddps ymm0, ymm0, ymm0
-    vextractf128 xmm1, ymm0, 1
-    vaddss  xmm0, xmm0, xmm1
+    REDUCE_4_ACCUMS_AVX2
 %endif
 %endmacro
 
@@ -540,13 +551,7 @@ align 16
     vhaddps xmm0, xmm0, xmm0
     vhaddps xmm0, xmm0, xmm0
 %else
-    vaddps  ymm0, ymm0, ymm1
-    vaddps  ymm2, ymm2, ymm3
-    vaddps  ymm0, ymm0, ymm2
-    vhaddps ymm0, ymm0, ymm0
-    vhaddps ymm0, ymm0, ymm0
-    vextractf128 xmm1, ymm0, 1
-    vaddss  xmm0, xmm0, xmm1
+    REDUCE_4_ACCUMS_AVX2
 %endif
 %endmacro
 
@@ -562,8 +567,8 @@ align 16
 ; ----------------------------------------------------------------------------
 matmul_q8_0_range:
 %if !AVX1
-    cmp     dword [rel g_wq4], 0
-    jne     matmul_q4_dispatch          ; Q4_0 / Q4_K weights (.asmbin v4)
+    cmp     dword [rel g_wtype], 0
+    jne     matmul_weight_dispatch     ; Q4_0 / Q4_K / Q1_0 weights (.asmbin v4)
 %endif
     push    rbx
     push    rbp
@@ -647,6 +652,105 @@ align 16
     ret
 
 %if !AVX1
+
+%ifdef Q1_CPU
+; void dequant_row_q1_0(const void *row, float *out, uint64 K)
+; Used for embedding lookup. K is a positive multiple of 128.
+dequant_row_q1_0:
+.block:
+    movzx   eax, word [rdi]
+    vmovd   xmm0, eax
+    vcvtph2ps xmm0, xmm0
+    vmovd   r9d, xmm0                  ; +d (FP32 bits)
+    mov     r10d, r9d
+    xor     r10d, 0x80000000           ; -d
+    lea     r8, [rdi + 2]
+    add     rdi, Q1_BLOCK_BYTES
+.byte:
+    movzx   eax, byte [r8]
+    inc     r8
+    mov     ecx, 8
+.bit:
+    shr     eax, 1
+    mov     r11d, r10d
+    cmovc   r11d, r9d
+    mov     [rsi], r11d
+    add     rsi, 4
+    dec     ecx
+    jnz     .bit
+    cmp     r8, rdi
+    jb      .byte
+    sub     rdx, Q1_BLOCK_WEIGHTS
+    jnz     .block
+    ret
+
+; One group of 32 weights from four packed bytes, paired with one Q8 activation
+; block. Each sign byte expands to eight lanes; vpsignb applies the weight signs.
+%macro Q1_DOT_32 4                    ; packed offset, activation offset, scale selector, accumulator
+    vpbroadcastd ymm4, [rax + 2 + %1]
+    vpshufb ymm4, ymm4, ymm13
+    vpand   ymm4, ymm4, ymm14
+    vpcmpeqb ymm4, ymm4, ymm12          ; 0 for a set bit, -1 otherwise
+    vpor    ymm4, ymm4, ymm11          ; +1 or -1
+    vmovdqa ymm5, [r10 + %2]
+    vpsignb ymm4, ymm5, ymm4
+    vpmaddubsw ymm4, ymm11, ymm4        ; abs <= 254 per pair, no saturation
+    vpmaddwd ymm4, ymm4, ymm15
+    vcvtdq2ps ymm4, ymm4
+    vpermilps ymm5, ymm9, %3
+    vfmadd231ps %4, ymm4, ymm5
+%endmacro
+
+; Same range ABI as matmul_q8_0_range. Four Q8 activation scales per Q1 scale,
+; with the same four accumulators and reduction order as the Q8 FP16 kernel.
+matmul_q1_0_range:
+    mov     rsi, r9
+    sub     rsi, r8                    ; rows left = r1 - r0
+    jle     .done
+    lea     rdx, [rdx + r8*4]
+    mov     r9, rcx
+    Q1_ROW_BYTES r9
+    imul    r8, r9
+    add     rdi, r8                    ; W + r0 * row bytes
+    vpbroadcastb ymm11, [rel q8_one8]
+    vpxor   ymm12, ymm12, ymm12
+    vmovdqa ymm13, [rel q1_byte_lanes]
+    vmovdqa ymm14, [rel q1_bit_lanes]
+    vpbroadcastw ymm15, [rel q8_one16]
+.row:
+    vxorps  ymm0, ymm0, ymm0
+    vxorps  ymm1, ymm1, ymm1
+    vxorps  ymm2, ymm2, ymm2
+    vxorps  ymm3, ymm3, ymm3
+    mov     rax, rdi
+    add     rdi, r9                    ; end of this row / start of next row
+    lea     r10, [rel q8_xq]
+    lea     r11, [rel q8_xs]
+.block:
+    movzx   ecx, word [rax]
+    vmovd   xmm9, ecx
+    vcvtph2ps xmm9, xmm9
+    vshufps xmm9, xmm9, xmm9, 0
+    vmulps  xmm9, xmm9, [r11]
+    vinsertf128 ymm9, ymm9, xmm9, 1
+    Q1_DOT_32  0,  0, 0x00, ymm0
+    Q1_DOT_32  4, 32, 0x55, ymm1
+    Q1_DOT_32  8, 64, 0xAA, ymm2
+    Q1_DOT_32 12, 96, 0xFF, ymm3
+    add     rax, Q1_BLOCK_BYTES
+    add     r10, Q1_BLOCK_WEIGHTS
+    add     r11, 16                    ; four FP32 activation scales
+    cmp     rax, rdi
+    jb      .block
+
+    REDUCE_4_ACCUMS_AVX2
+    vmovss  [rdx], xmm0
+    add     rdx, 4
+    dec     rsi
+    jnz     .row
+.done:
+    ret
+%endif
 
 ; ----------------------------------------------------------------------------
 ; void dequant_row_q4_0(const void *row_ptr, float *out, uint64 K)
@@ -992,9 +1096,13 @@ align 16
     pop     rbx
     ret
 
-; Dispatch for matmul_q8_0_range when g_wq4 != 0: 1 = Q4_0, 2 = Q4_K
-matmul_q4_dispatch:
-    cmp     dword [rel g_wq4], 2
+; Dispatch for matmul_q8_0_range when g_wtype != 0.
+matmul_weight_dispatch:
+%ifdef Q1_CPU
+    cmp     dword [rel g_wtype], WTYPE_Q1_0
+    je      matmul_q1_0_range
+%endif
+    cmp     dword [rel g_wtype], 2
     je      matmul_q4k_range
     jmp     matmul_q4_0_range
 
@@ -1473,6 +1581,15 @@ align 32
 q4k_sh_sc:    dd 0, 2, 4, 6, 8, 10, 12, 14
 q4k_sh_m:     dd 16, 18, 20, 22, 24, 26, 28, 30
 q4k_dw3:      times 8 dd 3
+%ifdef Q1_CPU
+align 32
+q1_byte_lanes:
+    times 8 db 0
+    times 8 db 1
+    times 8 db 2
+    times 8 db 3
+q1_bit_lanes: times 4 db 1, 2, 4, 8, 16, 32, 64, 128
+%endif
 align 8
 q8_xq_ptr:    dq q8_xq                  ; for unit tests (test_q4)
 q8_xs_ptr:    dq q8_xs
@@ -1489,7 +1606,7 @@ f16_magic:     times 4 dd 0x77800000    ; 2^112
 section .bss
 alignb 64
 g_fp16_scales: resd 1
-g_wq4:        resd 1                    ; 0 = Q8_0, 1 = Q4_0, 2 = Q4_K (FAST_Q8 only)
+g_wtype:      resd 1                    ; 0 = Q8_0, 1 = Q4_0, 2 = Q4_K, 3 = Q1_0
 %if FAST_Q8
 alignb 64
 q8_xq:        resb Q8_MAX_K

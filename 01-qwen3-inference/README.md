@@ -24,6 +24,43 @@ A complete inference engine for **Qwen/Qwen3-0.6B** written in **100% pure x86-6
 
 ---
 
+## Import a Q8_0 GGUF offline
+
+Use the published [Qwen3-0.6B-Q8_0.gguf](https://huggingface.co/Qwen/Qwen3-0.6B-GGUF/blob/main/Qwen3-0.6B-Q8_0.gguf)
+or another compatible local GGUF. The importer needs Python and NumPy. It reads the tokenizer from the GGUF, so you do not need safetensors, a separate tokenizer file, or network access during conversion.
+
+```bash
+python3 scripts/export_gguf_qwen3.py \
+  --gguf models/Qwen3-0.6B-Q8_0.gguf \
+  --out models/qwen3-0.6b-q8_0.asmbin
+make inference
+./build/asm-llm -m models/qwen3-0.6b-q8_0.asmbin --pretok -p "What is 17 * 23?" -n 32 -t 1
+```
+
+The importer accepts a single little endian GGUF v3 with dense Qwen3 tensors, full attention, unscaled RoPE, and the stock `gpt2` / `qwen2` byte BPE tokenizer. All matrices must be Q8_0 and all norm vectors F32. When the GGUF has `output.weight`, the importer writes a separate Q8_0 output matrix. Otherwise the head uses the embeddings.
+
+Attention and KV head counts can be scalars or arrays with the same count in every layer. If `qwen3.rope.freq_base` is absent, the base defaults to 10,000 as in llama.cpp. Any declared EOT or EOM must use one of the engine's two stop tokens: `<|im_end|>` (151645) or `<|endoftext|>` (151643).
+
+The importer copies the FP16 scale and signed weight bytes into `.asmbin` v2 rows without quantizing them again. It rejects the weight code `-128` because the engine supports `-127` through `127`. It copies F32 norms as is. The runtime uses its built-in Qwen3 chat template. Use `--pretok` for Qwen prompt splitting. The engine does not apply the GGUF chat template or text normalization.
+
+The output context defaults to the smaller of 4,096 and the GGUF context length. Set `--max-seq-len N` to choose a different limit. The engine's `-c` flag sets the context for a run, up to the limit in the file.
+
+For an offline check with a synthetic GGUF, run `python3 scripts/test_export_gguf_qwen3.py`. Add `--engine build/asm-llm` to exercise the loader and tokenizer. `make export-check` runs both the GGUF and safetensors checks with the engine.
+
+## Run Bonsai Q1_0 at short context
+
+The [Bonsai 1.7B](https://huggingface.co/prism-ml/Bonsai-1.7B-gguf) and [Bonsai 8B](https://huggingface.co/prism-ml/Bonsai-8B-gguf) Q1_0 files use YaRN for long context. For a short context run, explicitly disable YaRN. The importer then limits the file context to the original training length and preserves the native 1-bit blocks, including the 8B model's separate output matrix.
+
+```bash
+python3 scripts/export_gguf_qwen3.py \
+  --gguf models/Bonsai-1.7B-Q1_0.gguf --out models/bonsai-1.7b-q1.asmbin \
+  --unscaled-rope --max-seq-len 128
+make inference
+./build/asm-llm -m models/bonsai-1.7b-q1.asmbin --raw --pretok -c 64 -p 'The capital of France is' -n 3 -t 1
+```
+
+Q1_0 needs the default Phase 1 Linux build with AVX2, FMA, F16C and `FAST_Q8=1`. The engine uses its own prompt handling. To compare with llama.cpp, use the same prompt and context and pass `--rope-scaling none --rope-freq-scale 1`.
+
 ## Step-by-Step Guide
 
 ### 1. Download `Qwen/Qwen3-0.6B`
@@ -169,17 +206,20 @@ Reported in #66 on a Xeon Gold 5418Y (single-DIMM, memory-bandwidth bound): huge
 
 ---
 
-## `.asmbin` Binary Format (v2 FP16 Scales, v1 FP32 Scales, and v4 Q4)
+## `.asmbin` Binary Format (v1/v2 Q8, v4 Q4 or Q1)
 
-Designed for zero-copy `mmap()` with **64-byte alignment** for every section, matrix, and row:
+Designed for zero-copy `mmap()` with **64-byte alignment** for sections and tensor starts. Rows are packed without padding:
 
-- **Header (128 bytes):** magic `"ASML"`, version `2` (FP16 scales, `HDR_FLAG_FP16_SCALES = 4`), `1` (legacy FP32 scales), or `4` (v2 plus Q4_0 / Q4_K tensors: `HDR_FLAG_Q4_LAYERS = 8`, `HDR_FLAG_Q4_EMBED = 16`, `HDR_FLAG_Q4K = 32`, `HDR_OFF_LM_HEAD` at offset 112 (untied Q8_0 lm_head, 0 = tied), and a per-projection Q4 mask at offset 120; bytes 124..127 reserved). Version `3` is reserved for Qwen3.5 hybrid and is rejected. Model dimensions (`dim=1024`, `hidden_dim=3072`, `n_layers=28`, `n_heads=16`, `n_kv_heads=8`, `head_dim=128`, `vocab_size=151936`, `rms_norm_eps=1e-6`, `rope_theta=1e6`, EOS tokens `151645`/`151643`), hash table mask, flags, and 64-byte aligned section offsets.
+- **Header (128 bytes):** magic `"ASML"`, version `2` (FP16 scales, `HDR_FLAG_FP16_SCALES = 4`), `1` (legacy FP32 scales), or `4` (v2 plus the Q4 or Q1 layouts below). `HDR_OFF_LM_HEAD` at offset 112 points to the untied head: Q1_0 for Q1 models, Q8_0 otherwise; zero means tied. Offset 120 holds the per-projection Q4 mask. Version `3` is reserved for Qwen3.5 hybrid and is rejected by this engine. The header also contains dimensions, RMS epsilon, RoPE base, EOS token IDs, the hash table mask, flags, and 64-byte aligned section offsets.
 - **Tokenizer section (~9.5 MiB):** `byte_to_tok[256]`, `tok_offsets[vocab_size+1]`, raw UTF-8 `tok_bytes` pool (`976,309` B), and a pre-built `524,288`-slot open-addressing merge table (`151,387` merges, load factor `0.289`, avg probe `1.20`).
 - **Tied Embeddings / LM Head (`[151936, 1024]` Q8_0):** verified bit-identical in BF16 (`max_diff = 0.0`), stored once (`157.65 MiB` in v2 / `166.92 MiB` in v1).
 - **28 Transformer Layers (`stride = 16,720,896 B` v2 / `17,703,936 B` v1):** 4 FP32 norm vectors (`input_layernorm`, `q_norm`, `k_norm`, `post_attention_layernorm`) followed by 7 per-row split Q8_0 matrices (`q_proj`, `k_proj`, `v_proj`, `o_proj`, `gate_proj`, `up_proj`, `down_proj`). Contiguous layout allows fused QKV (`[4096, 1024]`) and gate+up (`[6144, 1024]`) matmuls in a single thread-pool barrier.
 - **Per-row split Q8_0:** each row of `K` weights stores `[K int8 in -127..127][K/32 scales]`. For `K in {1024, 2048, 3072}`, row strides are `{1088, 2176, 3264}` B in v2 (`--scale-dtype fp16`) and `{1152, 2304, 3456}` B in v1 (`--scale-dtype fp32`), all exact multiples of 64 bytes.
 - **Total size:** `643,469,504` bytes (`613.66 MiB`) in v2 (`680,718,528` B / `649.18 MiB` in v1) vs `1.40 GiB` BF16 safetensors. A full Q4_0 or Q4_K 0.6B file is `423,268,544` bytes (`404 MiB` as printed on the OS banner).
 - **v4 Q4 row layout:** each Q4 projection row is `K/2 + K/16` bytes (packed nibbles plus fp16 scales). Q4_K uses the same stride with 256-weight super-blocks (`d`, `dmin`, 6-bit scales). The tied embedding / LM head stays Q8_0 unless `--embed-quant q4_0` (refused on an untied model; an untied lm_head is always Q8_0). This kernel still runs v1/v2 Q8_0 unchanged, and rejects v3 (reserved for Qwen3.5) and pre-v4 Q4 files that used version 3 with the mask at offset 112.
+- **v4 Q1 row layout:** Set `HDR_FLAG_Q1 = 64` and the FP16 scale flag. The three Q4 flag bits and `HDR_Q4_MASK` must be zero. Every matrix (embedding, seven projections, and untied LM head if present) uses native GGML Q1_0 blocks: a little-endian FP16 scale `d` followed by 16 sign bytes. Bit `j`, LSB first, selects `+d` when set and `-d` when clear. The row is `(K / 128) * 18` bytes and `K` must be a multiple of 128. Layer starts and `layer_stride` must be 64-byte aligned. Tensor order, FP32 norms, and tokenizer layout are unchanged.
+
+Q1_0 uses unscaled RoPE and prefills one token at a time.
 
 ---
 
@@ -190,6 +230,11 @@ Designed for zero-copy `mmap()` with **64-byte alignment** for every section, ma
 ```bash
 python3 scripts/test_math.py build/test_math
 ```
+
+`python3 scripts/test_q1.py --bin build/asm-llm` builds small tied and untied
+fixtures and compares every prompt position and the greedy decode with the
+same weights in Q8_0. It also reports both model file sizes and checks
+malformed Q1 headers. Use `--threads all` to exercise all 64 thread counts.
 
 | Kernel | Metric | Measured Error | Target |
 |---|---|---:|---:|
