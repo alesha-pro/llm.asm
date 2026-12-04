@@ -43,6 +43,16 @@ k_p_root:        db `/`,0
 k_p_index:       db `/index.html`,0
 k_p_health:      db `/health`,0
 k_p_models:      db `/v1/models`,0
+k_p_log:         db `/log`,0
+k_p_cmd:         db `/cmd`,0
+k_ct_text:       db `text/plain; charset=utf-8`,0
+k_http_202:      db `HTTP/1.1 202 Accepted\r\n`,0
+k_http_409:      db `HTTP/1.1 409 Conflict\r\n`,0
+k_http_logpos:   db `X-Log-Pos: `,0
+k_cmd_queued:    db `queued\n`
+K_CMD_QUEUED_LEN equ $ - k_cmd_queued
+k_cmd_busy:      db `busy: previous line still being typed\n`
+K_CMD_BUSY_LEN   equ $ - k_cmd_busy
 k_p_chat:        db `/v1/chat/completions`,0
 
 ; JSON keys
