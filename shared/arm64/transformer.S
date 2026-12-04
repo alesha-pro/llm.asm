@@ -1223,8 +1223,9 @@ me_vocab:
 me_stride:
     .asciz "error: layer_stride is smaller than one layer's tensors\n"
 me_range:
-me_cksum:    .asciz "error: model file checksum mismatch (HDR_CHECK) — corrupted or truncated copy\n\0"
     .asciz "error: a tensor in the model header lies outside the file\n"
+me_cksum:
+    .asciz "error: model file checksum mismatch (HDR_CHECK) — corrupted or truncated copy\n"
 me_tokhdr:
     .asciz "error: tokenizer section header lies outside the file\n"
 me_tok:
