@@ -10,6 +10,8 @@ SASS_ARCH      ?= $(shell echo $(GPU_ISA) | tr a-z A-Z)
 KERNELS := kernels/$(GPU_KERNEL_DIR)
 RUNTIME := runtime
 
+# Linux-static userland exists only for ISAs that have a kernel pack (NVIDIA SM86/SM89).
+ifneq ($(wildcard $(KERNELS)),)
 LINUX_BINS := \
 	$(BIN)/asm-llm-gpu \
 	$(BIN)/qwen35 \
@@ -18,6 +20,9 @@ LINUX_BINS := \
 	$(BIN)/llm-asm \
 	$(BIN)/asm-llm-gpu-os
 LINUX_BINS := $(filter-out $(addprefix $(BIN)/,$(UNPORTED_BINS)),$(LINUX_BINS))
+else
+LINUX_BINS :=
+endif
 
 HAS_BAREMETAL := $(wildcard baremetal/drivers/$(GPU_DRIVER))
 CORE_BINS := $(LINUX_BINS) $(if $(HAS_BAREMETAL),$(BIN)/BOOTX64.EFI)
