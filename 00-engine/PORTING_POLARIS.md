@@ -4,7 +4,8 @@ Status: **M2 PASS on real hardware** (RX 580 8 GB, `1002:67df` rev `e7`, Z170 +
 Pentium G4400, UEFI GOP, no Linux running). The 256-thread gfx803 smoke kernel
 dispatched and checked out: `out[0]=0x1000 out[255]=0x12FD`. **M2b PASS** as well:
 SDMA0 copies sysmem↔VRAM, and the same kernel writes straight into system RAM
-(`out[255]=0x22FD`). Each hardware step prints
+(`out[255]=0x22FD`). **M2c PASS**: the HAL entry points (`hal/gpu_ops.inc`)
+alone run a 4×256-thread dispatch (`out[1023]=0x3BFD`). Each hardware step prints
 its own result, so a failed boot log tells you which step to fix next.
 
 | | |
@@ -40,24 +41,38 @@ VMID 0 runs with `VM_CONTEXT0` off, so GPU addresses are plain MC addresses
 
 Source: [`polaris_sdma.inc`](baremetal/drivers/amd_polaris10/polaris_sdma.inc). It runs right after M2 passes.
 
-1. **Sysmem pool**: the loader allocates 8 MiB (`EfiLoaderData`) before `ExitBootServices`. It is identity-mapped WB for the CPU (`pol_sys_pa`).
+1. **Sysmem pool**: the loader allocates 32 MiB (`EfiLoaderData`) before `ExitBootServices`, and `build_tables` maps it **write-combining**.
 2. **SDMA0** (`sdma_v3_0_start`): the Polaris10 golden registers, a 4 KiB ring in VRAM, rptr writeback, and doorbell `0x1E0` through BAR2 (with an MMIO `RB_WPTR` fallback). A `WRITE_LINEAR` self-test runs first.
-3. **GPU view of the pool**: the driver tries a VM context-0 GART first (flat table, `VALID|SYSTEM|SNOOPED|R|W`, identity range). If the first copy does not match, it falls back to the **AGP aperture** (`AGP_BASE=BOT=0`, so MC address == physical address) and `pol_sys_clflush=1`.
-4. **`pol_sdma_copy(dst, src, bytes)`**: this is the HAL `dma_copy`. It splits the copy into `COPY_LINEAR` chunks of at most `0x3fffe0` bytes, up to 64 per batch, and waits on a `FENCE` in VRAM after each batch. In clflush mode it flushes both sysmem ranges before the copy and the destination again after it.
+3. **GPU view of the pool**: the MC **AGP aperture** with `AGP_BASE=BOT=0`, so an MC address below the FB equals the physical address (GPU VA == PA). AGP accesses are not snooped. That is why the pool is WC: neither side caches it, so it stays coherent without flushes.
+4. **`pol_sdma_copy(dst, src, bytes)`** splits a copy into `COPY_LINEAR` chunks of at most `0x3fffe0` bytes, up to 64 per batch, and waits on a `FENCE` in VRAM after each batch.
 5. **Checks**: 1 MiB sysmem→VRAM, 1 MiB VRAM→sysmem, then the M2 kernel with its V# pointing into sysmem.
+
+## M2c: the HAL (`hal/gpu_ops.inc`)
+
+Source: [`polaris_hal.inc`](baremetal/drivers/amd_polaris10/polaris_hal.inc). `pol_hal_publish` fills `pol_gpu_ops` at run time.
+
+| Entry | Polaris meaning |
+|---|---|
+| `probe_pci` | `gpu_match_pci_id` |
+| `init_hw` | 1 if M2 to M2c passed at boot |
+| `alloc(bytes, flags)` | `flags & 2`: zeroed WC sysmem, GPU VA == PA. Otherwise: VRAM MC address, 256 B aligned, inside the CPU-visible BAR0 window (`pol_hal_cpu_ptr` gives the CPU address) |
+| `dma_copy(dst, src, bytes)` | `pol_sdma_copy` (SDMA0, synchronous) |
+| `submit_compute(ib_va, dwords)` | PM4 `INDIRECT_BUFFER` on the MEC queue, then a 64-bit `RELEASE_MEM` to `pol_hal_fence_cpu`. Returns the fence value |
+| `wait_u64(ptr, target)` | spins until `*ptr >= target`, with a 2 s timeout |
+| `fill_launch(ib, code_va, code_bytes, kernarg_va, VGPRs\|SGPRs<<16, LDS bytes)` | writes 39 dwords of PM4 dispatch (block 256×1×1, grid 1×1×1). Patch `POL_LAUNCH_THREADS_X` (+27..29) and `POL_LAUNCH_GRID_X` (+35..37) for other shapes. The kernarg pointer arrives in `s[0:1]` and the workgroup IDs in `s2..s4` |
+| `query_telemetry` | `pol_query_telemetry` (SMC die temperature, GUI busy) |
+
+The M2 dispatch itself is built with `fill_launch`. The M2c check uses only these entry points: it uploads the code to VRAM with `dma_copy`, puts the kernarg, IB and output in sysmem, and launches 4 workgroups × 256 threads.
 
 Expected log on this board:
 
 ```
 M2b SDMA0 ring alive (WRITE_LINEAR) via doorbell 0x1E0
-M2b GART ctx0 snooped identity map, sysmem pool PA=...73B0E000 ...
-M2b sysmem->VRAM MISMATCH dword=0 got=...69329800        <- GART reads the wrong data (open issue)
-GART PTE[0] lo=...73B0E067 hi=0 VRAM@PA=...
-M2b fallback: AGP identity aperture (not snooped) + CPU clflush
+M2b AGP identity aperture, WC sysmem pool PA=...7230E000 AGP_TOP=...1D1
 M2b SDMA sysmem->VRAM 1 MiB OK last=...12D6864F
 M2b SDMA VRAM->sysmem 1 MiB OK first=...5A5A0000
-M2b sysmem mode: AGP aperture + clflush (non-snooped)
 *** M2b PASS: SDMA sysmem<->VRAM + compute->sysmem (256/256) *** out[255]=22FD
+*** M2c PASS: HAL alloc/dma_copy/fill_launch/submit/wait_u64 - 1024 gfx803 threads *** out[1023]=3BFD
 ```
 
 ## Build and boot (Linux host)
@@ -111,8 +126,11 @@ M2 RELEASE_MEM fence signaled rptr=...
 | 9 | Wrong `out[]` | ISA encoding or V# `dword3` (`0x27fac`) |
 | 10 | SDMA0 self-test timed out on both the doorbell and MMIO `RB_WPTR` | `SDMA F32_CNTL` (HALT bit), `STATUS`, `RPTR/WPTR`, SDMA bits in `UcodeLoadStatus` |
 | 12 | No sysmem pool below the FB MC range | `pol_sys_pa` in the log; the loader's `AllocatePages` |
-| 13 / 14 | Copy mismatch or SDMA fence timeout | `VM ctx0 FAULT_STATUS/ADDR`, the mode line, the `GART PTE[0]` dump |
+| 13 / 14 | Copy mismatch or SDMA fence timeout | AGP registers in the log, pool PA below the FB MC base, the SDMA dump |
 | 15 | Compute to sysmem failed | Same as 8/9, with the V# base in sysmem |
+| 16 / 17 | HAL `alloc` or `dma_copy` of the code failed | `m2_vram_cur/limit`, sysmem pool size |
+| 19 | HAL fence timeout (`HAL fence=` is printed) | IB address or size (`INDIRECT_BUFFER`), CP dump |
+| 20 | Wrong output in the HAL run | Grid patch (`POL_LAUNCH_GRID_X`), V# `num_records` |
 
 ## What hardware bring-up showed
 
@@ -122,10 +140,10 @@ M2 RELEASE_MEM fence signaled rptr=...
 4. **The firmware may not report BAR2/BAR5 sizes** in the UEFI PCI list. `pol_fixup_bar_lengths` assumes 2 MiB and 256 KiB.
 5. **No AVX is required.** `setup_cpu` turns on AVX only when it is present (tested on a Pentium G4400).
 6. `CP_MEC_ME1_HEADER_DUMP` reads `DEADBEEF` even when the MEC runs correctly, so it is not a health signal on Polaris.
-7. **AGP aperture accesses are not snooped.** The routing is correct (data matches after `WBINVD`), but the GPU misses dirty CPU lines, and the CPU keeps stale lines after GPU writes. The current mode therefore uses `clflush`.
-8. **The context-0 GART is open.** The PTE reads back correctly, there is no protection fault, and yet SDMA reads a constant (`0x69329800`) that is neither the pool data nor VRAM at that offset. Suspects: the VBIOS left `SYSTEM_APERTURE_LOW=HIGH=0`, `VM_L2` state, or the snoop/system path in BIF. A working snooped GART would make sysmem truly coherent and remove the `clflush`.
+7. **AGP aperture accesses are not snooped.** The routing is correct (data matches after `WBINVD`), but the GPU misses dirty CPU lines, and the CPU keeps stale lines after GPU writes. Mapping the pool WC fixes this with no flushes.
+8. **The context-0 GART is open.** The PTE reads back correctly, there is no protection fault, and yet SDMA reads a constant (`0x69329800`) that is neither the pool data nor VRAM at that offset. Suspects: the VBIOS left `SYSTEM_APERTURE_LOW=HIGH=0`, `VM_L2` state, or the snoop/system path in BIF. The attempt (with diagnostics) is in commit `870e795`. A working snooped GART would let the CPU keep the pool cached (faster CPU reads).
 
 ## Next milestones
 
-- **M2c**: fix the snooped GART (see finding 8), then fill the HAL vtable (`alloc`, `dma_copy`, `submit_compute`, `wait_u64`, `fill_launch`) on top of `pol_alloc` / `pol_sdma_copy` / `pol_submit_compute`.
+- **Optional**: a snooped GART (finding 8) for cached CPU access to the pool, and a larger pool or 64-bit `AllocatePages` placement for model staging.
 - **M3**: `kernels/gfx803/` decode pack (`k_embed`, `k_rmsnorm`, `k_gemv_q8`, `k_rope`, `k_attn`, `k_swiglu`, `k_argmax`), plus the QWEN35 bridge for the HUD.

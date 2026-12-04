@@ -34,10 +34,6 @@ POL_FENCE_SEQ   equ 0xc0ffee01
 POL_M2_BASE     equ 0x1000
 POL_NOP         equ PACKET3(PACKET3_NOP, 0x3fff)
 
-; COMPUTE_PGM_RSRC1: VGPRS=0 (4 VGPRs), SGPRS=2 (24 SGPRs incl. VCC)
-POL_RSRC1       equ (2 << 6)
-; COMPUTE_PGM_RSRC2: USER_SGPR=2 (s[0:1] = kernarg), TGID_X_EN -> s2
-POL_RSRC2       equ (2 << 1) | (1 << 7)
 
 %macro PRD 1
     mov eax,[r15+(%1)*4]
@@ -103,6 +99,7 @@ pol_vram_peek:
 
 %include "drivers/amd_polaris10/polaris_smu.inc"
 %include "drivers/amd_polaris10/polaris_sdma.inc"
+%include "drivers/amd_polaris10/polaris_hal.inc"
 
 ; ----------------------------------------------------------------------------
 ; pol_fixup_bar_lengths - runs before build_tables. Some board firmware only
@@ -278,6 +275,9 @@ gpu_probe:
     test eax,eax
     jz .done
     call pol_run_m2b
+    test eax,eax
+    jz .done
+    call pol_run_m2c
     jmp .done
 .no_mmio:
     lea rdi,[k_pol_nommio]
@@ -384,33 +384,6 @@ pol_cp_dump:
     mov esi,eax
     call pol_field
     jmp nl
-
-; ----------------------------------------------------------------------------
-; pol_alloc(rdi = bytes) -> rax = MC address (2 MiB aligned bump in BAR0 window),
-; 0 when the CPU-visible window is exhausted. CPU VA = pol_mc_to_cpu(rax).
-; ----------------------------------------------------------------------------
-pol_alloc:
-    mov rax,[m2_vram_cur]
-    test rax,rax
-    jz .fail
-    lea rdx,[rdi+0x1fffff]
-    and rdx,-0x200000
-    add rdx,rax
-    jc .fail
-    cmp rdx,[m2_vram_limit]
-    ja .fail
-    mov [m2_vram_cur],rdx
-    ret
-.fail:
-    xor eax,eax
-    ret
-
-; rdi = MC address inside the BAR0 window -> rax = CPU (identity) address
-pol_mc_to_cpu:
-    mov rax,rdi
-    sub rax,[pol_fb_mc]
-    add rax,[pol_vram_bar]
-    ret
 
 ; ----------------------------------------------------------------------------
 ; pol_submit_compute(rsi = PM4 dwords (CPU), ecx = count) -> eax = 1 / 0
@@ -781,43 +754,15 @@ pol_run_m2:
 
     ; ---- step 7: PM4 stream -------------------------------------------------
     mov dword [pol_step],7
+    ; dispatch: the HAL launch template (4 VGPRs, 24 SGPRs, no LDS, 256x1x1)
     lea rdi,[pol_pm4]
-    SH_REG mmCOMPUTE_PGM_LO,2
-    lea rax,[r13+POL_W_CODE]
-    shr rax,8
-    stosd
-    shr rax,32
-    stosd
-    SH_REG mmCOMPUTE_PGM_RSRC1,2
-    PDW POL_RSRC1
-    PDW POL_RSRC2
-    SH_REG mmCOMPUTE_TMPRING_SIZE,1
-    PDW 0
-    SH_REG mmCOMPUTE_RESOURCE_LIMITS,1
-    PDW 0
-    SH_REG mmCOMPUTE_STATIC_THREAD_MGMT_SE0,2
-    PDW 0xffffffff
-    PDW 0xffffffff
-    SH_REG mmCOMPUTE_STATIC_THREAD_MGMT_SE0+3,2
-    PDW 0xffffffff
-    PDW 0xffffffff
-    SH_REG mmCOMPUTE_START_X,6
-    PDW 0
-    PDW 0
-    PDW 0
-    PDW 256
-    PDW 1
-    PDW 1
-    SH_REG mmCOMPUTE_USER_DATA_0,2
-    lea rax,[r13+POL_W_KARG]
-    stosd
-    shr rax,32
-    stosd
-    PDW PACKET3_COMPUTE(PACKET3_DISPATCH_DIRECT,3)
-    PDW 1
-    PDW 1
-    PDW 1
-    PDW 0x5                             ; COMPUTE_SHADER_EN | FORCE_START_AT_000
+    lea rsi,[r13+POL_W_CODE]
+    mov edx,POL_KERNEL_SIZE
+    lea rcx,[r13+POL_W_KARG]
+    mov r8d,4
+    xor r9d,r9d
+    call pol_hal_fill_launch
+    lea rdi,[rdi+rax*4]
     PDW PACKET3_COMPUTE(PACKET3_RELEASE_MEM,5)
     PDW EOP_TCL1_ACTION_EN|EOP_TC_ACTION_EN|EOP_TC_WB_ACTION_EN|EVENT_TYPE(CACHE_FLUSH_AND_INV_TS_EVENT)|EVENT_INDEX(5)
     PDW DATA_SEL(1)|INT_SEL(0)
