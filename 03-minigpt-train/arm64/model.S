@@ -1327,6 +1327,9 @@ gpt_adamw_step:
     ldr     x1, [x19, #TRN_N_PARAMS]
     bl      tp_grad_norm
     str     s0, [x19, #TRN_LAST_GNORM]
+    adrp    x8, mc_block                 /* x8 is caller-saved: reload —
+                                           tp_grad_norm clobbered it */
+    add     x8, x8, :lo12:mc_block
     ldr     s1, [x19, #TRN_GRAD_CLIP]
     fmov    s7, wzr
     fcmp    s1, s7
@@ -1341,6 +1344,9 @@ gpt_adamw_step:
     ldr     x1, [x19, #TRN_N_PARAMS]
     bl      tp_vec_scale
 .gaw_no_clip:
+    adrp    x8, mc_block                 /* reload: tp_vec_scale clobbered
+                                           x8 (ble path never set it dead) */
+    add     x8, x8, :lo12:mc_block
     ldr     d0, [x19, #TRN_B1_POW]
     ldr     d1, [x8, #MD_BETA1]
     fmul    d0, d0, d1

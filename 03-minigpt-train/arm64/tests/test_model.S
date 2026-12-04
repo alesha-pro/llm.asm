@@ -195,8 +195,9 @@ _start:
     add     x1, x1, :lo12:s_loss
     mov     x2, #4
     bl      wrall
-    /* exit(0) */
-    mov     x8, #93
+    /* exit_group(0): pool workers inherit the stdout fd — a plain
+       exit(93) would leave them holding the pipe open forever */
+    mov     x8, #94
     mov     x0, #0
     svc     #0
 

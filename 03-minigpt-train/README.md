@@ -402,7 +402,7 @@ tolerance, not x86 bit parity) is ISA-agnostic.
   threshold raised to 1.2e-2 with a written reason: all-equal LN gains
   + zero emb row + causal-mask tail make a few dw columns cancel
   catastrophically — f64 ref exact 0 vs f32 kernel rounding).
-- `arm64/pool.S` — **wave 3d (WIP, unlinked)**: v2 clone/futex
+- `arm64/pool.S` — **wave 3d (WIP, unlinked; resolved in 3e)**: v2 clone/futex
   pool — full protocol implemented (gen/done cumulative, per-tid
   dp_scratch/gn_part in kernels.S, ldaxr/stlxr on A72, threads.S-proven
   clone arg shapes, lazy self-init from tp_run).  It builds and is
@@ -427,6 +427,35 @@ tolerance, not x86 bit parity) is ISA-agnostic.
   repro matrix.  Pi4 upside estimate: sgemm-dominated step → up to ~3-4×
   on the 4-core A72 once it lands; the trainer already prints the live
   count via tp_get_threads.
-- Next up: tui.asm, the self-dump gnorm bisection, then the real thread
-  pool (clone/futex) — single-thread v1 already keeps the whole engine
-  at 35 ms on the toy shape.
+- `arm64/` pool wiring — **wave 3e (done)**: the real clone/futex pool
+  is linked into all four binaries; suite 39/39 green with workers
+  live.  The 3d "mmap junk / re-entry" signature turned out to be two
+  frame bugs, not the futex protocol: `.tpi_body` saved x19–x24 but not
+  x30, so the bare mmap wrapper's return address became the function's
+  `ret` target (re-entry mid-init overwrote PG_N and popped caller
+  garbage); and the guard's `ldr w0,[PG_STOP]` ate the `want` argument
+  before `.tpi_body` read it, so every tp_init silently ran auto=3.
+  Wiring the pool then exposed six more ABI/callee-saved breaks the v1
+  stubs had masked: (1) sgemm's worker ignored tid — all threads
+  computed all tiles (3× waste + a beta read-modify-write race on C);
+  tiles are now tid-strided.  (2) tp_run's lazy path stashed fn/arg
+  over the caller's saved x19/x20 frame slots (now 48/56).  (3)
+  vs/ad/gn workers split by float index but stepped 16 B — mid-vector
+  overlaps caused RMW races (adamw) and surplus sums (grad_norm); now
+  block-split with a scalar tail on the last thread.  (4)
+  gpt_adamw_step held &mc_block in caller-saved x8 across bl
+  tp_grad_norm/tp_vec_scale (SIGSEGV; reloaded after each bl).  (5)
+  tp_shutdown computed its done-target from x1 *after* the futex-wake
+  setup clobbered x1 with the op number — target = GEN×128 instead of
+  GEN×(n−1), so ~30 % of runs hung at shutdown; target moved to x6 and
+  PG_N reloaded post-wake.  (6) tests/test_model.S exited via exit(93):
+  workers inherit the stdout fd, so the pipe never hit EOF — now
+  exit_group(94).  main.S also gains the `--threads` parse that x86
+  (opt_threads) had and the arm64 port dropped.  Measured on the Pi4
+  (3 available cpus, V=21 toy shape, 30 steps): 4313 tok/s at
+  threads=1 vs 8729 tok/s at threads=3 — 2.02× — with 20/20 stress
+  runs exiting clean.  The affinity popcount (avail=3 of nproc=4) is
+  correct: one cpu stays for the shell.
+- Next up: tui.asm port, checkpoint save/load, --dump-debug; then the
+  04-ring1 / 05-ebpf / 06 Zero-App-OS ports and the Phase 2 bare-metal
+  completion.

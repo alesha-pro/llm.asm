@@ -703,25 +703,41 @@ tp_vec_scale:
     ldp     x29, x30, [sp], #48
     ret
 
-vs_worker:                              /* x2=job — no bl inside, bare frame */
+vs_worker:                              /* x0=tid x1=n x2=job — bare frame */
     ldr     x3, [x2, #VJ_X]
     ldr     x4, [x2, #VJ_N]
     ldr     s0, [x2, #VJ_SC]
     dup     v1.4s, v0.s[0]
-    mul     x5, x4, x0
+    lsr     x7, x4, #2                  /* nblk: 16B-aligned block split —
+                                           float-index splits land mid-16B
+                                           and overlap the neighbouring tid */
+    mul     x5, x7, x0
     udiv    x5, x5, x1
     add     x6, x0, #1
-    mul     x6, x4, x6
+    mul     x6, x7, x6
     udiv    x6, x6, x1
-    lsl     x5, x5, #2                  /* byte lo */
-    lsl     x6, x6, #2                  /* byte hi */
+    lsl     x5, x5, #4                  /* byte lo */
+    lsl     x6, x6, #4                  /* byte hi */
 1:  cmp     x5, x6
-    b.ge    9f
+    b.ge    2f
     ldr     q0, [x3, x5]
     fmul    v0.4s, v0.4s, v1.4s
     str     q0, [x3, x5]
     add     x5, x5, #16
     b       1b
+2:  sub     x6, x4, x7, lsl #2          /* tail floats N - nblk*4 */
+    cbz     x6, 9f
+    sub     x8, x1, #1
+    cmp     x0, x8
+    b.ne    9f                          /* only the last thread takes it */
+    lsl     x7, x7, #4
+    sub     x6, x6, #1
+3:  ldr     s2, [x3, x7]
+    fmul    s2, s2, s0
+    str     s2, [x3, x7]
+    add     x7, x7, #4
+    subs    x6, x6, #1
+    b.ge    3b
 9:  ret
 
     .set AJ_P,   0
@@ -782,15 +798,16 @@ ad_worker:
     ldr     q5, [x9, #32]                  /* single-symbol adrp cases     */
     ldr     q6, [x9, #48]
     ldr     q7, [x9, #64]
-    mul     x5, x7, x0
+    lsr     x10, x7, #2                 /* nblk: aligned block split */
+    mul     x5, x10, x0
     udiv    x5, x5, x1
     add     x6, x0, #1
-    mul     x6, x7, x6
+    mul     x6, x10, x6
     udiv    x6, x6, x1
-    lsl     x5, x5, #2
-    lsl     x6, x6, #2
+    lsl     x5, x5, #4
+    lsl     x6, x6, #4
 1:  cmp     x5, x6
-    b.ge    9f
+    b.ge    2f
     ldr     q8,  [x23, x5]              /* g */
     ldr     q9,  [x24, x5]              /* m */
     ldr     q10, [x25, x5]              /* v */
@@ -812,6 +829,39 @@ ad_worker:
     str     q11, [x22, x5]
     add     x5, x5, #16
     b       1b
+2:  sub     x11, x7, x10, lsl #2        /* tail floats */
+    cbz     x11, 9f
+    sub     x12, x1, #1
+    cmp     x0, x12
+    b.ne    9f                          /* last thread only */
+    lsl     x10, x10, #4
+    sub     x11, x11, #1
+    /* s0..s7 alias the broadcast/const vectors already live:
+       s0=decay s1=step s2=inv_bc2 s3=b1 s4=1-b1 s5=b2 s6=1-b2 s7=eps */
+3:  ldr     s11, [x22, x10]             /* p */
+    ldr     s12, [x23, x10]             /* g */
+    ldr     s13, [x24, x10]             /* m */
+    ldr     s14, [x25, x10]             /* v */
+    fmul    s15, s3, s13                /* b1*m */
+    fmul    s16, s4, s12                /* (1-b1)*g */
+    fadd    s15, s15, s16               /* m' */
+    fmul    s16, s12, s12               /* g^2 */
+    fmul    s17, s5, s14                /* b2*v */
+    fmul    s18, s6, s16                /* (1-b2)*g^2 */
+    fadd    s17, s17, s18               /* v' */
+    str     s15, [x24, x10]
+    str     s17, [x25, x10]
+    fmul    s16, s17, s2                /* v_hat */
+    fsqrt   s16, s16
+    fadd    s16, s16, s7                /* +eps */
+    fdiv    s15, s15, s16
+    fmul    s15, s15, s1                /* *step */
+    fmul    s11, s11, s0                /* p*decay */
+    fsub    s11, s11, s15
+    str     s11, [x22, x10]
+    add     x10, x10, #4
+    subs    x11, x11, #1
+    b.ge    3b
 9:  ldp     x25, x26, [sp, #32]
     ldp     x23, x24, [sp, #16]
     ldp     x21, x22, [sp], #48
@@ -1426,13 +1476,14 @@ tp_grad_norm:                           /* grads x0, n x1 -> s0 */
 gn_worker:                              /* f64 pair-accum; partial to gn_part */
     ldr     x3, [x2, #GJ_G]
     ldr     x4, [x2, #GJ_N]
-    mul     x5, x4, x0
+    lsr     x7, x4, #2                  /* nblk: aligned block split */
+    mul     x5, x7, x0
     udiv    x5, x5, x1
     add     x6, x0, #1
-    mul     x6, x4, x6
-    udiv    x6, x6, x1                  /* [i0,i1) floats */
-    lsl     x5, x5, #2
-    lsl     x6, x6, #2
+    mul     x6, x7, x6
+    udiv    x6, x6, x1
+    lsl     x5, x5, #4
+    lsl     x6, x6, #4
     movi    v0.2d, #0
 1:  cmp     x5, x6
     b.ge    2f
@@ -1444,10 +1495,24 @@ gn_worker:                              /* f64 pair-accum; partial to gn_part */
     fmla    v0.2d, v3.2d, v3.2d
     add     x5, x5, #16
     b       1b
-2:  faddp   v0.2d, v0.2d, v0.2d
+2:  sub     x8, x4, x7, lsl #2          /* tail floats */
+    cbz     x8, 3f
+    sub     x9, x1, #1
+    cmp     x0, x9
+    b.ne    3f                          /* last thread only */
+    lsl     x7, x7, #4
+    sub     x8, x8, #1
+4:  ldr     s1, [x3, x7]
+    fcvt    d1, s1
+    fmul    d1, d1, d1
+    fadd    d0, d0, d1
+    add     x7, x7, #4
+    subs    x8, x8, #1
+    b.ge    4b
+3:  faddp   v0.2d, v0.2d, v0.2d
     adrp    x9, gn_part
     add     x9, x9, :lo12:gn_part
-    add     x9, x9, x0, lsl #3          /* x0 = tid still live: per-thread slot */
+    add     x9, x9, x0, lsl #3          /* per-thread slot */
     str     d0, [x9]
     ret
 

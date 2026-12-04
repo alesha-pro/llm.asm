@@ -213,6 +213,21 @@ _start:
     b       .Larg_next
 .Lnf_flg_steps:
     mov     x0, x28
+    adrp    x1, flg_threads
+    add     x1, x1, :lo12:flg_threads
+    bl      str_eq
+    cbz     x0, .Lnf_flg_threads
+    ldr     x9, [sp]
+    add     x9, x9, #1
+    cmp     x9, x21
+    b.ge    .Lusage
+    str     x9, [sp]
+    ldr     x0, [x20, x9, lsl #3]
+    bl      parse_u64
+    str     x0, [x26, #O_THREADS]
+    b       .Larg_next
+.Lnf_flg_threads:
+    mov     x0, x28
     adrp    x1, flg_batch
     add     x1, x1, :lo12:flg_batch
     bl      str_eq
@@ -1722,6 +1737,7 @@ md_1e9:
 
 flg_data:          .asciz "--data"
 flg_steps:         .asciz "--steps"
+flg_threads:       .asciz "--threads"
 flg_batch:         .asciz "--batch"
 flg_seq:           .asciz "--seq"
 flg_dim:           .asciz "--dim"

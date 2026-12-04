@@ -32,13 +32,16 @@
     .text
 
     .globl tp_init
+.weak tp_init
 tp_init:
     mov     x0, #1                      /* v1 pool: caller only */
     ret
     .globl tp_shutdown
+.weak tp_shutdown
 tp_shutdown:
     ret
     .globl tp_get_threads
+.weak tp_get_threads
 tp_get_threads:
     mov     x0, #1
     ret
@@ -47,6 +50,7 @@ tp_get_threads:
    pool.S carries a working-in-progress clone/futex v2 (arena stacks,
    gen/done protocol) — see README wave 3c note; not linked yet. */
     .globl tp_run
+.weak tp_run
 tp_run:
     stp     x29, x30, [sp, #-16]!
     mov     x8, x0
@@ -202,7 +206,7 @@ tp_sgemm_nt:
     ret
 
 /* ---------------- worker ---------------- */
-.Lworker:                               /* x2=job */
+.Lworker:                               /* x0=tid x1=n x2=job */
     stp     x19, x20, [sp, #-112]!
     stp     x21, x22, [sp, #16]
     stp     x23, x24, [sp, #32]
@@ -210,6 +214,7 @@ tp_sgemm_nt:
     stp     x27, x28, [sp, #64]
     stp     x29, x30, [sp, #80]
     mov     x19, x2
+    mov     x20, x1                     /* n: tile stride */
     ldr     x21, [x19, #SJ_M]
     ldr     x22, [x19, #SJ_N]
     add     x9, x21, #3
@@ -217,7 +222,7 @@ tp_sgemm_nt:
     add     x9, x22, #7
     lsr     x24, x9, #3
     mul     x25, x23, x24
-    mov     x26, xzr
+    mov     x26, x0                     /* first tile = tid */
 .Lw_tile:
     cmp     x26, x25
     b.ge    .Lw_done
@@ -248,7 +253,7 @@ tp_sgemm_nt:
     mov     x2, x6
     bl      .Lkedge
 .Lw_next:
-    add     x26, x26, #1
+    add     x26, x26, x20               /* stride n: tiles split across pool */
     b       .Lw_tile
 .Lw_done:
     ldp     x29, x30, [sp, #80]

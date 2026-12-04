@@ -41,16 +41,33 @@
 
     .globl tp_init
 tp_init:
-    adrp    x8, tp_sarena
-    add     x8, x8, :lo12:tp_sarena
-    ldr     x0, [x8]
-    cbz     x0, .tpi_first              /* arena already there: keep PG_N, done */
-    ldr     x0, [x8]
-    ret                                 /* init twice = no-op, live PG_N kept */
-.tpi_first:
+    stp     x19, x20, [sp, #-64]!       /* frame first: guard must not eat x30/x0 */
+    mov     x19, x0                     /* want */
+    adrp    x8, tp_pool
+    add     x8, x8, :lo12:tp_pool
+    ldr     x20, [x8, #PG_N]
+    cbnz    x20, .tpi_done0             /* live pool: keep PG_N */
+    ldr     w1, [x8, #PG_STOP]          /* w1 not w0: x0 carries `want` —
+                                           .tpi_body reads it after the ldp */
+    cbnz    w1, .tpi_done1              /* shut down: stay single-threaded */
+    cbnz    x19, .tpi_go0               /* arena gone but not stopped: re-spawn */
+.tpi_go0:
+    ldp     x19, x20, [sp], #64
+    b       .tpi_body                   /* fall into full init (frame re-pushed there) */
+.tpi_done0:
+    mov     x0, x20
+    ldp     x19, x20, [sp], #64
+    ret
+.tpi_done1:
+    mov     x0, #1
+    ldp     x19, x20, [sp], #64
+    ret
+.tpi_body:
     stp     x19, x20, [sp, #-64]!
     stp     x21, x22, [sp, #16]
     stp     x23, x24, [sp, #32]
+    stp     x29, x30, [sp, #48]         /* bl clobbers x30 (mmap): keep the
+                                           real return address in frame */
     mov     x19, x0                     /* want */
     bl      sys_detect_cpus
     mov     x20, x0                     /* avail */
@@ -81,7 +98,7 @@ tp_init:
        the previous slice sat flush against vvar) */
     mov     x0, #(POOL_MAX*WSTACK)
     bl      sys_mmap_anon
-    cmp     x0, #0
+    cmp     x0, #4096                   /* NULL and -errno both rejected */
     b.lt    .tpi_fail
     adrp    x8, tp_sarena
     add     x8, x8, :lo12:tp_sarena
@@ -121,6 +138,7 @@ tp_init:
     b       .tpw_entry
 .tpi_done:
     mov     x0, x22
+    ldp     x29, x30, [sp, #48]
     ldp     x23, x24, [sp, #32]
     ldp     x21, x22, [sp, #16]
     ldp     x19, x20, [sp], #64
@@ -157,12 +175,15 @@ tp_shutdown:
     mov     x2, #FUTEX_WAKE_ALL
     mov     x8, #SYS_futex
     svc     #0
+    ldr     x1, [x19, #PG_N]    /* reload: the wake setup clobbered x1 with
+                                   the futex op — PG_N must come back */
     ldr     w4, [x19, #PG_GEN]
-    sub     x3, x1, #1
-    mul     x3, x4, x3
+    sub     x6, x1, #1
+    mul     x6, x4, x6              /* target lives in x6: x3 is the futex
+                                       timeout arg and must stay NULL */
 .tps_j:
     ldr     w4, [x19, #PG_DONE]
-    cmp     x4, x3
+    cmp     x4, x6
     b.ge    .tps_fin
     mov     x0, x19
     add     x0, x0, #PG_DONE
@@ -185,7 +206,6 @@ tp_run:
     stp     x19, x20, [sp, #-64]!
     stp     x21, x22, [sp, #16]
     stp     x23, x30, [sp, #32]         /* x23 = target */
-    mov     x29, sp
     mov     x19, x0
     mov     x20, x1
     adrp    x21, tp_pool
@@ -233,10 +253,12 @@ tp_run:
     blr     x19
     b       .tpr_ret
 .tpr_lazy:
-    stp     x19, x20, [sp]              /* tp_init may clobber x19-x24 */
+    stp     x19, x20, [sp, #48]         /* stash fn/arg in the FREE slots:
+                                           0/8 hold the caller's x19/x20
+                                           until .tpr_ret restores them */
     mov     x0, xzr
     bl      tp_init
-    ldp     x19, x20, [sp]
+    ldp     x19, x20, [sp, #48]
     adrp    x21, tp_pool
     add     x21, x21, :lo12:tp_pool
     ldr     x22, [x21, #PG_N]

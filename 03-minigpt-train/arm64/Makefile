@@ -4,10 +4,10 @@ include $(ARM64_SHARED)/Makefile.defs
 
 all: test_sgemm-a64 test_kernels-a64 test_model-a64
 
-test_sgemm-a64: tests/test_sgemm.o sgemm.o $(ARM64_SHARED)/syscalls.o
+test_sgemm-a64: tests/test_sgemm.o sgemm.o pool.o $(ARM64_SHARED)/syscalls.o
 	$(LD) -static -o $@ $^
 
-test_kernels-a64: tests/test_kernels.o sgemm.o kernels.o $(ARM64_SHARED)/math.o $(ARM64_SHARED)/syscalls.o
+test_kernels-a64: tests/test_kernels.o sgemm.o kernels.o pool.o $(ARM64_SHARED)/math.o $(ARM64_SHARED)/syscalls.o
 	$(LD) -static -o $@ $^
 
 pool.o: pool.S
@@ -40,13 +40,13 @@ clean:
 	rm -f *.o tests/*.o test_sgemm-a64 test_kernels-a64 test_model-a64
 .PHONY: all test clean
 
-asm-gpt-a64: main.o model.o kernels.o sgemm.o $(ARM64_SHARED)/math.o $(ARM64_SHARED)/syscalls.o
+asm-gpt-a64: main.o model.o kernels.o sgemm.o pool.o $(ARM64_SHARED)/math.o $(ARM64_SHARED)/syscalls.o
 	$(LD) -static -o $@ $^
 
 main.o: main.S trainer_constants.S
 	$(AS) $(ASFLAGS) -I. main.S -o $@
 
-test_model-a64: tests/test_model.o model.o kernels.o sgemm.o $(ARM64_SHARED)/math.o $(ARM64_SHARED)/syscalls.o
+test_model-a64: tests/test_model.o model.o kernels.o sgemm.o pool.o $(ARM64_SHARED)/math.o $(ARM64_SHARED)/syscalls.o
 	$(LD) -static -o $@ $^
 
 tests/test_model.o: tests/test_model.S
