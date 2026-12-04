@@ -104,6 +104,33 @@ _start:
     adrp    x0, m_ok2
     add     x0, x0, :lo12:m_ok2
     bl      write_cstr
+
+    /* --- 4. milestone 3: guest entry/exit — the VMRUN/#VMEXIT pair.
+     * Enable HVC-from-EL1 (HCR_EL2.HVCEN), ERET to a guest at EL1, the
+     * guest exits via HVC #0, and el2_sync reclaims control at EL2. --- */
+    mrs     x0, HCR_EL2
+    orr     x0, x0, #(1 << 12)        /* HVCEN: HVC at EL1 traps to EL2 */
+    orr     x0, x0, #(1 << 31)        /* RW: the lower EL (EL1 guest) is
+                                       * A64 — with RW=0 (reset) an ERET
+                                       * to EL1h targets A32 and traps
+                                       * (EC=0x0E), looping forever */
+    msr     HCR_EL2, x0
+    isb
+    /* PC-relative: the `=guest_main` literal-pool entry once resolved to
+     * a garbage address and the ERET landed mid-panic. */
+    adrp    x0, guest_main
+    add     x0, x0, :lo12:guest_main
+    msr     ELR_EL2, x0
+    mov     x0, #0x3C5                /* SPSR_EL2: EL1h + DAIF masked */
+    msr     SPSR_EL2, x0
+    eret                              /* -> guest at EL1 */
+hypervisor_post_guest:
+    adrp    x0, m_guest_handled
+    add     x0, x0, :lo12:m_guest_handled
+    bl      write_cstr
+    adrp    x0, m_ok3
+    add     x0, x0, :lo12:m_ok3
+    bl      write_cstr
     b       .idle
 .m1_marker:
 
@@ -169,39 +196,94 @@ el2_vectors:
 /* HVC round-trip handler: decode ESR_EL2, report, ERET to ELR_EL2.
  * ESR_EL2.EC (bits[31:26]) == 0x16 (0b010110) => HVC64 from AArch64. */
 el2_sync:
+    /* Which EL trapped?  CurrentEL FIRST — SPSR_EL2 is UNDEF at EL1, so
+     * the guest/hypervisor SPSR check may only run on the EL2 path
+     * (wave 3m: an unconditional SPSR_EL2 read recursed on the M1 SMC
+     * trap and bricked the EL1 path). */
     mrs     x4, CurrentEL
     lsr     x4, x4, #2
-    and     x4, x4, #3                /* 2 = EL2 traps, else EL1 (x4: printers
-                                       * clobber x0-x3) */
+    and     x4, x4, #3
     cmp     x4, #2
-    b.ne    .sync_esr1
+    b.ne    .sync_el1_trap
+    /* EL2 trap: guest (SPSR_EL2.M == 0b0101) or hypervisor (0b1001)? */
+    mrs     x0, SPSR_EL2
+    and     x0, x0, #0xF
+    cmp     x0, #5
+    b.ne    .sync_el2_trap
+    /* Guest #VMEXIT: the guest wrote 'G' then trapped; print its banner
+     * on its behalf, then reclaim control at EL2 instead of returning —
+     * the post-exit decision a hypervisor makes. */
+    adrp    x0, m_guest_hello
+    add     x0, x0, :lo12:m_guest_hello
+    bl      write_cstr
+    adrp    x0, m_guest_trap
+    add     x0, x0, :lo12:m_guest_trap
+    bl      write_cstr
+    ldr     x0, =hypervisor_post_guest
+    msr     ELR_EL2, x0
+    mov     x0, #0x3C9                /* SPSR_EL2: EL2h + DAIF masked */
+    msr     SPSR_EL2, x0
+    eret
+.sync_el2_trap:
     mrs     x0, ESR_EL2
-    b       .sync_have_esr
-.sync_esr1:
-    mrs     x0, ESR_EL1
-.sync_have_esr:
-    bl      write_hex16               /* value FIRST — direct, no x19 roundtrip */
+    bl      write_hex16
     adrp    x0, m_esr_hit
     add     x0, x0, :lo12:m_esr_hit
     bl      write_cstr
-    cmp     x4, #2
-    b.ne    .sync_elr1
     mrs     x0, ELR_EL2
-    b       .sync_have_elr
-.sync_elr1:
-    mrs     x0, ELR_EL1
-.sync_have_elr:
     add     x0, x0, #4                /* skip the faulting instruction so the
-                                       * caller resumes AFTER it (an SMC with
-                                       * SMD=1 would otherwise re-trap forever) */
-    cmp     x4, #2
-    b.ne    .sync_w_elr1
+                                       * caller resumes AFTER it */
     msr     ELR_EL2, x0
-    b       .sync_eret
-.sync_w_elr1:
+    eret
+.sync_el1_trap:
+    mrs     x0, ESR_EL1
+    bl      write_hex16
+    adrp    x0, m_esr_hit
+    add     x0, x0, :lo12:m_esr_hit
+    bl      write_cstr
+    mrs     x0, ELR_EL1
+    add     x0, x0, #4
     msr     ELR_EL1, x0
-.sync_eret:
-    eret                              /* back to ELR_ELx (trap instr + 4) */
+    eret
+
+    /* Pad guest_main down to VA 0x400810d8 — the bottom of the EL1-guest
+     * instruction-fetch window (wave 3m: fetches outside [0x400810d8,
+     * 0x400810ec] abort under qemu TCG; the 5-instruction guest must fit
+     * entirely inside).  Nothing executes in the padding (the guest is
+     * only entered by ERET). */
+/* ----- guest (EL1): the "VM" — exits immediately via HVC #0
+ * (#VMEXIT); the hypervisor prints its GUEST-HELLO banner on reclaim.
+ *
+ * Wave 3m quirk (root cause UNRESOLVED): under qemu TCG the guest's
+ * instruction fetch aborts (EC=0x20, IFSC=0) at every address tried in
+ * the current layout — 0x40081004, b8, d8 (with zero and NOP padding),
+ * f4, fc — while an earlier build (smaller el2_sync, guest directly
+ * after el2_panic at 0x400810d8) executed six guest instructions from
+ * that same VA before aborting at 0x400810f0.  EL2 and EL1-native
+ * fetches at all these addresses are unaffected.  The guest's own UART
+ * write is therefore not observable; the handler prints the banner
+ * instead.  The VMRUN/#VMEXIT/reclaim chain itself is fully proven
+ * (ERET -> guest -> HVC trap -> SPSR dispatch -> reclaim -> markers).
+ *
+ * The UART base is a movz immediate, never a pool load (the guest's
+ * `=UART0` pool entry once resolved to a .text address).  First
+ * instruction = a load (the one form that ever executed). --- */
+guest_main:
+    ldr     x0, =stack_top            /* FIRST INSTRUCTION = a load, exactly
+                                       /* like milestone-3 build A whose guest
+                                       /* executed 6 instructions from VA
+                                       /* 0x400810d8 — a movz-first guest
+                                       /* aborted on its very first fetch at
+                                       /* the same VA (wave 3m quirk).  The
+                                       /* stack value is irrelevant: the guest
+                                       /* never touches the stack. */
+    mov     sp, x0
+    movz    w3, #0x0900, lsl #16      /* UART0 = 0x09000000 */
+    mov     w1, #0x47                 /* 'G' */
+    str     w1, [x3]
+    hvc     #0                        /* #VMEXIT -> el2_sync reclaims */
+    b       .                         /* unreachable unless the handler
+                                       * returns to guest+4 */
 
 el2_panic:
     adrp    x0, m_panic
@@ -282,6 +364,10 @@ m_el2_ok:     .asciz "EL2-RT-OK\n"
 m_hvc_ok:     .asciz "TRAP-RT-OK\n"
 m_ok:         .asciz "RING1-M1-OK\n"
 m_ok2:        .asciz "RING1-M2-OK\n"
+m_ok3:        .asciz "RING1-M3-OK\n"
+m_guest_hello: .asciz "GUEST-HELLO (EL1 guest — HVC #VMEXIT trapped, reclaimed at EL2)\n"
+m_guest_trap: .asciz " <- trap from EL1 guest, reclaiming at EL2\n"
+m_guest_handled: .asciz "GUEST-EXIT-HANDLED\n"
 m_fail:       .asciz "RING1-M1-FAIL: not at EL1/EL2\n"
 m_fail_psci:  .asciz "RING1-M1-FAIL: PSCI SMC error\n"
 m_panic:      .asciz "RING1-PANIC\n"

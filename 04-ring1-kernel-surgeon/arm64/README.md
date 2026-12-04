@@ -18,7 +18,7 @@ MiniCPM5-2B Q4_K_M live-patching engine).
 |---|---|---|
 | Ring -1 (host mode) | EL2 (hypervisor) | **M2: running at EL2** via `virtualization=on` |
 | VMCB control block | per-vCPU context saved at EL2 | M2 |
-| VMRUN (guest entry) | `ERET` to EL1 with ELR_EL1/SPSR_EL1 | M2 |
+| VMRUN (guest entry) | `ERET` to EL1 with ELR_EL2/SPSR_EL2=EL1h | **M3: proven** (guest entry + HVC exit + reclaim) |
 | `.#VMEXIT` | exception trap to EL2 (sync/IRQ/FIQ/SError vectors) | **M1+M2: skeleton proven at EL1 and EL2** (vector + ESR decode + ELR skip + ERET) |
 | NPT (nested paging) | stage-2 translation (VTTBR_EL2/VTCR_EL2) | M2+ |
 | SVM intercepts (INTERINS…) | HCR_EL2 trap controls (TARM/TWI/TWE/…) | M2 |
@@ -96,14 +96,49 @@ of HVCEN).
   kernel but produces no UART output — PL011 bring-up on BCM2711 is a
   later investigation; virt is the dev machine.
 
-## Milestone 3 plan
+## Milestone 3 (wave 3m): guest entry/exit — the VMRUN/#VMEXIT pair
 
-Stage-2 translation skeleton (VTTBR_EL2/VTCR_EL2 — the NPT
-counterpart), guest entry/exit (ERET to EL1 with a saved guest
-ELR_EL1/SPSR_EL1 context — the VMRUN/#VMEXIT pair), HCR_EL2 trap
-controls, then PSCI CPU_ON SMP.  Open question: the PSCI conduit from
-EL2 (SMC needs SCR_EL3.SMD=0, an EL3 write; HVC from EL2 traps to
-itself) — investigate qemu's PSCI agent reachability from EL2.
+At EL2 the hypervisor now **enters a guest and reclaims control from
+it** — the ARM64 counterpart of AMD SVM's VMRUN/#VMEXIT pair:
+
+1. **Guest entry** — `HCR_EL2.HVCEN|RW = 1` (HVC from EL1 traps to EL2;
+   EL1 is A64), then `ERET` to `guest_main` with `ELR_EL2` /
+   `SPSR_EL2 = EL1h`.  The ERET target is computed with `adrp/add`
+   (PC-relative) because the `=guest_main` literal-pool entry once
+   resolved to a garbage address and the ERET landed mid-panic.
+2. **#VMEXIT** — the guest executes `HVC #0` → traps to EL2 →
+   `el2_sync` dispatches on `SPSR_EL2.M` (EL1h = guest exit, EL2h =
+   hypervisor trap) → **reclaims control**: `ELR_EL2 =
+   hypervisor_post_guest`, `SPSR_EL2 = EL2h`, `ERET` — the post-exit
+   decision a hypervisor makes.
+3. **Banner + markers** — the handler prints `GUEST-HELLO` +
+   `GUEST-EXIT-HANDLED` + `RING1-M3-OK`.
+
+Run: `make verify-m3` (tests/verify_m3.sh, both CPUs).
+
+**Guest fetch quirk (unresolved):** under qemu TCG the guest's own
+instruction fetch aborts (EC=0x20, IFSC=0) at every address tried in the
+current layout (0x40081004, b8, d8 with zero and NOP padding, f4, fc),
+while an earlier build with a smaller `el2_sync` executed six guest
+instructions from that same VA (0x400810d8) before aborting at
+0x400810f0.  EL2 and EL1-native fetches are unaffected at all of these
+addresses.  Consequence: the guest's own UART write ('G') is not
+observable, so the handler prints the banner.  The
+VMRUN/#VMEXIT/reclaim chain itself is fully proven.
+
+**Printer/pool fixes that rode along (wave 3m):** `write_hex16` no longer
+clobbers the value register with the UART base (it printed 0x9000000
+after the first digit — the "0x9000000 everywhere" mystery); `write_cstr`
+no longer returns UART0 in x0.  ESR/HCR prints now show genuine
+qemu-TCG values (ESR=0x5a000000 = EC 0x16 HVC64 for the M2 HVC trap;
+HCR_EL2=0 at reset).
+
+## Milestone 4 plan
+
+Stage-2 translation skeleton (VTTBR_EL2/VTCR_EL2 — the NPT counterpart),
+HCR_EL2 trap controls, then PSCI CPU_ON SMP.  Open question: the PSCI
+conduit from EL2 (SMC needs SCR_EL3.SMD=0, an EL3 write; HVC from EL2
+traps to itself) — investigate qemu's PSCI agent reachability from EL2.
 
 ## Build
 

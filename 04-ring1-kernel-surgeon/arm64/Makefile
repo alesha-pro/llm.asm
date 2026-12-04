@@ -3,7 +3,7 @@
 # cortex-a72, the Pi 4 CPU).  Entry _start at 0x40080000 (linker.ld).
 include ../../shared/arm64/Makefile.defs
 
-.PHONY: all qemu-run run verify verify-m2 qemu-run-el2 clean
+.PHONY: all qemu-run run verify verify-m2 verify-m3 qemu-run-el2 clean
 all: kernel.elf
 
 boot.o: boot.S linker.ld
@@ -29,6 +29,10 @@ qemu-run-el2: kernel.elf
 
 verify-m2: kernel.elf
 	bash tests/verify_m2.sh
+
+# milestone 3: guest entry/exit (VMRUN/#VMEXIT pair) under EL2.
+verify-m3: kernel.elf
+	bash tests/verify_m3.sh
 
 clean:
 	rm -f *.o kernel.elf
