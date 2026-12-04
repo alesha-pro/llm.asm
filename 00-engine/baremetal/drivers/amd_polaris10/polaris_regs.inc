@@ -138,6 +138,10 @@
 %define DATA_SEL(x)                     ((x) << 29)
 %define INT_SEL(x)                      ((x) << 24)
 %define CACHE_FLUSH_AND_INV_TS_EVENT    0x14    ; [mem] radeon/sid.h
+%define CP_COHER_TCL1                   (1 << 22) ; ACQUIRE_MEM CP_COHER_CNTL [hdr]
+%define CP_COHER_TC                     (1 << 23)
+%define CP_COHER_SH_KCACHE              (1 << 27)
+%define CP_COHER_SH_ICACHE              (1 << 29)
 
 ; --- CP / RLC status (diagnostics) [hdr] -------------------------------------
 %define mmGRBM_STATUS2                  0x2002

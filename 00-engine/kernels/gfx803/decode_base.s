@@ -173,6 +173,7 @@ k_rmsnorm_256:
     v_mul_f32 v6, v6, v18
     v_mul_f32 v7, v7, v19
     buffer_store_dwordx4 v[4:7], v2, s[16:19], 0 offen
+    s_waitcnt expcnt(0)                     // store data read before reuse
     v_add_u32 v1, vcc, 0x400, v1
     s_branch .Lrn_out
 .Lrn_end:

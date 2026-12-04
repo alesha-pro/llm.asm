@@ -32,11 +32,14 @@ build/polaris10_%.bin: | build
 	else echo "missing $$src[.zst|.xz]: install linux-firmware or set AMD_FW_DIR"; exit 1; fi
 
 # gfx803 kernel pack (llvm-mc with the AMDGPU target)
-GFX803_SRC := ../kernels/gfx803/decode_base.s
+GFX803_SRC := ../kernels/gfx803/decode_base.s ../kernels/gfx803/decode_qwen35.s
 build/gfx803_kernels.bin build/gfx803_kernels.inc: $(GFX803_SRC) ../tools/build_gfx803.py | build
 	python3 ../tools/build_gfx803.py $(GFX803_SRC) build/
 
-build/BOOTX64.EFI: loader.asm $(wildcard *.inc ui/*.inc $(DRV_DIR)/* drivers/nvidia_ga10x/*.asm tests/*.inc) $(NET_DEPS) $(POLARIS_FW) build/gfx803_kernels.bin build/gfx803_kernels.inc
+build/gfx803_tests.bin: build/gfx803_kernels.inc ../tools/gfx803_testpack.py
+	python3 ../tools/gfx803_testpack.py build/gfx803_kernels.inc $@
+
+build/BOOTX64.EFI: loader.asm $(wildcard *.inc ui/*.inc $(DRV_DIR)/* drivers/nvidia_ga10x/*.asm tests/*.inc) $(NET_DEPS) $(POLARIS_FW) build/gfx803_kernels.bin build/gfx803_kernels.inc build/gfx803_tests.bin
 	nasm -Wall -Werror $(BAREMETAL_DEFINES) $(NASMFLAGS) -f bin $< -o $@
 else
 all: build/BOOTX64.EFI build/libgpu.so

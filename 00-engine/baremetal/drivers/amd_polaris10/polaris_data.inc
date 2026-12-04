@@ -87,6 +87,9 @@ align 256, db 0
 pol_g803_blob:
     incbin "build/gfx803_kernels.bin"
 align 16, db 0
+pol_g803_tests:
+    incbin "build/gfx803_tests.bin"
+align 16, db 0
 pol_m3_absmask:   times 4 dd 0x7fffffff
 pol_m3_f1:        dd 0x3f800000         ; 1.0
 pol_m3_f3:        dd 0x40400000         ; 3.0
@@ -200,6 +203,11 @@ k_pol_m3_fail: db `FAIL`,0
 k_pol_m3_err:  db ` maxerr=`,0
 k_pol_m3_bad:  db ` bad=`,0
 k_pol_m3_id:   db `id=`,0
+k_pol_m3b:     db `M3b `,0
+k_pol_m3_sp:   db `  `,0
+k_pol_m3_buf:  db ` buf=`,0
+k_pol_m3b_pack: db `M3b test pack missing or bad`,0
+k_pol_m3b_pass: db `*** M3b PASS: gfx803 Qwen3.5 decode kernels match the Python reference ***`,0
 k_pol_m3_oom:  db `M3 out of HAL memory`,0
 k_pol_m3_pass: db `*** M3a PASS: 5 gfx803 decode kernels match the CPU reference on Polaris ***`,0
 k_pol_wbr:     db `rptr_report=`,0
@@ -251,7 +259,12 @@ pol_m3_maxerr:    dd 0
 pol_m3_bad:       dd 0
 pol_m3_fails:     db 0
 align 8, db 0
-pol_hal_pkt:      times 16 dd 0
+pol_m3b_va:       times 16 dq 0         ; GPU VA of each buffer of a test case
+pol_m3b_cpu:      times 16 dq 0         ; and its CPU address
+pol_m3b_ok:       dd 0
+pol_m3b_badbuf:   dd 0
+align 8, db 0
+pol_hal_pkt:      times 32 dd 0
 align 16, db 0
 pol_sdma_pkt:     times 512 dd 0
 align 16, db 0
