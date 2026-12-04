@@ -73,26 +73,16 @@ _start:
     add  x0, x0, :lo12:vector_table
     msr  VBAR_EL1, x0
 
-    /* hand off to the kernel (milestone-1 stub) */
+    /* hand off to the kernel (kernel.S kernel_main, milestone 2) */
     bl   kernel_main
     b    .                          /* unreachable until the kernel halts */
-
-/* ======================================================================
- * kernel_main — MILESTONE-1 STUB.  The real entry (port of src/kernel.asm)
- * replaces this later.  Prints a banner, then halts.
- * ====================================================================== */
-.globl kernel_main
-kernel_main:
-    adrp x0, msg_boot
-    add  x0, x0, :lo12:msg_boot
-    bl   write_cstr
-    b    .                          /* halt */
 
 /* ----- PL011 UART0 @ 0x09000000 (qemu virt) -----
  * write_cstr: 02-baremetal's proven pattern — indexed load + callee-saved
  * x19/x20 (NO post-index writeback: that burned milestone-1 via the w0/x0
- * aliasing, RETRO R3), x0 hoisted to the UART base, no TXFF poll (qemu DR
- * absorbs at boot rates; 02 prints its whole golden suite this way). */
+ * aliasing, RETRO R3), x0 hoisted to the UART base, no TXFF poll.
+ * EXPORTED — kernel.S kernel_main calls it (lift-don't-derive, RETRO #50). */
+.globl write_cstr
 write_cstr:                          /* x0 = NUL-terminated string */
     stp  x19, x20, [sp, #-16]!
     mov  x19, x0                     /* x19 = string pointer */

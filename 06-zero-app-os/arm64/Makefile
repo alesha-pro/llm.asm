@@ -1,14 +1,14 @@
-# 06 Zero-App Ephemeral OS — arm64 boot (milestone 1). qemu -M virt.
+# 06 Zero-App Ephemeral OS — arm64 (milestone 2: boot + kernel). qemu -M virt.
 # Toolchain + ISA variants: shared/arm64/Makefile.defs (same as 02).
 include ../../shared/arm64/Makefile.defs
 
 .PHONY: all qemu-run run clean
 all: kernel.elf
 
-boot.o: boot.S linker.ld
+boot.o kernel.o: %.o: %.S linker.ld
 	$(AS) $(ASFLAGS) $< -o $@
 
-kernel.elf: boot.o
+kernel.elf: boot.o kernel.o
 	$(LD) -T linker.ld -o $@ $^
 
 qemu-run: kernel.elf
