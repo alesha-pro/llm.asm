@@ -36,6 +36,30 @@ kernel_main:
     adrp    x0, msg_km3
     add     x0, x0, :lo12:msg_km3
     bl      write_cstr
+
+    /* FB test (m4b): clear the app drawing FB (g_fb160_buf, 160x120x32) and
+     * read back first+last pixel — verifies the framebuffer write path on
+     * ARM64.  No Bochs VBE LFB here (that is x86); this is the RAM app FB. */
+    ldr   w0, =0x13579BDF
+    bl    fb_clear
+    ldr   x1, =g_fb160_buf
+    ldr   w2, [x1]                    /* pixel[0] */
+    ldr   x4, =(g_fb160_buf + 76796)
+    ldr   w3, [x4]                    /* pixel[19199] (last) */
+    ldr   w5, =0x13579BDF
+    cmp   w2, w5
+    b.ne  .fb_fail
+    cmp   w3, w5
+    b.ne  .fb_fail
+    adrp  x0, msg_fb_ok
+    add   x0, x0, :lo12:msg_fb_ok
+    bl    write_cstr
+    b     .fb_done
+.fb_fail:
+    adrp  x0, msg_fb_fail
+    add   x0, x0, :lo12:msg_fb_fail
+    bl    write_cstr
+.fb_done:
     mrs     x19, CNTPCT_EL0                /* baseline.  x19/x21 are callee-saved
                                             * and irq_handler saves only x0-x18
                                             * +x30, so they survive an IRQ. */
@@ -150,6 +174,20 @@ gic_init:
     msr     DAIFClr, #2                    /* unmask IRQ */
     ret
 
+/* fb_clear(x0=color) — clear the app drawing framebuffer (g_fb160_buf,
+ * 160x120x32bpp) to a solid color.  ARM64 has no rep stosd: a 4-byte store
+ * loop over 19200 px.  Generalizes to the 1024x736 LFB app region. */
+.globl fb_clear
+fb_clear:
+    ldr   x1, =g_fb160_buf
+    mov   w2, w0                          /* color */
+    ldr   x3, =19200                      /* 160*120 */
+.fb_clear_loop:
+    str   w2, [x1], #4
+    subs  x3, x3, #1
+    b.ne  .fb_clear_loop
+    ret
+
 /* timer_ns (02 :100) — kept for later milestones (timestamping). */
 .globl timer_ns
 timer_ns:
@@ -193,8 +231,14 @@ print_u64:
 g_timer_irqs:
     .space 8                               /* timer IRQ counter (boot zeroes .bss) */
 
+.align 4
+g_fb160_buf:
+    .space 76800                          /* app drawing FB 160x120x32bpp (m4b) */
+
 .section .rodata
 msg_km3:   .asciz "ZERO-APP-OS ARM64 kernel_main (milestone 3: GIC timer PPI 27 - first interrupts)\n"
 msg_irq:   .asciz "timer IRQ count = "
 msg_fired: .asciz ", elapsed = "
 msg_ticks: .asciz " ticks\n"
+msg_fb_ok:   .asciz "FB clear OK (g_fb160_buf 160x120, first+last px verified)\n"
+msg_fb_fail: .asciz "FB FAIL (pixel mismatch)\n"
