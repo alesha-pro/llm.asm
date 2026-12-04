@@ -1,13 +1,16 @@
 ; ============================================================================
-; drivers/amd_polaris10/polaris_sdma.inc - M2b: SDMA0 + coherent sysmem (GART)
+; drivers/amd_polaris10/polaris_sdma.inc - M2b: SDMA0 + coherent sysmem (AGP, WC)
 ;
 ;   pol_sdma_init   - sdma_v3_0_start (golden regs, ring in VRAM, doorbell or
 ;                     MMIO wptr) and a WRITE_LINEAR self-test into VRAM
 ;   pol_sdma_copy   - HAL dma_copy: COPY_LINEAR in <= 0x3fffe0-byte chunks,
 ;                     FENCE into VRAM, synchronous
-;   pol_gart_setup  - VM context 0 flat page table, SNOOPED system PTEs that
-;                     map the UEFI pool onto itself (GPU VA == PA, coherent);
-;                     the AGP aperture works but is not snooped (verified)
+;   pol_agp_setup   - MC AGP aperture BASE=BOT=0, so MC address == physical
+;                     address for the UEFI pool (GPU VA == PA). AGP accesses
+;                     are not snooped, so the loader maps the pool WC for the
+;                     CPU: neither side caches it and no flushes are needed.
+;                     (A snooped context-0 GART read wrong data; see
+;                     PORTING_POLARIS.md, finding 8.)
 ;   pol_run_m2b     - sysmem->VRAM, VRAM->sysmem and compute->sysmem checks
 ;
 ; The SDMA0/1 microcode is already loaded by the SMU (polaris_smu.inc).
@@ -59,36 +62,14 @@
 %define SDMA_OP_FENCE                   5
 %define POL_SDMA_MAX_COPY               0x3fffe0    ; copy_max_bytes (HW limit)
 
-; --- GMC v8 VM (gmc_8_1_d.h) ---------------------------------------------------
-%define mmVM_L2_CNTL                    0x0500
-%define mmVM_L2_CNTL2                   0x0501
-%define mmVM_L2_CNTL3                   0x0502
-%define mmVM_L2_CNTL4                   0x0578
-%define mmVM_CONTEXT0_CNTL2             0x050c
-%define mmVM_CONTEXT0_PAGE_TABLE_BASE_ADDR  0x054f
-%define mmVM_CONTEXT0_PAGE_TABLE_START_ADDR 0x0557
-%define mmVM_CONTEXT0_PAGE_TABLE_END_ADDR   0x055f
-%define mmVM_CONTEXT0_PROTECTION_FAULT_DEFAULT_ADDR 0x0546
-%define mmVM_CONTEXT0_PROTECTION_FAULT_STATUS 0x0536
-%define mmVM_CONTEXT0_PROTECTION_FAULT_ADDR   0x053e
-%define mmVM_INVALIDATE_REQUEST         0x051e
-%define mmVM_L2_CONTEXT1_IDENTITY_APERTURE_LOW_ADDR  0x0575
-%define mmVM_L2_CONTEXT1_IDENTITY_APERTURE_HIGH_ADDR 0x0576
-%define mmVM_L2_CONTEXT_IDENTITY_PHYSICAL_OFFSET     0x0577
-%define POL_VM_FRAG                     9           ; vm_manager.fragment_size (gmc v8)
-; AMDGPU_PTE_VALID | SYSTEM | SNOOPED | READABLE | WRITEABLE
-%define POL_PTE_SYS_SNOOP               0x67
-
 POL_SDMA_RING_DW equ 1024
 POL_SDMA_RING_ORDER equ 10
 POL_W_SDMA_RING  equ 0x300000           ; 4 KiB SDMA0 GFX ring
 POL_W_SDMA_WB    equ 0x301000           ; +0 rptr wb, +0x10 fence, +0x20 self-test
-POL_W_GART       equ 0x302000           ; 16 KiB flat context-0 page table
-POL_W_GART_DUMMY equ 0x306000           ; fault / aperture default page
 POL_W_VBUF       equ 0x400000           ; 1 MiB VRAM test buffer
 
 ; Coherent sysmem pool, allocated by the loader before ExitBootServices.
-POL_SYSPOOL_PAGES equ 2048              ; 8 MiB
+POL_SYSPOOL_PAGES equ 8192              ; 32 MiB, mapped WC by build_tables
 POL_SYS_SRC      equ 0x000000           ; 1 MiB pattern
 POL_SYS_DST      equ 0x100000           ; 1 MiB copy-back
 POL_SYS_OUT      equ 0x200000           ; compute output (256 x u32)
@@ -156,7 +137,7 @@ pol_sdma_emit_fence:
 
 ; ----------------------------------------------------------------------------
 ; pol_sdma_copy(rdi = dst GPU VA, rsi = src GPU VA, rdx = bytes) -> eax 1 / 0
-; GPU VA: VRAM MC address, or a sysmem pool physical address (GART identity).
+; GPU VA: VRAM MC address, or a sysmem pool physical address (AGP identity).
 ; ----------------------------------------------------------------------------
 pol_sdma_copy:
     push rbx
@@ -170,15 +151,6 @@ pol_sdma_copy:
     xor eax,eax
     cmp qword [pol_work_cpu],0
     je .out
-    ; non-snooped mode: write back + invalidate both sysmem ranges first
-    mov rdi,r13
-    mov rsi,r14
-    call pol_clflush_range
-    mov rdi,r12
-    mov rsi,r14
-    call pol_clflush_range
-    push r12
-    push r14
 .batch:
     lea rdi,[pol_sdma_pkt]
     xor ebp,ebp
@@ -227,42 +199,16 @@ pol_sdma_copy:
     jz .fail
     test r14,r14
     jnz .batch
-    mov rdi,[rsp+8]                     ; drop lines the CPU may have prefetched
-    mov rsi,[rsp]
-    call pol_clflush_range
     mov eax,1
-    jmp .drop
+    jmp .out
 .fail:
     xor eax,eax
-.drop:
-    add rsp,16
 .out:
     pop r14
     pop r13
     pop r12
     pop rbp
     pop rbx
-    ret
-
-; pol_clflush_range(rdi = GPU VA, rsi = bytes): only in the non-snooped AGP
-; fallback, and only for sysmem (below the FB MC base, PA == VA).
-pol_clflush_range:
-    cmp byte [pol_sys_clflush],0
-    je .done
-    cmp rdi,[pol_fb_mc]
-    jae .done
-    test rsi,rsi
-    jz .done
-    lea rsi,[rdi+rsi+63]
-    and rdi,-64
-    mfence
-.l:
-    clflush [rdi]
-    add rdi,64
-    cmp rdi,rsi
-    jb .l
-    mfence
-.done:
     ret
 
 ; Self-test: WRITE_LINEAR 0xDEADBEEF to VRAM wb+0x20 -> eax 1 / 0 (edx = ms)
@@ -454,16 +400,12 @@ pol_sdma_init:
     ret
 
 ; ----------------------------------------------------------------------------
-; pol_gart_setup (r15, r13/r14) -> eax 1 / 0. gmc_v8_0_gart_enable, context 0
-; only: a flat page table in VRAM maps [pool, pool+8 MiB) onto itself with
-; SNOOPED system PTEs, so GPU VA == PA and the GPU sees the CPU caches.
-; (AGP aperture accesses are not snooped: verified on hardware.)
+; pol_agp_setup (r15) -> eax 1 / 0. MC [0, pool end] -> system RAM, identity.
 ; ----------------------------------------------------------------------------
-pol_gart_setup:
+pol_agp_setup:
     PSHOW k_pol_saplo,mmMC_VM_SYSTEM_APERTURE_LOW_ADDR
     PSHOW k_pol_saphi,mmMC_VM_SYSTEM_APERTURE_HIGH_ADDR
     PSHOW k_pol_mxl1,mmMC_VM_MX_L1_TLB_CNTL
-    PSHOW k_pol_l2cntl,mmVM_L2_CNTL
     PSHOW k_pol_ctx0,mmVM_CONTEXT0_CNTL
     call nl
     mov rax,[pol_sys_pa]
@@ -472,87 +414,16 @@ pol_gart_setup:
     add rax,POL_SYSPOOL_PAGES*4096
     cmp rax,[pol_fb_mc]
     ja .fail                            ; pool would alias the FB range
-    PRD mmMC_VM_SYSTEM_APERTURE_LOW_ADDR
-    mov [pol_sav_aplo],eax
-    PRD mmMC_VM_SYSTEM_APERTURE_HIGH_ADDR
-    mov [pol_sav_aphi],eax
-    PRD mmMC_VM_MX_L1_TLB_CNTL
-    mov [pol_sav_mxl1],eax
-    PRD mmVM_CONTEXT0_CNTL
-    mov [pol_sav_ctx0],eax
-    ; flat PTE array: VALID|SYSTEM|SNOOPED|READABLE|WRITEABLE
-    lea rdi,[r14+POL_W_GART]
-    mov rax,[pol_sys_pa]
-    or rax,POL_PTE_SYS_SNOOP
-    mov ecx,POL_SYSPOOL_PAGES
-.pte:
-    mov [rdi],rax
-    add rdi,8
-    add rax,4096
-    dec ecx
-    jnz .pte
-    call pol_hdp_flush
-    ; AGP off (si_mc_program style), system aperture = the FB
-    PWR mmMC_VM_AGP_BASE,0
-    PWR mmMC_VM_AGP_TOP,0x3ffff
-    PWR mmMC_VM_AGP_BOT,0x3ffff
-    mov rax,[pol_fb_mc]
-    shr rax,12
-    PWR mmMC_VM_SYSTEM_APERTURE_LOW_ADDR,eax
-    mov rax,[pol_fb_mc]
-    add rax,[pol_vram_bytes]
     dec rax
-    shr rax,12
-    PWR mmMC_VM_SYSTEM_APERTURE_HIGH_ADDR,eax
-    lea rax,[r13+POL_W_GART_DUMMY]
-    shr rax,12
-    mov ebx,eax
-    PWR mmMC_VM_SYSTEM_APERTURE_DEFAULT_ADDR,ebx
-    ; TLB / L2
-    PRD mmMC_VM_MX_L1_TLB_CNTL
-    and eax,~0x38                       ; SYSTEM_ACCESS_MODE, UNMAPPED_ACCESS
-    or eax,0x1|0x2|0x18|0x40            ; L1_TLB, L1_FRAG, ACCESS_MODE=3, ADV_DRIVER
-    PWR mmMC_VM_MX_L1_TLB_CNTL,eax
-    PRD mmVM_L2_CNTL
-    and eax,~(0x38000|0x180000)
-    or eax,0x1|0x2|0x200|0x400|0x800|(7<<15)|(1<<19)
-    PWR mmVM_L2_CNTL,eax
-    PRD mmVM_L2_CNTL2
-    or eax,0x3                          ; invalidate L1 TLBs + L2 cache
-    PWR mmVM_L2_CNTL2,eax
-    PRD mmVM_L2_CNTL3
-    and eax,~(0x100000|0x3f|0xf8000)
-    or eax,0x100000|POL_VM_FRAG|(POL_VM_FRAG<<15)
-    PWR mmVM_L2_CNTL3,eax
-    PRD mmVM_L2_CNTL4
-    and eax,~0x3ffc0                    ; PDE/PTE requests: not physical/shared/snoop
-    PWR mmVM_L2_CNTL4,eax
-    ; context 0
-    mov rax,[pol_sys_pa]
-    shr rax,12
-    PWR mmVM_CONTEXT0_PAGE_TABLE_START_ADDR,eax
-    add eax,POL_SYSPOOL_PAGES-1
-    PWR mmVM_CONTEXT0_PAGE_TABLE_END_ADDR,eax
-    lea rax,[r13+POL_W_GART]
-    shr rax,12
-    PWR mmVM_CONTEXT0_PAGE_TABLE_BASE_ADDR,eax
-    PWR mmVM_CONTEXT0_PROTECTION_FAULT_DEFAULT_ADDR,ebx
-    PWR mmVM_CONTEXT0_CNTL2,0
-    PRD mmVM_CONTEXT0_CNTL
-    and eax,~0x6                        ; PAGE_TABLE_DEPTH = 0 (flat)
-    or eax,0x1|0x10                     ; ENABLE_CONTEXT, RANGE_FAULT_DEFAULT
-    PWR mmVM_CONTEXT0_CNTL,eax
-    PWR mmVM_L2_CONTEXT1_IDENTITY_APERTURE_LOW_ADDR,0
-    PWR mmVM_L2_CONTEXT1_IDENTITY_APERTURE_HIGH_ADDR,0
-    PWR mmVM_L2_CONTEXT_IDENTITY_PHYSICAL_OFFSET,0
-    PWR mmVM_INVALIDATE_REQUEST,1
-    mov edi,1
-    call pol_delay_ms
-    lea rdi,[k_pol_gartset]
+    shr rax,22
+    inc eax                             ; one spare 4 MiB unit if TOP is exclusive
+    PWR mmMC_VM_AGP_BASE,0
+    PWR mmMC_VM_AGP_BOT,0
+    PWR mmMC_VM_AGP_TOP,eax
+    lea rdi,[k_pol_agpset]
     mov rsi,[pol_sys_pa]
     call pol_field
-    PSHOW k_pol_ctx0,mmVM_CONTEXT0_CNTL
-    PSHOW k_pol_mxl1,mmMC_VM_MX_L1_TLB_CNTL
+    PSHOW k_pol_agptop,mmMC_VM_AGP_TOP
     call nl
     mov eax,1
     ret
@@ -563,63 +434,6 @@ pol_gart_setup:
     call nl
     xor eax,eax
     ret
-
-; After a GART mismatch: the PTE as the GPU sees it, and VRAM at offset PA
-; (does a SYSTEM PTE get treated as local memory?)
-pol_gart_diag:
-    mov rdi,[pol_work_off]
-    add rdi,POL_W_GART
-    call pol_vram_peek
-    lea rdi,[k_pol_pte0]
-    mov esi,eax
-    call pol_field
-    mov rdi,[pol_work_off]
-    add rdi,POL_W_GART+4
-    call pol_vram_peek
-    lea rdi,[k_pol_pte0hi]
-    mov esi,eax
-    call pol_field
-    mov rdi,[pol_sys_pa]
-    cmp rdi,[pol_vram_bytes]
-    jae .nl
-    call pol_vram_peek
-    lea rdi,[k_pol_vramat]
-    mov esi,eax
-    call pol_field
-.nl:
-    jmp nl
-
-; Fallback: back to the VBIOS VM state, AGP identity aperture (routes
-; correctly but is not snooped) and CPU clflush around every sysmem access.
-pol_agp_fallback:
-    mov eax,[pol_sav_ctx0]
-    PWR mmVM_CONTEXT0_CNTL,eax
-    mov eax,[pol_sav_mxl1]
-    PWR mmMC_VM_MX_L1_TLB_CNTL,eax
-    mov eax,[pol_sav_aplo]
-    PWR mmMC_VM_SYSTEM_APERTURE_LOW_ADDR,eax
-    mov eax,[pol_sav_aphi]
-    PWR mmMC_VM_SYSTEM_APERTURE_HIGH_ADDR,eax
-    PWR mmVM_INVALIDATE_REQUEST,1
-    mov rax,[pol_sys_pa]
-    add rax,POL_SYSPOOL_PAGES*4096-1
-    shr rax,22
-    inc eax
-    PWR mmMC_VM_AGP_BASE,0
-    PWR mmMC_VM_AGP_BOT,0
-    PWR mmMC_VM_AGP_TOP,eax
-    mov byte [pol_sys_clflush],1
-    mov edi,1
-    call pol_delay_ms
-    lea rdi,[k_pol_fallback]
-    call puts
-    jmp nl
-
-; VM fault state (after a failed sysmem access)
-pol_vm_dump:
-    PSHOW k_pol_vmfst,mmVM_CONTEXT0_PROTECTION_FAULT_STATUS
-    PSHOW k_pol_vmfaddr,mmVM_CONTEXT0_PROTECTION_FAULT_ADDR
-    jmp nl
 
 ; pattern(i) for the sysmem tests
 %define POL_PAT(r) imul r,r,-1640531535   ; * 0x9e3779b1
@@ -690,12 +504,12 @@ pol_run_m2b:
     call pol_m2b_fill
     mov r12,[pol_sys_pa]
 
-    ; ---- step 12: GART (context 0, snooped, identity) ------------------------
+    ; ---- step 12: AGP aperture (pool is WC for the CPU) --------------------
     mov dword [pol_step],12
-    call pol_gart_setup
+    wbinvd                              ; drop any WB lines from before the WC remap
+    call pol_agp_setup
     test eax,eax
     jz .err
-    mov byte [pol_m2b_try],0
 
     ; ---- step 13: sysmem -> VRAM ----------------------------------------------
 .sys2v:
@@ -717,13 +531,7 @@ pol_run_m2b:
     jnz .sys2v_ok
     lea rdi,[k_pol_s2v_bad]
     call pol_m2b_report_bad
-    call pol_vm_dump
-    inc byte [pol_m2b_try]
-    cmp byte [pol_m2b_try],1
-    jne .err
-    call pol_gart_diag
-    call pol_agp_fallback
-    jmp .sys2v
+    jmp .err
 .sys2v_ok:
     lea rdi,[k_pol_s2v_ok]
     mov esi,[r14+POL_W_VBUF+4*(POL_M2B_BYTES/4-1)]
@@ -748,7 +556,6 @@ pol_run_m2b:
     jnz .v2sys_ok
     lea rdi,[k_pol_v2s_bad]
     call pol_m2b_report_bad
-    call pol_vm_dump
     jmp .err
 .v2sys_ok:
     lea rdi,[k_pol_v2s_ok]
@@ -762,9 +569,6 @@ pol_run_m2b:
     mov ecx,256
     xor eax,eax
     rep stosd
-    lea rdi,[r12+POL_SYS_OUT]
-    mov esi,1024
-    call pol_clflush_range
     lea rax,[r12+POL_SYS_OUT]
     mov [r14+POL_W_KARG+0],eax          ; V#.base_lo
     shr rax,32
@@ -783,9 +587,6 @@ pol_run_m2b:
     call pol_wait_u32
     test eax,eax
     jz .cs_tmo
-    lea rdi,[r12+POL_SYS_OUT]
-    mov esi,1024
-    call pol_clflush_range
     xor ebx,ebx
 .cv:
     lea eax,[rbx+rbx*2+POL_M2B_BASE]
@@ -794,13 +595,6 @@ pol_run_m2b:
     inc ebx
     cmp ebx,256
     jb .cv
-    lea rdi,[k_pol_mode_gart]
-    cmp byte [pol_sys_clflush],0
-    je .mode
-    lea rdi,[k_pol_mode_agp]
-.mode:
-    call puts
-    call nl
     lea rdi,[k_pol_m2b_pass]
     mov esi,[r12+POL_SYS_OUT+255*4]
     call pol_field
@@ -833,7 +627,6 @@ pol_run_m2b:
     call pol_field
     call nl
     call pol_sdma_dump
-    call pol_vm_dump
 .err:
     lea rdi,[k_pol_err]
     mov esi,[pol_step]

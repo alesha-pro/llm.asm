@@ -410,6 +410,18 @@ build_tables:
     inc ebx
     jmp .xhci_ecam_lp
 .xhci_ecam_done:
+%ifdef GPU_TARGET_POLARIS
+    ; Polaris reaches the sysmem pool through the MC AGP aperture, which does
+    ; not snoop: keep it out of the CPU caches (WC) so both sides stay coherent.
+    mov rdi,[pol_sys_pa]
+    test rdi,rdi
+    jz .no_pol_pool
+    mov rsi,rdi
+    mov r8d,POL_SYSPOOL_PAGES
+    mov r9d,WC_BITS
+    call map_pages
+.no_pol_pool:
+%endif
     mov rdi,[fb]
     mov r8,[fb_size]
     add r8,rdi
