@@ -456,6 +456,25 @@ tolerance, not x86 bit parity) is ISA-agnostic.
   threads=1 vs 8729 tok/s at threads=3 — 2.02× — with 20/20 stress
   runs exiting clean.  The affinity popcount (avail=3 of nproc=4) is
   correct: one cpu stays for the shell.
-- Next up: tui.asm port, checkpoint save/load, --dump-debug; then the
+- **Wave 3j — checkpoint save/load verified, and a latent `--load`
+  segfault fixed.**  `--save` was already wired (main.S `.Ltrain_done` →
+  `save_checkpoint`) but had never been exercised end to end: the first
+  valid `.gptckpt` produced by the arm64 trainer crashed `--load
+  --sample-only` with SIGSEGV.  Root cause in `load_checkpoint`: the
+  magic check did `ldr w9, [x9]` — clobbering the `&ck_magicv` address
+  register — and the very next version check `ldr w9, [x9, #4]` then
+  dereferenced the magic value 0x54504741 as an address.  Every valid
+  checkpoint died there; only invalid-magic files took the clean error
+  path, which is why the bug hid.  Fixed by loading the expected values
+  into w10 (x9 keeps the address).  Verified: `--save` is deterministic
+  (two identical 6-step runs produce byte-identical 340,288 B
+  checkpoints; header magic/version/vocab/dim/…/n_params and the
+  64+512+n_params×4 size all check out), `--load --sample-only` now
+  prints the prompt echo plus a 200-token continuation (RC=0), and the
+  39-test suite stays green.  x86 parity: neither side restores the step
+  counter on load (informational field only).  `--dump-debug` remains
+  unported (flags and flow-gates exist; the per-tensor dump hooks do
+  not).
+- Next up: tui.asm port, --dump-debug; then the
   04-ring1 / 05-ebpf / 06 Zero-App-OS ports and the Phase 2 bare-metal
   completion.

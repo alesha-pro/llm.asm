@@ -1300,12 +1300,17 @@ load_checkpoint:
     ldr     w8, [x22, #CHDR_MAGIC]
     adrp    x9, ck_magicv
     add     x9, x9, :lo12:ck_magicv
-    ldr     w9, [x9]
-    cmp     w8, w9
+    ldr     w10, [x9]                /* w10, NOT w9: the version check below
+                                      * still needs x9 = &ck_magicv (wave 3j
+                                      * fix — ldr w9,[x9] clobbered the address
+                                      * and the version load dereferenced the
+                                      * magic value -> SIGILL-free but SIGSEGV
+                                      * on every valid checkpoint) */
+    cmp     w8, w10
     b.ne    .Llc_um
     ldr     w8, [x22, #CHDR_VERSION]
-    ldr     w9, [x9, #4]
-    cmp     w8, w9
+    ldr     w10, [x9, #4]
+    cmp     w8, w10
     b.ne    .Llc_um
     ldr     w8, [x22, #CHDR_VOCAB]
     str     x8, [x19, #TRN_VOCAB]
