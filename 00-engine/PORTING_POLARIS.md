@@ -271,6 +271,12 @@ M2 RELEASE_MEM fence signaled rptr=...
   - At ~1100 tokens: 227.5 tok/s with stripes, 184.1 tok/s with the vector kernel. Both answers are correct.
   - M3b has cases for both kernels and now takes `grid_z` (packed as `grid_y | grid_z << 16`).
   - Test commands: `/fill` adds ~1035 filler tokens to the context; `/stripes` switches between the striped and vector paths.
+- **PowerTune and AVFS (measured, not enabled)**:
+  - On Linux this board caps package power at 175 W (`power1_cap`). With AVFS it runs level 7 (1411 MHz) at 1193 mV VDDGFX. Bare metal uses the DPM table's base voltage, 1150 mV.
+  - `-DPOL_M4_POWERTUNE` sends Linux's PowerTune sequence after DPM: `EnableCac` 0x53, `TDCLimitEnable` 0x169, `PkgPwrLimitEnable` 0x185, then `PkgPwrSetLimit` 0x187 at 175 W in 8.8.
+  - The SMC accepts all four, but it estimates ~83 W at idle and holds SCLK at ~1278 MHz, with every ramp level well below its clock. Decode drops to 202 tok/s. The CAC/DIDT weights Linux programs are missing, so the sequence stays off by default.
+  - M4 now prints the SMC's package power estimate (`pkg(W)`).
+  - AVFS would raise the voltage by ~40 mV toward Linux's value, for margin, not savings. It needs `PerformBtc` at SMU start and the AVFS tables from the VBIOS (header fields 24–27).
 - Still to do:
   - Batched prefill kernels.
   - Striped attention for positions at 1024 or more.
