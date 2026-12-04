@@ -298,13 +298,22 @@ Zero-libc static AArch64 ELF — a complete port of this phase, token-identical 
   Cross binutils only (`aarch64-linux-gnu-as/ld`); no libc, no runtime deps.
 - **ISA variants (unified in `../shared/arm64/Makefile.defs`):**
   `make ISA=v80` (default; ARMv8.0+NEON — Pi 4 / Cortex-A72 baseline),
-  `ISA=v82` (DotProd), `ISA=v86` (+I8MM), `ISA=v88` (+SVE, config-only — SVE path not yet wired).
-  All four variants run the same `sshll+smlal` int8 dot: `sdot` miscomputes under qemu-user
-  10.0.13 (verified — matmul output diverges), so the DotProd path is left as a real-hardware
-  follow-up. `make test ISA=vXX` picks the matching `QEMU_CPU` automatically.
-  v82 is additionally verified end to end on qemu `cortex-a76`: `test_math` (incl. the
-  rope@pos-1 section) passes, and the bare-metal stage-8 prefill reproduces every v80
-  golden bit-for-bit — the ISA matrix is semantics-preserving by construction.
+  `ISA=v82` (DotProd), `ISA=v86` (+I8MM, config-only), `ISA=v88` (+SVE, config-only).
+  v80 runs the portable `sshll+smlal` int8 dot; **v82+ now compile the real `sdot`
+  path** into `shared/arm64/matmul.S` (two SDOTs replace eight SSHLL + eight SMLAL
+  per 32-byte block).  **Correction (wave 3f):** the earlier note that qemu-user
+  10.0.13 miscomputes sdot was a profile mix-up — an sdot binary under the default
+  `cortex-a72` qemu profile SIGILLs (no FEAT_DotProd), which read as wrong output.
+  Under `-cpu cortex-a76`/`max` sdot executes and `make ISA=v82 test` passes:
+  matmul_q8_0 v1/v2 max_abs_err 4.768e-07 (target < 1e-5), 2 sdot instructions in
+  the binary.  The v80 baseline stays the Pi 4 / A72 default because an sdot binary
+  SIGILLs there (verified natively, rc=132).  `make test ISA=vXX` picks the matching
+  `QEMU_CPU` automatically.  Switching ISA without cleaning is now refused at parse
+  time (`.isa-stamp` in each project): stale objects would silently mix ISAs — run
+  `make clean` first; clean resets the stamp.  Bare-metal stage-8 goldens were
+  reproduced bit-for-bit on the old semantics-identical v82 build; an sdot re-run of
+  the qemu-system golden is the open follow-up (the unit-level verification above
+  already covers the changed code path).
 - **Acceptance:** `bash 01-qwen3-inference/arm64/tests/selftest.sh` — kernel unit tests +
   e2e greedy parity vs the x86 oracle at `-t 1/2/4/8` (all pass on every ISA variant).
 - **Pi 4 deploy:** see [`PI4-DEPLOY.md`](PI4-DEPLOY.md); chat launcher [`pi_run.sh`](pi_run.sh)

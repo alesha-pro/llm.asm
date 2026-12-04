@@ -277,27 +277,17 @@ matmul_q8_0_range:
     ld1     {v0.16b, v1.16b}, [x10]       /* xq 32B */
     ld1     {v2.16b, v3.16b}, [x11]       /* w  32B */
 .if ISA_DOTPROD
-    /* NOTE: sshll+smlal path is used for all variants — qemu-user sdot
-       has a 10.0.13 qemu-user emulation bug that produces wrong matmul output.
-       The v82/v86/v88 builds all use the same sshll+smlal int8 dot (the march
-       flag only affects compile-time selection, not runtime semantics). */
-    sshll   v4.8h, v0.8b, #0
-    sshll2  v5.8h, v0.16b, #0
-    sshll   v6.8h, v2.8b, #0
-    sshll2  v7.8h, v2.16b, #0
-    sshll   v10.8h, v1.8b, #0
-    sshll2  v11.8h, v1.16b, #0
-    sshll   v12.8h, v3.8b, #0
-    sshll2  v13.8h, v3.16b, #0
+    /* FEAT_DotProd (wave 3f): two SDOTs replace the eight SSHLL + eight
+       SMLAL of the portable path for the 32-byte int8 block dot — one
+       instruction per 4x4 int8 product-sum on A76+ silicon.  Verified
+       against the sshll path under qemu-user -cpu cortex-a76 (test_math
+       matmul_q8_0 golden, wave 3f); the earlier "qemu sdot bug" note was
+       a cortex-a72-profile SIGILL misattribution.  The v80 baseline build
+       keeps the portable SSHLL+SMLAL path so one codebase stays safe on
+       Cortex-A72 / RPi4. */
     movi    v14.2d, #0
-    smlal   v14.4s, v4.4h, v6.4h
-    smlal2  v14.4s, v4.8h, v6.8h
-    smlal   v14.4s, v5.4h, v7.4h
-    smlal2  v14.4s, v5.8h, v7.8h
-    smlal   v14.4s, v10.4h, v12.4h
-    smlal2  v14.4s, v10.8h, v12.8h
-    smlal   v14.4s, v11.4h, v13.4h
-    smlal2  v14.4s, v11.8h, v13.8h
+    sdot    v14.4s, v0.16b, v2.16b
+    sdot    v14.4s, v1.16b, v3.16b
     addv    s15, v14.4s
     fmov    w0, s15                       /* exact int32 block dot */
 .else

@@ -1,5 +1,7 @@
 # build artifacts
 *.o
+.isa-stamp
+.isa-*.stamp
 *.bin
 *.asmbin
 *.gguf

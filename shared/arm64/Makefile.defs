@@ -31,3 +31,20 @@ AS      := aarch64-linux-gnu-as
 LD      := aarch64-linux-gnu-ld
 ARM64_SHARED := $(dir $(lastword $(MAKEFILE_LIST)))
 ASFLAGS := -march=$(MARCH) $(DEFINES) -I$(ARM64_SHARED)
+
+# ISA-switch safety: object files do not record which ISA built them, so
+# building one ISA over stale objects of another silently mixes ISAs —
+# e.g. SDOT inside a "baseline" v80 binary SIGILLs on Cortex-A72.  Refuse
+# non-clean builds until an explicit `make clean` when the ISA changed;
+# `clean` itself is always allowed.  (.isa-stamp is gitignored.)
+ISA_PREV := $(shell cat .isa-stamp 2>/dev/null)
+ifneq ($(filter clean,$(MAKECMDGOALS)),)
+$(shell rm -f .isa-stamp)        # clean leaves no stale objects: drop the stamp
+else
+ifneq ($(ISA_PREV),)
+ifneq ($(ISA_PREV),$(ISA))
+$(error ISA switch $(ISA_PREV) -> $(ISA): stale objects would mix ISAs — run `make clean` first)
+endif
+endif
+$(shell echo $(ISA) > .isa-stamp)
+endif
