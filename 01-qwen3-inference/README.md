@@ -314,9 +314,11 @@ Zero-libc static AArch64 ELF — a complete port of this phase, token-identical 
   `QEMU_CPU` automatically.  Switching ISA without cleaning is now refused at parse
   time (`.isa-stamp` in each project): stale objects would silently mix ISAs — run
   `make clean` first; clean resets the stamp.  Bare-metal stage-8 goldens were
-  reproduced bit-for-bit on the old semantics-identical v82 build; an sdot re-run of
-  the qemu-system golden is the open follow-up (the unit-level verification above
-  already covers the changed code path).
+  reproduced bit-for-bit on the old semantics-identical v82 build, and the sdot
+  re-run closed the follow-up in wave 3h: the v82 kernel (2 SDOTs in matmul.o)
+  passes every @EL1 golden stage under `qemu-system-aarch64 -cpu cortex-a76` —
+  through the full 28-layer prefill + logits (`[ok]` on every stage, including
+  the rmsnorm-eps shared-kernel check).
 - **Acceptance:** `bash 01-qwen3-inference/arm64/tests/selftest.sh` — kernel unit tests +
   e2e greedy parity vs the x86 oracle at `-t 1/2/4/8` (all pass on every ISA variant).
 - **Pi 4 deploy:** see [`PI4-DEPLOY.md`](PI4-DEPLOY.md); chat launcher [`pi_run.sh`](pi_run.sh)
