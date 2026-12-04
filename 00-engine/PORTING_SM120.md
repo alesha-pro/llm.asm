@@ -117,6 +117,30 @@ Fix (SM120 builds only): `EMIT_GEMM_64x64_COMMON_SETUP` starts with `CCTL.IVALL`
 
 The Xid 13s all reported the same `ESR_PC` words (`0x1c81fb60`, `0x1174`), which are not a code address. None occurred with the fix in 480 runs.
 
+### 3.7 Stores read their registers after `BAR.SYNC` lets the warp go
+
+With 3.6 in place, `Qwen3-4B-Q4_K_M` still raised a rare Xid 13 (`Out Of Range Address`, `SM Global Exception` / `Warp Exception`): about 1 in 150 prefills of a one-chunk 429-token prompt, and 1 in 780 of the two-chunk 55-sentence prompt. The `0x728`/`0x72c` words dmesg prints are report masks, not a PC: `test_hello` with a forced fault prints the same values. The fault PC came from an RM debugger object (class `0x83de`, allocated under the device with the compute channel as target, the same path tinygrad's `ops_nv.py` uses). With it present GSP holds the faulting context instead of recovering it, and `NV83DE_CTRL_CMD_DEBUG_READ_SINGLE_SM_ERROR_STATE` returns each SM's warp ESR, ESR address and PC. Every fault was a shared-memory `STS` in `EMIT_GEMM_64x64_EPILOGUE`, its address register holding the low half of `state_va`.
+
+The epilogue issues 32 `STS [R12..R15 + off], R6x..R9x` without a read scoreboard, then `BAR.SYNC`, then `S_MOV_C0` loads `Y_va` and `state_va` into `R12..R15`. On SM86 an `STS` has read its operands by the time the barrier releases. On SM120 a store reads its address and data registers when the memory pipe serves it, which can be after the barrier and after the `LDC` that overwrites them. The same rule is behind 3.5: an operand read needs the reader's read scoreboard, not a fixed stall.
+
+Repro: one-chunk 429-token prompt, one prefill per turn, 1,000 turns per process, 4-6 processes, Xid counted from dmesg:
+
+| Variant | Faults / prefills |
+|---|---|
+| Unchanged | ~1/150 |
+| Stall floor 6 on the whole kernel | 2/2,591 |
+| Stall floor 11 on the whole kernel | 0/4,000 |
+| Stall floor 11 on the main loop only | 4/986 |
+| Stall floor 11 on the setup only | 4/970 |
+| Stall floor 11 on the epilogue only | 3/2,415 |
+| **`STS` set read scoreboard 4, `BAR.SYNC` waits on it (this fix)** | **0/6,000** |
+
+A fixed stall does not bound when the memory pipe serves a store. The whole-kernel floor likely passes because it slows issue enough to keep the pipe's queue short; not proven.
+
+Fix (SM120 builds only): the 32 epilogue `STS` set read scoreboard 4 (`CTRL_RD`) and the following `BAR.SYNC` waits on it. It covers the Q4_K and Q6_K 64x64 and 64x128 tiles. The SM86 `.rodata` is byte-identical before and after. On the two-chunk 779-token prompt (55 sentences) it gives 0 faults in 8,000 prefills, all the same token, where about 10 were expected before. The section 5 suite passes unchanged, with the same benchmarks.
+
+A scoreboard check that treats `STS`/`STG`/`LDG`/`LDS`/`LDSM`/`SHFL` as late readers flags about 170 other places, in 38 kernels, where a register is rewritten while such an instruction may still need it. Some are path-insensitive false positives. None is tied to a fault seen here; they are left for a separate change.
+
 ---
 
 ## 4. QMD v05_00 Design
