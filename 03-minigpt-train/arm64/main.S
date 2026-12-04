@@ -693,6 +693,16 @@ _start:
     bl      sys_clock_ns
     str     x0, [x26, #O_TMSTART]
     mov     x22, xzr
+    /* --dump-debug: the loop skips in-loop sampling in dump mode, so
+     * sample the fixed batch once here, then write the dump files
+     * (mirrors x86 main.asm:407-412). */
+    ldr     x0, [x26, #O_DUMP]
+    cbz     x0, .Ltrain_lp
+    mov     x0, xzr
+    add     x1, x19, #TRN_RNG
+    bl      sample_batch
+    ldr     x0, [x26, #O_DUMP]
+    bl      dump_debug_init
 .Ltrain_lp:
     ldr     x0, [x19, #TRN_STEPS]
     cmp     x22, x0
@@ -724,6 +734,29 @@ _start:
     str     s0, [x19, #TRN_LAST_LOSS]
     ldr     x0, [x19, #TRN_BUF_BATCH_X]
     bl      gpt_backward
+    /* --dump-debug: record loss/lr and dump step-0 raw grads BEFORE
+     * clip/AdamW (mirrors x86 main.asm:499-511). */
+    ldr     x0, [x26, #O_DUMP]
+    cbz     x0, .Lno_dump_rec
+    cmp     x22, #4096
+    b.ge    .Lchk_dbg_g0
+    /* w2/s2 carry the values: w1 is the LOW HALF of the address register
+     * x1, so `fmov w1, s1` would clobber x1 (wave 3n bug — the store then
+     * used the loss bits as an address). */
+    adrp    x1, dbg_losses
+    add     x1, x1, :lo12:dbg_losses
+    ldr     s2, [x19, #TRN_LAST_LOSS]
+    fmov    w2, s2
+    str     w2, [x1, x22, lsl #2]
+    adrp    x1, dbg_lrs
+    add     x1, x1, :lo12:dbg_lrs
+    ldr     w2, [x26, #O_CURLR]
+    str     w2, [x1, x22, lsl #2]
+.Lchk_dbg_g0:
+    cbnz    x22, .Lno_dump_rec
+    ldr     x0, [x26, #O_DUMP]
+    bl      dump_debug_step0_grads
+.Lno_dump_rec:
     ldr     w0, [x26, #O_CURLR]
     fmov    s0, w0
     bl      gpt_adamw_step
@@ -795,6 +828,12 @@ _start:
 .Ltrain_done:
     bl      sys_clock_ns
     str     x0, [x26, #O_TMEND]
+    /* --dump-debug final: losses.bin + lrs.bin — BEFORE the --save gate
+     * (a dump run need not pass --save). */
+    ldr     x0, [x26, #O_DUMP]
+    cbz     x0, .Lno_dbg_final
+    bl      dump_debug_final
+.Lno_dbg_final:
     ldr     x0, [x26, #O_SAVE]
     cbz     x0, .Lprint_summary
     bl      save_checkpoint
@@ -1193,6 +1232,224 @@ eval_val_loss:
     ret
 
 /* ---- checkpoint save/load -------------------------------------------- */
+/* ----- --dump-debug helpers (wave 3n): raw per-tensor files for the
+ * PyTorch CPU gradient & AdamW checker — byte-identical layout to the
+ * x86 dump_debug_init/step0_grads/final (main.asm:1239/1319/1336). --- */
+
+/* join_path: x0 = dir, x1 = name, x2 = buf -> buf = "dir/name\0" */
+join_path:
+    stp     x19, x20, [sp, #-32]!
+    stp     x21, x22, [sp, #16]
+    mov     x19, x0
+    mov     x20, x1
+    mov     x21, x2
+    mov     x22, x2
+.jp_dir:
+    ldrb    w0, [x19], #1
+    cbz     w0, .jp_sep
+    strb    w0, [x22], #1
+    b       .jp_dir
+.jp_sep:
+    mov     w0, #0x2F                  /* '/' */
+    strb    w0, [x22], #1
+.jp_name:
+    ldrb    w0, [x20], #1
+    cbz     w0, .jp_done
+    strb    w0, [x22], #1
+    b       .jp_name
+.jp_done:
+    strb    wzr, [x22]
+    ldp     x21, x22, [sp, #16]
+    ldp     x19, x20, [sp], #32
+    ret
+
+/* write_file_raw: x0 = path, x1 = data, x2 = len -> raw file.
+ * MUST save x29/x30: it makes three bl calls (sys_openat_wr, sys_write_all,
+ * sys_close) and the last one leaves x30 = .wfr_done, so an unsaved lr
+ * would make the epilogue `ret` jump back into itself — infinite recursion
+ * walking sp up the stack (wave 3n bug, found via gdb). */
+write_file_raw:
+    stp     x19, x20, [sp, #-48]!
+    stp     x21, x22, [sp, #16]
+    stp     x29, x30, [sp, #32]
+    mov     x19, x0
+    mov     x20, x1
+    mov     x21, x2
+    mov     x0, x19
+    bl      sys_openat_wr
+    cmp     x0, #0
+    b.lt    .wfr_done
+    mov     x22, x0
+    mov     x0, x22
+    mov     x1, x20
+    mov     x2, x21
+    bl      sys_write_all
+    mov     x0, x22
+    bl      sys_close
+.wfr_done:
+    ldp     x21, x22, [sp, #16]
+    ldp     x29, x30, [sp, #32]
+    ldp     x19, x20, [sp], #48
+    ret
+
+/* dump_debug_init: x0 = dir -> meta.bin (64B), init_weights.bin,
+ * batch_x.bin, batch_y.bin (raw f32/u32). */
+dump_debug_init:
+    stp     x19, x20, [sp, #-48]!
+    stp     x21, x22, [sp, #16]
+    stp     x29, x30, [sp, #32]
+    mov     x19, x0
+    adrp    x20, g_trn
+    add     x20, x20, :lo12:g_trn
+    sub     sp, sp, #576              /* 64B meta @sp, 512B path @sp+64 */
+    ldr     w0, [x20, #TRN_VOCAB]
+    str     w0, [sp]
+    ldr     w0, [x20, #TRN_DIM]
+    str     w0, [sp, #4]
+    ldr     w0, [x20, #TRN_LAYERS]
+    str     w0, [sp, #8]
+    ldr     w0, [x20, #TRN_HEADS]
+    str     w0, [sp, #12]
+    ldr     w0, [x20, #TRN_HIDDEN]
+    str     w0, [sp, #16]
+    ldr     w0, [x20, #TRN_SEQ]
+    str     w0, [sp, #20]
+    ldr     w0, [x20, #TRN_BATCH]
+    str     w0, [sp, #24]
+    ldr     w0, [x20, #TRN_STEPS]
+    str     w0, [sp, #28]
+    ldr     x0, [x20, #TRN_N_PARAMS]
+    str     x0, [sp, #32]
+    ldr     w0, [x20, #TRN_LR_MAX]
+    str     w0, [sp, #40]
+    ldr     w0, [x20, #TRN_WD]
+    str     w0, [sp, #44]
+    ldr     w0, [x20, #TRN_GRAD_CLIP]
+    str     w0, [sp, #48]
+    ldr     w0, [x20, #TRN_RMS_EPS]
+    str     w0, [sp, #52]
+    ldr     w0, [x20, #TRN_ROPE_THETA]
+    str     w0, [sp, #56]
+    ldr     w0, [x20, #TRN_WARMUP]
+    str     w0, [sp, #60]
+    mov     x0, x19
+    adrp    x1, dbg_f_meta
+    add     x1, x1, :lo12:dbg_f_meta
+    add     x2, sp, #64
+    bl      join_path
+    add     x0, sp, #64
+    mov     x1, sp
+    mov     x2, #64
+    bl      write_file_raw
+    mov     x0, x19
+    adrp    x1, dbg_f_init_w
+    add     x1, x1, :lo12:dbg_f_init_w
+    add     x2, sp, #64
+    bl      join_path
+    add     x0, sp, #64
+    ldr     x1, [x20, #TRN_PARAMS]
+    ldr     x2, [x20, #TRN_N_PARAMS]
+    lsl     x2, x2, #2
+    bl      write_file_raw
+    mov     x0, x19
+    adrp    x1, dbg_f_bx
+    add     x1, x1, :lo12:dbg_f_bx
+    add     x2, sp, #64
+    bl      join_path
+    add     x0, sp, #64
+    ldr     x1, [x20, #TRN_BUF_BATCH_X]
+    ldr     x2, [x20, #TRN_BT]
+    lsl     x2, x2, #2
+    bl      write_file_raw
+    mov     x0, x19
+    adrp    x1, dbg_f_by
+    add     x1, x1, :lo12:dbg_f_by
+    add     x2, sp, #64
+    bl      join_path
+    add     x0, sp, #64
+    ldr     x1, [x20, #TRN_BUF_BATCH_Y]
+    ldr     x2, [x20, #TRN_BT]
+    lsl     x2, x2, #2
+    bl      write_file_raw
+    add     sp, sp, #576
+    ldp     x29, x30, [sp, #32]
+    ldp     x21, x22, [sp, #16]
+    ldp     x19, x20, [sp], #48
+    ret
+
+/* dump_debug_step0_grads: x0 = dir -> step0_grads.bin (pre-clip/AdamW). */
+dump_debug_step0_grads:
+    stp     x19, x20, [sp, #-48]!
+    stp     x21, x22, [sp, #16]
+    stp     x29, x30, [sp, #32]
+    mov     x19, x0
+    adrp    x20, g_trn
+    add     x20, x20, :lo12:g_trn
+    sub     sp, sp, #528              /* 512B path @sp+8, 16-byte aligned */
+    mov     x0, x19
+    adrp    x1, dbg_f_g0
+    add     x1, x1, :lo12:dbg_f_g0
+    add     x2, sp, #8
+    bl      join_path
+    add     x0, sp, #8
+    ldr     x1, [x20, #TRN_GRADS]
+    ldr     x2, [x20, #TRN_N_PARAMS]
+    lsl     x2, x2, #2
+    bl      write_file_raw
+    add     sp, sp, #528
+    ldp     x29, x30, [sp, #32]
+    ldp     x21, x22, [sp, #16]
+    ldp     x19, x20, [sp], #48
+    ret
+
+/* dump_debug_final: x0 = dir -> losses.bin + lrs.bin (min(steps,4096)
+ * f32 each, x86-identical). */
+dump_debug_final:
+    stp     x19, x20, [sp, #-48]!
+    stp     x21, x22, [sp, #16]
+    stp     x29, x30, [sp, #32]
+    mov     x19, x0
+    adrp    x20, g_trn
+    add     x20, x20, :lo12:g_trn
+    sub     sp, sp, #528              /* 16-byte aligned (520 was 8 mod 16
+                                       /* -> misaligned sp -> SIGBUS in the
+                                       /* callee's stp) */
+    mov     x0, x19
+    adrp    x1, dbg_f_losses
+    add     x1, x1, :lo12:dbg_f_losses
+    add     x2, sp, #8
+    bl      join_path
+    add     x0, sp, #8
+    adrp    x1, dbg_losses
+    add     x1, x1, :lo12:dbg_losses
+    ldr     x2, [x20, #TRN_STEPS]
+    cmp     x2, #4096
+    b.le    .Ldf_l_ok
+    mov     x2, #4096
+.Ldf_l_ok:
+    lsl     x2, x2, #2
+    bl      write_file_raw
+    mov     x0, x19
+    adrp    x1, dbg_f_lrs
+    add     x1, x1, :lo12:dbg_f_lrs
+    add     x2, sp, #8
+    bl      join_path
+    add     x0, sp, #8
+    adrp    x1, dbg_lrs
+    add     x1, x1, :lo12:dbg_lrs
+    ldr     x2, [x20, #TRN_STEPS]
+    cmp     x2, #4096
+    b.le    .Ldf_r_ok
+    mov     x2, #4096
+.Ldf_r_ok:
+    lsl     x2, x2, #2
+    bl      write_file_raw
+    add     sp, sp, #528
+    ldp     x29, x30, [sp, #32]
+    ldp     x21, x22, [sp, #16]
+    ldp     x19, x20, [sp], #48
+    ret
+
 save_checkpoint:
     stp     x19, x20, [sp, #-96]!
     stp     x21, x22, [sp, #16]
@@ -1814,6 +2071,13 @@ msg_err_save:      .asciz "error: failed to save checkpoint\n"
 msg_err_oom:       .asciz "error: mmap arena allocation failed\n"
 msg_err_shape:     .asciz "error: --dim, --hidden and head_dim must be multiples of 16, and --heads must divide --dim\n"
 msg_usage:         .asciz "asm-gpt-train (pure AArch64 Mini-GPT trainer, zero libc) — flags: see 03-minigpt-train/README.md\n"
+dbg_f_meta:        .asciz "meta.bin"
+dbg_f_init_w:      .asciz "init_weights.bin"
+dbg_f_bx:          .asciz "batch_x.bin"
+dbg_f_by:          .asciz "batch_y.bin"
+dbg_f_g0:          .asciz "step0_grads.bin"
+dbg_f_losses:      .asciz "losses.bin"
+dbg_f_lrs:         .asciz "lrs.bin"
 
     .bss
     .align 4
@@ -1822,3 +2086,8 @@ s_mstack:
     .align 3
 opt_data:
     .zero O_SIZE
+    .align 2
+dbg_losses:
+    .zero 16384                        /* 4096 * f32 — per-step loss */
+dbg_lrs:
+    .zero 16384                        /* 4096 * f32 — per-step lr */

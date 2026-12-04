@@ -136,9 +136,16 @@ HCR_EL2=0 at reset).
 ## Milestone 4 plan
 
 Stage-2 translation skeleton (VTTBR_EL2/VTCR_EL2 — the NPT counterpart),
-HCR_EL2 trap controls, then PSCI CPU_ON SMP.  Open question: the PSCI
-conduit from EL2 (SMC needs SCR_EL3.SMD=0, an EL3 write; HVC from EL2
-traps to itself) — investigate qemu's PSCI agent reachability from EL2.
+HCR_EL2 trap controls, then SMP.
+
+**PSCI conduit probe (wave 3n, reverted after the finding):** `PSCI_VERSION
+over SMC #0` from EL2 returns status = **-1 (PSCI_RET_NOT_SUPPORTED)** — the
+SMC reaches qemu's PSCI agent (it is NOT the SMD=1 UNDEF trap seen from
+EL1, which would leave x0 = 0xC0000000), but the agent rejects
+PSCI_VERSION.  HVC from EL2 traps to the kernel's own VBAR_EL2 vector
+(M2/M3 machinery), not to PSCI.  SMP therefore needs either an el2_sync
+PSCI-fid forward, the HVC conduit with a PSCI-owned vector, or a
+spin-table bring-up — investigated in milestone 4.
 
 ## Build
 
