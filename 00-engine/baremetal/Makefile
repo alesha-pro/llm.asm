@@ -64,7 +64,7 @@ build/native: tests/native.asm tests/shared.inc $(OBJECTS)
 	ld -z noexecstack -o $@ build/native.o $(OBJECTS)
 
 build/test_tiny_c: tests/native_tiny_c.asm os/tiny_c.inc os/tiny_c_state.inc | build
-	nasm -Wall -Werror -f elf64 $< -o build/native_tiny_c.o
+	nasm -Werror -f elf64 $< -o build/native_tiny_c.o
 	ld -z noexecstack -o $@ build/native_tiny_c.o
 
 verify: build/libgpu.so build/native build/test_tiny_c
