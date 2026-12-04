@@ -71,6 +71,8 @@ entry:
     checked
 %ifdef QWEN35_ENGINE
     call load_qwen35_payloads
+%elifdef GPU_TARGET_POLARIS
+    ; Polaris M2 needs no ESP payloads: RLC/MEC microcode is linked into the image.
 %else
     call find_payload_volume
     lea r12,[manifest]
@@ -146,10 +148,20 @@ entry:
     shl rax,2
     cmp rax,rcx
     ja fail
+%ifdef GPU_TARGET_POLARIS
+    ; Real boards rarely have COM1 wired: draw the log on the GOP from here on,
+    ; so pre-ExitBootServices failures are visible too.
+    call clear_screen
+    mov byte [draw_enabled],1
+    say welcome
+%endif
     call discover_acpi
     call scan_pci
     call read_bar_resources
     call report_pci
+%ifdef GPU_TARGET_POLARIS
+    call pol_fixup_bar_lengths
+%endif
     ; Allocate page tables before the final memory-map transaction.
     xor edi,edi
     mov esi,2
@@ -220,7 +232,9 @@ entry:
     call report_acpi
     call report_gop
     call init_allocator
+%ifndef GPU_TARGET_POLARIS
     call clear_screen
+%endif
     mov byte [draw_enabled],1
     say console_ready
 %ifndef QWEN35_ENGINE
@@ -482,6 +496,9 @@ check_model:
 %include "drivers/nvidia_ga10x/radix3.asm"
 %include "drivers/nvidia_ga10x/vbios_fwsec.asm"
 %include "drivers/nvidia_ga10x/gmmu_v2.asm"
+%ifdef GPU_TARGET_POLARIS
+%include "drivers/amd_polaris10/polaris_m2.inc"
+%else
 %include "drivers/nvidia_ga10x/ga10x_probe.inc"
 %include "drivers/nvidia_ga10x/ga10x_m1.inc"
 %include "drivers/nvidia_ga10x/ga10x_m2.inc"
@@ -496,6 +513,7 @@ check_model:
 %else
 %include "drivers/nvidia_ga10x/ga10x_m3.inc"
 %endif
+%endif
 %include "tests/shared.inc"
 align 4096, db 0
 reloc_page:
@@ -506,9 +524,13 @@ data_page:
     dq PREFERRED_BASE+entry
 align 8,db 0
 manifest:
+%ifndef GPU_TARGET_POLARIS
 %include "build/manifest.inc"
+%endif
 %include "data.inc"
+%ifndef GPU_TARGET_POLARIS
 %include "build/ga102_blobs.inc"
+%endif
 align 512, db 0
 data_end:
 absolute data_end
