@@ -29,13 +29,18 @@ build/ga102_blobs.inc: tests/extract_ga102_blobs.py | build
 NET_DEPS := $(wildcard hal/*.inc drivers/net_e1000/*.inc net/*.inc)
 OS_DEPS := $(wildcard os/*.inc)
 
-build/BOOTX64.EFI: loader.asm $(wildcard *.inc ui/*.inc $(DRV_DIR)/* tests/*.inc) $(NET_DEPS) build/manifest.inc build/ga102_blobs.inc
+.PHONY: build/nasm.flags.force
+build/nasm.flags: build/nasm.flags.force | build
+	@printf '%s\n' '$(NASMFLAGS)' > $@.tmp
+	@cmp -s $@ $@.tmp 2>/dev/null && rm -f $@.tmp || mv -f $@.tmp $@
+
+build/BOOTX64.EFI: loader.asm $(wildcard *.inc ui/*.inc $(DRV_DIR)/* tests/*.inc) $(NET_DEPS) build/manifest.inc build/ga102_blobs.inc build/nasm.flags
 	nasm -Wall -Werror $(NASMFLAGS) -f bin $< -o $@
 
 qwen35/build/qwen35_bm.bin: qwen35/bm_qwen35_main.asm qwen35/bm_qwen35.ld $(wildcard ../kernels/$(GPU_ISA)/qwen35-moe/*.asm ../kernels/$(GPU_ISA)/qwen35-moe/*.inc)
 	$(MAKE) -C qwen35 GPU_ISA=$(GPU_ISA)
 
-build/BOOTX64_QWEN35.EFI: loader.asm $(wildcard *.inc ui/*.inc $(DRV_DIR)/* tests/*.inc) $(NET_DEPS) $(OS_DEPS) qwen35/build/qwen35_bm.bin build/manifest.inc build/ga102_blobs.inc
+build/BOOTX64_QWEN35.EFI: loader.asm $(wildcard *.inc ui/*.inc $(DRV_DIR)/* tests/*.inc) $(NET_DEPS) $(OS_DEPS) qwen35/build/qwen35_bm.bin build/manifest.inc build/ga102_blobs.inc build/nasm.flags
 	nasm -Wall -Werror $(BAREMETAL_DEFINES) $(NASMFLAGS) -f bin $< -o $@
 
 qwen35-efi: build/BOOTX64_QWEN35.EFI
@@ -67,10 +72,15 @@ build/test_tiny_c: tests/native_tiny_c.asm os/tiny_c.inc os/tiny_c_state.inc | b
 	nasm -Werror -f elf64 $< -o build/native_tiny_c.o
 	ld -z noexecstack -o $@ build/native_tiny_c.o
 
-verify: build/libgpu.so build/native build/test_tiny_c
+build/native_http_sec: tests/native_http_sec.asm net/http_openai.inc net/net_data.inc net/tcp_layout.inc net/web_ui.inc state.inc os/tiny_c_state.inc build/nasm.flags | build
+	nasm -Werror $(NASMFLAGS) -f elf64 $< -o build/native_http_sec.o
+	ld -z noexecstack -o $@ build/native_http_sec.o
+
+verify: build/libgpu.so build/native build/test_tiny_c build/native_http_sec
 	build/native "$(FIRMWARE)"
 	PYTHONDONTWRITEBYTECODE=1 python3 tests/verify.py "$(FIRMWARE)" "$(NVIDIA)"
 	PYTHONDONTWRITEBYTECODE=1 python3 tests/test_tiny_c.py build/test_tiny_c
+	PYTHONDONTWRITEBYTECODE=1 python3 tests/test_http_security.py build/native_http_sec
 
 clean:
 	rm -rf build

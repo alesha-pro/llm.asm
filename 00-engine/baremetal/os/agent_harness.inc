@@ -2327,9 +2327,7 @@ agent_run_tui_turn:
 
 ; ----------------------------------------------------------------------------
 ; agent_http_generate(rdi=req_ptr, rsi=out_stats_ptr) -> eax = 1
-; Model-agnostic OpenAI HTTP/SSE handler! Resets KV cleanly, injects OS system
-; prompt if caller didn't supply a system message (so LAN browser/curl can ALSO
-; trigger set_theme, app_write, hot-reload!), and runs the same tool loop!
+; A local opt-in and the absence of a caller system message permit HTTP tools.
 ; ----------------------------------------------------------------------------
 agent_http_generate:
     push rbx
@@ -2368,12 +2366,11 @@ agent_http_generate:
     inc rcx
     jmp .chk_sys
 .chk_sys_done:
-    mov [rsp+16],r14d                   ; save has_sys (disable OS tools when caller provides custom system prompt)
-    ; If no caller system message AND agent_tools_on==1 -> prepend OS System Prompt!
-    test r14d,r14d
-    jnz .enc_msgs
-    cmp byte [agent_tools_on],0
-    je .enc_msgs
+    mov edi,r14d
+    call http_tools_allowed
+    mov [rsp+16],eax                    ; shared prompt and execution decision
+    test eax,eax
+    jz .enc_msgs
     mov rdi,[agent_fam_ptr]
     mov esi,CHAT_ROLE_SYSTEM
     lea rdx,[k_agent_sys_prompt]
@@ -2422,11 +2419,7 @@ agent_http_generate:
     mov rsi,[rax+HREQ_MAX_TOKENS]
     mov rdx,[rax+HREQ_STREAM_CB]
     mov rcx,[rax+HREQ_CB_CTX]
-    xor r8d,r8d
-    cmp dword [rsp+16],0                ; caller supplied custom system prompt -> keep OS tools off
-    jne .http_run
-    movzx r8d,byte [agent_tools_on]
-.http_run:
+    mov r8d,[rsp+16]
     mov r9d,1                           ; is_http = 1
     call agent_run_steps
 
@@ -2472,6 +2465,7 @@ os_main_run:
     mov byte [agent_no_think],0
     mov dword [q35_hud_metrics+HM_THINK_ON],1
     mov byte [agent_tools_on],1
+    mov byte [agent_http_tools],0
     mov byte [agent_kv_started],0
     mov byte [agent_need_im_end],0
 
@@ -2561,6 +2555,7 @@ os_main_run:
     mov byte [agent_no_think],0
     mov dword [q35_hud_metrics+HM_THINK_ON],1
     mov byte [agent_tools_on],1
+    mov byte [agent_http_tools],0
     call os_theme_init
     call app_fs_init
     mov byte [wm_right_mode],WM_MODE_HUD
@@ -2692,6 +2687,27 @@ os_main_run:
     jmp .eff_apply
 
 .chk_tools:
+    lea rdi,[agent_input_buf]
+    lea rsi,[k_os_http_on]
+    call tc_streq
+    test eax,eax
+    jnz .set_http_on
+    lea rdi,[agent_input_buf]
+    lea rsi,[k_os_http_off]
+    call tc_streq
+    test eax,eax
+    jz .local_tools
+    mov byte [agent_http_tools],0
+    lea rdi,[k_os_http_off]
+    jmp .http_changed
+.set_http_on:
+    mov byte [agent_http_tools],1
+    lea rdi,[k_os_http_on]
+.http_changed:
+    call wm_chat_puts
+    call wm_chat_nl
+    jmp .os_lp
+.local_tools:
     lea rdi,[agent_input_buf]
     lea rsi,[k_os_c_tools]
     call tc_streq

@@ -4,7 +4,7 @@
 ; Stores up to 16 live apps in RAM (`lang="c"` native Right-Pane apps compiled
 ; via os/tiny_c.inc, `lang="web"` HTML/JS apps served at GET /apps/<name>,
 ; and reserved `lang="asm"` slot for V2 uasm.asm + Ring-3).
-; Also owns the writable 64 KiB `web_ui_ram_buf` for live self-editing GET /.
+; Also owns the writable 64 KiB `web_ui_ram_buf` for the sandboxed GET /preview page.
 ; ============================================================================
 
 %define APP_MAX_SLOTS       16

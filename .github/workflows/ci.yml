@@ -33,11 +33,12 @@ jobs:
         run: make -C 00-engine verify-static verify-sass
       - name: Test SASS codec and instruction hazards
         run: python3 -B -m unittest discover -s 00-engine/tools/sass-toolchain
-      - name: Test Tiny C bare-metal compiler and VM
+      - name: Test Tiny C and the bare-metal HTTP handler
         working-directory: 00-engine/baremetal
         run: |
-          make build/test_tiny_c
+          make build/test_tiny_c build/native_http_sec
           python3 tests/test_tiny_c.py build/test_tiny_c
+          python3 tests/test_http_security.py build/native_http_sec
 
   # Pure toolchain check: every phase assembles and links. No model needed.
   build:

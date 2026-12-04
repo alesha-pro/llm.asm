@@ -707,6 +707,15 @@ net_print_status:
     call puts
     call nl
 
+    cmp byte [http_token],0
+    je .no_token
+    say k_net_token
+    say http_token
+    jmp .token_end
+.no_token:
+    say k_net_no_token
+.token_end:
+    call nl
     say k_net_st_rx
     mov rax,[net_rx_pkts]
     call print_dec
@@ -748,6 +757,8 @@ net_stack_init:
     ret
 
 .nic_ok:
+    call http_init_token
+
     ; Zero ARP table
     lea rdi,[net_arp_table]
     xor eax,eax

@@ -378,6 +378,7 @@ http_msgs:          resb 64 * 24
 http_msg_text_buf:  resb 16384
 http_gen_buf:       resb 32768
 http_resp_buf:      resb 65536
+http_token:         resb 33             ; 32 hex digits + NUL, empty on entropy failure
 reserve_align 4096
 net_rx_ring:        resb 128 * 16
 reserve_align 4096
@@ -387,7 +388,7 @@ net_rx_bufs:        resb 128 * 2048
 reserve_align 4096
 net_tx_bufs:        resb 32 * 2048
 reserve_align 4096
-net_tcp_rx_bufs:    resb 32 * 24576
+net_tcp_rx_bufs:    resb TCP_MAX_CONNS * TCP_RX_BUF_CAP
 reserve_align 4096
 net_tcp_tx_bufs:    resb 32 * 16384
 %ifdef QWEN35_ENGINE
@@ -417,7 +418,7 @@ agent_effort:       resb 1
 ag_in_think:        resb 1
 ag_coding_shown:    resb 1
 ag_step_http:       resb 1
-resb 1
+agent_http_tools:   resb 1
 wm_str_buf:         resb 128
 agent_fam_ptr:      resq 1
 ag_out_cb:          resq 1

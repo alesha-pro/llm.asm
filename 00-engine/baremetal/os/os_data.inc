@@ -360,8 +360,8 @@ db '- app_list(): list apps in RAM-FS.',10
 db '- app_read(name): read source code of an app.',10
 db '- app_write(name, code, lang="c", open=true): save, compile & hot-reload C app live in Right Pane (or lang="web" HTML at /apps/<name>).',10
 db '- app_run(name): open an existing app in Right Pane.',10
-db '- read_web_ui(): read :8080 Web UI HTML.',10
-db '- patch_web_ui(find, replace) or patch_web_ui(html): live-edit :8080 Web UI.',10
+db '- read_web_ui(): read the editable :8080/preview HTML.',10
+db '- patch_web_ui(find, replace) or patch_web_ui(html): edit the sandboxed :8080/preview page.',10
 db 'Standard C <os.h> API for lang="c" apps (464x664 canvas, colors 0xRRGGBB):',10
 db 'void clear(int rgb);',10
 db 'void rect(int x,int y,int w,int h,int rgb);',10
@@ -507,7 +507,7 @@ k_os_st_2:         db ' | ctx=',0
 k_os_st_3:         db ' | layers=',0
 k_os_st_4:         db ' | experts=',0
 k_os_help:         db 'Keys: TAB/Ctrl+W (focus) F1(HUD) F2(Apps) F3(App) ESC(Chat) [live during gen!]',10
-                   db 'Cmds: /reset /clear /effort off|low|high|xhigh /think /tools /apps /hud /focus /stats /net /shell /reboot /shutdown',10,0
+                   db 'Cmds: /reset /clear /effort off|low|high|xhigh /think /tools /httptools on|off /apps /hud /focus /stats /net /shell /reboot /shutdown',10,0
 
 k_os_c_reset:      db '/reset',0
 k_os_c_clear:      db '/clear',0
@@ -517,6 +517,8 @@ k_os_eff_k_off:    db 'off',0
 k_os_eff_k_low:    db 'low',0
 k_os_eff_k_high:   db 'high',0
 k_os_eff_k_xhigh:  db 'xhigh',0
+k_os_http_on:      db '/httptools on',0
+k_os_http_off:     db '/httptools off',0
 k_os_c_tools:      db '/tools',0
 k_os_c_apps:       db '/apps',0
 k_os_c_hud:        db '/hud',0

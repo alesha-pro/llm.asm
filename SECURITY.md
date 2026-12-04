@@ -1,24 +1,28 @@
 # Security Policy
 
-## Private Vulnerability Reporting
+## Private Disclosure
 
-Please report security issues privately through GitHub's **Report a vulnerability** workflow:
+Use GitHub's **Report a vulnerability** form to contact the maintainers privately. Include the affected commit, component, hardware or VM configuration, the behavior you observed, and the impact. Redact bearer tokens, private prompts, and identifying details from logs. Keep sensitive details in the private advisory while the maintainers investigate:
 
 https://github.com/alesha-pro/llm.asm/security/advisories/new
 
-Include the commit SHA, affected component, hardware or VM environment, reproduction steps, and observed impact. Keep exploit details inside the private advisory while the maintainers investigate and prepare a fix.
-
 ## Scope
 
-Security reports are welcome for all code maintained in this repository:
-- `00-engine/` (bare-metal UEFI loader, GPU runtime, Tiny C compiler/VM, network stack, static Linux GPU engines, SASS toolchain)
-- `01-qwen3-inference/`, `02-baremetal-os/`, `03-minigpt-train/`, `04-ring1-kernel-surgeon/`, `05-ebpf-jev/`, `06-zero-app-os/`, and `shared/`
-- Build scripts, exporters, and test harnesses
+Report security issues in code maintained in this repository, including the boot loaders, bare-metal kernels, network services, model and firmware parsers, and build tooling. Identify the revision you tested. The current development branch is the reference for fixes. For an issue in vendor firmware, include the firmware version and identify any effect on this project's integration.
 
-For vulnerabilities in vendor firmware blobs (such as NVIDIA GSP-RM), specify the exact firmware version and how it affects `llm.asm`.
+## Bare-Metal `00-engine` Trust Boundary
 
-## Current Bare-Metal `00-engine` Trust Boundary
+The keyboard and COM1 console have administrator authority. Anyone with access to the serial console, its logs, the hypervisor, or the boot media is inside that boundary. The kernel, NIC driver, GPU driver, and inference engine share a privileged address space.
 
-- The local keyboard and COM1 serial console hold administrator authority over the bare-metal OS.
-- The bare-metal HTTP listener on TCP port `8080` serves plaintext HTTP intended for an isolated, trusted LAN only. Do not expose port `8080` to untrusted networks; disable remote tool execution (`/tools`) when exposing the endpoint to untrusted clients.
-- Hardware authentication and HTTP hardening for port `8080` are tracked for upcoming releases.
+The Intel NIC serves plaintext HTTP on TCP port `8080`. Use an isolated, trusted LAN or protect the network path with an authenticated encrypted tunnel. Someone who can observe the traffic can replay a bearer token until reboot. Use the appliance's IPv4 address and port in the HTTP `Host` field. The console prints a fresh 128-bit token at network startup and on `/net`. If hardware randomness is unavailable, protected routes reject every credential.
+
+| Route | Access |
+| --- | --- |
+| `GET /`, `GET /index.html` | Built-in chat client. Enter the token only on this page. It stays in the open page's memory. |
+| `GET /health`, `OPTIONS` | Public liveness JSON or an empty options response. |
+| `GET /v1/models`, `POST /v1/chat/completions` | Require `Authorization: Bearer <token>`. `POST /v1/chat/completions` also requires `Content-Type: application/json`. Cross-origin CORS headers are omitted by default (`NASMFLAGS=-DCORS_ALLOW_ANY` enables wildcard CORS opt-in while keeping bearer auth required). An authenticated chat request consumes inference time and resets the shared conversation cache. |
+| `GET /apps/<name>`, `GET /preview` | Require the same header. Writable HTML is served with a sandbox and a policy that blocks scripts, network resources, and form submission. |
+
+Remote inference starts with tools disabled. At the local console, `/httptools on` allows remote requests to use the current `/tools` setting. Requests with a custom system message always run with tools disabled. Use `/httptools off` to withdraw permission. `/reset` also clears the remote permission. Enabling it grants every token holder access to the same model-driven tools, including changes to RAM applications and the editable web preview.
+
+These controls apply to the bare-metal listener. The separate Linux executables and other phases have their own runtime boundaries.
