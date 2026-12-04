@@ -72,13 +72,40 @@ _start:
      * full trap/dispatch/return skeleton a #VMEXIT handler will use.
      * (HVC #0 at EL1 with HCR_EL2.HVCEN=0 falls through as a no-op on
      * qemu TCG — verified — so SMC is the trapping instruction here.) --- */
+    lsr     x1, x19, #2
+    and     x1, x1, #3
     ldr     x0, =el2_vectors
+    cmp     x1, #2
+    b.ne    .use_el1_vec
+    msr     VBAR_EL2, x0
+    isb
+    hvc     #0                        /* HVC at EL2 traps to EL2 */
+    b       .trap_done
+.use_el1_vec:
     msr     VBAR_EL1, x0
     isb
-    smc     #0
+    smc     #0                        /* SMC at EL1 = UNDEF (SMD=1) */
+.trap_done:
     adrp    x0, m_hvc_ok
     add     x0, x0, :lo12:m_hvc_ok
     bl      write_cstr
+    lsr     x1, x19, #2               /* recompute: write_cstr clobbers x0-x2 */
+    and     x1, x1, #3
+    cmp     x1, #2
+    b.ne    .m1_marker
+    mrs     x0, HCR_EL2
+    bl      write_hex16
+    adrp    x0, m_hcr_hit
+    add     x0, x0, :lo12:m_hcr_hit
+    bl      write_cstr
+    adrp    x0, m_el2_ok
+    add     x0, x0, :lo12:m_el2_ok
+    bl      write_cstr
+    adrp    x0, m_ok2
+    add     x0, x0, :lo12:m_ok2
+    bl      write_cstr
+    b       .idle
+.m1_marker:
 
     /* NOTE: PSCI_VERSION over SMC #0 is milestone 2 work — with the reset
      * SCR_EL3.SMD=1 an SMC from EL1 is UNDEFINED and traps back to the EL1
@@ -142,24 +169,54 @@ el2_vectors:
 /* HVC round-trip handler: decode ESR_EL2, report, ERET to ELR_EL2.
  * ESR_EL2.EC (bits[31:26]) == 0x16 (0b010110) => HVC64 from AArch64. */
 el2_sync:
-    mrs     x0, ESR_EL1               /* ESR_EL1 for EL1 traps (ESR_EL2 once
-                                       * milestone 2 installs VBAR_EL2) */
+    mrs     x4, CurrentEL
+    lsr     x4, x4, #2
+    and     x4, x4, #3                /* 2 = EL2 traps, else EL1 (x4: printers
+                                       * clobber x0-x3) */
+    cmp     x4, #2
+    b.ne    .sync_esr1
+    mrs     x0, ESR_EL2
+    b       .sync_have_esr
+.sync_esr1:
+    mrs     x0, ESR_EL1
+.sync_have_esr:
     bl      write_hex16               /* value FIRST — direct, no x19 roundtrip */
     adrp    x0, m_esr_hit
     add     x0, x0, :lo12:m_esr_hit
     bl      write_cstr
+    cmp     x4, #2
+    b.ne    .sync_elr1
+    mrs     x0, ELR_EL2
+    b       .sync_have_elr
+.sync_elr1:
     mrs     x0, ELR_EL1
+.sync_have_elr:
     add     x0, x0, #4                /* skip the faulting instruction so the
                                        * caller resumes AFTER it (an SMC with
                                        * SMD=1 would otherwise re-trap forever) */
+    cmp     x4, #2
+    b.ne    .sync_w_elr1
+    msr     ELR_EL2, x0
+    b       .sync_eret
+.sync_w_elr1:
     msr     ELR_EL1, x0
-    eret                              /* back to ELR_EL1 (SMC + 4) */
+.sync_eret:
+    eret                              /* back to ELR_ELx (trap instr + 4) */
 
 el2_panic:
     adrp    x0, m_panic
     add     x0, x0, :lo12:m_panic
     bl      write_cstr
+    mrs     x4, CurrentEL
+    lsr     x4, x4, #2
+    and     x4, x4, #3
+    cmp     x4, #2
+    b.ne    .panic_esr1
+    mrs     x0, ESR_EL2
+    b       .panic_have
+.panic_esr1:
     mrs     x0, ESR_EL1
+.panic_have:
     bl      write_hex16
     adrp    x0, m_esr_hit
     add     x0, x0, :lo12:m_esr_hit
@@ -176,14 +233,22 @@ write_cstr:
 .wc_loop:
     ldrb    w1, [x2], #1
     cbz     w1, .wc_done
-    ldr     x0, =UART0
-    str     w1, [x0]
+    ldr     x3, =UART0                /* x3, not x0: callers may read x0
+                                       * after the call (it used to return
+                                       * UART0's address) */
+    str     w1, [x3]
     b       .wc_loop
 .wc_done:
     ldp     x1, x2, [sp], #16
     ret
 
-/* write_hex16: x0 = value -> 16 lowercase hex digits (MSB first) */
+/* write_hex16: x0 = value -> 16 lowercase hex digits (MSB first).
+ * Clobbers x0-x3 ONLY (callers keep live state in x4+).  Wave 3l fix:
+ * the old loop reloaded the UART base into x2 — clobbering the value
+ * being printed after the first digit — so every print after the first
+ * emitted 0x9000000 (UART0's own digits).  The base now lives in x3.
+ * Contract: clobbers x0-x3; callers keep live state in x4+ (el2_sync
+ * holds its EL field in x4). */
 write_hex16:
     stp     x1, x2, [sp, #-16]!
     mov     x2, x0
@@ -199,8 +264,8 @@ write_hex16:
 .wh_alpha:
     add     x0, x0, #87               /* 'a' - 10 */
 .wh_emit:
-    ldr     x2, =UART0
-    str     w0, [x2]
+    ldr     x3, =UART0                /* x3, NOT x2: x2 holds the value */
+    str     w0, [x3]
     sub     x1, x1, #4
     cmp     x1, #0
     b.ge    .wh_loop
@@ -211,15 +276,18 @@ write_hex16:
 m_currentel:  .asciz "CurrentEL=0x"
 m_mpidr:      .asciz "MPIDR_EL1=0x"
 m_hcr:        .asciz "HCR_EL2=0x"
-m_esr_hit:    .asciz " <- ESR_EL1, exception round-trip via EL1 vector\n"
+m_esr_hit:    .asciz " <- ESR, exception round-trip via EL vector\n"
+m_hcr_hit:    .asciz " <- HCR_EL2 (EL2 trap controls)\n"
+m_el2_ok:     .asciz "EL2-RT-OK\n"
 m_hvc_ok:     .asciz "TRAP-RT-OK\n"
 m_ok:         .asciz "RING1-M1-OK\n"
+m_ok2:        .asciz "RING1-M2-OK\n"
 m_fail:       .asciz "RING1-M1-FAIL: not at EL1/EL2\n"
 m_fail_psci:  .asciz "RING1-M1-FAIL: PSCI SMC error\n"
-m_panic:      .asciz "RING1-EL2-M1-PANIC\n"
+m_panic:      .asciz "RING1-PANIC\n"
 m_nl:         .asciz "\n"
-m_at_el2:     .asciz "AT-EL2\n"
-m_at_el1:     .asciz "AT-EL1 (qemu booted the flat image at EL1 — EL2 entry needed)\n"
+m_at_el2:     .asciz "AT-EL2 (qemu -M virt,virtualization=on)\n"
+m_at_el1:     .asciz "AT-EL1 (qemu virt default: virtualization=off)\n"
 m_at_el0:     .asciz "AT-EL0\n"
 m_weird:      .asciz "AT-EL?\n"
 

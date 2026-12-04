@@ -3,7 +3,7 @@
 # cortex-a72, the Pi 4 CPU).  Entry _start at 0x40080000 (linker.ld).
 include ../../shared/arm64/Makefile.defs
 
-.PHONY: all qemu-run run verify clean
+.PHONY: all qemu-run run verify verify-m2 qemu-run-el2 clean
 all: kernel.elf
 
 boot.o: boot.S linker.ld
@@ -20,6 +20,15 @@ run: qemu-run
 
 verify: kernel.elf
 	bash tests/verify_m1.sh
+
+# milestone 2: EL2 ('Ring -1') execution — virt's virtualization=on
+# boots the flat image at EL2 (default off = EL1).
+qemu-run-el2: kernel.elf
+	timeout 15 qemu-system-aarch64 -M virt,virtualization=on -cpu $(QEMU_CPU) -m 512M -nographic \
+	  -kernel kernel.elf
+
+verify-m2: kernel.elf
+	bash tests/verify_m2.sh
 
 clean:
 	rm -f *.o kernel.elf
