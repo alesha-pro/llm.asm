@@ -23,7 +23,27 @@ NVPROBE := build/nvprobe
 
 .PHONY: all qwen35-efi iso usb-img media boot verify test-net clean fuzz fuzz-replay nvprobe nvprobe-audit bmnet bmnet-test netprobe netprobe-test bmload test-bmload bmload-test bmb-media bmb-blobs-test bmb bmb-audit bmb-audit-all bmb-sim-m1 bmb-sim-m2 ehsim ehsim-test m3blob m3sim m3hw m3hw-audit m5blob m5sim m5sim-test m5hw m5hw-audit
 
+NET_DEPS := $(wildcard hal/*.inc drivers/net_*/*.inc drivers/usb_xhci/*.inc net/*.inc)
+
+ifeq ($(GPU_DRIVER),amd_polaris10)
+# AMD Polaris: one EFI image with the RLC/MEC/SDMA/SMC microcode linked in, no ESP payloads.
+AMD_FW_DIR ?= /lib/firmware/amdgpu
+POLARIS_FW := $(addprefix build/polaris10_,$(addsuffix .bin,rlc mec ce pfp me sdma sdma1 smc smc_sk k_smc k2_smc))
+
+all: build/BOOTX64.EFI
+
+build/polaris10_%.bin: | build
+	@src="$(AMD_FW_DIR)/polaris10_$*.bin"; \
+	if [ -f "$$src" ]; then cp -f "$$src" $@; \
+	elif [ -f "$$src.zst" ]; then zstd -q -d -f "$$src.zst" -o $@; \
+	elif [ -f "$$src.xz" ]; then xz -d -c "$$src.xz" > $@; \
+	else echo "missing $$src[.zst|.xz]: install linux-firmware or set AMD_FW_DIR"; exit 1; fi
+
+build/BOOTX64.EFI: loader.asm $(wildcard *.inc ui/*.inc $(DRV_DIR)/* drivers/nvidia_ga10x/*.asm tests/*.inc) $(NET_DEPS) $(POLARIS_FW) build/nasm.flags
+	nasm -Wall -Werror $(EFI_RELOC_FLAGS) $(BAREMETAL_DEFINES) $(NASMFLAGS) -f bin $< -o $@
+else
 all: build/BOOTX64.EFI build/libgpu.so
+endif
 
 build:
 	mkdir -p $@
@@ -39,7 +59,6 @@ build/.gsp-chip-$(GSP_CHIP): | build
 build/ga102_blobs.inc: tests/extract_ga102_blobs.py build/.gsp-chip-$(GSP_CHIP) | build
 	python3 $< "$(NVIDIA)" $@ $(GSP_CHIP)
 
-NET_DEPS := $(wildcard hal/*.inc drivers/net_*/*.inc drivers/usb_xhci/*.inc net/*.inc)
 OS_DEPS := $(wildcard os/*.inc)
 
 .PHONY: build/nasm.flags.force
@@ -50,8 +69,10 @@ build/nasm.flags: build/nasm.flags.force | build
 # The flat EFI loader uses intentional absolute relocations, including in its PE fixups.
 EFI_RELOC_FLAGS := -w-reloc-abs-dword -w-reloc-abs-qword
 
+ifneq ($(GPU_DRIVER),amd_polaris10)
 build/BOOTX64.EFI: loader.asm $(wildcard *.inc ui/*.inc $(DRV_DIR)/* drivers/$(GPU_DRIVER)/* tests/*.inc) $(NET_DEPS) build/manifest.inc build/ga102_blobs.inc build/nasm.flags
 	nasm -Wall -Werror $(EFI_RELOC_FLAGS) $(TARGET_DEFINES) $(NASMFLAGS) -f bin $< -o $@
+endif
 
 qwen35/build/qwen35_bm.bin: qwen35/Makefile qwen35/bm_qwen35_main.asm qwen35/bm_qwen35.ld \
 		../../shared/tokenizer.asm ../../shared/constants.inc \

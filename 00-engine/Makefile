@@ -13,6 +13,8 @@ CLI_BUILD := $(or $(TARGET_CLI_BUILD),build)
 # SSE2=1 builds the host programs without AVX (targets/nvidia-gk210.mk sets it).
 SSE2    ?= 0
 
+# Linux-static userland exists only for ISAs that have a kernel pack (NVIDIA SM86/SM89).
+ifneq ($(wildcard $(KERNELS)),)
 LINUX_BINS := \
 	$(BIN)/asm-llm-gpu \
 	$(BIN)/qwen35 \
@@ -21,6 +23,9 @@ LINUX_BINS := \
 	$(BIN)/llm-asm \
 	$(BIN)/asm-llm-gpu-os
 LINUX_BINS := $(filter-out $(addprefix $(BIN)/,$(UNPORTED_BINS)),$(LINUX_BINS))
+else
+LINUX_BINS :=
+endif
 
 # Only targets backed by the loader.asm/r610_rpc.asm bare-metal driver build bin/BOOTX64.EFI
 # (GB20x uses its separate bmb/m3hw/m5hw targets in baremetal/Makefile).
