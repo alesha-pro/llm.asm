@@ -260,6 +260,9 @@ M2 RELEASE_MEM fence signaled rptr=...
     - Groups of 16 tokens read the weights only once per chunk, yet measured slower (19.7 ms).
     - The next step would be register blocking (several rows per lane on the same x) with split K, because the 1024-row matrices yield few workgroups.
   - `/profb` profiles one batched chunk op by op.
+- **M4 pacing**:
+  - The bring-up pauses (5 s at start, 300 ms before each SMC message, 800 ms per clock level) now sit behind `-DPOL_M4_DEBUG`.
+  - By default, levels still go up one at a time, with 20 ms each to settle. M4 waits ~0.3 s in all, instead of ~18 s, and reaches the same 1411/2000 MHz (204 tok/s).
 - Still to do:
   - Batched prefill kernels.
   - Striped attention for positions at 1024 or more.
