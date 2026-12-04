@@ -6,7 +6,8 @@ dispatched and checked out: `out[0]=0x1000 out[255]=0x12FD`. **M2b PASS** as wel
 SDMA0 copies sysmem↔VRAM, and the same kernel writes straight into system RAM
 (`out[255]=0x22FD`). **M2c PASS**: the HAL entry points (`hal/gpu_ops.inc`)
 alone run a 4×256-thread dispatch (`out[1023]=0x3BFD`). **M3a PASS**: the first
-five gfx803 decode kernels match a CPU reference on the card. Each hardware step prints
+five gfx803 decode kernels match a CPU reference on the card. **M3b PASS**: the
+Qwen3.5 decode kernels match a Python reference on the card. Each hardware step prints
 its own result, so a failed boot log tells you which step to fix next.
 
 | | |
@@ -58,7 +59,7 @@ Source: [`polaris_hal.inc`](baremetal/drivers/amd_polaris10/polaris_hal.inc). `p
 | `init_hw` | 1 if M2 to M2c passed at boot |
 | `alloc(bytes, flags)` | `flags & 2`: zeroed WC sysmem, GPU VA == PA. Otherwise: VRAM MC address, 256 B aligned, inside the CPU-visible BAR0 window (`pol_hal_cpu_ptr` gives the CPU address) |
 | `dma_copy(dst, src, bytes)` | `pol_sdma_copy` (SDMA0, synchronous) |
-| `submit_compute(ib_va, dwords)` | PM4 `INDIRECT_BUFFER` on the MEC queue, then a 64-bit `RELEASE_MEM` to `pol_hal_fence_cpu`. Returns the fence value |
+| `submit_compute(ib_va, dwords)` | PM4 `ACQUIRE_MEM` (invalidates the scalar, instruction and vector caches), `INDIRECT_BUFFER` on the MEC queue, then a 64-bit `RELEASE_MEM` to `pol_hal_fence_cpu`. Returns the fence value |
 | `wait_u64(ptr, target)` | spins until `*ptr >= target`, with a 2 s timeout |
 | `fill_launch(ib, code_va, code_bytes, kernarg_va, VGPRs\|SGPRs<<16, LDS bytes)` | writes 39 dwords of PM4 dispatch (block 256×1×1, grid 1×1×1). Patch `POL_LAUNCH_THREADS_X` (+27..29) and `POL_LAUNCH_GRID_X` (+35..37) for other shapes. The kernarg pointer arrives in `s[0:1]` and the workgroup IDs in `s2..s4` |
 | `query_telemetry` | `pol_query_telemetry` (SMC die temperature, GUI busy) |
@@ -99,8 +100,47 @@ M3 k_argmax_fast_p1+p2 id=...7A69
 *** M3a PASS: 5 gfx803 decode kernels match the CPU reference on Polaris ***
 ```
 
+### M3b: Qwen3.5 decode kernels
+
+[`decode_qwen35.s`](kernels/gfx803/decode_qwen35.s) has the kernels of the bare-metal decode path for a dense Q8_0 model (`use_imma = 0`, `batch = 1`, f16 KV cache):
+- `k_embed_q8_fast`
+- `k_gemv_q8_1w`: up to 4 fused projections, residual add, sigmoid gate
+- `k_gemv_q8_swiglu_1w`
+- `k_rmsnorm_swiglu_heads`
+- `k_conv4_l2_fused`
+- `k_delta128_fast`
+- `k_qk_norm_rope_kv` and `_half`
+- `k_attn_gate_128`, `k_attn_gate_256` and their `_half` variants
+
+Each SASS warp becomes one 32-lane half of a wave64 (thread `t` is warp `t >> 5`, lane `t & 31`), so the grids and block sizes are unchanged. Warp reductions are `ds_swizzle` butterflies (`SWAP` 16 to 1). Data written by an earlier dispatch is read with `glc`. Q8_0 quants at any alignment are read with `buffer_load_dwordx3` plus `v_alignbyte_b32`.
+
+There is no readable reference for these kernels besides the SASS, so [`tools/gfx803_testpack.py`](tools/gfx803_testpack.py) implements one in float64 Python. It writes `build/gfx803_tests.bin`: 12 cases with deterministic inputs and expected outputs. The runner in `polaris_m3.inc` allocates each case's buffers (weights and KV caches in VRAM), launches it, and compares every checked buffer:
+
+```
+M3b k_embed_q8_fast  OK   maxerr=...0
+M3b k_gemv_q8_1w res+sig  OK   maxerr=...35A3A044
+M3b k_gemv_q8_1w multi4  OK   maxerr=...3597DDE1
+M3b k_gemv_q8_swiglu_1w  OK   maxerr=...35A3AFAB
+M3b k_rmsnorm_swiglu_heads  OK   maxerr=...341A1BC6
+M3b k_conv4_l2_fused T=1  OK   maxerr=...33F07F29
+M3b k_conv4_l2_fused T=20  OK   maxerr=...342AA275
+M3b k_delta128_fast  OK   maxerr=...334BB3C6
+M3b k_qk_norm_rope_kv_half hd=256  OK   maxerr=...33D05A73
+M3b k_qk_norm_rope_kv hd=128  OK   maxerr=...33A88F02
+M3b k_attn_gate_256_half pos=300  OK   maxerr=...32B4356C
+M3b k_attn_gate_128 pos=2  OK   maxerr=...33351BD0
+*** M3b PASS: gfx803 Qwen3.5 decode kernels match the Python reference ***
+```
+
+The cases cover:
+- GEMV rows that do not fill the last group;
+- projection bounds that split the two halves of one wave;
+- conv4 over two 16-token chunks;
+- 3 delta tokens with the state update;
+- attention over 302 f16 cache positions;
+- an attention warp with no tokens.
+
 Still to do for Qwen3.5 decode:
-- **M3b**: the remaining decode kernels: Q8_0 GEMV, embed, QK-norm + RoPE + KV, gated attention, conv4 + L2, delta128, gated RMSNorm, SwiGLU.
 - **M3c**: a `launch_ex` adapter (args → kernarg, `fill_launch`, a barrier between dependent dispatches) in place of QMD building.
 - **M3d**: end-to-end token generation on the card.
 
@@ -162,6 +202,8 @@ M2 RELEASE_MEM fence signaled rptr=...
 | 20 | Wrong output in the HAL run | Grid patch (`POL_LAUNCH_GRID_X`), V# `num_records` |
 | 30 | Could not upload the gfx803 blob | HAL memory (`M3 out of HAL memory`), SDMA |
 | 31 to 34 | A kernel check failed or timed out | The `M3 <kernel> FAIL maxerr= bad=` line: first wrong index and worst error |
+| 40 | Test pack missing or bad | `M3b test pack missing or bad`: rebuild `build/gfx803_tests.bin` |
+| 41 and up | Test case `step - 40` failed or timed out | The `M3b <case> FAIL maxerr= buf= bad=` line: the buffer (in the order of the case in `gfx803_testpack.py`) and the first wrong element |
 
 ## What hardware bring-up showed
 
@@ -173,8 +215,11 @@ M2 RELEASE_MEM fence signaled rptr=...
 6. `CP_MEC_ME1_HEADER_DUMP` reads `DEADBEEF` even when the MEC runs correctly, so it is not a health signal on Polaris.
 7. **AGP aperture accesses are not snooped.** The routing is correct (data matches after `WBINVD`), but the GPU misses dirty CPU lines, and the CPU keeps stale lines after GPU writes. Mapping the pool WC fixes this with no flushes.
 8. **The context-0 GART is open.** The PTE reads back correctly, there is no protection fault, and yet SDMA reads a constant (`0x69329800`) that is neither the pool data nor VRAM at that offset. Suspects: the VBIOS left `SYSTEM_APERTURE_LOW=HIGH=0`, `VM_L2` state, or the snoop/system path in BIF. The attempt (with diagnostics) is in commit `870e795`. A working snooped GART would let the CPU keep the pool cached (faster CPU reads).
+9. **Dispatches need f16 denormals.** With `FLOAT_MODE = 0` in `COMPUTE_PGM_RSRC1`, `v_cvt_f32_f16` flushes subnormal halfs to zero. Q8_0 block scales can be subnormal, so the GEMV rows holding one came out slightly wrong. `fill_launch` now sets `FLOAT_MODE = 0xC0` (keep f16/f64 denormals, flush f32 ones), as LLVM does for gfx8.
+10. **Caches between submits.** A kernel at a reused address, kernargs rewritten at the same VA, or inputs written by the CPU can be stale in the scalar (K$), instruction or vector L1 caches. Each HAL submit starts with `ACQUIRE_MEM` (`TCL1 | TC | SH_KCACHE | SH_ICACHE`), as Linux's `gfx_v8_0_emit_mem_sync_compute` does. Inside a kernel, a VGPR that a pending `buffer_store` reads needs `s_waitcnt expcnt(0)` before it is overwritten.
 
 ## Next milestones
 
 - **Optional**: a snooped GART (finding 8) for cached CPU access to the pool, and a larger pool or 64-bit `AllocatePages` placement for model staging.
-- **M3**: `kernels/gfx803/` decode pack (`k_embed`, `k_rmsnorm`, `k_gemv_q8`, `k_rope`, `k_attn`, `k_swiglu`, `k_argmax`), plus the QWEN35 bridge for the HUD.
+- **M3c**: run the qwen35 engine's decode graph on the card. A `launch_ex` adapter copies `args` into a kernarg slot and emits `fill_launch` into one IB, with a barrier (`CS_PARTIAL_FLUSH` + `ACQUIRE_MEM`) between dependent dispatches. It runs with `use_imma = 0`.
+- **M3d**: end-to-end token generation, then prefill (`batch > 1` kernels) and speed work (DPP reductions, wider loads).

@@ -282,6 +282,9 @@ gpu_probe:
     test eax,eax
     jz .done
     call pol_run_m3
+    cmp qword [pol_m3_code],0
+    je .done
+    call pol_run_m3b
     jmp .done
 .no_mmio:
     lea rdi,[k_pol_nommio]
