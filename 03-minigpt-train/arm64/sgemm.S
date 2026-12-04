@@ -33,7 +33,7 @@
 
     .globl tp_init
 tp_init:
-    mov     x0, #1                      /* v1 pool: 1 worker slot (the caller) */
+    mov     x0, #1                      /* v1 pool: caller only */
     ret
     .globl tp_shutdown
 tp_shutdown:
@@ -43,7 +43,9 @@ tp_get_threads:
     mov     x0, #1
     ret
 
-/* tp_run(fn x0, arg x1): the caller is the whole pool. */
+/* tp_run(fn x0, arg x1): the caller is the whole pool.
+   pool.S carries a working-in-progress clone/futex v2 (arena stacks,
+   gen/done protocol) — see README wave 3c note; not linked yet. */
     .globl tp_run
 tp_run:
     stp     x29, x30, [sp, #-16]!

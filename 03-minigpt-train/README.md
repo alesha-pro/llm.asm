@@ -402,6 +402,24 @@ tolerance, not x86 bit parity) is ISA-agnostic.
   threshold raised to 1.2e-2 with a written reason: all-equal LN gains
   + zero emb row + causal-mask tail make a few dw columns cancel
   catastrophically — f64 ref exact 0 vs f32 kernel rounding).
+- `arm64/pool.S` — **wave 3d (WIP, unlinked)**: v2 clone/futex
+  pool — full protocol implemented (gen/done cumulative, per-tid
+  dp_scratch/gn_part in kernels.S, ldaxr/stlxr on A72, threads.S-proven
+  clone arg shapes, lazy self-init from tp_run).  It builds and is
+  syntax-checked by `make pool.o` but stays out of the link until the
+  open defect is closed: under both gdb and strace the 3rd spawn
+  iteration sees its mmap return junk (x0=3/0 while strace records only
+  one correct 512 KiB mmap) and the caller's callee-saved set reads back
+  as the rmsnorm job frame — the signature so far points at the test
+  harness's frameless _start (raw initial sp over the auxv strings)
+  colliding with deeper pool frames, not at the futex protocol itself.
+  v1 pass-through stubs in sgemm.S keep 39/39 green in the meantime.
+  `avail` from sys_detect_cpus=3 on this box (nproc=4) — the affinity
+  popcount path deserves a look during the next attempt; a standalone
+  `pool_test.S` (own reserved stack, no harness) is the planned
+  repro matrix.  Pi4 upside estimate: sgemm-dominated step → up to ~3-4×
+  on the 4-core A72 once it lands; the trainer already prints the live
+  count via tp_get_threads.
 - Next up: tui.asm, the self-dump gnorm bisection, then the real thread
   pool (clone/futex) — single-thread v1 already keeps the whole engine
   at 35 ms on the toy shape.

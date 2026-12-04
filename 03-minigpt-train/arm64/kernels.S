@@ -1086,6 +1086,7 @@ mb_worker:                              /* x0 tid x1 nt x2 job */
        200 dv_bh  — dP scratch: .bss dp_scratch (v1, one T-row) */
     mov     x19, x2
     str     x2, [sp, #96]
+    str     x0, [sp, #104]              /* tid — dp_scratch is per-tid now */
     ldr     x23, [x19, #NJ_H]
     ldr     x24, [x19, #NJ_T]
     ldr     x25, [x19, #NJ_HD]
@@ -1178,7 +1179,9 @@ mb_worker:                              /* x0 tid x1 nt x2 job */
     ldr     x16, [sp, #176]
     add     x16, x16, x17               /* p_row */
     adrp    x15, dp_scratch
-    add     x15, x15, :lo12:dp_scratch  /* dP row */
+    add     x15, x15, :lo12:dp_scratch
+    ldr     x9, [sp, #104]
+    add     x15, x15, x9, lsl #14       /* per-tid dP row (v2 pool) */
     /* pass 1: for j<=i: dP[j]=dot(do_i,v_j); dv_j += p_row[j]*do_i */
     mov     x1, xzr                     /* j */
     ldr     x2, [sp, #168]              /* v_j */
@@ -1404,8 +1407,17 @@ tp_grad_norm:                           /* grads x0, n x1 -> s0 */
     mov     x0, x8
     add     x1, sp, #16                 /* job at sp+16 — past the saved pair */
     bl      tp_run
+    bl      tp_get_threads              /* live thread count (v1 stub: 1) */
+    mov     x12, x0
+    fmov    d0, xzr
     adrp    x9, gn_part
-    ldr     d0, [x9, #:lo12:gn_part]
+    add     x9, x9, :lo12:gn_part
+    mov     x11, xzr
+3:  ldr     d1, [x9, x11, lsl #3]
+    fadd    d0, d0, d1
+    add     x11, x11, #1
+    cmp     x11, x12
+    b.lt    3b
     fsqrt   d0, d0
     fcvt    s0, d0
     ldp     x29, x30, [sp], #48
@@ -1434,7 +1446,9 @@ gn_worker:                              /* f64 pair-accum; partial to gn_part */
     b       1b
 2:  faddp   v0.2d, v0.2d, v0.2d
     adrp    x9, gn_part
-    str     d0, [x9, #:lo12:gn_part]
+    add     x9, x9, :lo12:gn_part
+    add     x9, x9, x0, lsl #3          /* x0 = tid still live: per-thread slot */
+    str     d0, [x9]
     ret
 
     .set CJ_SP, 16
@@ -1502,8 +1516,8 @@ compute_lr:                             /* step x0, total x1, warmup x2, s0=max 
     .bss
     .align 6
     .globl dp_scratch
-dp_scratch: .space 16384                /* dP row: T <= 4096 (v1 pool only) */
-gn_part:    .space 64
+dp_scratch: .space 131072               /* 8 x 16 KiB per-tid dP rows (pool v2) */
+gn_part:    .space 64                   /* 8 per-tid f64 partials (pool v2) */
     .section .rodata
     .balign 8
 kd_tab:
