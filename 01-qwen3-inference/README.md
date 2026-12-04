@@ -313,7 +313,16 @@ Zero-libc static AArch64 ELF — a complete port of this phase, token-identical 
   SIGILLs there (verified natively, rc=132).  `make test ISA=vXX` picks the matching
   `QEMU_CPU` automatically.  Switching ISA without cleaning is now refused at parse
   time (`.isa-stamp` in each project): stale objects would silently mix ISAs — run
-  `make clean` first; clean resets the stamp.  Bare-metal stage-8 goldens were
+  `make clean` first; clean resets the stamp.
+  **Runtime ISA gate (wave 3i):** v82+ binaries also check at startup —
+  `shared/arm64/cpucheck.S` walks the entry auxv (AT_HWCAP bit 20 =
+  `HWCAP_ASIMDDP`, AT_HWCAP2 bit 13 = `HWCAP2_I8MM`; positions from glibc's
+  `asm/hwcap.h`, cross-checked against qemu-aarch64 cortex-a72/a76/a710/max
+  and native-A72 dumps) and on a CPU without FEAT_DotProd prints the shared
+  diagnostic and exits 4 instead of SIGILLing on the first SDOT — verified
+  natively on the Pi4 (A72): `error: CPU lacks FEAT_DotProd …` + rc=4, while
+  `-cpu cortex-a76` passes the gate and runs the full test suite.  The 03
+  trainer links no matmul.o (no ISA-guarded path), so it needs no gate.  Bare-metal stage-8 goldens were
   reproduced bit-for-bit on the old semantics-identical v82 build, and the sdot
   re-run closed the follow-up in wave 3h: the v82 kernel (2 SDOTs in matmul.o)
   passes every @EL1 golden stage under `qemu-system-aarch64 -cpu cortex-a76` —

@@ -3,7 +3,7 @@
 
 include ../../shared/arm64/Makefile.defs
 
-CORE := syscalls math matmul threads tokenizer transformer
+CORE := syscalls math matmul threads tokenizer transformer cpucheck
 OBJS := $(addsuffix .o,$(CORE))
 
 .PHONY: all test clean

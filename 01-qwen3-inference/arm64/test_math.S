@@ -39,6 +39,24 @@
     .globl _start
 
 _start:
+.if ISA_DOTPROD
+    /* wave 3i: runtime ISA gate (see main.S) — v82+ test binaries also
+     * link matmul.o's SDOT path, so gate them identically. */
+    mov     x0, sp
+    bl      cpu_check_dotprod
+    cbnz    w0, 1f
+    mov     x0, #2                          /* fd = stderr */
+    adrp    x1, msg_nodp
+    add     x1, x1, :lo12:msg_nodp
+    adrp    x2, msg_nodp_len
+    ldr     w2, [x2, :lo12:msg_nodp_len]
+    mov     x8, #64
+    svc     #0
+    mov     x0, #4
+    mov     x8, #94
+    svc     #0
+1:
+.endif
     adrp    x19, in_block
     add     x19, x19, :lo12:in_block
     adrp    x22, out_block

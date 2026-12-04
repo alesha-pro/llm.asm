@@ -48,6 +48,26 @@ _start:
     ldr     x19, [sp]                       /* argc */
     add     x20, sp, #8                     /* argv */
 
+.if ISA_DOTPROD
+    /* wave 3i: runtime ISA gate — this v82+ build compiles the SDOT q8
+     * dot path; on an A72-class CPU (no FEAT_DotProd) fail with the
+     * shared diagnostic + exit 4 instead of SIGILLing on the first SDOT. */
+    mov     x0, sp
+    bl      cpu_check_dotprod
+    cbnz    w0, 1f
+    mov     x0, #2                          /* fd = stderr */
+    adrp    x1, msg_nodp
+    add     x1, x1, :lo12:msg_nodp
+    adrp    x2, msg_nodp_len
+    ldr     w2, [x2, :lo12:msg_nodp_len]
+    mov     x8, #64
+    svc     #0
+    mov     x0, #4
+    mov     x8, #94
+    svc     #0
+1:
+.endif
+
     /* ---- default CLI options (.bss starts zeroed; set the non-zero ones) ---- */
     adrl    x8, opt_prompt
     adrl    x9, def_prompt
