@@ -102,6 +102,7 @@ k_hlth_m35:      db `Qwen3.5-35B-A3B-Q4_K_M`,0
 k_hlth_m08:      db `Qwen3.5-0.8B-Q8_0`,0
 k_hlth_gpu:      db `","gpu":"RTX 3090 GA102","temp_c":`,0
 k_hlth_ps:       db `,"pstate":`,0
+k_hlth_pkg:      db `,"pkg_w":`,0
 k_hlth_vu:       db `,"vram_used_mib":`,0
 k_hlth_vt:       db `,"vram_total_mib":`,0
 k_hlth_cu:       db `,"ctx_used":`,0

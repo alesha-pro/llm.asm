@@ -1214,6 +1214,16 @@ http_send_health:
     ; temp_c
     mov eax,[hud_temp_c]
     call http_buf_u64
+    ; pkg_w: the SMC package power estimate (Polaris; 0 elsewhere)
+%ifdef GPU_TARGET_POLARIS
+    push rdi
+    call pol_read_pkg_w
+    pop rdi
+%endif
+    lea rsi,[k_hlth_pkg]
+    call http_buf_puts
+    mov eax,[hud_pkg_w]
+    call http_buf_u64
     lea rsi,[k_hlth_ps]
     call http_buf_puts
     mov eax,[hud_pstate_num]

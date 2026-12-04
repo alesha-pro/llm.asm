@@ -274,10 +274,25 @@ M2 RELEASE_MEM fence signaled rptr=...
   - At ~1100 tokens: 227.5 tok/s with stripes, 184.1 tok/s with the vector kernel. Both answers are correct.
   - M3b has cases for both kernels and now takes `grid_z` (packed as `grid_y | grid_z << 16`).
   - Test commands: `/fill` adds ~1035 filler tokens to the context; `/stripes` switches between the striped and vector paths.
-- **PowerTune (measured, not enabled) and AVFS (enabled)**:
+- **PowerTune and AVFS (both enabled)**:
   - On Linux this board caps package power at 175 W (`power1_cap`). With AVFS it runs level 7 (1411 MHz) at 1193 mV VDDGFX. Bare metal uses the DPM table's base voltage, 1150 mV.
-  - `-DPOL_M4_POWERTUNE` sends Linux's PowerTune sequence after DPM: `EnableCac` 0x53, `TDCLimitEnable` 0x169, `PkgPwrLimitEnable` 0x185, then `PkgPwrSetLimit` 0x187 at 175 W in 8.8.
-  - The SMC accepts all four, and decode speed holds (202 against 204 tok/s). But without the CAC/DIDT weights Linux programs, it estimates ~83 W at idle (0 W without `EnableCac`). The limit would act on an uncalibrated estimate, so the sequence stays off by default.
+  - PowerTune is on by default (`-DPOL_M4_NO_POWERTUNE` turns it off). After DPM starts, M4 follows Linux's `smu7_enable_didt_config`, `smu7_enable_smc_cac`, `smu7_enable_power_containment` and `smu7_power_control_set_level`:
+    1. `GCCACConfig_Polaris10`: 20 command writes to `GC_CAC_CNTL` (`GC_CAC_IND_INDEX` 0x129a / `DATA` 0x129b, index 0) in each of the 4 shader engines, selected with `GRBM_GFX_INDEX`;
+    2. the DIDT registers of SQ, DB, TD and TCP (`DIDT_IND_INDEX` 0x3280 / `DATA` 0x3281: control, OCP, stall, tuning, weights), as Linux left them, each block's `CTRL0` last;
+    3. `Didt_Block_Function` 0x301 with 0x01050303 (SQ, TCP, TD and DB on);
+    4. `EnableCac` 0x53, `TDCLimitEnable` 0x169, `PkgPwrLimitEnable` 0x185, `PkgPwrSetLimit` 0x187 at 175 W, and `OverDriveSetTargetTdp` 0x188 at the VBIOS PowerTune table's `usTDP` (145 W), all in 8.8.
+  - `tools/polaris_dpm_capture.py` reads the 36 DIDT registers from `amdgpu_regs_didt` and the TDP from the VBIOS PowerPlay table.
+  - `/health` now has `pkg_w`: each request asks the SMC for its package power estimate (`GetCurrPkgPwr`).
+  - The estimate is calibrated. Measured with a wall meter, GPU idle at the forced top clocks (1411/2000 MHz on Linux), one CPU core busy on Linux to match bare metal's spinning core:
+
+    | | Wall | SMC estimate |
+    |---|---|---|
+    | Linux, GPU idle at auto clocks | 77.5 W | 33 W |
+    | Linux, forced top clocks | 121 W | 56 W |
+    | Bare metal, forced top clocks | 160 W | 96 W |
+
+    Bare metal reads 40 W more than Linux in the estimate and 39 W more at the wall, so the difference is real, not an estimation error. The likely cause is clock gating (MGCG/CGCG), which Linux turns on and bare metal does not have yet.
+  - With PowerTune, M3a/M3b pass, decode stays at 203.8 tok/s and prefill at 22 ms for 23 tokens; this model never reaches the limit.
   - `API_GetSclkFrequency` returns an average. With the 20 ms settle of M4c it reads below each level (~1280 MHz at the top), with or without PowerTune. Decode confirms the clock is at full speed.
   - M4 now prints the SMC's package power estimate (`pkg(W)`).
   - AVFS is on by default (`-DPOL_M4_NO_AVFS` turns it off). It follows `polaris10_thermal_avfs_enable`, between the thermal alert and the fan table:
@@ -287,9 +302,9 @@ M2 RELEASE_MEM fence signaled rptr=...
   - Its tables come with the capture. BTCGB/AVFSGB and `MaxVoltage` are inside the DPM table, already captured. `AvfsMeanNSigma` and `AvfsSclkOffsetTable` (header fields 26 and 27) are now their own regions. `tools/polaris_dpm_capture.py` also emits the droop argument and the CKS-off flag.
   - No `PerformBtc`: Linux leaves `avfs_btc_param` at 0 on Polaris, so it never sends it.
   - Result: M4 reads `FEATURE_STATUS.AVS_ON` = 1 (printed as `avfs=`). Levels 3–6 run 100–175 mV lower (level 4: 1006 against 1181 mV), and level 7 runs at 1162 mV (1150 without; Linux 1193). M3a/M3b pass, decode stays at 203.8 tok/s, and `/prof` is unchanged (4.6 ms per token).
-  - The SMC's `GetCurrPkgPwr` still reads 0 W without `EnableCac`, so the power saving is not measured.
+  - AVFS's power saving is not measured yet (`pkg_w` with and without it, under load).
 - Still to do:
   - Faster batched GEMVs: x loaded straight into LDS (LDS DMA) to free the tile staging VGPRs.
-  - PowerTune with calibrated CAC weights.
+  - Clock gating (MGCG/CGCG, as Linux): about 40 W at idle with the clocks at the top.
   - Prompts of 16 tokens or more in one graph, which needs the HMMA/prefill kernels.
   - Speed: fewer barriers between independent dispatches, DPP reductions, wider loads.
