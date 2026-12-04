@@ -384,3 +384,10 @@ reserve_align 4096
 net_tcp_rx_bufs:    resb 32 * 24576
 reserve_align 4096
 net_tcp_tx_bufs:    resb 32 * 16384
+; console log ring (GET /log) and injected input (POST /cmd)
+CON_LOG_SIZE        equ 1 << 18
+con_log:            resb CON_LOG_SIZE
+con_log_pos:        resq 1
+con_inj_buf:        resb 256
+con_inj_len:        resd 1
+con_inj_pos:        resd 1
