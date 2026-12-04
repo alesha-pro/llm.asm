@@ -487,3 +487,10 @@ ag_arg_find:        resb 4096
 reserve_align 4096
 ag_tmp_val:         resb 16384
 %endif
+; console log ring (GET /log) and injected input (POST /cmd)
+CON_LOG_SIZE        equ 1 << 18
+con_log:            resb CON_LOG_SIZE
+con_log_pos:        resq 1
+con_inj_buf:        resb 256
+con_inj_len:        resd 1
+con_inj_pos:        resd 1

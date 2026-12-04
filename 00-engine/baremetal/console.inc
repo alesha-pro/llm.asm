@@ -25,6 +25,15 @@ serial_init:
 emit_serial_only:
     push rdx
     push rax
+    ; every console byte also goes to the log ring (GET /log). RIP-relative
+    ; base: the image is relocated and [label+reg] would not be.
+    push rcx
+    mov rdx,[con_log_pos]
+    and edx,CON_LOG_SIZE - 1
+    lea rcx,[con_log]
+    mov [rcx+rdx],al
+    inc qword [con_log_pos]
+    pop rcx
     mov dx,0x3fd
 .wait:
     in al,dx
@@ -497,6 +506,15 @@ read_key_dual:
     push rdx
     push r12
 .poll:
+    ; a line queued by POST /cmd is typed before the keyboard is read
+    mov ebx,[con_inj_pos]
+    cmp ebx,[con_inj_len]
+    jae .no_inj
+    lea rax,[con_inj_buf]
+    mov al,[rax+rbx]
+    inc dword [con_inj_pos]
+    jmp .done
+.no_inj:
     ; 1. Check COM1 UART RX ready
     mov dx,0x3fd
     in al,dx

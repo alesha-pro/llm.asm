@@ -217,6 +217,132 @@ json_escape_append:
 ;                  rcx=body_ptr, r8d=body_len)
 ; Sends HTTP/1.1 response with Content-Length + Connection: close.
 ; ----------------------------------------------------------------------------
+; ----------------------------------------------------------------------------
+; http_send_log(rdi = tcb): 200 text/plain with the console log ring, oldest
+; byte first (the last CON_LOG_SIZE bytes once it has wrapped). Header
+; X-Log-Pos: total bytes logged so far.
+; ----------------------------------------------------------------------------
+http_send_log:
+    push rbx
+    push r12
+    push r13
+    push r14
+    mov rbx,rdi
+    lea r14,[http_hdr_buf+1020]         ; http_buf_puts bound
+    mov r12,[con_log_pos]
+    mov r13,r12
+    cmp r13,CON_LOG_SIZE
+    jbe .len
+    mov r13d,CON_LOG_SIZE
+.len:
+    lea rdi,[http_hdr_buf]
+    lea rsi,[k_http_200]
+    call http_buf_puts
+    lea rsi,[k_http_ct_hdr]
+    call http_buf_puts
+    lea rsi,[k_ct_text]
+    call http_buf_puts
+    lea rsi,[k_http_crlf]
+    call http_buf_puts
+    lea rsi,[k_http_logpos]
+    call http_buf_puts
+    mov rax,r12
+    call http_buf_u64
+    lea rsi,[k_http_crlf]
+    call http_buf_puts
+    lea rsi,[k_http_close_cl]
+    call http_buf_puts
+    mov eax,r13d
+    call http_buf_u64
+    lea rsi,[k_http_hdr_end]
+    call http_buf_puts
+    lea rsi,[http_hdr_buf]
+    mov rdx,rdi
+    sub rdx,rsi
+    mov rdi,rbx
+    call tcp_send
+    test eax,eax
+    jz .out
+    cmp r12,CON_LOG_SIZE
+    jbe .linear
+    ; wrapped: [pos & mask, end) then [0, pos & mask)
+    mov rax,r12
+    and eax,CON_LOG_SIZE - 1
+    mov r13d,eax
+    lea rsi,[con_log]
+    add rsi,rax
+    mov edx,CON_LOG_SIZE
+    sub edx,eax
+    mov rdi,rbx
+    call tcp_send
+    test eax,eax
+    jz .out
+    test r13d,r13d
+    jz .out
+.linear:
+    mov rdi,rbx
+    lea rsi,[con_log]
+    mov edx,r13d
+    call tcp_send
+.out:
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; http_queue_cmd(rdi = tcb, rsi = body, ecx = len): queue the body (up to 254
+; bytes, stopping at CR/LF) as one console input line, ended by CR.
+; 202 when queued, 409 while a previous line is still being typed.
+; ----------------------------------------------------------------------------
+http_queue_cmd:
+    push rbx
+    mov rbx,rdi
+    mov eax,[con_inj_pos]
+    cmp eax,[con_inj_len]
+    jb .busy
+    cmp ecx,254
+    jbe .copy_n
+    mov ecx,254
+.copy_n:
+    xor edx,edx
+.copy:
+    cmp edx,ecx
+    jae .copied
+    mov al,[rsi+rdx]
+    cmp al,13
+    je .copied
+    cmp al,10
+    je .copied
+    lea rdi,[con_inj_buf]
+    mov [rdi+rdx],al
+    inc edx
+    jmp .copy
+.copied:
+    lea rdi,[con_inj_buf]
+    mov byte [rdi+rdx],13
+    inc edx
+    mov dword [con_inj_pos],0
+    mov [con_inj_len],edx
+    mov rdi,rbx
+    lea rsi,[k_http_202]
+    lea rdx,[k_ct_text]
+    lea rcx,[k_cmd_queued]
+    mov r8d,K_CMD_QUEUED_LEN
+    call http_send_simple
+    pop rbx
+    ret
+.busy:
+    mov rdi,rbx
+    lea rsi,[k_http_409]
+    lea rdx,[k_ct_text]
+    lea rcx,[k_cmd_busy]
+    mov r8d,K_CMD_BUSY_LEN
+    call http_send_simple
+    pop rbx
+    ret
+
 http_send_simple:
     push rbx
     push r12
@@ -1425,11 +1551,34 @@ http_tools_allowed:
 
 ; Generate two independent hardware-random words once during NIC startup.
 ; Keep protected routes closed if CPUID or either RDRAND retry loop fails.
+; A test build may fix the token instead: -DHTTP_TOKEN_HI=0x.. -DHTTP_TOKEN_LO=0x..
+; (two 64-bit words, 32 hex digits), so a remote test loop knows it.
 http_init_token:
     cmp byte [http_token],0             ; network reinitialization in the same boot
     jne .ready
     push rbx
     lea rdi,[http_token]
+%ifdef HTTP_TOKEN_HI
+    lea rsi,[k_hex_digits]
+    mov rax,HTTP_TOKEN_HI
+    call .fixed
+    mov rax,HTTP_TOKEN_LO
+    call .fixed
+    mov byte [rdi],0
+    pop rbx
+    ret
+.fixed:
+    mov ecx,16
+.fnib:
+    rol rax,4
+    mov edx,eax
+    and edx,15
+    mov dl,[rsi+rdx]
+    mov [rdi],dl
+    inc rdi
+    loop .fnib
+    ret
+%endif
     mov eax,1
     cpuid
     bt ecx,30
@@ -1798,6 +1947,19 @@ http_try_handle:
     jmp .finish_conn
 
 .chk_models:
+    ; GET /log: the console log ring (text/plain, oldest byte first)
+    mov rdi,[rsp+16]
+    mov esi,[rsp+24]
+    lea rdx,[k_p_log]
+    call http_slice_eq
+    test eax,eax
+    jz .chk_models2
+    test ebp,HTTP_AUTHORIZED            ; the console shows the token
+    jz .unauthorized
+    mov rdi,rbx
+    call http_send_log
+    jmp .finish_conn
+.chk_models2:
     ; GET /v1/models (dynamic GGUF model name when available!)
     mov rdi,[rsp+16]
     mov esi,[rsp+24]
@@ -1910,6 +2072,23 @@ http_try_handle:
     test eax,eax
     jz .not_found
 
+    ; POST /cmd: the body is typed at the console as one line (chat input
+    ; or a /command); its output lands in GET /log
+    mov rdi,[rsp+16]
+    mov esi,[rsp+24]
+    lea rdx,[k_p_cmd]
+    call http_slice_eq
+    test eax,eax
+    jz .chk_chat
+    test ebp,HTTP_AUTHORIZED
+    jz .unauthorized
+    mov rsi,r12
+    add rsi,[rsp+40]                    ; body_ptr
+    mov ecx,[rsp+32]                    ; body_len
+    mov rdi,rbx
+    call http_queue_cmd
+    jmp .finish_conn
+.chk_chat:
     ; POST /v1/chat/completions
     mov rdi,[rsp+16]
     mov esi,[rsp+24]
