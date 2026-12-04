@@ -82,6 +82,17 @@ pol_fw_k2_smc:
 pol_fw_k2_smc_end:
 POL_FW_K2_SMC_SIZE equ (pol_fw_k2_smc_end - pol_fw_k2_smc)
 
+; --- gfx803 kernel pack (kernels/gfx803, built by tools/build_gfx803.py) -------
+align 256, db 0
+pol_g803_blob:
+    incbin "build/gfx803_kernels.bin"
+align 16, db 0
+pol_m3_absmask:   times 4 dd 0x7fffffff
+pol_m3_f1:        dd 0x3f800000         ; 1.0
+pol_m3_f3:        dd 0x40400000         ; 3.0
+pol_m3_invdim:    dd 0x3a800000         ; 1/1024
+pol_m3_eps:       dd 0x358637bd         ; 1e-6
+
 ; --- Strings -----------------------------------------------------------------
 k_pol_none:    db `GPU: no AMD Polaris (1002:67df/6fdf/67c4/67c7) found\r\n`,0
 k_pol_nommio:  db `POLARIS: BAR0/BAR5 not assigned or not described by firmware\r\n`,0
@@ -179,6 +190,18 @@ k_pol_sdma_tmo: db `M2b SDMA fence TIMEOUT fence=`,0
 k_pol_sdma_seq: db ` want=`,0
 k_pol_m2c_pass: db `*** M2c PASS: HAL alloc/dma_copy/fill_launch/submit/wait_u64 - 1024 gfx803 threads *** out[1023]=`,0
 k_pol_hfence:  db ` HAL fence=`,0
+k_pol_m3_up:   db `M3 gfx803 kernel pack uploaded to VRAM at `,0
+k_pol_m3_va:   db `M3 k_vec_add_128    `,0
+k_pol_m3_rn:   db `M3 k_rmsnorm_256    `,0
+k_pol_m3_gv:   db `M3 k_gemv_f32_4w    `,0
+k_pol_m3_am:   db `M3 k_argmax_fast_p1+p2 `,0
+k_pol_m3_ok:   db `OK  `,0
+k_pol_m3_fail: db `FAIL`,0
+k_pol_m3_err:  db ` maxerr=`,0
+k_pol_m3_bad:  db ` bad=`,0
+k_pol_m3_id:   db `id=`,0
+k_pol_m3_oom:  db `M3 out of HAL memory`,0
+k_pol_m3_pass: db `*** M3a PASS: 5 gfx803 decode kernels match the CPU reference on Polaris ***`,0
 k_pol_wbr:     db `rptr_report=`,0
 k_pol_fence:   db ` fence(BAR)=`,0
 k_pol_fmm:     db ` fence(MM_DATA)=`,0
@@ -219,6 +242,15 @@ pol_sys_cur:      dq 0                  ; HAL sysmem bump allocator
 pol_sys_end:      dq 0
 pol_hal_seq:      dq 0                  ; last submit fence value
 pol_gpu_ops:      times 8 dq 0          ; hal/gpu_ops.inc vtable (pol_hal_publish)
+pol_m3_code:      dq 0                  ; gfx803 blob in VRAM
+pol_m3_karg:      dq 0
+pol_m3_ib:        dq 0
+pol_m3_w0:        dq 0
+pol_m3_seed:      dd 0
+pol_m3_maxerr:    dd 0
+pol_m3_bad:       dd 0
+pol_m3_fails:     db 0
+align 8, db 0
 pol_hal_pkt:      times 16 dd 0
 align 16, db 0
 pol_sdma_pkt:     times 512 dd 0

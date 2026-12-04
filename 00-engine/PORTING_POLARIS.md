@@ -5,7 +5,8 @@ Pentium G4400, UEFI GOP, no Linux running). The 256-thread gfx803 smoke kernel
 dispatched and checked out: `out[0]=0x1000 out[255]=0x12FD`. **M2b PASS** as well:
 SDMA0 copies sysmem↔VRAM, and the same kernel writes straight into system RAM
 (`out[255]=0x22FD`). **M2c PASS**: the HAL entry points (`hal/gpu_ops.inc`)
-alone run a 4×256-thread dispatch (`out[1023]=0x3BFD`). Each hardware step prints
+alone run a 4×256-thread dispatch (`out[1023]=0x3BFD`). **M3a PASS**: the first
+five gfx803 decode kernels match a CPU reference on the card. Each hardware step prints
 its own result, so a failed boot log tells you which step to fix next.
 
 | | |
@@ -14,7 +15,7 @@ its own result, so a failed boot log tells you which step to fix next.
 | Driver | [`baremetal/drivers/amd_polaris10/`](baremetal/drivers/amd_polaris10/) |
 | SKUs | `1002:67df` RX 470/480/570/580/590, `1002:6fdf` RX 580 2048SP, `1002:67c4` WX 7100, `1002:67c7` WX 5100 |
 | Firmware | `polaris10_{smc,smc_sk,k_smc,k2_smc,rlc,ce,pfp,me,mec,sdma,sdma1}.bin` from linux-firmware, linked into the EFI image (~950 KiB) |
-| Not covered | Polaris 11/12 (RX 460/550/560: different firmware), SDMA1, a snooped GART, the LLM kernel pack |
+| Not covered | Polaris 11/12 (RX 460/550/560: different firmware), SDMA1, a snooped GART, most of the LLM kernel pack (see M3) |
 
 ## How it works
 
@@ -75,6 +76,34 @@ M2b SDMA VRAM->sysmem 1 MiB OK first=...5A5A0000
 *** M2c PASS: HAL alloc/dma_copy/fill_launch/submit/wait_u64 - 1024 gfx803 threads *** out[1023]=3BFD
 ```
 
+## M3: gfx803 kernel pack
+
+The kernels live in [`kernels/gfx803/`](kernels/gfx803/) as LLVM AMDGPU assembly. [`tools/build_gfx803.py`](tools/build_gfx803.py) assembles them with `llvm-mc -mcpu=gfx803`, extracts `.text` into `build/gfx803_kernels.bin`, and writes `build/gfx803_kernels.inc` (blob offset, VGPRs|SGPRs, LDS bytes and block size per kernel) from the `// @k` lines. The Makefile runs it, and the blob is linked into the EFI image.
+
+**Same arguments as the SASS kernels.** Kernarg byte `N` is SASS `c0[0x160 + N]`, so the host graph's `args` block can be passed unchanged. Each kernel builds raw buffer descriptors from its 64-bit pointers (stride 0, `num_records 0xffffffff`, `dword3 0x27fac`) and never uses FLAT. DS instructions need `m0 = -1` on gfx8. Reductions go through LDS for now (no DPP yet).
+
+M3a, checked on the card by `polaris_m3.inc` against a scalar SSE reference:
+
+| Kernel | Test | Result |
+|---|---|---|
+| `k_vec_add_128` | n = 4100 | exact |
+| `k_rmsnorm_256` | 2 × 1024, eps 1e-6 | max rel. err ≈ 1e-7 |
+| `k_gemv_f32_4w` | M0 = 96 (+ W1 row), K = 1024, batch 2, W0 in VRAM | max rel. err ≈ 7.6e-6 |
+| `k_argmax_fast_p1` + `p2` | vocab 50000, planted max + later tie | id 31337 (lowest index wins) |
+
+```
+M3 k_vec_add_128    OK   maxerr=...0
+M3 k_rmsnorm_256    OK   maxerr=...33CEC2BF
+M3 k_gemv_f32_4w    OK   maxerr=...37003794
+M3 k_argmax_fast_p1+p2 id=...7A69
+*** M3a PASS: 5 gfx803 decode kernels match the CPU reference on Polaris ***
+```
+
+Still to do for Qwen3.5 decode:
+- **M3b**: the remaining decode kernels: Q8_0 GEMV, embed, QK-norm + RoPE + KV, gated attention, conv4 + L2, delta128, gated RMSNorm, SwiGLU.
+- **M3c**: a `launch_ex` adapter (args → kernarg, `fill_launch`, a barrier between dependent dispatches) in place of QMD building.
+- **M3d**: end-to-end token generation on the card.
+
 ## Build and boot (Linux host)
 
 ```sh
@@ -131,6 +160,8 @@ M2 RELEASE_MEM fence signaled rptr=...
 | 16 / 17 | HAL `alloc` or `dma_copy` of the code failed | `m2_vram_cur/limit`, sysmem pool size |
 | 19 | HAL fence timeout (`HAL fence=` is printed) | IB address or size (`INDIRECT_BUFFER`), CP dump |
 | 20 | Wrong output in the HAL run | Grid patch (`POL_LAUNCH_GRID_X`), V# `num_records` |
+| 30 | Could not upload the gfx803 blob | HAL memory (`M3 out of HAL memory`), SDMA |
+| 31 to 34 | A kernel check failed or timed out | The `M3 <kernel> FAIL maxerr= bad=` line: first wrong index and worst error |
 
 ## What hardware bring-up showed
 

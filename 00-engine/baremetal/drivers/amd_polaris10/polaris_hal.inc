@@ -182,6 +182,10 @@ pol_hal_submit:
     push rbx
     push rdi
     sfence                              ; drain WC writes of the IB / kernargs
+    push r15
+    mov r15,[pol_mmio]
+    call pol_hdp_flush                  ; and CPU writes to VRAM through BAR0
+    pop r15
     lea rbx,[pol_hal_pkt]
     mov dword [rbx+0],PACKET3(PACKET3_INDIRECT_BUFFER,2)
     mov eax,edi
