@@ -19,6 +19,26 @@ permissions:
   contents: read
 
 jobs:
+  engine:
+    name: 00-engine (Linux x86-64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends nasm binutils
+      - name: Build static Linux targets and verify SM86 kernels
+        run: make -C 00-engine verify-static verify-sass
+      - name: Test SASS codec and instruction hazards
+        run: python3 -B -m unittest discover -s 00-engine/tools/sass-toolchain
+      - name: Test Tiny C bare-metal compiler and VM
+        working-directory: 00-engine/baremetal
+        run: |
+          make build/test_tiny_c
+          python3 tests/test_tiny_c.py build/test_tiny_c
+
   # Pure toolchain check: every phase assembles and links. No model needed.
   build:
     name: build (all phases)

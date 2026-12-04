@@ -71,17 +71,13 @@ extra: engine
 	$(MAKE) -C $(KERNELS)/quant-lab
 	$(MAKE) -C baremetal/boot-legacy/boot-studio
 
-verify-static: engine
-	@for b in $(LINUX_BINS); do \
-		echo "=== $$b ==="; \
-		file "$$b"; \
-		! readelf -lW "$$b" | grep -q INTERP; \
-		readelf -lW "$$b" | grep GNU_STACK; \
-		! readelf -lW "$$b" | grep GNU_STACK | grep -q RWE; \
+verify-static: linux
+	@set -e; for b in $(LINUX_BINS); do \
+		echo "Checking $$b"; \
+		headers=$$(readelf -lW "$$b"); \
+		if echo "$$headers" | grep -q INTERP; then exit 1; fi; \
+		echo "$$headers" | grep -Eq 'GNU_STACK.* RW '; \
 	done
-ifneq ($(HAS_BAREMETAL),)
-	@file $(BIN)/BOOTX64.EFI
-endif
 
 verify-sass: $(BIN)/asm-llm-gpu $(BIN)/qwen35
 	python3 tools/sass-toolchain/sass.py verify --arch $(SASS_ARCH) $(if $(NVDISASM),--nvdisasm "$(NVDISASM)",) \
