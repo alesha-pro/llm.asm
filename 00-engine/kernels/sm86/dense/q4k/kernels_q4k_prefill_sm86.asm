@@ -222,6 +222,13 @@
 ; Outputs temporary: R14 = half (0..1), R15 = K (u32), R16 = W_row_stride
 ; ============================================================================
 %macro EMIT_GEMM_64x64_COMMON_SETUP 0
+%ifdef SASS_SM120
+    ; On SM120 the QMD's INVALIDATE_SHADER_DATA_CACHE is not complete when a
+    ; chained kernel's first CTAs issue loads. X lives in a buffer that earlier
+    ; GEMMs of the layer read with other contents, so the first X loads can hit
+    ; their L1 lines. Invalidate L1 here before any load.
+    S_CCTL_IVALL
+%endif
     S_S2R               R0, SR_TID_X, CTRL_WR(0, 1)         ; tid = 0..127
     S_S2R               R1, SR_CTAID_X, CTRL_WR(1, 1)       ; bm_idx
     S_S2R               R2, SR_CTAID_Y, CTRL_WR(2, 1)       ; bn_idx

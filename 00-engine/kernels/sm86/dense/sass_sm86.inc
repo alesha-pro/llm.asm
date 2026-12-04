@@ -253,6 +253,13 @@
     dq (%1)
 %endmacro
 
+; S_CCTL_IVALL [ctrl] - invalidate every L1 data cache line (CCTL.IVALL, as
+; ptxas emits after ld.acquire.gpu; encoding taken from sm_120 ptxas output)
+%macro S_CCTL_IVALL 0-1 CTRL_ALU(2)
+    dq 0x00000000ff00798f
+    dq (0x0000000002000000 | (%1))
+%endmacro
+
 ; S_EXIT [pred, ctrl]
 %macro S_EXIT 0-2 PRED_PT, CTRL_ALU(5)
     dq (0x094d | (((%1) & 15) << 12))
