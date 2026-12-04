@@ -69,6 +69,40 @@ _start:
     mov  w1, #0x301                  /* UARTEN | UOE */
     str  w1, [x0, #0x30]
 
+    /* === MMU identity map (1 GiB blocks) + FP/NEON enable — lift 02 boot.S:131 ===
+     * TCR.T0SZ=39 => L1 is the walk start; TTBR0 -> pagetab_l1; L1[i]=(i<<30)|0x445
+     * for i in 0..37 (0..37 GiB identity).  SCTLR=0x1001 (M|I): 02 ran 0x1000 (I only,
+     * MMU OFF) — bit0(M) added so the MMU is genuinely on (sandbox foundation); C stays
+     * OFF because the identity map marks MMIO as normal memory (caching it breaks UART).
+     * CPACR.FPEN=0b11 untraps FP/NEON (reset traps; zapp_llm's NEON kernels need it). */
+    ldr  x0, =pagetab_l1
+    mov  x1, #0x401                  /* AF|block; AP=00 EL1rw AttrIndx=0 -> MAIR[0]=0xFF NormalWB (02 0x445 -> MAIR[0]=0x00 Device, faulted on fetch) */
+    mov  x2, xzr
+.pt_fill:
+    lsl  x3, x2, #30
+    orr  x3, x3, x1
+    str  x3, [x0, x2, lsl #3]
+    add  x2, x2, #1
+    cmp  x2, #37
+    b.lt .pt_fill
+    ldr  x0, =0x100404000FFF          /* MAIR[0]=0xFF NormalWB (kernel/RAM); 02 had 0x00 Device */
+    msr  MAIR_EL1, x0
+    ldr  x0, =0x280270019            /* IPS=0b010 (40-bit PA, A72) | T1SZ=39 | T0SZ=25
+                                      * (39-bit VA: 64-39=25 => TTBR0->L1 walk start).
+                                      * 02's T0SZ=39 was a LATENT BUG — 02 runs MMU-off
+                                      * (SCTLR bit0=0) so never translated; region=2^(64-T0SZ)
+                                      * => T0SZ=39 is a 25-bit VA, faulting the 1GiB identity
+                                      * map at 0x40080xxx once the MMU is genuinely on. */
+    msr  TCR_EL1, x0
+    ldr  x0, =pagetab_l1
+    msr  TTBR0_EL1, x0
+    ldr  x0, =0x1001                 /* SCTLR M(bit0)|I(bit12): MMU on + icache */
+    msr  SCTLR_EL1, x0
+    isb
+    mov  x0, #(3 << 20)              /* CPACR_EL1.FPEN: FP/NEON at EL1 */
+    msr  CPACR_EL1, x0
+    isb
+
     /* EL1 vector base */
     adrp x0, vector_table
     add  x0, x0, :lo12:vector_table
@@ -110,3 +144,7 @@ msg_panic:
 stack_start:
     .space 65536                     /* 64 KiB boot stack */
 stack_end:
+
+.align 12
+pagetab_l1:
+    .space 4096                      /* L1 block table (TTBR0, identity 1GiB map) */
