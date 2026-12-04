@@ -364,6 +364,17 @@
 ; followed by 100% coalesced global write Y[b, m] (+ optional add_res!).
 ; Parameter %1 = unique label prefix!
 ; ============================================================================
+; SM120 stores read their address and data registers when the memory pipe
+; serves them, not at issue, and BAR.SYNC does not wait for that. The epilogue
+; reuses R12..R15 for Y_va/state_va right after the barrier, so on SM120 the
+; STS set read scoreboard 4 and the barrier waits on it.
+%ifdef SASS_SM120
+%define EP_STS_CTRL(st) CTRL_RD(4, st)
+%define EP_STS_WAIT 16
+%else
+%define EP_STS_CTRL(st) CTRL_ALU(st)
+%define EP_STS_WAIT 0
+%endif
 %macro EMIT_GEMM_64x64_EPILOGUE 1
     S_NOP               SASS_CTRL(12, 0, 7, 7, KQ_MMA_WT)   ; ensure final HMMAs >= 24c done
     S_BAR_SYNC          CTRL_ALU(6)                         ; all warps done reading SMEM!
@@ -398,40 +409,40 @@
     S_LOP3_I            R15, R12, 96, LOP3_XOR, CTRL_ALU(6) ; ep3 (m0+24)
 
     ; 32 back-to-back bank-conflict-free STS to smem_ep[0x0000..0x3FFF]!
-    S_STS               R12, 0,    R64, CTRL_ALU(1)
-    S_STS               R12, 256,  R65, CTRL_ALU(1)
-    S_STS               R13, 0,    R66, CTRL_ALU(1)
-    S_STS               R13, 256,  R67, CTRL_ALU(1)
-    S_STS               R12, 2048, R68, CTRL_ALU(1)
-    S_STS               R12, 2304, R69, CTRL_ALU(1)
-    S_STS               R13, 2048, R70, CTRL_ALU(1)
-    S_STS               R13, 2304, R71, CTRL_ALU(1)
-    S_STS               R12, 4096, R72, CTRL_ALU(1)
-    S_STS               R12, 4352, R73, CTRL_ALU(1)
-    S_STS               R13, 4096, R74, CTRL_ALU(1)
-    S_STS               R13, 4352, R75, CTRL_ALU(1)
-    S_STS               R12, 6144, R76, CTRL_ALU(1)
-    S_STS               R12, 6400, R77, CTRL_ALU(1)
-    S_STS               R13, 6144, R78, CTRL_ALU(1)
-    S_STS               R13, 6400, R79, CTRL_ALU(1)
+    S_STS               R12, 0,    R64, EP_STS_CTRL(1)
+    S_STS               R12, 256,  R65, EP_STS_CTRL(1)
+    S_STS               R13, 0,    R66, EP_STS_CTRL(1)
+    S_STS               R13, 256,  R67, EP_STS_CTRL(1)
+    S_STS               R12, 2048, R68, EP_STS_CTRL(1)
+    S_STS               R12, 2304, R69, EP_STS_CTRL(1)
+    S_STS               R13, 2048, R70, EP_STS_CTRL(1)
+    S_STS               R13, 2304, R71, EP_STS_CTRL(1)
+    S_STS               R12, 4096, R72, EP_STS_CTRL(1)
+    S_STS               R12, 4352, R73, EP_STS_CTRL(1)
+    S_STS               R13, 4096, R74, EP_STS_CTRL(1)
+    S_STS               R13, 4352, R75, EP_STS_CTRL(1)
+    S_STS               R12, 6144, R76, EP_STS_CTRL(1)
+    S_STS               R12, 6400, R77, EP_STS_CTRL(1)
+    S_STS               R13, 6144, R78, EP_STS_CTRL(1)
+    S_STS               R13, 6400, R79, EP_STS_CTRL(1)
 
-    S_STS               R14, 0,    R80, CTRL_ALU(1)
-    S_STS               R14, 256,  R81, CTRL_ALU(1)
-    S_STS               R15, 0,    R82, CTRL_ALU(1)
-    S_STS               R15, 256,  R83, CTRL_ALU(1)
-    S_STS               R14, 2048, R84, CTRL_ALU(1)
-    S_STS               R14, 2304, R85, CTRL_ALU(1)
-    S_STS               R15, 2048, R86, CTRL_ALU(1)
-    S_STS               R15, 2304, R87, CTRL_ALU(1)
-    S_STS               R14, 4096, R88, CTRL_ALU(1)
-    S_STS               R14, 4352, R89, CTRL_ALU(1)
-    S_STS               R15, 4096, R90, CTRL_ALU(1)
-    S_STS               R15, 4352, R91, CTRL_ALU(1)
-    S_STS               R14, 6144, R92, CTRL_ALU(1)
-    S_STS               R14, 6400, R93, CTRL_ALU(1)
-    S_STS               R15, 6144, R94, CTRL_ALU(1)
-    S_STS               R15, 6400, R95, CTRL_ALU(6)
-    S_BAR_SYNC          CTRL_ALU(6)
+    S_STS               R14, 0,    R80, EP_STS_CTRL(1)
+    S_STS               R14, 256,  R81, EP_STS_CTRL(1)
+    S_STS               R15, 0,    R82, EP_STS_CTRL(1)
+    S_STS               R15, 256,  R83, EP_STS_CTRL(1)
+    S_STS               R14, 2048, R84, EP_STS_CTRL(1)
+    S_STS               R14, 2304, R85, EP_STS_CTRL(1)
+    S_STS               R15, 2048, R86, EP_STS_CTRL(1)
+    S_STS               R15, 2304, R87, EP_STS_CTRL(1)
+    S_STS               R14, 4096, R88, EP_STS_CTRL(1)
+    S_STS               R14, 4352, R89, EP_STS_CTRL(1)
+    S_STS               R15, 4096, R90, EP_STS_CTRL(1)
+    S_STS               R15, 4352, R91, EP_STS_CTRL(1)
+    S_STS               R14, 6144, R92, EP_STS_CTRL(1)
+    S_STS               R14, 6400, R93, EP_STS_CTRL(1)
+    S_STS               R15, 6144, R94, EP_STS_CTRL(1)
+    S_STS               R15, 6400, R95, EP_STS_CTRL(6)
+    S_BAR_SYNC          CTRL_WAIT(EP_STS_WAIT, 6)          ; SM120: STS read R12..R15 before they are reused
 
     ; Load Y_va, state_va -> batch_B, M (or optional ldY at 0x190), add_res
     S_MOV_C0            R12, 0x160, CTRL_ALU(1)             ; Y_va
