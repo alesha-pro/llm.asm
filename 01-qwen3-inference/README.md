@@ -298,7 +298,10 @@ Zero-libc static AArch64 ELF — a complete port of this phase, token-identical 
   Cross binutils only (`aarch64-linux-gnu-as/ld`); no libc, no runtime deps.
 - **ISA variants (unified in `../shared/arm64/Makefile.defs`):**
   `make ISA=v80` (default; ARMv8.0+NEON — Pi 4 / Cortex-A72 baseline),
-  `ISA=v82` (DotProd), `ISA=v86` (+I8MM, config-only), `ISA=v88` (+SVE, config-only).
+  `ISA=v82` (DotProd), `ISA=v86` (+I8MM, config-only for now — but qemu
+  10.0.13 emulates UMMLA correctly under `-cpu neoverse-n2`/`cortex-a710`/`max`
+  (probe-verified, deterministic), so the i8mm wiring has its verification
+  vehicle ready), `ISA=v88` (+SVE, config-only).
   v80 runs the portable `sshll+smlal` int8 dot; **v82+ now compile the real `sdot`
   path** into `shared/arm64/matmul.S` (two SDOTs replace eight SSHLL + eight SMLAL
   per 32-byte block).  **Correction (wave 3f):** the earlier note that qemu-user
