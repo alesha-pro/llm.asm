@@ -113,6 +113,14 @@ model_init:
     cmp     x20, #0
     b.lt    .mi_err_mmap
 
+    /* wave 3p: a file shorter than the 128-byte header fails the magic/
+     * version probe below (a half-mapped header reads as garbage), so a
+     * 1-byte file died with .mi_err_badhdr before model_check ever ran.
+     * Route size<128 straight to model_check, whose check 0 emits me_short
+     * (mirrors the x86 caller's size<128 check). */
+    cmp     x21, #128
+    b.lo    .mi_ver_ok
+
     /* header magic + version (v1 fp32 scales / v2 fp16 scales) */
     ldr     w8, =ASMBIN_MAGIC
     ldr     w9, [x20, #HDR_MAGIC]
@@ -372,6 +380,12 @@ model_check:
     mov     x30, x0
     mov     x8, x1                          /* file size */
 
+    /* --- 0. file must hold the full 128-byte header (mirrors the x86
+     * caller's size<128 -> me_short check; arm64 lacked it, so a truncated
+     * file fell through to check 1 reading a half-mapped header) --- */
+    cmp     x8, #128
+    b.lo    .mc_fail_short
+
     /* --- 1. header file size must not exceed the mapped file --- */
     ldr     x10, [x30, #HDR_FILE_SIZE]
     cmp     x10, x8
@@ -624,6 +638,9 @@ model_check:
     b       .mc_ret
 .mc_fail_trunc:
     adrl    x0, me_trunc
+    b       .mc_ret
+.mc_fail_short:
+    adrl    x0, me_short
     b       .mc_ret
 .mc_fail_untied:
     adrl    x0, me_untied
@@ -1177,6 +1194,8 @@ gqa_attn_range:
 
     .section .rodata
     .align 4
+me_short:
+    .asciz "error: model file is shorter than the 128-byte .asmbin header\n"
 me_trunc:
     .asciz "error: model file is shorter than its header says (truncated or incomplete copy)\n"
 me_untied:
