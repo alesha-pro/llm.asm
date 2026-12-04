@@ -235,9 +235,21 @@ tlogcmd:
     call    str_eq
     test    eax, eax
     jz      .c6
+    mov     edi, 1                      ; bare /tlog: usage, then the state
+    lea     rsi, [rel msg_tlog_usage]
+    call    write_cstr
     call    tlog_stat
     jmp     .yes
 .c6:
+    cmp     byte [rbx + 5], 0           ; any other "/tlog ..." is a mistake, not chat
+    je      .usage
+    cmp     byte [rbx + 5], ' '
+    jne     .no                         ; "/tlogx" is not this command
+.usage:
+    mov     edi, 1
+    lea     rsi, [rel msg_tlog_usage]
+    call    write_cstr
+    jmp     .yes
 .no:
     xor     eax, eax
     jmp     .out
@@ -262,6 +274,7 @@ msg_tlog_near:  db "[tlog] token log nearly full: less than one more turn fits. 
 msg_tlog_over:  db "[tlog] token log full: overwriting the oldest tokens", 10, 0
 msg_tlog_oom:   db "Token log: not enough memory, disabled", 10, 0
 msg_tlog_clear_ask: db "This empties the current session's token log; what it holds is lost unless /tlog dump saved it. Type /tlog clear yes to do it.", 10, 0
+msg_tlog_usage: db "Usage: /tlog [dump|wrap|nowrap|clear]", 10, 0
 msg_tlog_cleared1: db "Token log cleared (", 0
 msg_tlog_cleared2: db " tokens dropped).", 10, 0
 
