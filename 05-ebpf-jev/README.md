@@ -226,6 +226,40 @@ CUDA_VISIBLE_DEVICES="" python3 ml/train_and_eval.py
 
 ---
 
+## ARM64 Port (wave 3g)
+
+The BPF program is architecture-neutral by design (typed LSM hook arguments,
+no `pt_regs` access, no inline asm) — the only x86-ism was the hardcoded
+`-D__TARGET_ARCH_x86` in the Makefile.
+
+**Changes:** the `Makefile` now auto-detects `JEV_TARGET` from `uname -m`
+(x86_64 → `__TARGET_ARCH_x86`, aarch64 → `__TARGET_ARCH_arm64`; overridable
+for cross builds) and gains a `preflight` target (actionable errors for
+missing clang/bpftool/vmlinux.h) plus a `btf` target (`bpftool btf dump` from
+`/sys/kernel/btf/vmlinux` for native builds). `testbed/guest-run.sh` already
+regenerates `kernel/vmlinux.h` on the target kernel — unchanged.
+
+**Verified on this Pi 4 host** (aarch64, Debian trixie userland):
+- Full build with `-D__TARGET_ARCH_arm64`: `bpf/ebpf_jev.bpf.o` (1.0 MB BPF
+  object), `src/jev.skel.h`, `src/warden`, `src/parity_check` — all built
+  natively (clang 19.1.7, bpftool 7.7.0, libbpf 1.5). `kernel/vmlinux.h`
+  (144K lines) generated from the BTF of Debian arm64
+  `linux-image-6.12.107+deb13-arm64` (same 6.12 LTS series as the x86
+  testbed's 6.12.118; LSM hook API identical).
+- The Debian arm64 kernel 6.12.107+deb13 **boots** under
+  `qemu-system-aarch64 -M virt -cpu max -kernel … -append 'console=ttyS0
+  earlycon'` — the arm64 testbed VM path is viable.
+
+**Requirements for an e2e run** (warden attach + hook latency): a 6.12 arm64
+guest with `CONFIG_BPF_LSM=y` + `CONFIG_DEBUG_INFO_BTF=y` — Debian trixie's
+`linux-image-arm64` (6.12.107+deb13) has both (verified against its
+`/boot/config`). The RPi `rpt` kernels do **not** (`# CONFIG_BPF_LSM is not
+set` in both 6.12.62 and 6.18.65), so a Raspberry Pi 4 needs the Debian
+arm64 kernel or a custom config. The x86 KVM testbed scripts (`run_vm.sh`,
+`start_*.sh`) stay x86-only until an arm64 guest image exists.
+
+---
+
 ## License
 
 MIT License. See [../LICENSE](../LICENSE).
