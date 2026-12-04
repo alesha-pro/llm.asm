@@ -2,7 +2,9 @@
 
 Status: **M2 PASS on real hardware** (RX 580 8 GB, `1002:67df` rev `e7`, Z170 +
 Pentium G4400, UEFI GOP, no Linux running). The 256-thread gfx803 smoke kernel
-dispatched and checked out: `out[0]=0x1000 out[255]=0x12FD`. Each hardware step prints
+dispatched and checked out: `out[0]=0x1000 out[255]=0x12FD`. **M2b PASS** as well:
+SDMA0 copies sysmem↔VRAM, and the same kernel writes straight into system RAM
+(`out[255]=0x22FD`). Each hardware step prints
 its own result, so a failed boot log tells you which step to fix next.
 
 | | |
@@ -11,7 +13,7 @@ its own result, so a failed boot log tells you which step to fix next.
 | Driver | [`baremetal/drivers/amd_polaris10/`](baremetal/drivers/amd_polaris10/) |
 | SKUs | `1002:67df` RX 470/480/570/580/590, `1002:6fdf` RX 580 2048SP, `1002:67c4` WX 7100, `1002:67c7` WX 5100 |
 | Firmware | `polaris10_{smc,smc_sk,k_smc,k2_smc,rlc,ce,pfp,me,mec,sdma,sdma1}.bin` from linux-firmware, linked into the EFI image (~950 KiB) |
-| Not covered | Polaris 11/12 (RX 460/550/560: different firmware), SDMA, GART, the LLM kernel pack |
+| Not covered | Polaris 11/12 (RX 460/550/560: different firmware), SDMA1, a snooped GART, the LLM kernel pack |
 
 ## How it works
 
@@ -33,6 +35,30 @@ Every buffer the GPU touches (ring, EOP, MQD, writeback, kernarg, code, output, 
 images, SMU TOC and scratch) is in a 3 MiB VRAM work window.
 VMID 0 runs with `VM_CONTEXT0` off, so GPU addresses are plain MC addresses
 (`FB_LOCATION.BASE<<24 + offset`). No GART or page tables are needed for M2.
+
+## M2b: SDMA and system memory
+
+Source: [`polaris_sdma.inc`](baremetal/drivers/amd_polaris10/polaris_sdma.inc). It runs right after M2 passes.
+
+1. **Sysmem pool**: the loader allocates 8 MiB (`EfiLoaderData`) before `ExitBootServices`. It is identity-mapped WB for the CPU (`pol_sys_pa`).
+2. **SDMA0** (`sdma_v3_0_start`): the Polaris10 golden registers, a 4 KiB ring in VRAM, rptr writeback, and doorbell `0x1E0` through BAR2 (with an MMIO `RB_WPTR` fallback). A `WRITE_LINEAR` self-test runs first.
+3. **GPU view of the pool**: the driver tries a VM context-0 GART first (flat table, `VALID|SYSTEM|SNOOPED|R|W`, identity range). If the first copy does not match, it falls back to the **AGP aperture** (`AGP_BASE=BOT=0`, so MC address == physical address) and `pol_sys_clflush=1`.
+4. **`pol_sdma_copy(dst, src, bytes)`**: this is the HAL `dma_copy`. It splits the copy into `COPY_LINEAR` chunks of at most `0x3fffe0` bytes, up to 64 per batch, and waits on a `FENCE` in VRAM after each batch. In clflush mode it flushes both sysmem ranges before the copy and the destination again after it.
+5. **Checks**: 1 MiB sysmem→VRAM, 1 MiB VRAM→sysmem, then the M2 kernel with its V# pointing into sysmem.
+
+Expected log on this board:
+
+```
+M2b SDMA0 ring alive (WRITE_LINEAR) via doorbell 0x1E0
+M2b GART ctx0 snooped identity map, sysmem pool PA=...73B0E000 ...
+M2b sysmem->VRAM MISMATCH dword=0 got=...69329800        <- GART reads the wrong data (open issue)
+GART PTE[0] lo=...73B0E067 hi=0 VRAM@PA=...
+M2b fallback: AGP identity aperture (not snooped) + CPU clflush
+M2b SDMA sysmem->VRAM 1 MiB OK last=...12D6864F
+M2b SDMA VRAM->sysmem 1 MiB OK first=...5A5A0000
+M2b sysmem mode: AGP aperture + clflush (non-snooped)
+*** M2b PASS: SDMA sysmem<->VRAM + compute->sysmem (256/256) *** out[255]=22FD
+```
 
 ## Build and boot (Linux host)
 
@@ -83,6 +109,10 @@ M2 RELEASE_MEM fence signaled rptr=...
 | 6 | HQD stuck active, or `CP_HQD_ACTIVE` never reads 1 | MEC not running: `CP_MEC_CNTL`, RLC state |
 | 8 | Fence timeout (registers are dumped) | `PQ_RPTR == PQ_WPTR`: the CP consumed the PM4, so check the kernel/V#. `PQ_RPTR = 0` with `DB_CONTROL` HIT: the MEC is not running its microcode (step 5) |
 | 9 | Wrong `out[]` | ISA encoding or V# `dword3` (`0x27fac`) |
+| 10 | SDMA0 self-test timed out on both the doorbell and MMIO `RB_WPTR` | `SDMA F32_CNTL` (HALT bit), `STATUS`, `RPTR/WPTR`, SDMA bits in `UcodeLoadStatus` |
+| 12 | No sysmem pool below the FB MC range | `pol_sys_pa` in the log; the loader's `AllocatePages` |
+| 13 / 14 | Copy mismatch or SDMA fence timeout | `VM ctx0 FAULT_STATUS/ADDR`, the mode line, the `GART PTE[0]` dump |
+| 15 | Compute to sysmem failed | Same as 8/9, with the V# base in sysmem |
 
 ## What hardware bring-up showed
 
@@ -92,8 +122,10 @@ M2 RELEASE_MEM fence signaled rptr=...
 4. **The firmware may not report BAR2/BAR5 sizes** in the UEFI PCI list. `pol_fixup_bar_lengths` assumes 2 MiB and 256 KiB.
 5. **No AVX is required.** `setup_cpu` turns on AVX only when it is present (tested on a Pentium G4400).
 6. `CP_MEC_ME1_HEADER_DUMP` reads `DEADBEEF` even when the MEC runs correctly, so it is not a health signal on Polaris.
+7. **AGP aperture accesses are not snooped.** The routing is correct (data matches after `WBINVD`), but the GPU misses dirty CPU lines, and the CPU keeps stale lines after GPU writes. The current mode therefore uses `clflush`.
+8. **The context-0 GART is open.** The PTE reads back correctly, there is no protection fault, and yet SDMA reads a constant (`0x69329800`) that is neither the pool data nor VRAM at that offset. Suspects: the VBIOS left `SYSTEM_APERTURE_LOW=HIGH=0`, `VM_L2` state, or the snoop/system path in BIF. A working snooped GART would make sysmem truly coherent and remove the `clflush`.
 
 ## Next milestones
 
-- **M2b**: SDMA0 ring for VRAM↔sysmem copies (the HAL `dma_copy`) and the GART/AGP aperture for coherent sysmem (HAL `alloc` with `flags & 2`).
+- **M2c**: fix the snooped GART (see finding 8), then fill the HAL vtable (`alloc`, `dma_copy`, `submit_compute`, `wait_u64`, `fill_launch`) on top of `pol_alloc` / `pol_sdma_copy` / `pol_submit_compute`.
 - **M3**: `kernels/gfx803/` decode pack (`k_embed`, `k_rmsnorm`, `k_gemv_q8`, `k_rope`, `k_attn`, `k_swiglu`, `k_argmax`), plus the QWEN35 bridge for the HUD.
