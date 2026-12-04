@@ -9,7 +9,7 @@ QEMU boot smoke test for the asm-llm bare-metal OS (Phase 2), driven over serial
   sessions : check independent KV histories (requires CHAT_SESSIONS >= 2 build).
 
 Boots either -kernel/-initrd (default) or a GRUB ISO (--iso). Uses KVM when
-available (--accel kvm, -cpu host) or TCG (--accel tcg, -cpu max; very slow).
+available (--accel kvm, -cpu host) or TCG (--accel tcg, -cpu max by default).
 
 Examples:
   scripts/test_qemu_boot.py gen --model models/qwen3-0.6b-q8_0.asmbin \
@@ -38,7 +38,7 @@ DECODE_RE = re.compile(
 
 
 def build_cmd(a):
-    cpu = "host" if a.accel == "kvm" else "max"
+    cpu = a.cpu or ("host" if a.accel == "kvm" else "max")
     accel = ["-enable-kvm"] if a.accel == "kvm" else ["-accel", "tcg,thread=multi"]
     cmd = ["qemu-system-x86_64", *accel, "-cpu", cpu, "-m", a.ram, "-smp", str(a.smp)]
     if a.iso:
@@ -46,7 +46,8 @@ def build_cmd(a):
     else:
         cmd += ["-kernel", a.kernel, "-initrd", a.model]
         if a.mode == "gen":
-            cmd += ["-append", f'prompt="{a.prompt}" max_tokens={a.max_tokens} think=0 shutdown=1']
+            raw = " raw=1" if a.raw else ""
+            cmd += ["-append", f'prompt="{a.prompt}" max_tokens={a.max_tokens} think=0 shutdown=1{raw}']
         elif a.mode in ("single", "sessions"):
             cmd += ["-append", f"max_tokens={a.max_tokens} print_tokens=1"]
     if a.mode in ("single", "sessions"):
@@ -229,13 +230,17 @@ def main():
     ap.add_argument("--model", default="models/qwen3-0.6b-q8_0.asmbin")
     ap.add_argument("--iso", help="boot this GRUB ISO instead of -kernel/-initrd (banner mode only)")
     ap.add_argument("--accel", choices=["kvm", "tcg"], default="kvm")
+    ap.add_argument("--cpu", help="QEMU CPU model (default: host for KVM, max for TCG)")
     ap.add_argument("--ram", default="2G")
     ap.add_argument("--smp", type=int, default=4)
     ap.add_argument("--timeout", type=int, default=0, help="seconds (default: 120 kvm / 3600 tcg)")
     ap.add_argument("--prompt", default="Hello")
+    ap.add_argument("--raw", action="store_true", help="run the gen prompt without a chat template")
     ap.add_argument("--max-tokens", type=int, default=8)
     ap.add_argument("--expect-model", help="e.g. Qwen3-0.6B (exact banner model name)")
-    ap.add_argument("--expect-quant", help="e.g. Q8_0 or Q4_0 (exact banner weight type)")
+    ap.add_argument("--expect-quant", help="e.g. Q8_0 or Q4_0-all (exact banner weight type)")
+    ap.add_argument("--expect-isa", choices=["AVX2", "AVX1", "SSE2"], default="AVX2",
+                    help="instruction set shown on the CPU banner")
     ap.add_argument("--expect-text", help="substring the generated reply must contain")
     ap.add_argument("--sane-reply", action="store_true",
                     help="reply must contain >= 2 words and no control / U+FFFD chars (for lossy quants)")
@@ -261,6 +266,11 @@ def main():
         if a.log:
             with open(a.log, "wb") as f:
                 f.write(buf)
+        cpu = CPU_RE.search(buf)
+        isa = "AVX2+FMA" if a.expect_isa == "AVX2" else a.expect_isa
+        if not cpu or f"({isa},".encode() not in cpu.group(1):
+            print(f"[test] FAIL: CPU line does not report {a.expect_isa}")
+            return 1
         if a.mode == "single":
             print("[test] PASS: one-session build omits session commands; /new clears")
         else:
@@ -298,7 +308,8 @@ def main():
     check(c is not None, "banner has a CPU line")
     if c:
         print(f"[test] cpu: {c.group(1).decode(errors='replace').strip()}")
-        check(b"AVX2" in c.group(1), "CPU line reports AVX2")
+        isa = "AVX2+FMA" if a.expect_isa == "AVX2" else a.expect_isa
+        check(f"({isa},".encode() in c.group(1), f"CPU line reports {a.expect_isa}")
     s = SMP_RE.search(buf)
     check(s is not None and s.group(1) == s.group(2) and int(s.group(1)) == a.smp,
           f"all {a.smp} cores online")

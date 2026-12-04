@@ -189,18 +189,19 @@ $(TARGET): $(P1_OBJS)
 $(TEST): $(TEST_OBJS)
 	$(LD) $(LDFLAGS) $(TEST_OBJS) -o $@
 
-$(BUILD)/test_q4.o: $(P1_DIR)/test_q4.asm $(SHARED_DIR)/constants.inc $(FAST_Q8_STAMP) | $(BUILD) q4-avx-guard
+$(BUILD)/test_q4.o: $(P1_DIR)/test_q4.asm $(SHARED_DIR)/constants.inc $(SHARED_DIR)/isa.inc $(FAST_Q8_STAMP) | $(BUILD) q4-build-guard
 	$(NASM) $(AFLAGS) $< -o $@
 
-$(TEST_Q4): $(TEST_Q4_OBJS) | q4-avx-guard
+$(TEST_Q4): $(TEST_Q4_OBJS) | q4-build-guard
 	$(LD) $(LDFLAGS) $(TEST_Q4_OBJS) -o $@
 
-.PHONY: q4-avx-guard
-q4-avx-guard:
-	@test "$(AVX1)" != 1 -a "$(SSE2)" != 1 || { echo "test-q4 has no AVX1/SSE2 build (Q4 kernels need AVX2+FMA+F16C)" >&2; exit 2; }
+.PHONY: q4-build-guard
+q4-build-guard:
+	@test "$(SSE2)" != 1 || { echo "test-q4 has no SSE2 build" >&2; exit 2; }
+	@test "$(FAST_Q8)" = 1 || { echo "test-q4 requires FAST_Q8=1" >&2; exit 2; }
 
-test-q4: $(TEST_Q4)
-	python3 scripts/test_q4.py --bin $(TEST_Q4)
+test-q4: q4-build-guard $(TEST_Q4)
+	python3 scripts/test_q4.py --bin $(TEST_Q4) $(if $(filter 1,$(AVX1)),--avx1)
 
 check: $(TARGET)
 	ls -la $(TARGET)
