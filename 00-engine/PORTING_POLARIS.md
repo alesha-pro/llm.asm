@@ -253,6 +253,8 @@ M2 RELEASE_MEM fence signaled rptr=...
   - Result with SCLK only: 1409 MHz, VDDC 1150 mV, 42 °C. M3a/M3b pass at that clock. The small kernels got 2-4x faster; the GEMVs did not, since the memory is still at its boot clock. Total: 37.5 tok/s.
   - With MCLK (`POL_M4_MCLK=1`, the default): arb F0 -> F1, `MCLKDPM_Enable`, then MCLK raised one level at a time (300 -> 1000 -> 2000 MHz). The GOP scanout survives the switches.
   - Result: **sclk 1411 MHz, mclk 2000 MHz**, 49 °C. M3a/M3b pass. Qwen3.5-0.8B decodes at **204 tok/s** (peak 210), up from 35. One token takes 4.6 ms. The Q8 GEMVs read at ~190-200 GB/s, ~75-80% of the 256 GB/s peak.
+- **Batched prefill**: `k_gemv_q8_1w_bt` and `k_gemv_q8_swiglu_1w_bt` read each Q8_0 block once and multiply it with up to 8 tokens (one accumulator per token, groups of 8). They take the 1w kargs plus `+0xf8` T. `launch_ex` switches to them when `grid_y > 1`. `forward` runs the batched graph in chunks of up to 15 tokens; at 16 and above the graph asks for the HMMA/prefill kernels, which are not ported.
+  - A 16-token prompt prefills in 25 ms, against 53 ms one token at a time (`/pfone` switches modes). The stats line shows `prefill N tok M ms`. A chunk still takes ~21 ms against ~4.6 ms of weight reads: the `_bt` x loads wait per token, and attention and delta step through the tokens.
 - Still to do:
   - Batched prefill kernels.
   - Striped attention for positions at 1024 or more.
