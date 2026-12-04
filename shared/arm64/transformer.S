@@ -397,10 +397,14 @@ model_check:
     /* --- 3. tied embedding flag required --- */
     ldr     w10, [x30, #HDR_FLAGS]
     tst     w10, #HDR_FLAG_TIED_EMB
-    cbz     w10, .mc_fail_nohead
+    beq     .mc_fail_nohead      /* wave 3p: branch on the FLAG TEST (Z=1,
+                                 * TIED_EMB clear), not on w10==0 — cbz only
+                                 * fired when ALL flags were clear, so a file
+                                 * with QK_NORM|FP16 but no TIED_EMB slipped
+                                 * through as tied */
     /* --- 4. QK-norm flag required --- */
     tst     w10, #HDR_FLAG_QK_NORM
-    cbz     w10, .mc_fail_qknorm
+    beq     .mc_fail_qknorm      /* same fix: branch on Z=1 (QK_NORM clear) */
     /* --- 5. tokenizer merge table must be 2^19 slots --- */
     ldr     w10, [x30, #HDR_HT_MASK]
     ldr     w12, =MODEL_HT_MASK
@@ -603,7 +607,11 @@ model_check:
     mov     x13, x17
     cmp     x10, x25
     b.lt    .mc_offs
-    cmp     x12, x15
+    cmp     x13, x15                        /* wave 3p: last offset (tok_bytes
+                                             * length) must fit the room after
+                                             * the bytes table — was x12 (the
+                                             * bytes offset itself), mirroring
+                                             * x86 `cmp rdx, rcx` */
     b.hi    .mc_fail_tokoffs
 
     /* --- 25. integrity slot: position-weighted sum of every u64 word of
