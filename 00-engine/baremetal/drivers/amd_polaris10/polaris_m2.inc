@@ -26,7 +26,7 @@ POL_W_WB        equ 0x4000          ; +0 rptr report, +8 wptr poll, +0x40 fence
 POL_W_KARG      equ 0x5000          ; kernarg: V# (16 B) + base (4 B)
 POL_W_CODE      equ 0x6000          ; gfx803 machine code (256 B aligned)
 POL_W_OUT       equ 0x8000          ; 256 x u32 output
-POL_W_SIZE      equ 0x300000        ; incl. SMU firmware/TOC area (polaris_smu.inc)
+POL_W_SIZE      equ 0x500000        ; + SMU fw/TOC (polaris_smu.inc), SDMA (polaris_sdma.inc)
 POL_RING_DW     equ 1024
 POL_RING_ORDER  equ 10              ; log2(POL_RING_DW)
 POL_EOP_SIZE    equ 8               ; order_base_2(2048/4) - 1
@@ -102,6 +102,7 @@ pol_vram_peek:
     ret
 
 %include "drivers/amd_polaris10/polaris_smu.inc"
+%include "drivers/amd_polaris10/polaris_sdma.inc"
 
 ; ----------------------------------------------------------------------------
 ; pol_fixup_bar_lengths - runs before build_tables. Some board firmware only
@@ -274,6 +275,9 @@ gpu_probe:
     call nl
 
     call pol_run_m2
+    test eax,eax
+    jz .done
+    call pol_run_m2b
     jmp .done
 .no_mmio:
     lea rdi,[k_pol_nommio]

@@ -153,6 +153,38 @@ k_pol_toc:     db `SMU TOC entries=`,0
 k_pol_tocmc:   db ` TOC MC=`,0
 k_pol_loadmsg: db `LoadUcodes resp=`,0
 k_pol_ldstat:  db ` UcodeLoadStatus=`,0
+k_pol_sdma_ok: db `M2b SDMA0 ring alive (WRITE_LINEAR) via `,0
+k_pol_sdma_db: db `doorbell 0x1E0`,0
+k_pol_sdma_mmio: db `MMIO RB_WPTR`,0
+k_pol_sdma_dbfail: db `M2b SDMA0 doorbell test timed out, trying MMIO RB_WPTR`,0
+k_pol_sf32:    db `SDMA F32_CNTL=`,0
+k_pol_sstat:   db ` STATUS=`,0
+k_pol_srptr:   db ` RPTR=`,0
+k_pol_swptr:   db ` WPTR=`,0
+k_pol_sdb:     db ` DB=`,0
+k_pol_swb:     db ` rptr_wb=`,0
+k_pol_saplo:   db `MC SYS_APER_LO=`,0
+k_pol_saphi:   db ` SYS_APER_HI=`,0
+k_pol_mxl1:    db ` MX_L1_TLB=`,0
+k_pol_gartset: db `M2b GART ctx0 snooped identity map, sysmem pool PA=`,0
+k_pol_l2cntl:  db ` VM_L2_CNTL=`,0
+k_pol_ctx0:    db ` VM_CTX0_CNTL=`,0
+k_pol_vmfst:   db `VM ctx0 FAULT_STATUS=`,0
+k_pol_vmfaddr: db ` FAULT_ADDR=`,0
+k_pol_agpbad:  db `M2b no usable sysmem pool below the FB MC range, PA=`,0
+k_pol_pte0:    db `GART PTE[0] lo=`,0
+k_pol_pte0hi:  db ` hi=`,0
+k_pol_vramat:  db ` VRAM@PA=`,0
+k_pol_fallback: db `M2b fallback: AGP identity aperture (not snooped) + CPU clflush`,0
+k_pol_mode_gart: db `M2b sysmem mode: GART ctx0, snooped PTEs (coherent)`,0
+k_pol_mode_agp: db `M2b sysmem mode: AGP aperture + clflush (non-snooped)`,0
+k_pol_s2v_bad: db `M2b sysmem->VRAM MISMATCH dword=`,0
+k_pol_s2v_ok:  db `M2b SDMA sysmem->VRAM 1 MiB OK last=`,0
+k_pol_v2s_bad: db `M2b VRAM->sysmem MISMATCH dword=`,0
+k_pol_v2s_ok:  db `M2b SDMA VRAM->sysmem 1 MiB OK first=`,0
+k_pol_m2b_pass: db `*** M2b PASS: SDMA sysmem<->VRAM + compute->sysmem (256/256) *** out[255]=`,0
+k_pol_sdma_tmo: db `M2b SDMA fence TIMEOUT fence=`,0
+k_pol_sdma_seq: db ` want=`,0
 k_pol_wbr:     db `rptr_report=`,0
 k_pol_fence:   db ` fence(BAR)=`,0
 k_pol_fmm:     db ` fence(MM_DATA)=`,0
@@ -182,5 +214,19 @@ pol_smc_img:      dq 0
 pol_fw_cur:       dq 0
 pol_toc_ptr:      dq 0
 pol_mec_mc:       dq 0
+pol_sys_pa:       dq 0                  ; coherent sysmem pool (loader, PA == GPU VA)
+pol_sdma_wptr:    dd 0
+pol_sdma_seq:     dd 0
+pol_sdma_db:      db 0
+pol_m2b_try:      db 0
+pol_m2b_ok:       db 0
+pol_sys_clflush:  db 0                  ; 1 = AGP fallback, CPU flushes sysmem
+align 4, db 0
+pol_sav_aplo:     dd 0
+pol_sav_aphi:     dd 0
+pol_sav_mxl1:     dd 0
+pol_sav_ctx0:     dd 0
+align 16, db 0
+pol_sdma_pkt:     times 512 dd 0
 align 16, db 0
 pol_pm4:          times 128 dd 0

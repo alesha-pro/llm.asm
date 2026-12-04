@@ -240,6 +240,13 @@ entry:
     call report_pci
 %ifdef GPU_TARGET_POLARIS
     call pol_fixup_bar_lengths
+    ; Coherent CPU+GPU sysmem pool (identity-mapped WB, GPU VA == PA via AGP)
+    xor edi,edi                         ; AllocateAnyPages
+    mov esi,2                           ; EfiLoaderData
+    mov edx,POL_SYSPOOL_PAGES
+    lea rcx,[pol_sys_pa]
+    boot_call 40
+    checked
 %endif
     ; Allocate the xHCI keyboard DMA block below 4 GiB (best-effort)
     mov eax,0xfffff000
