@@ -414,6 +414,13 @@ tolerance, not x86 bit parity) is ISA-agnostic.
   harness's frameless _start (raw initial sp over the auxv strings)
   colliding with deeper pool frames, not at the futex protocol itself.
   v1 pass-through stubs in sgemm.S keep 39/39 green in the meantime.
+  CORE-DUMP UPDATE (round 40-41, /tmp/core.*): the crashing thread is
+  MAIN inside a SECOND tp_init invocation (sp 0x40 higher than the first,
+  arena slot rewritten 0x7fa7…, then 3, 0, 0), with PG_N still 0 at that
+  point — i.e. the re-entry happens before tpi_set lands, through the
+  PG_N=0 lazy window; the guard must therefore test PG_N, not sarena,
+  and the second caller's x30-chain has to be pinned next round. mmap
+  itself never fails under strace.
   `avail` from sys_detect_cpus=3 on this box (nproc=4) — the affinity
   popcount path deserves a look during the next attempt; a standalone
   `pool_test.S` (own reserved stack, no harness) is the planned
