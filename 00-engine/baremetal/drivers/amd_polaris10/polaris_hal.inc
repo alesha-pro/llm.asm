@@ -124,6 +124,9 @@ pol_hal_fill_launch:
     and eax,0xf
     shl eax,6
     or r11d,eax
+    ; FLOAT_MODE 0xc0 (as LLVM): keep f16/f64 denormals, flush f32 ones.
+    ; Q8_0 scales can be f16 subnormals; v_cvt_f32_f16 would zero them.
+    or r11d,0xc0 << 12
     ; RSRC2: USER_SGPR=2, TGID_X/Y/Z_EN, LDS_SIZE in 512 B granules
     mov eax,r9d
     add eax,511
@@ -187,34 +190,43 @@ pol_hal_submit:
     call pol_hdp_flush                  ; and CPU writes to VRAM through BAR0
     pop r15
     lea rbx,[pol_hal_pkt]
-    mov dword [rbx+0],PACKET3(PACKET3_INDIRECT_BUFFER,2)
+    ; The kernel code, kernargs and inputs may be new at old addresses:
+    ; invalidate the scalar, instruction and vector caches first.
+    mov dword [rbx+0],PACKET3(PACKET3_ACQUIRE_MEM,5)
+    mov dword [rbx+4],CP_COHER_TCL1|CP_COHER_TC|CP_COHER_SH_KCACHE|CP_COHER_SH_ICACHE
+    mov dword [rbx+8],0xffffffff        ; CP_COHER_SIZE
+    mov dword [rbx+12],0xff             ; CP_COHER_SIZE_HI
+    mov dword [rbx+16],0                ; CP_COHER_BASE
+    mov dword [rbx+20],0                ; CP_COHER_BASE_HI
+    mov dword [rbx+24],10               ; POLL_INTERVAL
+    mov dword [rbx+28],PACKET3(PACKET3_INDIRECT_BUFFER,2)
     mov eax,edi
     and eax,~3
-    mov [rbx+4],eax
+    mov [rbx+32],eax
     mov rax,rdi
     shr rax,32
     and eax,0xffff
-    mov [rbx+8],eax
+    mov [rbx+36],eax
     mov eax,esi
     and eax,0xfffff
     or eax,INDIRECT_BUFFER_VALID        ; VMID 0
-    mov [rbx+12],eax
+    mov [rbx+40],eax
     mov rax,[pol_hal_seq]
     inc rax
     mov [pol_hal_seq],rax
-    mov dword [rbx+16],PACKET3_COMPUTE(PACKET3_RELEASE_MEM,5)
-    mov dword [rbx+20],EOP_TCL1_ACTION_EN|EOP_TC_ACTION_EN|EOP_TC_WB_ACTION_EN|EVENT_TYPE(CACHE_FLUSH_AND_INV_TS_EVENT)|EVENT_INDEX(5)
-    mov dword [rbx+24],DATA_SEL(2)|INT_SEL(0)
+    mov dword [rbx+44],PACKET3_COMPUTE(PACKET3_RELEASE_MEM,5)
+    mov dword [rbx+48],EOP_TCL1_ACTION_EN|EOP_TC_ACTION_EN|EOP_TC_WB_ACTION_EN|EVENT_TYPE(CACHE_FLUSH_AND_INV_TS_EVENT)|EVENT_INDEX(5)
+    mov dword [rbx+52],DATA_SEL(2)|INT_SEL(0)
     mov rdx,[pol_work_mc]
     add rdx,POL_W_HAL_FENCE
-    mov [rbx+28],edx
+    mov [rbx+56],edx
     shr rdx,32
-    mov [rbx+32],edx
-    mov [rbx+36],eax
+    mov [rbx+60],edx
+    mov [rbx+64],eax
     shr rax,32
-    mov [rbx+40],eax
+    mov [rbx+68],eax
     mov rsi,rbx
-    mov ecx,11
+    mov ecx,18
     call pol_submit_compute
     test eax,eax
     jz .bad
