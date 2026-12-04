@@ -5,17 +5,17 @@
  * _start (x0 = 0; ARM64 has no Multiboot magic).  Adapted from
  * 02-baremetal-os/arm64/boot.S.
  *
- * This milestone boots to a kernel_main STUB that prints a banner and
- * halts.  The real entry — src/kernel.asm (1338 lines: LLM inference,
- * runtime x86-64 app codegen, drivers, SMP) — ports in later milestones
- * and replaces the stub.  MMU is left OFF here (physical addressing);
- * 02's identity-mapped MMU-on boot lands with the kernel port.
+ * Boot trampoline: _start sets up stack/.bss/UART/VBAR, then hands off to
+ * kernel_main (kernel.S — milestone 3: GIC + timer IRQ; the real entry
+ * ports src/kernel.asm's 1338 lines incrementally).  MMU is OFF here
+ * (physical addressing); 02's identity-mapped MMU-on boot lands with a
+ * later kernel milestone.
  * ====================================================================== */
 .globl _start
 .equ    UART0, 0x09000000          /* qemu virt PL011 */
 .section .text
 
-/* ----- EL1 exception vectors (16 slots x 128B); all panic for now ----- */
+/* ----- EL1 exception vectors (16 slots x 128B); 0x280 IRQ -> irq_handler (m3), rest panic ----- */
 .align 11
 vector_table:
     .macro Vec off
@@ -27,7 +27,8 @@ vector_table:
     Vec   0x100
     Vec   0x180
     Vec   0x200
-    Vec   0x280
+    .org  vector_table + 0x280
+    b     irq_handler                      /* 0x280 IRQ EL1 SPx (milestone 3) */
     Vec   0x300
     Vec   0x380
     Vec   0x400

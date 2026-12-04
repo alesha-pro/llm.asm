@@ -1,20 +1,21 @@
 /* ======================================================================
- * 06 Zero-App Ephemeral OS — arm64 kernel (MILESTONE 2).
+ * 06 Zero-App Ephemeral OS — arm64 kernel (MILESTONE 3).
  *
- * kernel_main: real init replacing the milestone-1 stub — GIC-400 init +
- * ARM architected timer read + boot banner over PL011 UART.
+ * kernel_main: GIC-400 + ARM architected-timer interrupt — the FIRST real
+ * IRQ.  gic_init arms the EL1 virtual timer (PPI 27) + unmasks DAIF.I; the
+ * vector table (boot.S @0x280) routes IRQ to irq_handler, which counts timer
+ * IRQs + re-arms (ENABLE pulse) + EOIs.  kernel_main waits for 100 IRQs
+ * (~1 s) and prints count + elapsed ticks — proving the handler runs
+ * repeatedly with NO IRQ storm.
  *
- * Helpers LIFTED from 02-baremetal-os/arm64/kernel.S (lift-don't-derive,
- * RETRO #50 / FACTS #51): write_cstr lives in boot.S (globl); print_u64 /
- * timer_ns / gic_init adapted from 02 kernel.S:119 / :100 / :228.
- *
- * Deferred to milestone 3: GIC IRQ unmask (DAIFClr) + irq_handler + timer
- * IRQ arm (06 boot.S vectors all panic yet); framebuffer (Bochs VGA ->
- * virtio-gpu/pl111); PS/2; sandbox stage-1 page tables; zapp_ai (MiniCPM5
- * -2B + SMP).  x86 src/kernel.asm:1338 lines ports incrementally.
+ * Lifted from 02-baremetal-os/arm64/kernel.S (lift-don't-derive, RETRO #50 /
+ * FACTS #51): irq_handler (:162, full caller-saved GPR save — engine kernels
+ * are leaf-hot so an IRQ can land between any two of their instructions), the
+ * re-arm PULSE (:196), gic_init (:228).  Adapted: period freq/100 (~10 ms vs
+ * 02's 1 s) for a snappy 100-IRQ demo; handler counts the timer PPI only
+ * (uart RX SPI 33 deferred to the input milestone).
  * ====================================================================== */
-.equ UART0,           0x09000000     /* qemu virt PL011 */
-/* ----- GIC-400 (qemu virt): distributor + CPU interface ----- */
+.equ UART0,           0x09000000
 .equ GICD,            0x08000000
 .equ GICC,            0x08010000
 .equ GICD_CTLR,       0x000
@@ -24,54 +25,107 @@
 .equ GICD_ITARGETSR,  0x800
 .equ GICC_CTLR,       0x000
 .equ GICC_PMR,        0x004
-.equ IRQ_TIMER_EL1V,  27             /* ARM NS-EL1 VIRT timer PPI (virt DT) */
+.equ GICC_IAR,        0x00C
+.equ GICC_EOIR,       0x010
+.equ IRQ_TIMER_EL1V,  27
 
 .globl kernel_main
 .section .text
 kernel_main:
-    /* 1. GIC-400 init (distributor + CPU interface).  IRQ unmask + timer
-     *    arm deferred to milestone 3 (06 boot.S vectors all panic yet). */
-    bl      gic_init
-
-    /* 2. boot banner */
-    adrp    x0, msg_km
-    add     x0, x0, :lo12:msg_km
+    bl      gic_init                       /* GIC + arm timer PPI27 + unmask IRQ */
+    adrp    x0, msg_km3
+    add     x0, x0, :lo12:msg_km3
     bl      write_cstr
-
-    /* 3. real hardware access: ARM architected timer frequency */
-    adrp    x0, msg_freq
-    add     x0, x0, :lo12:msg_freq
+    mrs     x19, CNTPCT_EL0                /* baseline.  x19/x21 are callee-saved
+                                            * and irq_handler saves only x0-x18
+                                            * +x30, so they survive an IRQ. */
+.km_wait:
+    ldr     x0, =g_timer_irqs
+    ldr     x1, [x0]
+    cmp     x1, #100                       /* ~1 s of timer IRQs at 10 ms */
+    b.lt    .km_wait
+    mrs     x21, CNTPCT_EL0
+    sub     x21, x21, x19                  /* elapsed ticks (no-storm proof) */
+    adrp    x0, msg_irq
+    add     x0, x0, :lo12:msg_irq
     bl      write_cstr
-    mrs     x0, CNTFRQ_EL0
+    ldr     x0, =g_timer_irqs
+    ldr     x0, [x0]
     bl      print_u64
-    adrp    x0, msg_nl
-    add     x0, x0, :lo12:msg_nl
+    adrp    x0, msg_fired
+    add     x0, x0, :lo12:msg_fired
     bl      write_cstr
-
-    /* 4. elapsed ns since counter reset (CNTPCT * 1e9 / CNTFRQ) */
-    adrp    x0, msg_elapsed
-    add     x0, x0, :lo12:msg_elapsed
-    bl      write_cstr
-    bl      timer_ns
+    mov     x0, x21
     bl      print_u64
-    adrp    x0, msg_nl
-    add     x0, x0, :lo12:msg_nl
+    adrp    x0, msg_ticks
+    add     x0, x0, :lo12:msg_ticks
     bl      write_cstr
+    b       .                              /* halt */
 
-    b       .                        /* halt (apps/LLM come later) */
+/* irq_handler (02 :162) — EL1 IRQ vector (boot.S @0x280).  Save EVERY
+ * caller-saved GPR, ack the GIC, count the timer PPI, re-arm with the ENABLE
+ * pulse, EOI, restore, eret. */
+.globl irq_handler
+irq_handler:
+    sub     sp, sp, #152
+    stp     x0, x1, [sp]
+    stp     x2, x3, [sp, #16]
+    stp     x4, x5, [sp, #32]
+    stp     x6, x7, [sp, #48]
+    stp     x8, x9, [sp, #64]
+    stp     x10, x11, [sp, #80]
+    stp     x12, x13, [sp, #96]
+    stp     x14, x15, [sp, #112]
+    stp     x16, x17, [sp, #128]
+    str     x30, [sp, #144]
+    ldr     x0, =GICC
+    ldr     w0, [x0, #GICC_IAR]            /* acknowledge + fetch id */
+    mov     w2, w0                         /* keep id for EOI */
+    cmp     w0, #1020                      /* spurious? */
+    b.eq    .irq_eoi
+    cmp     w0, #IRQ_TIMER_EL1V            /* only the timer PPI (27) */
+    b.ne    .irq_eoi
+    ldr     x0, =g_timer_irqs
+    ldr     x1, [x0]
+    add     x1, x1, #1
+    str     x1, [x0]
+    /* re-arm PULSE: PPI is LEVEL = CTL.ENABLE AND CTL.ISTATUS; ISTATUS latches
+     * at match and moving CVAL does NOT clear it, so pulse ENABLE off (clears
+     * the line) then on with a fresh compare — else EOI re-pends = storm. */
+    mov     w0, wzr
+    msr     CNTV_CTL_EL0, x0               /* disable -> line low */
+    mrs     x0, CNTVCT_EL0
+    mrs     x1, CNTFRQ_EL0
+    mov     w3, #100
+    udiv    x1, x1, x3                     /* period = freq/100 (~10 ms) */
+    add     x0, x0, x1
+    msr     CNTV_CVAL_EL0, x0
+    mov     w0, #1
+    msr     CNTV_CTL_EL0, x0               /* enable, fresh compare */
+.irq_eoi:
+    ldr     x0, =GICC
+    str     w2, [x0, #GICC_EOIR]
+    ldp     x0, x1, [sp]
+    ldp     x2, x3, [sp, #16]
+    ldp     x4, x5, [sp, #32]
+    ldp     x6, x7, [sp, #48]
+    ldp     x8, x9, [sp, #64]
+    ldp     x10, x11, [sp, #80]
+    ldp     x12, x13, [sp, #96]
+    ldp     x14, x15, [sp, #112]
+    ldp     x16, x17, [sp, #128]
+    ldr     x30, [sp, #144]
+    add     sp, sp, #152
+    eret
 
-/* ======================================================================
- * Lifted from 02-baremetal-os/arm64/kernel.S
- * ====================================================================== */
-
-/* gic_init (02 :228) — distributor + CPU interface; IRQ27/33 configured.
- * 02's CNTV arm + DAIFClr unmask deferred (milestone 3, with irq_handler). */
+/* gic_init (02 :228) — GIC-400 dist + CPU interface for the EL1-virt timer
+ * PPI 27, arm CNTV, unmask DAIF.I.  (02's uart RX SPI 33 deferred.) */
 gic_init:
     ldr     x19, =GICD
     mov     w0, #1
-    str     w0, [x19, #GICD_CTLR]         /* enable distributor */
+    str     w0, [x19, #GICD_CTLR]          /* enable distributor */
     ldr     w0, [x19, #GICD_IGROUPR]
-    bic     w0, w0, #0x08000000           /* irq27 -> group 0 */
+    bic     w0, w0, #0x08000000            /* irq27 -> group 0 */
     str     w0, [x19, #GICD_IGROUPR]
     mov     w0, #0x20
     strb    w0, [x19, #GICD_IPRIORITYR + IRQ_TIMER_EL1V]
@@ -79,25 +133,25 @@ gic_init:
     strb    w0, [x19, #GICD_ITARGETSR + IRQ_TIMER_EL1V]
     mov     w0, #1
     lsl     w0, w0, #27
-    str     w0, [x19, #GICD_ISENABLER]    /* enable IRQ27 (timer) */
-    mov     w0, #1
-    lsl     w0, w0, #1
-    str     w0, [x19, #GICD_ISENABLER + 4]/* enable IRQ33 (uart0 SPI) */
-    ldr     w0, [x19, #GICD_IGROUPR + 4]
-    bic     w0, w0, #2
-    str     w0, [x19, #GICD_IGROUPR + 4]
-    mov     w0, #0x20
-    strb    w0, [x19, #GICD_IPRIORITYR + 33]
-    mov     w0, #1
-    strb    w0, [x19, #GICD_ITARGETSR + 33]
+    str     w0, [x19, #GICD_ISENABLER]     /* enable IRQ27 */
     ldr     x19, =GICC
     mov     w0, #1
-    str     w0, [x19, #GICC_CTLR]         /* enable CPU interface */
+    str     w0, [x19, #GICC_CTLR]          /* enable CPU interface */
     mov     w0, #0x80
-    str     w0, [x19, #GICC_PMR]          /* priority mask */
+    str     w0, [x19, #GICC_PMR]           /* priority mask */
+    mrs     x0, CNTVCT_EL0
+    mrs     x1, CNTFRQ_EL0
+    mov     w2, #100
+    udiv    x1, x1, x2                     /* period = freq/100 */
+    add     x0, x0, x1
+    msr     CNTV_CVAL_EL0, x0
+    mov     w0, #1
+    msr     CNTV_CTL_EL0, x0               /* ENABLE, IMASK=0 */
+    msr     DAIFClr, #2                    /* unmask IRQ */
     ret
 
-/* timer_ns (02 :100): nanoseconds since counter reset */
+/* timer_ns (02 :100) — kept for later milestones (timestamping). */
+.globl timer_ns
 timer_ns:
     mrs     x0, CNTPCT_EL0
     mrs     x1, CNTFRQ_EL0
@@ -106,7 +160,7 @@ timer_ns:
     udiv    x0, x0, x1
     ret
 
-/* print_u64 (02 :119 print_u64_raw): decimal MSB-first via stack buffer */
+/* print_u64 (02 :119 print_u64_raw) — decimal MSB-first via stack buffer. */
 print_u64:
     sub     sp, sp, #32
     mov     x20, x0
@@ -134,8 +188,13 @@ print_u64:
 3:  add     sp, sp, #32
     ret
 
+.section .bss
+.align 3
+g_timer_irqs:
+    .space 8                               /* timer IRQ counter (boot zeroes .bss) */
+
 .section .rodata
-msg_km:      .asciz "ZERO-APP-OS ARM64 kernel_main (milestone 2: GIC-400 + architected timer)\n"
-msg_freq:    .asciz "CNTFRQ = "
-msg_elapsed: .asciz "elapsed ns = "
-msg_nl:      .asciz "\n"
+msg_km3:   .asciz "ZERO-APP-OS ARM64 kernel_main (milestone 3: GIC timer PPI 27 - first interrupts)\n"
+msg_irq:   .asciz "timer IRQ count = "
+msg_fired: .asciz ", elapsed = "
+msg_ticks: .asciz " ticks\n"
