@@ -658,11 +658,11 @@ align 16
 %endmacro
 
 %macro A5_VNNI_REDUCE 1
+    ; Two horizontal-add stages collapse each 128-bit half to its four-lane
+    ; subtotal; one cross-half add then produces the exact eight-lane total.
+    vphaddd    ymm%1, ymm%1, ymm%1
+    vphaddd    ymm%1, ymm%1, ymm%1
     vextracti128 xmm4, ymm%1, 1
-    vpaddd     xmm%1, xmm%1, xmm4
-    vpshufd    xmm4, xmm%1, 0x4E
-    vpaddd     xmm%1, xmm%1, xmm4
-    vpshufd    xmm4, xmm%1, 0xB1
     vpaddd     xmm%1, xmm%1, xmm4
     vcvtdq2ps  xmm%1, xmm%1
 %endmacro
