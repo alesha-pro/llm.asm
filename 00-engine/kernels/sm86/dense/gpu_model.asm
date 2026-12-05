@@ -30,6 +30,23 @@ extern k_matvec_q6_k_q8_1, k_matvec_q6_k_q8_1_4w
 %define GPU_ALLOC_LOW_VA    8
 %define GPU_ALLOC_WC        16
 %define GPU_ALLOC_CACHED    32
+%ifdef SASS_SM120
+; Split-KV decode attention (k_fused_qk_rope_gqa*_f16): gpu_forward picks
+; splits per token, the largest power of two <= 8 with heads * splits <=
+; ATT_SPLIT_CTAS (<= 256 slots in ATT_SPLIT_BYTES) and heads * splits *
+; ATT_SPLIT_POS_PER_CTA <= pos. Each launched CTA costs about 28 ns on the
+; RTX 5090 (512 threads, 96 registers), so splits follow the depth.
+%ifndef ATT_SPLIT_CTAS
+%define ATT_SPLIT_CTAS      128
+%endif
+%ifndef ATT_SPLIT_POS_PER_CTA
+%define ATT_SPLIT_POS_PER_CTA 8
+%endif
+%define ATT_SPLIT_MIN_ROWS  4
+%define ATT_SPLIT_BYTES     0x22000
+%define ATT_MAX_QMDS        256
+%define ATT_QMD5_GRID_OFF   156     ; v05 GRID_WIDTH, bit 1248 (qmd_v5_table.inc)
+%endif
 
 ; --- Shared symbols (tokenizer.asm, math.asm, syscalls.asm) ---
 extern sys_openat_ro
@@ -96,7 +113,7 @@ extern k_copy_last_x
 %define GMOD_VRAM_KCACHE    64
 %define GMOD_VRAM_VCACHE    72
 %define GMOD_SYS_CTRL       80      ; low-VA sysmem (state, sem, pushbufs, prompt_ids, QMDs, chains)
-%define GMOD_STATE_VA       88      ; +0x00000: {tok, pos, out_tok, pad, B, start_pos, B_pad}
+%define GMOD_STATE_VA       88      ; +0x00000: {tok, pos, out_tok, pad, B, start_pos, B_pad}; SM120: +12 splits - 1, +28 chunk
 %define GMOD_SEM_VA         96      ; +0x00100: u64 sem_done
 %define GMOD_PB_PREFILL_VA  104     ; +0x00200
 %define GMOD_PB_DECODE_VA   112     ; +0x00300
@@ -176,6 +193,15 @@ output_va: resq 1
 argmax_scratch: resq 1
 %ifdef SASS_SM120
 ffn_q8_ctr: resq 1          ; u32 per 32 hidden rows for k_matvec_swiglu_q4_k_q8_1's quantize
+att_split_buf: resq 1       ; split-KV decode attention: counters, (m, l) and o per CTA
+att_qmds: resq ATT_MAX_QMDS ; the attention QMD slot of each decode layer
+att_patch: resq 4 * ATT_MAX_QMDS ; its grid dword in the decode and prefill chains (v03 and v05)
+att_n_qmds: resd 1
+att_n_patch: resd 1
+att_splits: resd 1          ; most KV splits per head for k_fused_qk_rope_gqa*_f16 (1 = off)
+att_grid_splits: resd 1     ; splits the attention QMD grids hold now
+att_pb_pref_dw: resd 1      ; dwords in the SKED-invalidating twin of pb_prefill (at +64)
+att_pb_dec_dw: resd 1       ; dwords in the SKED-invalidating twin of pb_decode (at +64)
 %endif
 gqa_group: resd 1
 gqa_pair: resd 1
@@ -1645,18 +1671,26 @@ gpu_model_init:
 .sample_buffer_ready:
 
 %ifdef SASS_SM120
-    ; Block counters for the SwiGLU matvec's Q8_1 output, one u32 per 32 rows.
-    ; Zero once here; each block's last CTA leaves its counter at zero.
+    ; Block counters for the SwiGLU matvec's Q8_1 output, one u32 per 32 rows,
+    ; then the split-KV attention buffer (u32 counter per head at +0, (m, l)
+    ; per CTA at +0x1000, o per CTA at +0x2000). Zero once here; each last CTA
+    ; leaves its counter at zero.
     mov     r12, [rbx + CTX_HIDDEN_DIM]
     shr     r12, 3                      ; (H / 32) * 4 bytes
     add     r12, 4095
     and     r12, -4096
-    mov     rdi, r12
+    lea     rdi, [r12 + ATT_SPLIT_BYTES]
     xor     esi, esi
     call    gpu_alloc
     test    rax, rax
     jz      .err_alloc
     mov     [rel ffn_q8_ctr], rax
+    add     rax, r12
+    mov     [rel att_split_buf], rax
+    add     r12, ATT_SPLIT_BYTES
+    mov     dword [rel att_n_qmds], 0
+    mov     dword [rel att_n_patch], 0
+    mov     dword [rel att_grid_splits], 1
     mov     rdi, [rbp + GMOD_STAGE_VA]
     mov     rcx, r12
     shr     rcx, 3
@@ -2185,6 +2219,28 @@ gpu_model_init:
     cmp     dword [kv_fp16], 0
     cmovne  rsi, rax
 .k_fused_qk_rope_gqa_selected:
+%ifdef SASS_SM120
+    ; FP16 cache: up to 8 KV splits per head, heads * splits <= ATT_SPLIT_CTAS.
+    ; The grid starts at one CTA per head; gpu_forward resizes it.
+    mov     ecx, 1
+    cmp     dword [kv_fp16], 0
+    je      .att_splits_set
+    mov     ecx, 8
+.att_splits_lp:
+    mov     eax, [rbx + CTX_N_HEADS]
+    imul    eax, ecx
+    cmp     eax, ATT_SPLIT_CTAS
+    jbe     .att_splits_set
+    shr     ecx, 1
+    cmp     ecx, 1
+    ja      .att_splits_lp
+.att_splits_set:
+    cmp     dword [rel att_n_qmds], ATT_MAX_QMDS
+    jb      .att_splits_keep
+    mov     ecx, 1
+.att_splits_keep:
+    mov     [rel att_splits], ecx
+%endif
     mov     rdx, [rbx + CTX_N_HEADS]
     mov     rcx, 512
 %ifdef SASS_SM120
@@ -2194,6 +2250,15 @@ gpu_model_init:
 %endif
     mov     r9d, 0x2800
     call    alloc_qmd_slot
+%ifdef SASS_SM120
+    cmp     dword [rel att_splits], 1
+    jbe     .att_qmd_kept
+    mov     ecx, [rel att_n_qmds]
+    lea     r10, [rel att_qmds]
+    mov     [r10 + rcx*8], rax
+    inc     dword [rel att_n_qmds]
+.att_qmd_kept:
+%endif
     mov     rax, [rbp + GMOD_VA_ATT_OUT]
     mov     [rdx + 0x160], rax
     mov     rax, [rbp + GMOD_VA_Q]
@@ -2259,6 +2324,25 @@ gpu_model_init:
     mov     [rdx + 0x1f0], rax
     mov     rax, [rbp + GMOD_VA_PX_SC]
     mov     [rdx + 0x1f8], rax
+    ; Split KV (FP16-cache kernels read these, state[+12] and state[+28]).
+    mov     eax, [rel att_splits]
+    dec     eax
+    mov     [rdx + 0x200], eax          ; most splits - 1 (slot stride - 1)
+    mov     ecx, [rbx + CTX_N_HEADS]
+    mov     [rdx + 0x20c], ecx          ; heads
+    push    rdx
+    xor     edx, edx
+    mov     eax, 65535
+    add     eax, ecx
+    div     ecx
+    pop     rdx
+    mov     [rdx + 0x204], eax          ; ceil(65536 / heads)
+    mov     rax, [rel att_split_buf]
+    lea     rcx, [rax + 0x2000]
+    mov     [rdx + 0x210], rcx          ; o per CTA
+    lea     rcx, [rax + 0x1000]
+    mov     [rdx + 0x218], rcx          ; (m, l) per CTA
+    mov     [rdx + 0x220], rax          ; counter per head
 %endif
     inc     qword [rsp + 168]
 
@@ -3252,6 +3336,54 @@ gpu_model_init:
     mov     edx, [rbp + GMOD_NUM_QMDS_DEC]
     call    chain_to_v5
 
+%ifdef SASS_SM120
+    ; The GPU runs the packed copies of each QMD (and on Blackwell their v05
+    ; shadows), not the slots. List the grid dword of each split attention QMD
+    ; in both single-token chains for gpu_forward to rewrite.
+%if QMD_SLOT_BYTES != 1024
+%error "att_patch assumes 1024-byte QMD slots"
+%endif
+    xor     ecx, ecx
+    xor     r10d, r10d
+    lea     r11, [rel att_patch]
+.att_patch_lp:
+    cmp     ecx, [rel att_n_qmds]
+    jae     .att_patch_done
+    lea     rax, [rel att_qmds]
+    mov     rax, [rax + rcx*8]
+    sub     rax, [rbp + GMOD_QMDS_VA]
+    shr     rax, 10                     ; slot index
+    mov     r8, [rbp + GMOD_CHAIN_PREF_VA]
+    mov     r9d, [rbp + GMOD_NUM_QMDS_PREF]
+    call    .att_patch_chain
+    mov     r8, [rbp + GMOD_CHAIN_DEC_VA]
+    mov     r9d, [rbp + GMOD_NUM_QMDS_DEC]
+    call    .att_patch_chain
+    inc     ecx
+    jmp     .att_patch_lp
+    ; rax = slot index, r8 = chain VA, r9d = QMDs in it: append its v03 and v05
+    ; grid addresses at r11 + r10 * 8.
+.att_patch_chain:
+    cmp     eax, r9d
+    jae     .att_patch_ret
+    mov     rsi, rax
+    shl     rsi, 8                      ; * QMD_SIZE
+    add     rsi, r8
+    lea     rdx, [rsi + 12*4]
+    mov     [r11 + r10*8], rdx
+    inc     r10d
+    cmp     byte [rel g_gpu + GPU_SASS_VERSION], QMD_SASS_SM120
+    jne     .att_patch_ret
+    call    chain_v5_va
+    add     rsi, ATT_QMD5_GRID_OFF
+    mov     [r11 + r10*8], rsi
+    inc     r10d
+.att_patch_ret:
+    ret
+.att_patch_done:
+    mov     [rel att_n_patch], r10d
+%endif
+
     mov     rdi, [rbp + GMOD_PB_PREFILL_VA]
     mov     rsi, [rbp + GMOD_CHAIN_PREF_VA]
     call    build_pushbuf
@@ -3261,6 +3393,21 @@ gpu_model_init:
     mov     rsi, [rbp + GMOD_CHAIN_DEC_VA]
     call    build_pushbuf
     mov     [rbp + GMOD_PB_DEC_DW], eax
+%ifdef SASS_SM120
+    ; Twins of both that also invalidate the SKED QMD cache, for the token
+    ; after gpu_forward rewrites the attention grids (else the GPU may launch
+    ; the cached QMD with the old grid).
+    mov     rdi, [rbp + GMOD_PB_PREFILL_VA]
+    add     rdi, 64
+    mov     rsi, [rbp + GMOD_CHAIN_PREF_VA]
+    call    build_pushbuf_sked
+    mov     [rel att_pb_pref_dw], eax
+    mov     rdi, [rbp + GMOD_PB_DECODE_VA]
+    add     rdi, 64
+    mov     rsi, [rbp + GMOD_CHAIN_DEC_VA]
+    call    build_pushbuf_sked
+    mov     [rel att_pb_dec_dw], eax
+%endif
 
     mov     rdi, [rbp + GMOD_PB_BP_VA]
     mov     rsi, [rbp + GMOD_CHAIN_BP_VA]
@@ -3362,6 +3509,61 @@ gpu_forward:
     mov     r8, [rbx + GMOD_STATE_VA]
     mov     [r8 + 0], edi
     mov     [r8 + 4], esi
+%ifdef SASS_SM120
+    ; Split-KV attention: splits = the largest power of two <= att_splits with
+    ; heads * splits * ATT_SPLIT_POS_PER_CTA <= pos. state[+12] = splits - 1;
+    ; the attention QMD grids become heads * splits when that changes, and
+    ; that token's pushbuffer also invalidates the SKED QMD cache (r10 = 64).
+    xor     r10d, r10d
+    mov     ecx, 1
+    mov     r9d, [g_ctx + CTX_N_HEADS]
+.split_lp:
+    lea     eax, [rcx + rcx]
+    cmp     eax, [rel att_splits]
+    ja      .split_set
+    imul    eax, r9d
+    imul    eax, ATT_SPLIT_POS_PER_CTA
+    cmp     eax, esi
+    ja      .split_set
+    add     ecx, ecx
+    jmp     .split_lp
+.split_set:
+    lea     eax, [rcx - 1]
+    mov     [r8 + 12], eax
+    ; state[+28] = chunk = 16 * max(roundup4(ceil(rows / splits)),
+    ; ATT_SPLIT_MIN_ROWS) past timesteps per split, rows = ceil(pos / 16).
+    lea     eax, [rsi + 15]
+    shr     eax, 4
+    lea     eax, [rax + rcx - 1]
+    push    rdx
+    xor     edx, edx
+    div     ecx
+    pop     rdx
+    add     eax, 3
+    and     eax, -4
+    cmp     eax, ATT_SPLIT_MIN_ROWS
+    jae     .split_chunk
+    mov     eax, ATT_SPLIT_MIN_ROWS
+.split_chunk:
+    shl     eax, 4
+    mov     [r8 + 28], eax
+    cmp     ecx, [rel att_grid_splits]
+    je      .split_done
+    mov     [rel att_grid_splits], ecx
+    imul    ecx, r9d
+    mov     r9d, [rel att_n_patch]
+    lea     r11, [rel att_patch]
+    mov     r10d, 64
+.split_grid_lp:
+    test    r9d, r9d
+    jz      .split_done
+    mov     rax, [r11]
+    mov     [rax], ecx
+    add     r11, 8
+    dec     r9d
+    jmp     .split_grid_lp
+.split_done:
+%endif
     mov     r8, [rbx + GMOD_TAIL_FLAG_VA]
     mov     qword [r8], 0
     sfence
@@ -3371,10 +3573,22 @@ gpu_forward:
     jz      .use_prefill
     mov     rdi, [rbx + GMOD_PB_DECODE_VA]
     mov     esi, [rbx + GMOD_PB_DEC_DW]
+%ifdef SASS_SM120
+    test    r10d, r10d
+    jz      .go
+    add     rdi, r10
+    mov     esi, [rel att_pb_dec_dw]
+%endif
     jmp     .go
 .use_prefill:
     mov     rdi, [rbx + GMOD_PB_PREFILL_VA]
     mov     esi, [rbx + GMOD_PB_PREF_DW]
+%ifdef SASS_SM120
+    test    r10d, r10d
+    jz      .go
+    add     rdi, r10
+    mov     esi, [rel att_pb_pref_dw]
+%endif
 
 .go:
 %ifdef PROFILE_QMD

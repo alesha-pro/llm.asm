@@ -960,16 +960,39 @@ k_fused_qk_rope_gqa:
 
     ; Load pos = [state_va + 4] -> R38 (bar 2)
     S_LDG_E             R38, R10, 4, CTRL_WR_RD_WAIT(2, RB120(3), 0, 4)
+%if CACHE_HALF && ATT_UNROLL4
+    ; state[+12] = splits - 1 and state[+28] = chunk (past timesteps per
+    ; split) for this token (gpu_forward sets the grid to heads * splits),
+    ; loaded with pos (bar 2).
+    S_LDG_E             R89, R10, 12, CTRL_WR_RD_WAIT(2, RB120(3), 0, 1)
+    S_LDG_E             R86, R10, 28, CTRL_WR_RD_WAIT(2, RB120(3), 0, 1)
+    S_MOV_C0            R94, 0x204, CTRL_ALU(1)     ; ceil(65536 / heads)
+    S_MOV_C0            R95, 0x20c, CTRL_ALU(1)     ; heads
+    S_MOV_C0            R92, 0x200, CTRL_ALU(4)     ; most splits - 1
+%endif
 
     ; Wait bar 0+1 (mask=3): R36 = lane (0..31), R37 = warp (0..15)
     S_LOP3_I            R36, R0, 31, LOP3_AND, CTRL_WAIT(3, 2)
     S_SHF_R_U32_I       R37, R0, 5, CTRL_ALU(4)
+%if CACHE_HALF && ATT_UNROLL4
+    ; Split KV: ctaid = s * heads + h; slot = h * (most splits) + s.
+    S_IMAD_R            R90, R1, R94, RZ, CTRL_ALU(6)
+    S_SHF_R_U32_I       R90, R90, 16, CTRL_ALU(6)   ; s
+    S_IMAD_R            R91, R90, R95, RZ, CTRL_ALU(6)
+    S_ISUB_R            R1, R1, R91, CTRL_ALU(6)    ; h
+    S_IMAD_R            R93, R1, R92, R1, CTRL_ALU(1)
+    S_MOV_R             R92, R90, CTRL_ALU(5)       ; s
+    S_IADD3_R           R93, R93, R92, RZ, CTRL_ALU(1) ; slot
+%endif
 
     ; floor(h / group) using ceil(65536 / group) for h < 256.
     S_IMAD_R R3,R1,R3,RZ,CTRL_ALU(6)
     S_SHF_R_U32_I R3,R3,16,CTRL_ALU(6)
     S_MOV_C0 R16,0x1cc,CTRL_ALU(6)
     S_IMAD_R R16,R3,R16,RZ,CTRL_ALU(6)
+%if CACHE_HALF && ATT_UNROLL4
+    S_IMAD_I            R16, R92, 65536, R16, CTRL_ALU(6) ; only split 0 stores K/V cur
+%endif
     S_ISETP_U32_R CMP_EQ,P4,R1,R16,CTRL_YLD(13)
 
     ; Warps 2..15 skip QK-norm/RoPE straight to .fqk_bar (warp-uniform!)
@@ -1196,7 +1219,28 @@ k_fused_qk_rope_gqa:
     S_MOV_C0            R7, 0x194, CTRL_ALU(1)      ; k_cache_l_va hi
     S_MOV_C0            R8, 0x198, CTRL_ALU(1)      ; v_cache_l_va lo
     S_MOV_C0            R9, 0x19c, CTRL_ALU(4)      ; v_cache_l_va hi
+%if CACHE_HALF && ATT_UNROLL4
+    ; Split KV: split s takes the past timesteps [s * chunk, (s + 1) * chunk)
+    ; of t < pos, chunk = R86 from gpu_forward. If pos <= chunk, split 0 takes
+    ; them all, writes att_out itself and the other splits exit. Otherwise
+    ; R95 = splits - 1 and the splits merge through .att_split. (Computing
+    ; chunk here with a predicated MOV ladder on splits - 1 gave run-to-run
+    ; different tokens on SM120 that moved with code layout, even at 1 split.)
+    S_ISETP_U32_R       CMP_LE, P5, R38, R86, CTRL_ALU(1) ; split 0 takes all
+    S_IMAD_R            R90, R92, R86, RZ, CTRL_ALU(5) ; start = s * chunk
+    S_SEL_R             R95, RZ, R89, P5, CTRL_ALU(1) ; splits - 1 if they merge, else 0
+    S_SEL_R             R89, R92, RZ, P5, CTRL_ALU(1)
+    S_IADD3_R           R91, R90, R86, RZ, CTRL_ALU(1) ; end = start + chunk
+    S_LOP3_R            R88, R37, R92, LOP3_OR, CTRL_ALU(4) ; 0: warp 0 of split 0 seeds t = pos
+    S_ISETP_U32_I       CMP_NE, P6, R89, 0, CTRL_ALU(1)
+    S_ISETP_U32_R       CMP_LT, P5, R91, R38, CTRL_ALU(1)
+    S_IADD3_R           R29, R90, R37, RZ, CTRL_YLD(13) ; t = start + warp
+    S_EXIT              PRED_P6, CTRL_ALU(4)
+    S_SEL_R             R38, R91, R38, P5, CTRL_ALU(1) ; loop end = min(pos, end)
+    S_IMAD_I            R16, R29, 512, R33, CTRL_ALU(6)
+%else
     S_IMAD_I            R16, R37, 512, R33, CTRL_ALU(6)
+%endif
 %if CACHE_HALF
     S_SHF_R_U32_I R16,R16,1,CTRL_ALU(6)
 %endif
@@ -1209,14 +1253,20 @@ k_fused_qk_rope_gqa:
     S_MOV_I             R26, F32_ZERO, CTRL_ALU(1)  ; o2
     S_MOV_I             R27, F32_ZERO, CTRL_ALU(1)  ; o3
     S_MOV_I             R28, 1, CTRL_ALU(1)         ; const 1 for 64-bit += 8192
+%if !(CACHE_HALF && ATT_UNROLL4)
     S_MOV_R             R29, R37, CTRL_ALU(1)       ; t = warp (0..15)
+%endif
     S_MOV_I             R30, F32_NEG_BIG, CTRL_ALU(1) ; m_prev
     S_MOV_I             R31, F32_ZERO, CTRL_ALU(1)  ; l_prev
     S_MOV_I             R32, F32_NEG_80, CTRL_ALU(4); -80.0f
 
     ; Warp 0 seeds (m_prev=score_pos, l_prev=1.0, o=v_cur) directly from smem_k_cur/smem_v_cur!
     ; (Zero global race on KV cache[pos], zero MUFU.EX2 needed for t=pos!)
+%if CACHE_HALF && ATT_UNROLL4
+    S_ISETP_U32_I       CMP_NE, P0, R88, 0, CTRL_WAIT_YLD(8, 13) ; warp | s; also waits bar 3
+%else
     S_ISETP_U32_I       CMP_NE, P0, R37, 0, CTRL_WAIT_YLD(8, 13) ; also waits bar 3 (q0..3)!
+%endif
     S_BRA               .att_t4_lp, PRED_P0, CTRL_ALU(5)
 
     S_LDS_128           R16, R33, 0x2280, CTRL_WR(1, 1) ; k_cur[0..3] (bar 1)
@@ -1239,7 +1289,8 @@ k_fused_qk_rope_gqa:
     S_MOV_I             R31, F32_ONE, CTRL_ALU(4)       ; l_prev = 1.0f!
 
     ; SM120, FP16 cache: four past timesteps t, t+16, t+32, t+48 per warp and
-    ; iteration while t+48 < pos, so each warp keeps 1 KiB of K/V loads in flight
+    ; iteration while t+48 < pos (the split's end when KV is split; splits start
+    ; on multiples of 64), so each warp keeps 1 KiB of K/V loads in flight
     ; instead of 256 B. The loop below finishes the remaining timesteps.
 .att_t4_lp:
 %if CACHE_HALF && ATT_UNROLL4
@@ -1529,6 +1580,103 @@ k_fused_qk_rope_gqa:
     S_BRA               .att_mrg_lp, PRED_P0, CTRL_ALU(5)
 
 %endif
+%if CACHE_HALF && ATT_UNROLL4
+    S_ISETP_U32_I       CMP_EQ, P1, R95, 0, CTRL_YLD(13)
+    S_BRA               .att_out, PRED_P1, CTRL_ALU(5)
+    ; .att_split: store this CTA's unnormalized o (512 B per slot at c0[0x210])
+    ; and (m, l) (8 B per slot at c0[0x218]), fence, and count the head's
+    ; arrivals on its u32 at c0[0x220] (ATOMG.INC with limit splits - 1 wraps it
+    ; back to 0). The last CTA reloads every split from L2 and merges them in
+    ; split order, so the result does not depend on which CTA comes last.
+    S_MOV_C0            R72, 0x210, CTRL_ALU(1)
+    S_MOV_C0            R73, 0x214, CTRL_ALU(1)
+    S_MOV_C0            R74, 0x218, CTRL_ALU(1)
+    S_MOV_C0            R75, 0x21c, CTRL_ALU(1)
+    S_MOV_C0            R76, 0x220, CTRL_ALU(1)
+    S_MOV_C0            R77, 0x224, CTRL_ALU(1)
+    S_MOV_R             R84, R95, CTRL_ALU(1)       ; splits - 1
+    S_SHL_I             R78, R36, 4, CTRL_ALU(1)    ; lane * 16
+    S_SHL_I             R79, R93, 9, CTRL_ALU(1)    ; slot * 512
+    S_ISUB_R            R87, R93, R92, CTRL_ALU(5)  ; slot of split 0
+    S_IADD3_R           R79, R79, R78, RZ, CTRL_ALU(1)
+    S_ISETP_U32_I       CMP_EQ, P0, R36, 0, CTRL_ALU(5)
+    S_IMAD_WIDE_U32_I   R80, R79, 1, R72, CTRL_ALU(1)
+    S_IMAD_WIDE_U32_I   R82, R93, 8, R74, CTRL_ALU(1)
+    S_IMAD_WIDE_U32_I   R76, R1, 4, R76, CTRL_ALU(5)
+    S_STG_E_128         R80, 0, R24, CTRL_RD(RB120(4), 1)
+    S_STG_E_64          R82, 0, R30, CTRL_RD(RB120(4), 1), PRED_P0 ; m, l
+    S_MEMBAR_ALL_GPU    CTRL_WAIT(WB120(16), 6)
+    S_ERRBAR
+    S_CGAERRBAR         CTRL_ALU(6)
+    S_ATOMG_E_INC_STRONG_GPU R85, R76, R84, CTRL_WR(0, 2), PRED_P0
+    S_SHFL_IDX          R86, R85, 0, CTRL_WR_WAIT(1, 1, 2)
+    S_ISETP_U32_R       CMP_NE, P1, R86, R84, CTRL_WAIT_YLD(2, 13)
+    S_EXIT              PRED_P1, CTRL_ALU(4)
+    ; Last CTA: lane j loads (m, l) of split j & (splits - 1), every lane the
+    ; o of splits 0..7 that exist (splits is 2, 4 or 8).
+    S_LOP3_R            R88, R36, R84, LOP3_AND, CTRL_ALU(1)
+    S_SHL_I             R79, R87, 9, CTRL_ALU(1)
+    S_ISETP_U32_I       CMP_GE, P2, R84, 3, CTRL_ALU(1)
+    S_ISETP_U32_I       CMP_GE, P3, R84, 7, CTRL_ALU(3)
+    S_IADD3_R           R88, R88, R87, RZ, CTRL_ALU(1)
+    S_IADD3_R           R79, R79, R78, RZ, CTRL_ALU(5)
+    S_IMAD_WIDE_U32_I   R82, R88, 8, R74, CTRL_ALU(1)
+    S_IMAD_WIDE_U32_I   R80, R79, 1, R72, CTRL_ALU(5)
+    S_LDG_E_64_STRONG_GPU R86, R82, 0, CTRL_WR(0, 1) ; R86 = m_j, R87 = l_j
+    S_LDG_E_128_STRONG_GPU R40, R80, 0, CTRL_WR(1, 1)
+    S_LDG_E_128_STRONG_GPU R44, R80, 512, CTRL_WR(1, 1)
+    S_LDG_E_128_STRONG_GPU R48, R80, 1024, CTRL_WR(1, 1), PRED_P2
+    S_LDG_E_128_STRONG_GPU R52, R80, 1536, CTRL_WR(1, 1), PRED_P2
+    S_LDG_E_128_STRONG_GPU R56, R80, 2048, CTRL_WR(1, 1), PRED_P3
+    S_LDG_E_128_STRONG_GPU R60, R80, 2560, CTRL_WR(1, 1), PRED_P3
+    S_LDG_E_128_STRONG_GPU R64, R80, 3072, CTRL_WR(1, 1), PRED_P3
+    S_LDG_E_128_STRONG_GPU R68, R80, 3584, CTRL_WR(1, 4), PRED_P3
+    ; m = max_j m_j over all 32 lanes, w_j = exp(max(m_j - m, -80)).
+    S_SHFL_BFLY         R79, R86, 16, CTRL_WR_WAIT(2, 1, 2)
+    S_FMAX_R            R85, R86, R79, CTRL_WAIT(4, 6)
+%assign _d 8
+%rep 4
+    S_SHFL_BFLY         R79, R85, _d, CTRL_WR(2, 2)
+    S_FMAX_R            R85, R85, R79, CTRL_WAIT(4, 6)
+%assign _d (_d >> 1)
+%endrep
+    S_FSUB_R            R86, R86, R85, CTRL_ALU(6)
+    S_FMAX_R            R86, R86, R32, CTRL_ALU(6)
+    S_FMUL_I            R86, R86, F32_LOG2E, CTRL_ALU(6)
+    S_MUFU              MUFU_EX2, R86, R86, CTRL_WR(0, 2)
+    ; l = sum_j w_j l_j, o = sum_j w_j o_j in split order.
+%assign _j 0
+%rep 8
+%if _j < 2
+%define _ATT_P PRED_PT
+%elif _j < 4
+%define _ATT_P PRED_P2
+%else
+%define _ATT_P PRED_P3
+%endif
+%if _j == 0
+    S_SHFL_IDX          R79, R86, 0, CTRL_WR_WAIT(2, 1, 1)
+%else
+    S_SHFL_IDX          R79, R86, _j, CTRL_WR(2, 1)
+%endif
+    S_SHFL_IDX          R85, R87, _j, CTRL_WR(3, 1)
+%if _j == 0
+    S_FMUL_R            R31, R85, R79, CTRL_WAIT(12, 1)
+    S_FMUL_R            R24, R40, R79, CTRL_WAIT(2, 1)
+    S_FMUL_R            R25, R41, R79, CTRL_ALU(1)
+    S_FMUL_R            R26, R42, R79, CTRL_ALU(1)
+    S_FMUL_R            R27, R43, R79, CTRL_ALU(2)
+%else
+    S_FFMA_R            R31, R85, R79, R31, CTRL_WAIT(12, 1), _ATT_P
+    S_FFMA_R            R24, (R40 + 4 * _j), R79, R24, CTRL_ALU(1), _ATT_P
+    S_FFMA_R            R25, (R41 + 4 * _j), R79, R25, CTRL_ALU(1), _ATT_P
+    S_FFMA_R            R26, (R42 + 4 * _j), R79, R26, CTRL_ALU(1), _ATT_P
+    S_FFMA_R            R27, (R43 + 4 * _j), R79, R27, CTRL_ALU(2), _ATT_P
+%endif
+%assign _j _j + 1
+%endrep
+%endif
+.att_out:
     S_MUFU              MUFU_RCP, R35, R31, CTRL_WR(0, 4)
     S_MOV_C0            R4, 0x160, CTRL_ALU(1)
     S_MOV_C0            R5, 0x164, CTRL_ALU(4)
