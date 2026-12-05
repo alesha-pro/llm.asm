@@ -1187,6 +1187,260 @@ dequant_emb_row:
     ldp     x19, x20, [sp], #32
     ret
 
+
+/* ---------------------------------------------------------------------------
+ * flash_attn_8heads_range(q_group x0, k_base x1, v_base x2, t0 w3, t1 w4,
+ *   slot x5, inv_sqrt_hd s0) - m4s.  Flash attention over tokens [t0,t1) for
+ *   8 query heads sharing one KV head (GQA decode).  q_group is 8 x head_dim
+ *   f32 (512 B/head); k_base/v_base are per-token head_dim f16 (256 B/token,
+ *   head_dim=128).  Writes the split-K partial attention into slot
+ *   (AttnPartialSlot: m[8]@0 running max, l[8]@32 running sum, o[8][128]@64
+ *   weighted-V accumulator), online-softmax normalized across tiles.
+ * HELPER-BASED port (correctness-first): the QK dot reuses dot_f32_avx2 and
+ *   the P*V accumulation reuses saxpy_f32_avx2 after an fcvtl/fcvtl2 f16->f32
+ *   convert into a scratch row; exp uses fast_expf_scalar.  All helpers are
+ *   leaves clobbering only x0-x9 + v0-v5, so persistent state lives in
+ *   callee-saved x19-x28 (q_group/k_base/v_base/slot/tb/t1/j/kv_ptr/h) and
+ *   the stack frame.  Frame 2624: sc_buf[8][64]@0, tmax[8]@2048, scratch
+ *   (f16->f32 row)@2080, inv_sqrt_hd@2592, nt@2596. */
+    .globl flash_attn_8heads_range
+flash_attn_8heads_range:
+    stp     x19, x20, [sp, #-96]!
+    stp     x21, x22, [sp, #16]
+    stp     x23, x24, [sp, #32]
+    stp     x25, x26, [sp, #48]
+    stp     x27, x28, [sp, #64]
+    stp     x29, x30, [sp, #80]
+    sub     sp, sp, #2624
+    mov     x19, x0                     /* q_group */
+    mov     x20, x1                     /* k_base */
+    mov     x21, x2                     /* v_base */
+    mov     x22, x5                     /* slot */
+    mov     w23, w3                     /* tb = t0 */
+    mov     w24, w4                     /* t1 */
+    str     s0, [sp, #2592]             /* inv_sqrt_hd */
+    /* slot init: m[8]=-1e30, l[8]=0, o[8][128]=0 */
+    ldr     s9, =0xF149F2CA
+    dup     v9.4s, v9.s[0]
+    str     q9, [x22]
+    str     q9, [x22, #16]
+    add     x11, sp, #2048
+    str     q9, [x11]
+    str     q9, [x11, #16]              /* tmax[8] = -1e30 */
+    movi    v9.16b, #0
+    str     q9, [x22, #32]
+    str     q9, [x22, #48]
+    add     x10, x22, #64
+    mov     x11, #0
+.Lfa_oz:
+    str     q9, [x10, x11]
+    add     x11, x11, #16
+    cmp     x11, #4096
+    b.lo    .Lfa_oz
+    cmp     x23, x24
+    b.ge    .Lfa_ret
+.Lfa_tile:
+    sub     x10, x24, x23               /* nt = min(64, t1-tb) */
+    cmp     x10, #64
+    b.ls    .Lfa_ntok
+    mov     x10, #64
+.Lfa_ntok:
+    str     x10, [sp, #2600]
+    ldr     s9, =0xF149F2CA
+    dup     v9.4s, v9.s[0]
+    add     x11, sp, #2048
+    str     q9, [x11]
+    str     q9, [x11, #16]              /* tmax reset */
+    mov     x25, #0                     /* j = 0 */
+    lsl     x26, x23, #8
+    add     x26, x20, x26               /* k_ptr = k_base + tb*256 */
+    /* ---- Phase 1: QK dot (8 heads) ---- */
+.Lfa_qk:
+    ldr     x10, [sp, #2600]
+    cmp     x25, x10
+    b.ge    .Lfa_softmax
+    /* convert k (f16,128) @x26 -> scratch (f32) @sp+2080 */
+    add     x13, sp, #2080
+    mov     x14, #0
+.Lfa_kcvt:
+    ldr     q16, [x26, x14]
+    fcvtl   v17.4s, v16.4h
+    fcvtl2  v18.4s, v16.8h
+    lsl     x15, x14, #1
+    str     q17, [x13, x15]
+    add     x15, x15, #16
+    str     q18, [x13, x15]
+    add     x14, x14, #16
+    cmp     x14, #256
+    b.lo    .Lfa_kcvt
+    mov     x28, #0                     /* h = 0 */
+.Lfa_qk_h:
+    lsl     x10, x28, #9
+    add     x0, x19, x10                /* q_group + h*512 */
+    add     x1, sp, #2080
+    mov     x2, #128
+    bl      dot_f32_avx2
+    ldr     s1, [sp, #2592]
+    fmul    s0, s0, s1                  /* score = dot * inv_sqrt_hd */
+    lsl     x10, x28, #8
+    lsl     x11, x25, #2
+    add     x10, x10, x11
+    str     s0, [sp, x10]               /* sc_buf[h][j] = score */
+    lsl     x11, x28, #2
+    add     x12, sp, #2048
+    add     x12, x12, x11
+    ldr     s2, [x12]
+    fmax    s2, s2, s0
+    str     s2, [x12]                   /* tmax[h] = max */
+    add     x28, x28, #1
+    cmp     x28, #8
+    b.lo    .Lfa_qk_h
+    add     x25, x25, #1
+    add     x26, x26, #256
+    b       .Lfa_qk
+    /* ---- Phase 2: online softmax rescale + exp, per head ---- */
+.Lfa_softmax:
+    mov     x28, #0
+.Lfa_sm_h:
+    lsl     x11, x28, #2
+    ldr     s6, [x22, x11]              /* prev_m = slot.m[h] */
+    add     x12, sp, #2048
+    ldr     s7, [x12, x11]              /* tmax_h */
+    fmax    s8, s7, s6                  /* new_m */
+    add     x13, x22, #32
+    ldr     s10, [x13, x11]             /* l_out = slot.l[h] */
+    fcmp    s10, #0.0
+    b.le    .Lfa_no_rescale
+    fcmp    s8, s6
+    b.le    .Lfa_no_rescale
+    fsub    s0, s6, s8                  /* alpha = exp(prev_m - new_m) */
+    bl      fast_expf_scalar
+    ldr     s1, [x13, x11]
+    fmul    s1, s1, s0
+    str     s1, [x13, x11]              /* slot.l[h] *= alpha */
+    dup     v1.4s, v0.s[0]
+    lsl     x14, x28, #9
+    add     x15, x22, #64
+    add     x15, x15, x14               /* &slot.o[h] */
+    mov     x27, #0
+.Lfa_rsz:
+    ldr     q2, [x15, x27]
+    fmul    v2.4s, v2.4s, v1.4s
+    str     q2, [x15, x27]
+    add     x27, x27, #16
+    cmp     x27, #512
+    b.lo    .Lfa_rsz
+.Lfa_no_rescale:
+    str     s8, [x22, x11]              /* slot.m[h] = new_m */
+    movi    v11.4s, #0                   /* tsum = 0 */
+    mov     x25, #0                     /* j = 0 */
+.Lfa_exp:
+    ldr     x10, [sp, #2600]
+    cmp     x25, x10
+    b.ge    .Lfa_exp_done
+    lsl     x12, x28, #8
+    lsl     x13, x25, #2
+    add     x12, x12, x13
+    add     x12, sp, x12                /* &sc_buf[h][j] */
+    ldr     s1, [x12]
+    fsub    s0, s1, s8                  /* score - new_m */
+    bl      fast_expf_scalar
+    str     s0, [x12]                   /* sc_buf[h][j] = w */
+    fadd    s11, s11, s0
+    add     x25, x25, #1
+    b       .Lfa_exp
+.Lfa_exp_done:
+    add     x13, x22, #32
+    ldr     s1, [x13, x11]
+    fadd    s1, s1, s11
+    str     s1, [x13, x11]              /* slot.l[h] += tsum */
+    add     x28, x28, #1
+    cmp     x28, #8
+    b.lo    .Lfa_sm_h
+    /* ---- Phase 3: P*V accumulation (8 heads) ---- */
+    mov     x25, #0
+    lsl     x26, x23, #8
+    add     x26, x21, x26               /* v_ptr = v_base + tb*256 */
+.Lfa_pv:
+    ldr     x10, [sp, #2600]
+    cmp     x25, x10
+    b.ge    .Lfa_tile_next
+    add     x13, sp, #2080
+    mov     x14, #0
+.Lfa_vcvt:
+    ldr     q16, [x26, x14]
+    fcvtl   v17.4s, v16.4h
+    fcvtl2  v18.4s, v16.8h
+    lsl     x15, x14, #1
+    str     q17, [x13, x15]
+    add     x15, x15, #16
+    str     q18, [x13, x15]
+    add     x14, x14, #16
+    cmp     x14, #256
+    b.lo    .Lfa_vcvt
+    mov     x28, #0
+.Lfa_pv_h:
+    lsl     x10, x28, #9
+    add     x0, x22, #64
+    add     x0, x0, x10                 /* &slot.o[h] */
+    add     x1, sp, #2080
+    mov     x2, #128
+    lsl     x11, x28, #8
+    lsl     x12, x25, #2
+    add     x11, x11, x12
+    ldr     s0, [sp, x11]               /* alpha = sc_buf[h][j] */
+    bl      saxpy_f32_avx2              /* o[h] += w * v */
+    add     x28, x28, #1
+    cmp     x28, #8
+    b.lo    .Lfa_pv_h
+    add     x25, x25, #1
+    add     x26, x26, #256
+    b       .Lfa_pv
+.Lfa_tile_next:
+    add     x23, x23, #64
+    cmp     x23, x24
+    b.lt    .Lfa_tile
+.Lfa_ret:
+    add     sp, sp, #2624
+    ldp     x29, x30, [sp, #80]
+    ldp     x27, x28, [sp, #64]
+    ldp     x25, x26, [sp, #48]
+    ldp     x23, x24, [sp, #32]
+    ldp     x21, x22, [sp, #16]
+    ldp     x19, x20, [sp], #96
+    ret
+
+/* ---------------------------------------------------------------------------
+ * void normalize_slot_to_out(slot x0, dst x1) - m4s.
+ * dst[h][0..127] = slot.o[h][0..127] / slot.l[h] for h=0..7 (the split-K
+ * merge consumes this after combining partials).  Leaf. */
+    .globl normalize_slot_to_out
+normalize_slot_to_out:
+    ldr     s2, =0x3F800000
+    mov     x2, #0
+.Lnso_h:
+    lsl     x10, x2, #2
+    add     x11, x0, #32
+    ldr     s1, [x11, x10]              /* slot.l[h] */
+    fdiv    s0, s2, s1                  /* inv_l = 1/l */
+    dup     v0.4s, v0.s[0]
+    lsl     x12, x2, #9
+    add     x13, x0, #64
+    add     x13, x13, x12               /* &o[h] */
+    add     x14, x1, x12                /* &dst[h] */
+    mov     x15, #0
+.Lnso_i:
+    ldr     q1, [x13, x15]
+    fmul    v1.4s, v1.4s, v0.4s
+    str     q1, [x14, x15]
+    add     x15, x15, #16
+    cmp     x15, #512
+    b.lo    .Lnso_i
+    add     x2, x2, #1
+    cmp     x2, #8
+    b.lo    .Lnso_h
+    ret
+
     .section .bss
     .align 2
 g_cached_len:

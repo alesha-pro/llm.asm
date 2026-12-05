@@ -852,6 +852,133 @@ full_resume:
     bl      write_cstr
 .deq_done:
 
+    /* ===== milestone 4s - flash_attn_8heads_range golden =====
+     * 8-head GQA flash attention, head_dim=128, T=4 tokens (single tile).
+     * q[h][d]=h, k[j][d]=j, v[j][d]=j+(d&7) synthesized by fill loops; the
+     * normalized out dst[h][d]=softmax-mean(j)+(d&7) (tests/golden_attn.py).
+     * Spot-checks: uniform-softmax h=0 (wm=1.5), near-one-hot h=1
+     * (wm=2.999988), one-hot h=3/7/2.  Tolerance 1e-3 (fast_expf approx). */
+    msr     DAIFSet, #2
+    /* fill q_group[i]=f32(i>>7), i=0..1023 */
+    adrp    x0, t_q
+    add     x0, x0, :lo12:t_q
+    mov     w1, #0
+.Lfa_qf:
+    lsr     w3, w1, #7
+    scvtf   s0, w3
+    lsl     x4, x1, #2
+    str     s0, [x0, x4]
+    add     w1, w1, #1
+    cmp     w1, #1024
+    b.lo    .Lfa_qf
+    /* fill k_base[i]=f16(i>>7), i=0..511 */
+    adrp    x0, t_k
+    add     x0, x0, :lo12:t_k
+    mov     w1, #0
+.Lfa_kf:
+    lsr     w3, w1, #7
+    scvtf   s0, w3
+    fcvt    h0, s0
+    lsl     x4, x1, #1
+    str     h0, [x0, x4]
+    add     w1, w1, #1
+    cmp     w1, #512
+    b.lo    .Lfa_kf
+    /* fill v_base[i]=f16((i>>7)+(i&7)), i=0..511 */
+    adrp    x0, t_v
+    add     x0, x0, :lo12:t_v
+    mov     w1, #0
+.Lfa_vf:
+    lsr     w3, w1, #7
+    and     w5, w1, #7
+    add     w3, w3, w5
+    scvtf   s0, w3
+    fcvt    h0, s0
+    lsl     x4, x1, #1
+    str     h0, [x0, x4]
+    add     w1, w1, #1
+    cmp     w1, #512
+    b.lo    .Lfa_vf
+    /* pre-touch t_slot + t_dst (retro #113: trailing .bss pages) */
+    adrp    x8, t_slot
+    add     x8, x8, :lo12:t_slot
+    mov     w9, #0
+    mov     w10, #4160
+.Lfa_pt:
+    str     wzr, [x8, x9]
+    add     x9, x9, #64
+    cmp     x9, x10
+    b.lo    .Lfa_pt
+    adrp    x8, t_dst
+    add     x8, x8, :lo12:t_dst
+    mov     w9, #0
+.Lfa_pt2:
+    str     wzr, [x8, x9]
+    add     x9, x9, #64
+    cmp     x9, #4096
+    b.lo    .Lfa_pt2
+    /* flash_attn_8heads_range(q, k, v, t0=0, t1=4, slot, inv_sqrt_hd) */
+    adrp    x0, t_q
+    add     x0, x0, :lo12:t_q
+    adrp    x1, t_k
+    add     x1, x1, :lo12:t_k
+    adrp    x2, t_v
+    add     x2, x2, :lo12:t_v
+    mov     w3, #0
+    mov     w4, #4
+    adrp    x5, t_slot
+    add     x5, x5, :lo12:t_slot
+    ldr     s0, =0x3DB504F3               /* inv_sqrt_hd = 1/sqrt(128) */
+    bl      flash_attn_8heads_range
+    adrp    x0, t_slot
+    add     x0, x0, :lo12:t_slot
+    adrp    x1, t_dst
+    add     x1, x1, :lo12:t_dst
+    bl      normalize_slot_to_out
+    /* spot-checks |dst-exp| < 1e-3 */
+    ldr     s4, =0x3A83126F
+    adrp    x3, t_dst
+    add     x3, x3, :lo12:t_dst
+    ldr     s1, [x3]
+    ldr     s2, =0x3FC00000
+    fsub    s3, s1, s2
+    fabs    s3, s3
+    fcmp    s3, s4
+    b.gt    .fa_fail
+    ldr     s1, [x3, #512]
+    ldr     s2, =0x403FFFCD
+    fsub    s3, s1, s2
+    fabs    s3, s3
+    fcmp    s3, s4
+    b.gt    .fa_fail
+    ldr     s1, [x3, #1564]
+    ldr     s2, =0x41200000
+    fsub    s3, s1, s2
+    fabs    s3, s3
+    fcmp    s3, s4
+    b.gt    .fa_fail
+    ldr     s1, [x3, #3596]
+    ldr     s2, =0x40C00000
+    fsub    s3, s1, s2
+    fabs    s3, s3
+    fcmp    s3, s4
+    b.gt    .fa_fail
+    ldr     s1, [x3, #1044]
+    ldr     s2, =0x41000000
+    fsub    s3, s1, s2
+    fabs    s3, s3
+    fcmp    s3, s4
+    b.gt    .fa_fail
+    adrp    x0, msg_fa_ok
+    add     x0, x0, :lo12:msg_fa_ok
+    bl      write_cstr
+    b       .fa_done
+.fa_fail:
+    adrp    x0, msg_fa_fail
+    add     x0, x0, :lo12:msg_fa_fail
+    bl      write_cstr
+.fa_done:
+
     /* ===== milestone 4h — NEON inference-kernel numerical golden =====
      * 06's zapp_llm port will build on shared/arm64 math.o + matmul.o
      * (NEON ports of shared/math.asm + matmul.asm; ARMv8.0 baseline /
@@ -1335,6 +1462,26 @@ t_deq_st:
 t_deq_tdesc:
     .space 16                              /* tdesc[0] (TD_OFFSET+TD_DTYPE) - m4r */
 
+    .align 4
+t_q:
+    .space 4096                            /* q_group[8][128] f32 - m4s */
+
+    .align 4
+t_k:
+    .space 1024                            /* k_base[4][128] f16 - m4s */
+
+    .align 4
+t_v:
+    .space 1024                            /* v_base[4][128] f16 - m4s */
+
+    .align 4
+t_slot:
+    .space 4160                            /* AttnPartialSlot m/l/o - m4s */
+
+    .align 4
+t_dst:
+    .space 4096                            /* normalized attn out[8][128] - m4s */
+
 .section .rodata
 msg_km3:   .asciz "ZERO-APP-OS ARM64 kernel_main (milestone 3: GIC timer PPI 27 - first interrupts)\n"
 msg_irq:   .asciz "timer IRQ count = "
@@ -1520,3 +1667,7 @@ msg_gu_fail:        .asciz "decode_gate_up FAIL (swiglu)\n"
 /* ---- milestone 4r: dequant golden messages ---- */
 msg_deq_ok:          .asciz "dequant_8blocks + dequant_emb_row golden OK (BlockQ8_0 to f32, exact)\n"
 msg_deq_fail:        .asciz "dequant FAIL (emb row)\n"
+
+/* ---- milestone 4s: flash attention golden messages ---- */
+msg_fa_ok:         .asciz "flash_attn_8heads_range + normalize golden OK (8-head GQA head_dim=128)\n"
+msg_fa_fail:       .asciz "flash_attn FAIL (attn out)\n"
