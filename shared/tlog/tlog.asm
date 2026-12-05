@@ -73,11 +73,14 @@ tlog_setup:
     mov     esi, 1
 .n_ok:
     mov     ebx, esi                    ; rings
+    mov     [rel g_tlog_nrings], esi
     shl     rdi, 10
     mov     rdx, rdi                    ; bytes per ring
     imul    rdi, rbx
     push    rdx
+    sub     rsp, 8                      ; keep rsp 16-byte aligned at the call
     call    sys_mmap_anon
+    add     rsp, 8
     pop     rdx
     cmp     rax, -1
     je      .oom
@@ -105,13 +108,18 @@ tlog_setup:
     pop     rbx
     ret
 
-; rax = ring record of ring edi (clobbers rcx; an out-of-range index wraps)
+; rax = ring record of ring edi, 0 if tlog_setup did not allocate that ring
+; (clobbers rcx; call only while the log is on, g_tlog_cap != 0)
 ring_ptr:
-    and     edi, TLOG_MAX_RINGS - 1
+    xor     eax, eax
+    cmp     edi, [rel g_tlog_nrings]
+    jae     .bad
+    mov     edi, edi
     lea     rax, [rdi + rdi*4]
     shl     rax, 3                      ; * TL_SIZE (40)
     lea     rcx, [rel g_tlog_rings]
     add     rax, rcx
+.bad:
     ret
 
 tlog_put:
@@ -121,6 +129,7 @@ tlog_put:
     push    r13
     push    r14
     push    r15
+    sub     rsp, 8
     xor     ebp, ebp                    ; notices raised
     cmp     qword [rel g_tlog_cap], 0
     je      .done
@@ -129,6 +138,8 @@ tlog_put:
     mov     r15d, ecx
     mov     rbx, r8
     call    ring_ptr
+    test    rax, rax
+    jz      .done
     mov     r14, rax
 .lp:
     test    r13, r13
@@ -185,6 +196,7 @@ tlog_put:
     or      ebp, TLOG_NOTE_NEAR
 .done:
     mov     eax, ebp
+    add     rsp, 8
     pop     r15
     pop     r14
     pop     r13
@@ -200,7 +212,11 @@ tlog_clear:
     mov     r8, [rel g_tlog_cap]
     test    r8, r8
     jz      .off
+    sub     rsp, 8
     call    ring_ptr                    ; clobbers rcx
+    add     rsp, 8
+    test    rax, rax
+    jz      .off
     mov     rdx, [rax + TL_TOTAL]
     cmp     rdx, r8
     cmova   rdx, r8                     ; kept = min(total, capacity)
@@ -223,12 +239,15 @@ tlog_print_stat:
     mov     rbx, [rel g_tlog_cap]
     test    rbx, rbx
     jnz     .on
+.none:
     mov     edi, 1
     lea     rsi, [rel msg_off]
     call    write_cstr
     jmp     .ret
 .on:
     call    ring_ptr
+    test    rax, rax
+    jz      .none
     mov     r12, rax
     mov     edi, 1
     lea     rsi, [rel msg_a]
@@ -279,10 +298,13 @@ tlog_print_dump:
     push    r13
     push    r14
     push    r15
+    sub     rsp, 8
     mov     rbp, [rel g_tlog_cap]
     test    rbp, rbp
     jz      .nl
     call    ring_ptr
+    test    rax, rax
+    jz      .nl
     mov     r15, rax
     mov     r12, [r15 + TL_TOTAL]
     xor     ebx, ebx                    ; start of the oldest kept token
@@ -318,6 +340,7 @@ tlog_print_dump:
     mov     edi, 1
     lea     rsi, [rel msg_nl]
     call    write_cstr
+    add     rsp, 8
     pop     r15
     pop     r14
     pop     r13
@@ -342,4 +365,6 @@ msg_nl:    db 10, 0
 section .bss
 alignb 8
 g_tlog_cap:   resq 1                    ; ring size in tokens (0 = off)
+g_tlog_nrings: resd 1                   ; rings allocated by tlog_setup
+alignb 8
 g_tlog_rings: resb TL_SIZE * TLOG_MAX_RINGS

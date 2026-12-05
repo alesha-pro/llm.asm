@@ -63,6 +63,7 @@ section .text
 ; boot
 ; ---------------------------------------------------------------------------
 tlogcmd_init:
+    sub     rsp, 8                      ; keep rsp 16-byte aligned at calls
     mov     [rel g_headroom], rdi
     mov     rdi, [rel opt_tlog_kib]
     mov     esi, MAX_CHAT_SESSIONS
@@ -73,11 +74,13 @@ tlogcmd_init:
     lea     rsi, [rel msg_tlog_oom]
     call    write_cstr
 .ret:
+    add     rsp, 8
     ret
 
 tlogcmd_opt:
     push    rbx
     push    r12
+    sub     rsp, 8
     mov     rbx, rdi
     mov     r12, rsi
     lea     rsi, [rel key_tlog]
@@ -104,7 +107,8 @@ tlogcmd_opt:
     jmp     .r
 .other:
     xor     eax, eax
-.r: pop     r12
+.r: add     rsp, 8
+    pop     r12
     pop     rbx
     ret
 
@@ -158,7 +162,9 @@ tlog_warn:                              ; rsi = message
     ret
 
 tlog_stat:                              ; what the current session's log holds
+    sub     rsp, 8
     call    tlog_cur
+    add     rsp, 8
     mov     esi, [rel opt_tlog_wrap]
     jmp     tlog_print_stat
 
@@ -168,6 +174,7 @@ tlog_stat:                              ; what the current session's log holds
 tlogcmd:
     push    rbx
     push    r12
+    sub     rsp, 8
     mov     rbx, rdi
     cmp     dword [rbx], '/tlo'
     jne     .no
@@ -256,6 +263,7 @@ tlogcmd:
 .yes:
     mov     eax, 1
 .out:
+    add     rsp, 8
     pop     r12
     pop     rbx
     ret
