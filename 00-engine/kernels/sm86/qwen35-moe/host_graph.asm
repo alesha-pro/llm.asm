@@ -773,6 +773,15 @@ clear_state:
     mov rsi,%2
     call launch
 %endmacro
+; Prefill kernels (HMMA/IMMA GEMMs, chunked DeltaNet, flash attention) take
+; over from this batch size. gfx803 has none of them yet: its batched GEMVs,
+; per-token DeltaNet and vector attention run batches of any size.
+%ifdef GPU_GFX803
+%define PF_BATCH_MIN 0x7fffffff
+%else
+%define PF_BATCH_MIN 16
+%endif
+
 %macro OP_EX 5
     ; %1=sym, %2=grid_x, %3=block_x, %4=regs, %5=shmem
     mov dword [k_block_x],%3
@@ -920,7 +929,7 @@ emit_fast_gemv:
 
 .try_q8:
     ; Use 4-step 8B-aligned LDG.E.64 HMMA.16816.F32.F16 when batch >= 16, M % 64 == 0, K % 128 == 0, W_va % 8 == 0!
-    cmp qword [batch],16
+    cmp qword [batch],PF_BATCH_MIN
     jb .try_q8_gemv
     mov eax,[rbx+tensor.n]
     test eax,63
@@ -1301,7 +1310,7 @@ emit_fast_gemv:
 
 .try_f32:
     ; Use Tensor Core HMMA.16816.F32.F16 when batch >= 16, M % 64 == 0, K % 32 == 0!
-    cmp qword [batch],16
+    cmp qword [batch],PF_BATCH_MIN
     jb .try_f32_gemv
     mov eax,[rbx+tensor.n]
     test eax,63
@@ -1717,7 +1726,7 @@ emit_one_layer:
     ; Turbo DeltaNet recurrence:
     ; For prefill (batch >= 16, valuewidth % 16 == 0, hvalue pow2):
     ;   precompute the gates once and update eight state columns per warp.
-    cmp qword [batch],16
+    cmp qword [batch],PF_BATCH_MIN
     jb .dn_delta_fast
     test dword [valuewidth],31
     jnz .dn_delta_fast
@@ -1952,7 +1961,7 @@ emit_one_layer:
     movss [args+0x3c],xmm1
     cmp qword [hdim],256
     jne .fa_attn_dec
-    cmp qword [batch],16
+    cmp qword [batch],PF_BATCH_MIN
     jb .fa_attn_dec
     ARG32_AT 0x40,[batch]
     mov eax,[batch]
@@ -2081,7 +2090,7 @@ emit_one_layer:
     jne .moe
 
     ; --- Dense FFN (e.g. Qwen3.5-0.8B-Q8_0) ---
-    cmp qword [batch],16
+    cmp qword [batch],PF_BATCH_MIN
     jae .dense_sep                  ; Use HMMA Tensor Core GEMM for prefill!
     mov rax,[r13+DG]
     mov rbx,[r13+DU]
@@ -2154,7 +2163,7 @@ emit_one_layer:
     ; --- Sparse MoE FFN (e.g. Qwen3.5-35B-A3B & test_model.py) ---
     ; 1. Fused Router (256 rows) + Shared-Expert Gate (1 row) in ONE QMD for decode;
     ;    for prefill (batch >= 16), dispatch HMMA F32 GEMM for ROUTER!
-    cmp qword [batch],16
+    cmp qword [batch],PF_BATCH_MIN
     jae .moe_sep_router
     mov rax,[r13+ROUTER]
     mov rbx,[r13+SROUTER]
@@ -2266,7 +2275,7 @@ emit_one_layer:
     ; Conditions: batch >= 16, experts <= 256, topk in [1..32],
     ;             EG & EU are Q4_K (12) or IQ4_XS (23), ED is Q5_K (13) or Q4_K (12),
     ;             ffwidth % 256 == 0, dim % 256 == 0.
-    cmp qword [batch],16
+    cmp qword [batch],PF_BATCH_MIN
     jb .moe_decode_gu
     cmp qword [experts],256
     ja .moe_decode_gu
@@ -2625,7 +2634,7 @@ emit_one_layer:
     mov dword [profile_group],0x80000000
 %endif
     ; 4. Shared Expert Gate + Up + SwiGLU -> sgate
-    cmp qword [batch],16
+    cmp qword [batch],PF_BATCH_MIN
     jae .sh_legacy_gu               ; Use HMMA Tensor Core GEMM for prefill!
     mov rax,[r13+SG]
     mov rbx,[r13+SU]
@@ -2896,8 +2905,7 @@ forward:
     pop rsi
 .fwd_no_ple:
 %ifdef GPU_GFX803
-    ; gfx803 runs the batched graph only below 16 tokens (the >= 16 path
-    ; needs the HMMA/prefill kernels): longer prompts go in chunks of 15.
+    ; gfx803 runs up to g8_max_batch tokens per graph (CHUNK; /pfone: 1).
     cmp edx,1
     je .single
     cmp edx,[g8_max_batch]
