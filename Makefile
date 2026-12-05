@@ -230,7 +230,8 @@ $(OS_BUILD)/fbcon.o: $(P2_DIR)/font8x8.inc
 
 $(OS_BUILD)/boot.o $(OS_BUILD)/kernel.o: $(P2_DIR)/uefi_handoff.inc
 
-$(OS_BUILD)/kernel.o: $(CHAT_SESSIONS_STAMP)
+# both are assembled with MAX_CHAT_SESSIONS: tlogcmd.o picks the current session's ring with it
+$(OS_BUILD)/kernel.o $(OS_BUILD)/tlogcmd.o: $(CHAT_SESSIONS_STAMP)
 
 $(OS_BUILD)/math.o: $(SHARED_DIR)/math.asm $(SHARED_DIR)/isa.inc $(SHARED_DIR)/sse2_compat.inc $(FAST_Q8_STAMP) | $(OS_BUILD)
 	$(NASM) $(OS_AFLAGS) $< -o $@
