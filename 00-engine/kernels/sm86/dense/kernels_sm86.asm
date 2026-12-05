@@ -1018,6 +1018,13 @@ k_fused_qk_rope_gqa:
     S_FADD_R R19,R19,R45,CTRL_ALU(6)
 %endif
     ; Wait bar 2 (mask=4, pos in R38): compute cos/sin addresses and issue LDG.E.64 (bars 2, 5)
+%ifdef SASS_SM120
+    ; S_MOV_C0 waits on scoreboard 5 here, which the sin LDG below holds until
+    ; its data returns: load has_qk_norm, eps and 1/head_dim before it.
+    S_MOV_C0            R33, 0x1d0, CTRL_ALU(1)     ; has_qk_norm
+    S_MOV_C0            R32, 0x1c4, CTRL_ALU(1)     ; eps
+    S_MOV_C0            R39, 0x1c8, CTRL_ALU(1)     ; inv_head_dim
+%endif
     S_MOV_C0            R8,  0x1a0, CTRL_ALU(1)     ; cos_table_va lo
     S_MOV_C0            R9,  0x1a4, CTRL_ALU(1)     ; cos_table_va hi
     S_MOV_C0            R10, 0x1a8, CTRL_ALU(1)     ; sin_table_va lo
@@ -1028,7 +1035,9 @@ k_fused_qk_rope_gqa:
     S_LDG_E_64          R24, R8,  0, CTRL_WR_RD_WAIT(2, RB120(3), 0, 1) ; cos0, cos1 (bar 2)
     S_LDG_E_64          R26, R10, 0, CTRL_WR(5, 4)  ; sin0, sin1 (bar 5)
 
+%ifndef SASS_SM120
     S_MOV_C0 R33,0x1d0,CTRL_ALU(6)
+%endif
     S_ISETP_U32_I CMP_EQ,P1,R33,0,CTRL_WAIT_YLD(27,13)
     S_BRA .skip_qk_norm,PRED_P1,CTRL_ALU(5)
 
@@ -1050,9 +1059,13 @@ k_fused_qk_rope_gqa:
     S_SHFL_BFLY         R34, R33, 1,  CTRL_WR(0, 4)
     S_FADD_R            R33, R33, R34, CTRL_WAIT(1, 4)
 
+%ifdef SASS_SM120
+    S_FFMA_R            R33, R33, R39, R32, CTRL_ALU(6)
+%else
     S_MOV_C0            R8, 0x1c4, CTRL_ALU(1)      ; eps
     S_MOV_C0            R9, 0x1c8, CTRL_ALU(4)      ; inv_head_dim
     S_FFMA_R            R33, R33, R9, R8, CTRL_ALU(6)
+%endif
     S_MUFU              MUFU_RSQ, R33, R33, CTRL_WR(0, 4)
 
     ; Wait bar 0+3+4 (mask=25): normalize a0,a1,b0,b1
