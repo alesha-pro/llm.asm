@@ -16,6 +16,15 @@ default rel
 %ifndef FAST_Q8
 %define FAST_Q8 1
 %endif
+%ifndef AVX_VNNI
+%define AVX_VNNI 0
+%endif
+%ifndef AVX1
+%define AVX1 0
+%endif
+%ifndef SSE2
+%define SSE2 0
+%endif
 
 extern g_uefi_rsdp
 extern pml4_table
@@ -30,6 +39,9 @@ extern q8b_n
 %if FAST_Q8
 extern quantize_x_q8_0
 extern gqa_attn_range
+%if !AVX1 && !SSE2 && AVX_VNNI
+extern matmul_init_cpu_features
+%endif
 %endif
 %ifdef QWEN35
 extern deltanet_heads_range
@@ -68,6 +80,10 @@ smp_init:
     push    r15
 
     mov     r12, rdi                    ; requested max_threads (0 = all)
+%if FAST_Q8 && !AVX1 && !SSE2 && AVX_VNNI
+    ; Resolve the VNNI dispatch on the BSP before APs can enter matmul.
+    call    matmul_init_cpu_features
+%endif
 
     ; Initialize thread pool state
     mov     qword [rel tp_n_threads], 1

@@ -75,6 +75,9 @@ default rel
 section .text
 
 global matmul_set_fp16
+%if FAST_Q8 && !AVX1 && AVX_VNNI
+global matmul_init_cpu_features
+%endif
 %if FAST_Q8
 global quantize_x_q8_0
 global matmul_set_wq4
@@ -106,11 +109,55 @@ global saxpy_f32_avx2
 ; rdi = 0 for v1 FP32 scales, non-zero for v2 FP16 scales
 ; ----------------------------------------------------------------------------
 matmul_set_fp16:
+%if FAST_Q8 && !AVX1 && AVX_VNNI
+    ; Also covers bare-metal callers that do not use the Linux thread pool.
+    call    matmul_init_cpu_features
+%endif
     xor     eax, eax
     test    rdi, rdi
     setnz   al
     mov     [rel g_fp16_scales], eax
     ret
+
+%if FAST_Q8 && !AVX1 && AVX_VNNI
+; uint64 matmul_init_cpu_features(void) -> eax = 1 when 256-bit AVX-VNNI is usable.
+; Check OSXSAVE + AVX + XCR0(XMM|YMM), then CPUID.7.1:EAX[4].
+; Called before workers start; AVX2 remains the unconditional fallback.
+matmul_init_cpu_features:
+    push    rbx
+    mov     dword [rel g_has_avx_vnni], 0
+    xor     eax, eax
+    cpuid
+    cmp     eax, 7
+    jb      .done
+    mov     eax, 1
+    xor     ecx, ecx
+    cpuid
+    bt      ecx, 27                    ; OSXSAVE
+    jnc     .done
+    bt      ecx, 28                    ; AVX
+    jnc     .done
+    xor     ecx, ecx
+    xgetbv
+    and     eax, 6                     ; XMM + YMM state
+    cmp     eax, 6
+    jne     .done
+    mov     eax, 7
+    xor     ecx, ecx
+    cpuid
+    cmp     eax, 1                     ; maximum supported subleaf
+    jb      .done
+    mov     eax, 7
+    mov     ecx, 1
+    cpuid
+    bt      eax, 4                     ; AVX-VNNI (256-bit VEX)
+    jnc     .done
+    mov     dword [rel g_has_avx_vnni], 1
+.done:
+    mov     eax, [rel g_has_avx_vnni]
+    pop     rbx
+    ret
+%endif
 
 %if FAST_Q8
 ; ----------------------------------------------------------------------------
@@ -577,7 +624,111 @@ align 16
     vpmaddwd   ymm%1, ymm%1, ymm15      ; 8 x int32
 %endmacro
 
+%if AVX_VNNI && !AVX1
+; One 32-byte A5 block: exact integer T_b using VPDPBUSD. |w| is interpreted
+; unsigned (so byte -128 correctly represents 128); x*sign(w) stays in [-127,127].
+; Returns float(T_b) in xmm7. Each dword lane accumulates only four products,
+; so no intermediate int32 overflow is possible.
+%macro A5_VNNI_T 1
+    vmovdqu    ymm9, [rax + %1]
+    vpabsb     ymm5, ymm9
+    vmovdqa    ymm6, [r11 + %1]
+    vpsignb    ymm6, ymm6, ymm9
+    vpxor      ymm7, ymm7, ymm7
+    db 0xc4, 0xe2, 0x55, 0x50, 0xfe ; vpdpbusd ymm7, ymm5, ymm6
+    ; Reduce the eight dword partial sums to one exact 32-product total.
+    vextracti128 xmm1, ymm7, 1
+    vpaddd     xmm7, xmm7, xmm1
+    vpshufd    xmm1, xmm7, 0x4E
+    vpaddd     xmm7, xmm7, xmm1
+    vpshufd    xmm1, xmm7, 0xB1
+    vpaddd     xmm7, xmm7, xmm1
+    vcvtdq2ps  xmm7, xmm7
+%endmacro
+
+; Four independent 32-byte dots keep the VNNI dependency chains parallel.
+; %1 is destination ymm0..ymm3; raw VEX encoding avoids NASM-version dependence.
+%macro A5_VNNI_DOT 2
+    vmovdqu    ymm9, [rax + %2]
+    vpabsb     ymm5, ymm9
+    vmovdqa    ymm6, [r11 + %2]
+    vpsignb    ymm6, ymm6, ymm9
+    vpxor      ymm%1, ymm%1, ymm%1
+    db 0xc4, 0xe2, 0x55, 0x50, (0xc6 + (%1 * 8)) ; vpdpbusd ymm%1, ymm5, ymm6
+%endmacro
+
+%macro A5_VNNI_REDUCE 1
+    vextracti128 xmm4, ymm%1, 1
+    vpaddd     xmm%1, xmm%1, xmm4
+    vpshufd    xmm4, xmm%1, 0x4E
+    vpaddd     xmm%1, xmm%1, xmm4
+    vpshufd    xmm4, xmm%1, 0xB1
+    vpaddd     xmm%1, xmm%1, xmm4
+    vcvtdq2ps  xmm%1, xmm%1
+%endmacro
+
+; A5 with four independent VNNI dots per 128-byte group. The integer block
+; totals are reduced independently, then the original four-lane FMA schedule
+; and scalar tail are preserved exactly.
+%macro ROWDOT_A5_VNNI 1
+    vxorps  xmm10, xmm10, xmm10         ; F0..F3
+    vxorps  xmm11, xmm11, xmm11         ; tail t
+    xor     ebx, ebx
+    xor     r9d, r9d
+%%grp:
+    cmp     rbx, r13
+    jae     %%tail
+    Q8_PREFETCH [r8 + rbx]
+    Q8_PREFETCH [r8 + rbx + 64]
+    A5_VNNI_DOT 0, rbx
+    A5_VNNI_DOT 1, rbx + 32
+    A5_VNNI_DOT 2, rbx + 64
+    A5_VNNI_DOT 3, rbx + 96
+    A5_VNNI_REDUCE 0
+    A5_VNNI_REDUCE 1
+    A5_VNNI_REDUCE 2
+    A5_VNNI_REDUCE 3
+    vinsertps xmm0, xmm0, xmm1, 0x40
+    vinsertps xmm0, xmm0, xmm2, 0x80
+    vinsertps xmm0, xmm0, xmm3, 0xC0
+%if %1
+    vcvtph2ps xmm2, qword [r8 + r9*2]
+%else
+    vmovups  xmm2, [r8 + r9*4]
+%endif
+    vmulps  xmm2, xmm2, [rbp + r9*4]
+    vfmadd231ps xmm10, xmm0, xmm2
+    add     rbx, 128
+    add     r9, 4
+    jmp     %%grp
+%%tail:
+    cmp     rbx, r15
+    jae     %%red
+    A5_VNNI_T rbx
+%if %1
+    movzx   ecx, word [r8 + r9*2]
+    vmovd   xmm2, ecx
+    vcvtph2ps xmm2, xmm2
+%else
+    vmovss  xmm2, [r8 + r9*4]
+%endif
+    vmulss  xmm2, xmm2, [rbp + r9*4]
+    vfmadd231ss xmm11, xmm7, xmm2
+    add     rbx, 32
+    inc     r9
+    jmp     %%tail
+%%red:
+    vhaddps xmm0, xmm10, xmm10
+    vhaddps xmm0, xmm0, xmm0
+    vaddss  xmm0, xmm0, xmm11
+%endmacro
+%endif
+
 %macro ROWDOT_A5 1                      ; %1 = 1: fp16 scales, 0: fp32
+%if AVX_VNNI && !AVX1
+    cmp     dword [rel g_has_avx_vnni], 0
+    jne     %%vnni
+%endif
     vxorps  xmm10, xmm10, xmm10         ; F0..F3
     vxorps  xmm11, xmm11, xmm11         ; t
     xor     ebx, ebx                    ; byte offset
@@ -634,6 +785,12 @@ align 16
     vhaddps xmm0, xmm10, xmm10          ; F0+F1, F2+F3
     vhaddps xmm0, xmm0, xmm0            ; (F0+F1)+(F2+F3)
     vaddss  xmm0, xmm0, xmm11           ; + t
+%if AVX_VNNI && !AVX1
+    jmp     %%done
+%%vnni:
+    ROWDOT_A5_VNNI %1
+%%done:
+%endif
 %endmacro
 
 %unmacro ROWDOT_F32 0
@@ -1641,6 +1798,10 @@ f16_magic:     times 4 dd 0x77800000    ; 2^112
 section .bss
 alignb 64
 g_fp16_scales: resd 1
+%if FAST_Q8 && !AVX1 && AVX_VNNI
+alignb 4
+g_has_avx_vnni: resd 1
+%endif
 g_wq4:        resd 1                    ; 0 = Q8_0, 1 = Q4_0, 2 = Q4_K (FAST_Q8 only)
 %if FAST_Q8
 alignb 64

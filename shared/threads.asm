@@ -50,6 +50,9 @@ extern q8b_n
 %if FAST_Q8
 extern quantize_x_q8_0
 extern gqa_attn_range
+%if !AVX1 && AVX_VNNI
+extern matmul_init_cpu_features
+%endif
 %endif
 
 section .text
@@ -74,6 +77,10 @@ tp_init:
     mov     r12, rdi                    ; save requested n_threads (0 = auto)
     call    sys_detect_cpus
     mov     r13, rax                    ; avail_cpus
+%if FAST_Q8 && !AVX1 && AVX_VNNI
+    ; Resolve the dispatch once, before any worker can enter the matmul kernel.
+    call    matmul_init_cpu_features
+%endif
 
     test    r12, r12
     jnz     .chk_min
