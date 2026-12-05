@@ -98,12 +98,17 @@ hid_probe:
     lea     rax, [rsi + 2]
     cmp     rax, r9
     ja      .pd
-    movzx   eax, byte [rsi]
-    test    eax, eax
-    jz      .pd
+    movzx   eax, byte [rsi]             ; bLength: the whole descriptor must be inside
+    cmp     eax, 2
+    jb      .pd
+    lea     rdx, [rsi + rax]
+    cmp     rdx, r9
+    ja      .pd
     movzx   edx, byte [rsi + 1]
     cmp     edx, 2
     jne     .n2
+    cmp     eax, 9
+    jb      .pn
     movzx   ecx, byte [rsi + 5]
     mov     [rsp + 0x30], ecx           ; bConfigurationValue
     jmp     .pn
@@ -111,6 +116,8 @@ hid_probe:
     cmp     edx, 4
     jne     .n4
     xor     r10d, r10d
+    cmp     eax, 9
+    jb      .pn
     cmp     byte [rsi + 5], 3           ; HID class
     jne     .pn
     cmp     byte [rsi + 6], 1           ; boot subclass
@@ -130,6 +137,8 @@ hid_probe:
     jne     .pn
     test    r10d, r10d
     jz      .pn
+    cmp     eax, 7
+    jb      .pn
     movzx   ecx, byte [rsi + 3]
     and     ecx, 3
     cmp     ecx, 3                      ; interrupt
@@ -137,8 +146,11 @@ hid_probe:
     test    byte [rsi + 2], 0x80        ; IN
     jz      .pn
     movzx   ecx, byte [rsi + 2]         ; endpoint address
+    test    ecx, 15                     ; 0 is the control endpoint
+    jz      .pn
     movzx   edx, word [rsi + 4]
     and     edx, 0x7FF
+    jz      .pn
     cmp     edx, 64
     jbe     .mp
     mov     edx, 64
@@ -283,7 +295,8 @@ hid_start:
 .r: pop     rbx
     ret
 
-; hid_cb: completion callback. rdi = dev, esi = endpoint index, edx = completion code
+; hid_cb: completion callback. rdi = dev, esi = endpoint index, edx = completion
+; code, ecx = bytes transferred
 hid_cb:
     push    rbx
     push    r12
@@ -297,6 +310,8 @@ hid_cb:
 .ok:
     cmp     r12d, [r14 + H_KEPI]
     jne     .tm
+    cmp     ecx, 8                      ; short report: the buffer tail is stale
+    jb      .rearm
     mov     rsi, [r14 + D_DMA]
     add     rsi, DV_KRPT
     call    kbd_report
@@ -304,6 +319,8 @@ hid_cb:
 .tm:
     cmp     r12d, [r14 + H_MEPI]
     jne     .out
+    cmp     ecx, 3                      ; buttons, dx, dy
+    jb      .rearm
     mov     rsi, [r14 + D_DMA]
     add     rsi, DV_MRPT
     call    mouse_report

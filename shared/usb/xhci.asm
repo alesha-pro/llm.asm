@@ -624,6 +624,12 @@ enum_dev:
     mov     ecx, 512
 .tl:
     mov     [r14 + D_CFGLEN], ecx
+    lea     rdi, [r15 + DV_BUF]         ; zero the buffer: after a short read the rest
+    xor     eax, eax                    ; has bLength 0, not an older descriptor
+    push    rcx
+    mov     ecx, 512 / 8
+    rep     stosq
+    pop     rcx
     mov     rsi, 0x02000680
     mov     rax, rcx
     shl     rax, 48
@@ -1406,12 +1412,15 @@ xhci_configure:
     jz      .o
     inc     ecx                         ; IN: DCI = 2n + 1
 .o:
+    cmp     ecx, 2                      ; endpoint 0 here would overwrite the slot / EP0 context
+    jb      .fail
     imul    edx, r9d, EPSZ
     lea     r8, [r14 + D_EP]
     add     r8, rdx
     mov     [r8 + EP_DCI], ecx
     movzx   eax, word [r12 + r9*8 + EPT_MPS]
     and     eax, 0x7FF
+    jz      .fail
     mov     [r8 + EP_MPS], eax
     movzx   eax, byte [r12 + r9*8 + EPT_INTV]
     mov     [r8 + EP_INTV], eax
@@ -1488,9 +1497,10 @@ xhci_configure:
     xor     edx, edx
     xor     ecx, ecx
     xor     r8d, r8d
-    call    ctrl_xfer
-    xor     eax, eax
-    jmp     .ret
+    call    xhci_ctrl                   ; recovers endpoint 0 on failure
+    test    eax, eax
+    jnz     .fail
+    jmp     .ret                        ; eax = 0
 .fail:
     mov     eax, -1
 .ret:
