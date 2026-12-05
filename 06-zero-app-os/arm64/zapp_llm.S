@@ -500,12 +500,12 @@ batch_rmsnorm_worker:
  * unroll/prefetch/nta); bit-exact for the golden (powers-of-2 scales). */
     .globl dot_q8_0_q8_0
 dot_q8_0_q8_0:
-    stp     x19, x20, [sp, #-96]!
+    stp     x19, x20, [sp, #-160]!
     stp     x21, x30, [sp, #16]
     stp     q8, q9, [sp, #32]
-    stp     q10, q11, [sp, #48]
-    stp     q12, q13, [sp, #64]
-    stp     q14, q15, [sp, #80]
+    stp     q10, q11, [sp, #64]
+    stp     q12, q13, [sp, #96]
+    stp     q14, q15, [sp, #128]
     mov     x19, x0                        /* W  */
     mov     x20, x1                        /* x  */
     mov     x21, x2                        /* nb32 */
@@ -547,12 +547,195 @@ dot_q8_0_q8_0:
     b.ne    .Ldq_lp
 .Ldq_done:
     fmov    s0, s16
-    ldp     q14, q15, [sp, #80]
-    ldp     q12, q13, [sp, #64]
-    ldp     q10, q11, [sp, #48]
+    ldp     q14, q15, [sp, #128]
+    ldp     q12, q13, [sp, #96]
+    ldp     q10, q11, [sp, #64]
     ldp     q8, q9, [sp, #32]
     ldp     x21, x30, [sp, #16]
+    ldp     x19, x20, [sp], #160
+    ret
+
+/* ---------------------------------------------------------------------------
+ * dot_q8_0_q8_0_x2(W0 BlockQ8_0*, W1 BlockQ8_0*, x ActQ8_0*, nb32)
+ *   -> s0 = dot(W0,x), s1 = dot(W1,x)   (milestone 4n)
+ * Dual-row q8_0 GEMV dot: shares the x (activation) block loads across two
+ * weight rows - the matvec_q8_0_slice pair-loop primitive.  Per-row accum
+ * order is bit-identical to dot_q8_0_q8_0 (one block/iter, s16/s17 += dot32 *
+ * ws * xs), so dot0 == dot_q8_0_q8_0(W0,..) and dot1 == dot_q8_0_q8_0(W1,..).
+ * h2f clobbers ONLY x0/x1/x14/x15/s0/s1, so the two block scales live in
+ * s8/s9 (v8/v9) across the second h2f and x_scale (s2/v2) survives both.
+ * x19-x22/x30 + v8-v15 saved (retro #102); s16/s17 accs are caller-saved. */
+    .globl dot_q8_0_q8_0_x2
+dot_q8_0_q8_0_x2:
+    stp     x19, x20, [sp, #-176]!
+    stp     x21, x22, [sp, #16]
+    str     x30, [sp, #32]
+    stp     q8, q9, [sp, #48]
+    stp     q10, q11, [sp, #80]
+    stp     q12, q13, [sp, #112]
+    stp     q14, q15, [sp, #144]
+    mov     x19, x0                        /* W0 */
+    mov     x20, x1                        /* W1 */
+    mov     x21, x2                        /* x  */
+    mov     x22, x3                        /* nb32 */
+    movi    v16.2d, #0                     /* dot0 acc = 0.0 */
+    movi    v17.2d, #0                     /* dot1 acc = 0.0 */
+    cbz     x22, .Ldx_done
+.Ldx_lp:
+    ldr     s2, [x21, #32]                 /* x_scale f32 (shared; h2f keeps v2) */
+    ldrh    w0, [x19]                      /* W0 scale f16 */
+    bl      h2f                            /* s0 = w0_scale */
+    fmul    s8, s0, s2                     /* block_scale0 -> s8 */
+    ldrh    w0, [x20]                      /* W1 scale f16 */
+    bl      h2f                            /* s0 = w1_scale (s2,s8 survive) */
+    fmul    s9, s0, s2                     /* block_scale1 -> s9 */
+    add     x4, x19, #2
+    ld1     {v0.16b, v1.16b}, [x21]        /* x 32B int8 (shared) */
+    ld1     {v2.16b, v3.16b}, [x4]         /* W0 32B int8 */
+    sshll   v4.8h, v0.8b, #0
+    sshll2  v5.8h, v0.16b, #0
+    sshll   v6.8h, v2.8b, #0
+    sshll2  v7.8h, v2.16b, #0
+    sshll   v10.8h, v1.8b, #0
+    sshll2  v11.8h, v1.16b, #0
+    sshll   v12.8h, v3.8b, #0
+    sshll2  v13.8h, v3.16b, #0
+    movi    v14.2d, #0
+    smlal   v14.4s, v4.4h, v6.4h
+    smlal2  v14.4s, v4.8h, v6.8h
+    smlal   v14.4s, v5.4h, v7.4h
+    smlal2  v14.4s, v5.8h, v7.8h
+    smlal   v14.4s, v10.4h, v12.4h
+    smlal2  v14.4s, v10.8h, v12.8h
+    smlal   v14.4s, v11.4h, v13.4h
+    smlal2  v14.4s, v11.8h, v13.8h
+    addv    s15, v14.4s
+    fmov    w4, s15                        /* exact int32 dot0 */
+    scvtf   s2, w4
+    fmul    s2, s2, s8
+    fadd    s16, s16, s2
+    add     x5, x20, #2
+    ld1     {v2.16b, v3.16b}, [x5]         /* W1 32B int8 (x shared via v4/v5/v10/v11) */
+    sshll   v6.8h, v2.8b, #0
+    sshll2  v7.8h, v2.16b, #0
+    sshll   v12.8h, v3.8b, #0
+    sshll2  v13.8h, v3.16b, #0
+    movi    v14.2d, #0
+    smlal   v14.4s, v4.4h, v6.4h
+    smlal2  v14.4s, v4.8h, v6.8h
+    smlal   v14.4s, v5.4h, v7.4h
+    smlal2  v14.4s, v5.8h, v7.8h
+    smlal   v14.4s, v10.4h, v12.4h
+    smlal2  v14.4s, v10.8h, v12.8h
+    smlal   v14.4s, v11.4h, v13.4h
+    smlal2  v14.4s, v11.8h, v13.8h
+    addv    s15, v14.4s
+    fmov    w5, s15                        /* exact int32 dot1 */
+    scvtf   s3, w5
+    fmul    s3, s3, s9
+    fadd    s17, s17, s3
+    add     x19, x19, #34
+    add     x20, x20, #34
+    add     x21, x21, #64
+    subs    x22, x22, #1
+    b.ne    .Ldx_lp
+.Ldx_done:
+    fmov    s0, s16
+    fmov    s1, s17
+    ldp     q14, q15, [sp, #144]
+    ldp     q12, q13, [sp, #112]
+    ldp     q10, q11, [sp, #80]
+    ldp     q8, q9, [sp, #48]
+    ldr     x30, [sp, #32]
+    ldp     x21, x22, [sp, #16]
+    ldp     x19, x20, [sp], #176
+    ret
+
+/* ---------------------------------------------------------------------------
+ * matvec_q8_0_slice(w_base BlockQ8_0*, qx0 ActQ8_0*, out f32*, r0, r1, nb32,
+ *                   add_res, nta)   (milestone 4n)
+ * out[r] = dot(W_row_r, qx0) for r in [r0,r1) - the q8_0 GEMV every forward-
+ * pass linear layer is built on.  Pair loop -> dot_q8_0_q8_0_x2 (x loads
+ * shared across 2 rows); odd tail row -> dot_q8_0_q8_0.  row_stride =
+ * nb32*BLOCK_Q8_0_SIZE(34).  add_res: 0=overwrite out[r], !=0 accumulate.
+ * nta accepted for x86 interface fidelity (ARM64 dot has no prefetch path,
+ * so unused here).  AAPCS x0-x7 args; x19-x27/x30 saved (frame 96); results
+ * in s0/s1, add_res scratch s2 (all caller-saved, no callee-saved vectors). */
+    .globl matvec_q8_0_slice
+matvec_q8_0_slice:
+    cmp     w3, w4
+    b.ge    .Lmv_empty
+    stp     x19, x20, [sp, #-96]!
+    stp     x21, x22, [sp, #16]
+    stp     x23, x24, [sp, #32]
+    stp     x25, x26, [sp, #48]
+    stp     x27, x30, [sp, #64]
+    mov     x19, x0                        /* w_base / running w_ptr */
+    mov     x20, x1                        /* qx0 (x) */
+    mov     x21, x2                        /* out */
+    mov     w22, w3                        /* r (r0) */
+    mov     w23, w4                        /* r1 */
+    mov     w25, w5                        /* nb32 */
+    mov     w26, w6                        /* add_res */
+    mov     w27, w7                        /* nta (unused) */
+    mov     w8, #BLOCK_Q8_0_SIZE
+    mul     x24, x25, x8                   /* row_stride = nb32*34 */
+    mov     x8, x22
+    mul     x8, x8, x24
+    add     x19, x19, x8                   /* w_ptr -> row r0 */
+.Lmv_pair_lp:
+    add     x8, x22, #1
+    cmp     x8, x23
+    b.ge    .Lmv_tail
+    mov     x0, x19                        /* row0 = w_ptr */
+    mov     x1, x19
+    add     x1, x1, x24                    /* row1 = w_ptr + row_stride */
+    mov     x2, x20                        /* qx0 */
+    mov     x3, x25                        /* nb32 */
+    bl      dot_q8_0_q8_0_x2
+    mov     x8, x22
+    lsl     x8, x8, #2
+    add     x8, x21, x8                    /* &out[r] */
+    cbnz    x26, .Lmv_pair_add
+    str     s0, [x8]
+    str     s1, [x8, #4]
+    b       .Lmv_pair_next
+.Lmv_pair_add:
+    ldr     s2, [x8]
+    fadd    s0, s0, s2
+    str     s0, [x8]
+    ldr     s2, [x8, #4]
+    fadd    s1, s1, s2
+    str     s1, [x8, #4]
+.Lmv_pair_next:
+    add     x19, x19, x24, lsl #1          /* w_ptr += 2*row_stride */
+    add     x22, x22, #2
+    b       .Lmv_pair_lp
+.Lmv_tail:
+    cmp     x22, x23
+    b.ge    .Lmv_done
+    mov     x0, x19
+    mov     x1, x20
+    mov     x2, x25
+    bl      dot_q8_0_q8_0
+    mov     x8, x22
+    lsl     x8, x8, #2
+    add     x8, x21, x8
+    cbnz    x26, .Lmv_tail_add
+    str     s0, [x8]
+    b       .Lmv_done
+.Lmv_tail_add:
+    ldr     s2, [x8]
+    fadd    s0, s0, s2
+    str     s0, [x8]
+.Lmv_done:
+    ldp     x27, x30, [sp, #64]
+    ldp     x25, x26, [sp, #48]
+    ldp     x23, x24, [sp, #32]
+    ldp     x21, x22, [sp, #16]
     ldp     x19, x20, [sp], #96
+    ret
+.Lmv_empty:
     ret
 
     .section .bss

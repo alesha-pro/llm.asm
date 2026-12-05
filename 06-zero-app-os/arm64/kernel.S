@@ -424,6 +424,80 @@ full_resume:
     bl      write_cstr
 .dq_done:
 
+    /* ===== milestone 4n - dot_q8_0_q8_0_x2 + matvec_q8_0_slice golden =====
+     * The q8_0 GEMV pair: dot_x2 shares the x (activation) loads across two
+     * weight rows; matvec runs out[r]=dot(W_row_r,x) for r in [r0,r1) via a
+     * pair loop + scalar tail.  W=t_mv_w (4 BlockQ8_0 rows, row_stride=nb32*34
+     * =68), x=t_dot_x (ActQ8_0, nb32=2).  golden (numpy f32, exact powers-of-2
+     * scales): out=[206,332,128,143]; x2(row0,row1)=(206,332) cross-checks the
+     * single dot.  Pre-touches t_mv_out page (q8_xs last-page lesson #113). */
+    msr     DAIFSet, #2
+
+    adrp    x0, t_mv_out
+    add     x0, x0, :lo12:t_mv_out
+    str     wzr, [x0]                       /* pre-touch out page */
+
+    /* x2 golden: dot_x2(row0, row1, x, 2) -> (206.0, 332.0) */
+    adrp    x0, t_mv_w
+    add     x0, x0, :lo12:t_mv_w
+    adrp    x1, t_mv_w
+    add     x1, x1, :lo12:t_mv_w
+    add     x1, x1, #68                     /* row1 = w_base + row_stride */
+    adrp    x2, t_dot_x
+    add     x2, x2, :lo12:t_dot_x
+    mov     x3, #2
+    bl      dot_q8_0_q8_0_x2
+    fmov    w4, s0
+    ldr     w5, =0x434E0000                 /* 206.0 */
+    cmp     w4, w5
+    b.ne    .mv_fail
+    fmov    w4, s1
+    ldr     w5, =0x43A60000                 /* 332.0 */
+    cmp     w4, w5
+    b.ne    .mv_fail
+
+    /* matvec golden: out[r] = dot(row_r, x), r=0..3 */
+    adrp    x0, t_mv_w
+    add     x0, x0, :lo12:t_mv_w            /* w_base */
+    adrp    x1, t_dot_x
+    add     x1, x1, :lo12:t_dot_x           /* qx0 */
+    adrp    x2, t_mv_out
+    add     x2, x2, :lo12:t_mv_out          /* out */
+    mov     w3, #0                          /* r0 */
+    mov     w4, #4                          /* r1 */
+    mov     w5, #2                          /* nb32 */
+    mov     w6, #0                          /* add_res = 0 (overwrite) */
+    mov     w7, #0                          /* nta = 0 */
+    bl      matvec_q8_0_slice
+    adrp    x2, t_mv_out
+    add     x2, x2, :lo12:t_mv_out
+    ldr     w5, [x2]
+    ldr     w6, =0x434E0000                 /* 206.0 */
+    cmp     w5, w6
+    b.ne    .mv_fail
+    ldr     w5, [x2, #4]
+    ldr     w6, =0x43A60000                 /* 332.0 */
+    cmp     w5, w6
+    b.ne    .mv_fail
+    ldr     w5, [x2, #8]
+    ldr     w6, =0x43000000                 /* 128.0 */
+    cmp     w5, w6
+    b.ne    .mv_fail
+    ldr     w5, [x2, #12]
+    ldr     w6, =0x430F0000                 /* 143.0 */
+    cmp     w5, w6
+    b.ne    .mv_fail
+
+    adrp    x0, msg_mv_ok
+    add     x0, x0, :lo12:msg_mv_ok
+    bl      write_cstr
+    b       .mv_done
+.mv_fail:
+    adrp    x0, msg_mv_fail
+    add     x0, x0, :lo12:msg_mv_fail
+    bl      write_cstr
+.mv_done:
+
     /* ===== milestone 4h — NEON inference-kernel numerical golden =====
      * 06's zapp_llm port will build on shared/arm64 math.o + matmul.o
      * (NEON ports of shared/math.asm + matmul.asm; ARMv8.0 baseline /
@@ -855,6 +929,10 @@ t_brms_out:
 t_brms_job:
     .space 40                               /* BatchRmsnormJob (BRMS_SIZE) — m4l */
 
+    .align 4
+t_mv_out:
+    .space 16                              /* matvec out (4 f32) - m4n GEMV golden */
+
 .section .rodata
 msg_km3:   .asciz "ZERO-APP-OS ARM64 kernel_main (milestone 3: GIC timer PPI 27 - first interrupts)\n"
 msg_irq:   .asciz "timer IRQ count = "
@@ -963,3 +1041,27 @@ t_dot_x:                                    /* ActQ8_0: 2 blocks x 64B */
     .byte 2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2
     .byte 0,0,0,64,0,0,0,0,0,0,0,0,0,0,0,0   /* blk1: f32 2.0 scale + pad */
     .byte 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+
+/* ---- milestone 4n: dot_x2 + matvec_q8_0_slice golden test data ---- */
+msg_mv_ok:          .asciz "dot_x2 + matvec_q8_0_slice golden OK (GEMV y=Wx)\n"
+msg_mv_fail:        .asciz "matvec_q8_0_slice FAIL\n"
+
+    .align 4
+t_mv_w:                                      /* BlockQ8_0: 4 rows x 68B (row_stride=nb32*34) */
+    .byte 0,60,1,2,3,4,1,2,3,4,1,2,3,4,1,2
+    .byte 3,4,1,2,3,4,1,2,3,4,1,2,3,4,1,2
+    .byte 3,4,0,56,1,2,3,1,2,3,1,2,3,1,2,3
+    .byte 1,2,3,1,2,3,1,2,3,1,2,3,1,2,3,1
+    .byte 2,3,1,2,0,60,1,2,3,4,1,2,3,4,1,2
+    .byte 3,4,1,2,3,4,1,2,3,4,1,2,3,4,1,2
+    .byte 3,4,1,2,3,4,0,60,1,2,3,1,2,3,1,2
+    .byte 3,1,2,3,1,2,3,1,2,3,1,2,3,1,2,3
+    .byte 1,2,3,1,2,3,1,2,0,64,1,1,1,1,1,1
+    .byte 1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1
+    .byte 1,1,1,1,1,1,1,1,1,1,0,56,1,1,1,1
+    .byte 1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1
+    .byte 1,1,1,1,1,1,1,1,1,1,1,1,0,60,1,2
+    .byte 3,4,1,2,3,4,1,2,3,4,1,2,3,4,1,2
+    .byte 3,4,1,2,3,4,1,2,3,4,1,2,3,4,0,52
+    .byte 1,2,3,1,2,3,1,2,3,1,2,3,1,2,3,1
+    .byte 2,3,1,2,3,1,2,3,1,2,3,1,2,3,1,2
