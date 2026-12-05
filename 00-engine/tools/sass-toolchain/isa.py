@@ -230,3 +230,32 @@ form("LDG.E.EF.U16.SYS", 0x0381, 0x000ee500, "{D}, [{A}+{O}]", arches=("SM70",))
 form("LDG.E.CONSTANT.SYS", 0x0381, 0x001e6900, "{D}, [{A}+{O}]", arches=("SM70",))
 form("LDG.E.64.CONSTANT.SYS", 0x0381, 0x001e6b00, "{D}, [{A}+{O}]", arches=("SM70",))
 form("LDG.E.128.CONSTANT.SYS", 0x0381, 0x001e6d00, "{D}, [{A}+{O}]", arches=("SM70",))
+form("BAR.SYNC.DEFER_BLOCKING", 0x7b1d, 0x00010000, "0x0", guarded=False, arches=("SM70",))
+form("LDG.E.128.CONSTANT.GPU", 0x0381, 0x001e4d00, "{D}, [{A}+{O}]", arches=("SM70",))
+form("STG.E.EF.64.SYS", 0x0386, 0x0000eb00, "[{A}+{O}], {B}", arches=("SM70",))
+form("STG.E.EF.128.SYS", 0x0386, 0x0000ed00, "[{A}+{O}], {B}", arches=("SM70",))
+for step in range(4):
+    form(f"HMMA.884.F32.F32.STEP{step}", 0x0236, 0x5200 | (step << 15),
+         "{D}, {A}.COL, {B}.ROW, {C}", arches=("SM70",))
+# Pillar P1 Volta SM70 instruction forms (verified 1:1 against CUDA 12.9.2 nvdisasm -b SM70 -hex)
+form("CS2R", 0x0805, 0x0001ff00, "{D}, SRZ", arches=("SM70",))
+form("P2R", 0x0803, 0x00000000, "{D}, PR, {A}, {I}", arches=("SM70",))
+form("P2R.B1", 0x0803, 0x00001000, "{D}, PR, {A}, {I}", arches=("SM70",))
+form("R2P", 0x0804, 0x00000000, "PR, {A}, {I}", arches=("SM70",))
+form("R2P", 0x0804, 0x00001000, "PR, {A}.B1, {I}", arches=("SM70",))
+form("IADD3", 0x0210, 0x07f1e000, "{D}, {P}, {A}, {B}, {C}", arches=("SM70",))
+form("IADD3", 0x0810, 0x07f1e000, "{D}, {P}, {A}, {I}, {C}", arches=("SM70",))
+form("IADD3.X", 0x0210, 0x007fe400, "{D}, {A}, {B}, {C}, {Q}, !PT", arches=("SM70",))
+form("IADD3.X", 0x0810, 0x007fe400, "{D}, {A}, {I}, {C}, {Q}, !PT", arches=("SM70",))
+form("ATOMG.E.ADD.STRONG.GPU", 0x03a8, 0x001f41ff, "PT, {D}, [{A}], {B}", arches=("SM70",))
+form("MEMBAR.ALL.GPU", 0x0992, 0x0000a000, "", arches=("SM70",))
+form("LDG.E.128.STRONG.GPU", 0x0381, 0x001f4d00, "{D}, [{A}+{O}]", arches=("SM70",))
+form("STG.E.STRONG.GPU", 0x0386, 0x00114900, "[{A}+{O}], {B}", arches=("SM70",))
+# Q20 Volta SM70 native FP16-accum Tensor Core forms (verified vs ptxas 12.9.2 & cuBLASLt h884)
+for step in range(2):
+    form(f"HMMA.884.F16.F16.STEP{step}", 0x0236, 0x0400 | (step << 15),
+         "{D}, {A}.ROW, {B}.COL, {C}", arches=("SM70",))
+    form(f"HMMA.884.F16.F16.STEP{step}", 0x0236, 0x0000 | (step << 15),
+         "{D}, {A}.ROW, {B}.ROW, {C}", arches=("SM70",))
+    form(f"HMMA.884.F16.F16.STEP{step}", 0x0236, 0x0200 | (step << 15),
+         "{D}, {A}.COL, {B}.ROW, {C}", arches=("SM70",))
