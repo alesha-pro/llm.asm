@@ -1164,6 +1164,7 @@ full_resume:
     .equ ST_V_CACHE,      0x048
     .equ ST_XB,           0x068
     .equ ST_Q,            0x078
+    .equ ST_X_PACK,       0x0F0
     .equ ST_ATTN_SCRATCH, 0x108
     .equ ST_DISPATCH,     0x118
     /* ===== milestone 4u - decode_attn_run golden (single-thread) =====
@@ -1697,6 +1698,112 @@ full_resume:
     add     x0, x0, :lo12:msg_mx_fail
     bl      write_cstr
 .mx_done:
+
+    /* ===== milestone 4y - forward-pass helpers =====
+     * compute_b_pad (B -> 24-block pad), store_f32_as_f16 (KV-cache f32->f16),
+     * pack_x_run (blocked X packing driver).  goldens: tests/golden_helpers.py
+     * + the m4x pack layout.  Single-threaded (ST_DISPATCH=0 direct path). */
+    msr     DAIFSet, #2
+    mov     w0, #20
+    bl      compute_b_pad
+    cmp     w0, #24
+    b.ne    .my_fail
+    mov     w0, #25
+    bl      compute_b_pad
+    cmp     w0, #32
+    b.ne    .my_fail
+    mov     w0, #48
+    bl      compute_b_pad
+    cmp     w0, #48
+    b.ne    .my_fail
+    mov     w0, #1
+    bl      compute_b_pad
+    cmp     w0, #8
+    b.ne    .my_fail
+    adrp    x0, t_src_y
+    add     x0, x0, :lo12:t_src_y
+    mov     w1, #0x3F800000
+    str     w1, [x0]
+    mov     w1, #0xC0200000
+    str     w1, [x0, #4]
+    str     wzr, [x0, #8]
+    mov     w1, #0x40500000
+    str     w1, [x0, #12]
+    adrp    x0, t_dst_y
+    add     x0, x0, :lo12:t_dst_y
+    adrp    x1, t_src_y
+    add     x1, x1, :lo12:t_src_y
+    mov     w2, #4
+    bl      store_f32_as_f16
+    adrp    x0, t_dst_y
+    add     x0, x0, :lo12:t_dst_y
+    ldrh    w1, [x0]
+    mov     w2, #0x3C00
+    cmp     w1, w2
+    b.ne    .my_fail
+    ldrh    w1, [x0, #2]
+    mov     w2, #0xC100
+    cmp     w1, w2
+    b.ne    .my_fail
+    ldrh    w1, [x0, #4]
+    cbz     w1, .Lmy_f1
+    b       .my_fail
+.Lmy_f1:
+    ldrh    w1, [x0, #6]
+    mov     w2, #0x4280
+    cmp     w1, w2
+    b.ne    .my_fail
+    adrp    x0, t_state_y
+    add     x0, x0, :lo12:t_state_y
+    adrp    x1, t_xpack
+    add     x1, x1, :lo12:t_xpack
+    str     x1, [x0, #ST_X_PACK]
+    str     wzr, [x0, #ST_DISPATCH]
+    adrp    x1, t_pack_x
+    add     x1, x1, :lo12:t_pack_x
+    mov     w2, #20
+    mov     w3, #24
+    mov     w4, #16
+    bl      pack_x_run
+    adrp    x0, t_xpack
+    add     x0, x0, :lo12:t_xpack
+    ldr     w1, [x0]
+    cbz     w1, .Lmy_p0
+    b       .my_fail
+.Lmy_p0:
+    ldr     w1, [x0, #28]
+    ldr     w2, =0x42E00000
+    cmp     w1, w2
+    b.ne    .my_fail
+    ldr     w1, [x0, #32]
+    ldr     w2, =0x43000000
+    cmp     w1, w2
+    b.ne    .my_fail
+    ldr     w1, [x0, #64]
+    ldr     w2, =0x43800000
+    cmp     w1, w2
+    b.ne    .my_fail
+    ldr     w1, [x0, #80]
+    cbz     w1, .Lmy_p80
+    b       .my_fail
+.Lmy_p80:
+    ldr     w1, [x0, #672]
+    ldr     w2, =0x40E00000
+    cmp     w1, w2
+    b.ne    .my_fail
+    ldr     w1, [x0, #768]
+    ldr     w2, =0x41000000
+    cmp     w1, w2
+    b.ne    .my_fail
+    adrp    x0, msg_my_ok
+    add     x0, x0, :lo12:msg_my_ok
+    bl      write_cstr
+    b       .my_done
+.my_fail:
+    adrp    x0, msg_my_fail
+    add     x0, x0, :lo12:msg_my_fail
+    bl      write_cstr
+.my_done:
 
     /* ===== milestone 4h — NEON inference-kernel numerical golden =====
      * 06's zapp_llm port will build on shared/arm64 math.o + matmul.o
@@ -2288,6 +2395,18 @@ t_pack_x:
 t_xpack:
     .space 24576                         /* 256*24 f32 packed X (24-wide blocked) - m4x */
 
+    .align 4
+t_src_y:
+    .space 16                            /* f32 src [1.0,-2.5,0.0,3.25] - m4y */
+
+    .align 4
+t_dst_y:
+    .space 8                             /* f16 dst - m4y */
+
+    .align 4
+t_state_y:
+    .space 288                           /* minimal state (ST_X_PACK/ST_DISPATCH) - m4y */
+
 .section .rodata
 msg_km3:   .asciz "ZERO-APP-OS ARM64 kernel_main (milestone 3: GIC timer PPI 27 - first interrupts)\n"
 msg_irq:   .asciz "timer IRQ count = "
@@ -2497,4 +2616,6 @@ msg_mw_fail:          .asciz "transpose8x8_store_strided FAIL (transposed 8x8)\n
 /* ---- milestone 4x: pack_x_worker golden messages ---- */
 msg_mx_ok:            .asciz "pack_x_worker golden OK (NEON 8x8-transpose X packing, blocked 24-wide)\n"
 msg_mx_fail:          .asciz "pack_x_worker FAIL (packed X_pack)\n"
+msg_my_ok:            .asciz "forward-pass helpers golden OK (compute_b_pad / store_f32_as_f16 / pack_x_run)\n"
+msg_my_fail:          .asciz "forward-pass helpers FAIL\n"
 

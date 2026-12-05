@@ -1236,6 +1236,94 @@ pack_x_worker:
     ret
 
 
+/* ---------------------------------------------------------------------------
+ * int compute_b_pad(int B) - m4y.  Round B up to the pack_x 24-row block
+ * multiple (x86 compute_b_pad L4545): full24=B/24, rem=B%24; result =
+ * full24*24 + (rem==0 ? 0 : rem<=8 ? 8 : rem<=16 ? 16 : 24).  transformer_forward
+ * uses it to size B_pad (the pack_x b0 blocking).  golden_helpers.py. */
+    .globl compute_b_pad
+compute_b_pad:
+    mov     w2, #24
+    udiv    w1, w0, w2
+    msub    w3, w1, w2, w0
+    mul     w0, w1, w2
+    cbz     w3, .Lcbp_done
+    cmp     w3, #8
+    b.le    .Lcbp_add8
+    cmp     w3, #16
+    b.le    .Lcbp_add16
+    add     w0, w0, #24
+    ret
+.Lcbp_add8:
+    add     w0, w0, #8
+    ret
+.Lcbp_add16:
+    add     w0, w0, #16
+.Lcbp_done:
+    ret
+
+/* ---------------------------------------------------------------------------
+ * dispatch_run(st x0, fn x1, ctx x2) - m4y.  Thread dispatch (x86 dispatch_run
+ * L4510): tail-call st->ST_DISPATCH(fn, ctx) if set, else call the worker
+ * single-threaded fn(tid=0, nthreads=1, ctx).  06 bare-metal leaves ST_DISPATCH
+ * null -> the .direct path. */
+    .globl dispatch_run
+dispatch_run:
+    ldr     x8, [x0, #ST_DISPATCH]
+    cbz     x8, .Ldr_direct
+    mov     x0, x1
+    mov     x1, x2
+    br      x8
+.Ldr_direct:
+    mov     x8, x1
+    mov     w0, wzr
+    mov     w1, #1
+    br      x8
+
+/* ---------------------------------------------------------------------------
+ * pack_x_run(st x0, X x1, B w2, B_pad w3, cols w4) - m4y.  Build a PackXJob on
+ * the stack + dispatch pack_x_worker (x86 pack_x_run L4528).  X_pack comes from
+ * st->ST_X_PACK. */
+    .globl pack_x_run
+pack_x_run:
+    stp     x19, x30, [sp, #-64]!
+    mov     x19, x0
+    add     x8, sp, #16
+    str     x1, [x8, #PKX_X]
+    ldr     x9, [x19, #ST_X_PACK]
+    str     x9, [x8, #PKX_X_PACK]
+    str     w2, [x8, #PKX_B]
+    str     w3, [x8, #PKX_B_PAD]
+    str     w4, [x8, #PKX_COLS]
+    mov     x0, x19
+    adrp    x1, pack_x_worker
+    add     x1, x1, :lo12:pack_x_worker
+    mov     x2, x8
+    bl      dispatch_run
+    ldp     x19, x30, [sp], #64
+    ret
+
+/* ---------------------------------------------------------------------------
+ * store_f32_as_f16(dst u16 x0, src f32 x1, n w2) - m4y.  f32 -> f16 KV-cache
+ * store (x86 store_f32_as_f16 L881, vcvtps2ph).  A72 base has no vector f32->f16,
+ * so scalar fcvt h0,s0 per element (correctness-first).  golden_helpers.py. */
+    .globl store_f32_as_f16
+store_f32_as_f16:
+    cbz     w2, .Lsf_done
+    mov     x3, x1
+    mov     x4, x0
+    mov     w5, wzr
+.Lsf_lp:
+    ldr     s0, [x3], #4
+    fcvt    h0, s0
+    str     h0, [x4], #2
+    add     w5, w5, #1
+    cmp     w5, w2
+    b.lo    .Lsf_lp
+.Lsf_done:
+    ret
+
+
 
 /* ---------------------------------------------------------------------------
  * void dequant_8blocks_q8_0_avx2(src x0, dst x1) - m4r.
