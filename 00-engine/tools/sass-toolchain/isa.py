@@ -259,3 +259,9 @@ for step in range(2):
          "{D}, {A}.ROW, {B}.ROW, {C}", arches=("SM70",))
     form(f"HMMA.884.F16.F16.STEP{step}", 0x0236, 0x0200 | (step << 15),
          "{D}, {A}.COL, {B}.ROW, {C}", arches=("SM70",))
+
+# Q22 Volta SM70 register-indexed SHFL.IDX (warp-register LUT lookup)
+form("SHFL.IDX", 0x1f0000000589, 0xe0000, "PT, {D}, {A}, {B}, 0x1f", arches=("SM70",))
+form("PRMT", 0x0216, 0, "{D}, {A}, {B}, {C}", arches=("SM70",))
+form("IADD3", 0x0810, 0x7ffe800, "{D}, {A}, {I}, -{C}", arches=("SM70",))
+form("ISETP.LT.U32.AND", 0x020c, 0x0701070, "{P}, PT, {A}, {B}, {Q}", arches=("SM70",))

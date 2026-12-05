@@ -45,9 +45,12 @@ global q38_gpu_layers, q38_gpu_embd, q38_gpu_out_norm, q38_gpu_lmhead
 %define QT_Q6_K     14
 %define QT_IQ4_NL     20
 %define QT_IQ4_XS     23
+%define QT_IQ4XS_CP         102                 ; Q22a CP4 repack tag: raw IQ4_XS -> IQ4_CP4 (144 B/SB)
+%define QT_IQ4_CP           103                 ; Q22a Unified Compact-Planar IQ4_CP4 (144 B/SB = 576 B/4-row SB)
 %define QT_Q4K_CP           104                 ; Q21 Compact-Planar Q4_K (160 B/SB = 0.625 B/wt)
 %define QT_Q5K_CP           105                 ; Q21 Compact-Planar Q5_K (192 B/SB = 0.750 B/wt)
 %define QT_Q6K_CP           106                 ; Q21 Compact-Planar Q6_K (224 B/SB = 0.875 B/wt)
+%define QT_Q8_0_CP          107                 ; Q22d+ RD32 Q8_0 (272 B/SB = 1088 B/sub, 0 extra VRAM!)
 %define QT_Q5K_4K_F32 113       ; Track A/AxB Method B repacked Q5_K (4096 B / 128x32 tile)
 %define QT_Q6K_4K_F32 114       ; Track A/AxB Method B repacked Q6_K (4096 B / 128x32 tile)
 %define QT_Q5K_Q6FMT  115       ; Track AxB Q5_K packed in Q6 5+5+5+1 layout for unified Mixed Dual-GEMM
@@ -781,7 +784,16 @@ decide_target_qt:
     je      .dtq_cp6
     cmp     eax, QT_Q4_K
     je      .dtq_cp4
-    ret                                         ; Q8_0 (859 GB/s), IQ4_XS, IQ4_NL stay raw!
+    cmp     eax, QT_IQ4_XS
+    je      .dtq_cpiq4xs
+    cmp     eax, QT_IQ4_NL
+    je      .dtq_cpiq4nl
+    cmp     eax, QT_Q8_0
+    je      .dtq_cp8
+    ret
+.dtq_cp8:
+    mov     eax, QT_Q8_0_CP
+    ret
 .dtq_cp5:
     mov     eax, QT_Q5K_CP
     ret
@@ -790,6 +802,12 @@ decide_target_qt:
     ret
 .dtq_cp4:
     mov     eax, QT_Q4K_CP
+    ret
+.dtq_cpiq4xs:
+    mov     eax, QT_IQ4XS_CP
+    ret
+.dtq_cpiq4nl:
+    mov     eax, QT_IQ4_CP
     ret
 .dtq_chk_raw:
     cmp     dword [rel g_decode_raw], 0
@@ -908,6 +926,12 @@ presum_add:
     je      .ps_cp6
     cmp     r11d, QT_Q4K_CP
     je      .ps_cp4
+    cmp     r11d, QT_IQ4XS_CP
+    je      .ps_cpiq4
+    cmp     r11d, QT_IQ4_CP
+    je      .ps_cpiq4
+    cmp     r11d, QT_Q8_0_CP
+    je      .ps_cp8
 .ps_4k:
     shl     rax, 8                              ; local_sb * 256 (4K/SOA16)
     jmp     .ps_pack
@@ -919,6 +943,12 @@ presum_add:
     jmp     .ps_pack
 .ps_cp4:
     imul    rax, 160                            ; Q4K_CP: 160 B/SB
+    jmp     .ps_pack
+.ps_cpiq4:
+    imul    rax, 144                            ; IQ4_CP4: 144 B/SB (576 B/4-row SB)
+    jmp     .ps_pack
+.ps_cp8:
+    imul    rax, 272                            ; Q8_0_RD32: 272 B/SB (0 extra VRAM!)
     jmp     .ps_pack
 .ps_raw:
     mov     eax, [rsi + HDESC_ROWB]
@@ -1192,6 +1222,12 @@ upload_tensor:
     je      .alloc_cp6
     cmp     dword [rsp + 32], QT_Q4K_CP
     je      .alloc_cp4
+    cmp     dword [rsp + 32], QT_IQ4XS_CP
+    je      .alloc_cpiq4
+    cmp     dword [rsp + 32], QT_IQ4_CP
+    je      .alloc_cpiq4
+    cmp     dword [rsp + 32], QT_Q8_0_CP
+    je      .alloc_cp8
 .alloc_4k_sz:
     shl     rsi, 8                              ; local_sb * 256 bytes (4K tile = 1 B/wt!)
     jmp     .alloc_do_slab
@@ -1203,6 +1239,12 @@ upload_tensor:
     jmp     .alloc_do_slab
 .alloc_cp4:
     imul    rsi, 160
+    jmp     .alloc_do_slab
+.alloc_cpiq4:
+    imul    rsi, 144
+    jmp     .alloc_do_slab
+.alloc_cp8:
+    imul    rsi, 272
 .alloc_do_slab:
     mov     edi, [rsp + 0]
     call    slab_alloc
@@ -1211,7 +1253,11 @@ upload_tensor:
     mov     [r13 + GSLOT_VA], rax
     mov     [rsp + 48], rax                     ; perm_va
     mov     eax, [rsp + 32]
-    mov     [r13 + GSLOT_QTYPE], eax            ; target_qt (QT_F16 / QT_Q5K_4K_F32 / QT_Q6K_4K_F32)
+    cmp     eax, QT_IQ4XS_CP
+    jne     .alloc_qt_ok
+    mov     eax, QT_IQ4_CP                      ; unified IQ4_CP4 runtime qtype!
+.alloc_qt_ok:
+    mov     [r13 + GSLOT_QTYPE], eax            ; target_qt
     mov     edi, [rsp + 0]
     call    q38_get_act_va
     mov     [rsp + 56], rax                     ; act_va (raw staging)
@@ -1546,20 +1592,31 @@ upload_lmhead_planar:
     mov     eax, [r12 + HDESC_QTYPE]
     cmp     eax, QT_Q6_K
     jne     .ulp_fail
+    cmp     dword [rel g_decode_compact], 0
+    je      .ulp_qt_raw
+    mov     eax, QT_Q6K_CP
+.ulp_qt_raw:
     mov     [r13 + GSLOT_QTYPE], eax
 
     mov     ebp, [r12 + HDESC_ROWB]         ; 4200 B/row
     mov     r15d, [r12 + HDESC_NROWS]
     shr     r15d, 1                         ; M_local = 124160 (SH_ROW_HALF!)
     mov     eax, [r12 + HDESC_NE0]
+    mov     [rsp + 24], eax                 ; save K = 5120
     imul    rax, r15
     shr     rax, 8
     mov     [r13 + GSLOT_SB], eax
 
     mov     rbx, rbp
-    imul    rbx, r15                        ; local_raw_bytes = 521,472,000 B
-    mov     edi, [rsp + 0]
+    imul    rbx, r15                        ; local_raw_bytes = 521,472,000 B (host rank-1 offset!)
     mov     rsi, rbx
+    cmp     dword [rel g_decode_compact], 0
+    je      .ulp_alloc
+    mov     eax, [r13 + GSLOT_SB]
+    imul    rax, 224                        ; Q6K_RD32: 224 B/SB = 556,236,800 B!
+    mov     rsi, rax
+.ulp_alloc:
+    mov     edi, [rsp + 0]
     call    slab_alloc
     test    rax, rax
     jz      .ulp_fail
@@ -1593,6 +1650,8 @@ upload_lmhead_planar:
     mov     rdi, [rsp + 16]
     call    dma_stream
 
+    cmp     dword [rel g_decode_compact], 0
+    jne     .ulp_rp_rd32
     mov     edi, [rsp + 0]
     mov     rsi, [rsp + 8]
     mov     rdx, [rsp + 16]
@@ -1600,6 +1659,21 @@ upload_lmhead_planar:
     mov     r8d, r12d
     mov     r9d, r15d
     call    q38_repack_lmhead_planar
+    jmp     .ulp_rp_chk
+.ulp_rp_rd32:
+    mov     eax, [rsp + 24]                 ; K
+    shr     eax, 8                          ; n_sb = K / 256
+    imul    rax, 224                        ; n_sb * 224 B/row (dynamic!)
+    imul    rax, rbx                        ; chunk row offset * row_bytes
+    add     rax, [rsp + 8]
+    mov     edi, [rsp + 0]                  ; rank
+    mov     esi, QT_Q6K_CP                  ; Q6K_RD32 repack!
+    mov     rdx, rax                        ; dst_chunk_va
+    mov     rcx, [rsp + 16]                 ; src_raw_va (G_ACT_VA)
+    mov     r8d, r12d                       ; M_chunk (multiple of 32!)
+    mov     r9d, [rsp + 24]                 ; K = 5120
+    call    q38_repack_tensor
+.ulp_rp_chk:
     test    rax, rax
     js      .ulp_fail
 
@@ -1668,7 +1742,7 @@ q38_upload_weights:
 
     PS_GLOB h_embd,     SH_FULL
     PS_GLOB h_out_norm, SH_FULL
-    PS_GLOB h_lmhead,   SH_ROW_HALF
+    PS_GLOB h_lmhead,   (SH_ROW_HALF | SH_TAB_DP)
 
     xor     r13d, r13d
 .ps_lay_lp:

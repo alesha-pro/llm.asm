@@ -47,6 +47,7 @@ sass_kernels_start:
 %include "kernels_q20_h884_sm70.asm"
 %include "kernels_q20_gdn_f16_sm70.asm"
 %include "kernels_q21_compact_decode_sm70.asm"
+%include "kernels_q22_decode_bw_sm70.asm"
 
 S_PAD_256
 sass_kernels_end:

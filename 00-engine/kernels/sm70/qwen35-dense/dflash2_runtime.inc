@@ -936,6 +936,8 @@ build_df2_graphs:
     mov     [rdx + 0x168], r8
 
     ; Q19a-2 Fused Planar Q6_K Pipelined HFMA2 LM-Head + Stage-1 Top-16 (x_is_f16=1, 96 KB SMEM 0x19 -> 4 CTAs/SM!)
+    cmp     dword [rel g_decode_compact], 0
+    jne     .df2_lmh_q22b
     EMIT_Q  k_lmhead_b8_hmma_planar_q6k_sm70, Q19_LM_GRID, 1, 128, 64, 0x5500
     mov     ecx, [rax + 17*4]
     and     ecx, ~(0x7f << 18)
@@ -945,6 +947,10 @@ build_df2_graphs:
     and     ecx, ~(0x7f << 17)
     or      ecx, (0x19 << 17)
     mov     [rax + 20*4], ecx
+    jmp     .df2_lmh_args
+.df2_lmh_q22b:
+    EMIT_Q  k_lmhead_b8_hmma_q6k_rd32_sm70, Q19_LM_GRID, 1, 256, 64, 0x2a00
+.df2_lmh_args:
     mov     dword [rax + 11*4], QMD_DW11_SYSMEMBAR
     mov     qword [rdx + 0x160], 0              ; out_pair_va = 0 (skip argmax)
     mov     r9, r13
