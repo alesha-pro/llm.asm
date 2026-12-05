@@ -498,6 +498,7 @@ full_resume:
     bl      write_cstr
 .mv_done:
 
+
     /* ===== milestone 4o - decode_matvec_worker + decode_qkv_worker golden =====
      * The two matvec-based forward-pass workers (tid w0, nthreads w1, job x2).
      * decode_matvec_worker: COMPUTE_RANGE over DMV_ROWS then ONE matvec call
@@ -1509,6 +1510,95 @@ full_resume:
     bl      write_cstr
 .mrg_done:
 
+    /* ===== milestone 4w - transpose8x8_store_strided golden =====
+     * NEON 8x8 f32 transpose: source M[i][j]=i*8+j (golden_transpose.py),
+     * loaded into v0-v15 (row i = v[2i] lo / v[2i+1] hi via ldp q pair), the
+     * helper transposes + stores to t_tr_dst at out_stride 32.  dst row j must
+     * equal the j-th column of M = [j, 8+j, ..., 56+j].  Spot-checks
+     * dst[0][0]=0, dst[0][1]=8, dst[7][0]=7, dst[7][7]=63, dst[3][2]=19,
+     * dst[5][4]=37 (a lossless permutation, so exact; tol 1e-6). */
+    msr     DAIFSet, #2
+    adrp    x8, t_tr_dst
+    add     x8, x8, :lo12:t_tr_dst
+    mov     w9, #0
+.Lmw_pt:
+    str     wzr, [x8, x9]
+    add     w9, w9, #64
+    cmp     w9, #256
+    b.lo    .Lmw_pt
+    adrp    x0, t_tr_src
+    add     x0, x0, :lo12:t_tr_src
+    mov     w1, #0
+.Lmw_fill:
+    scvtf   s0, w1
+    lsl     x4, x1, #2
+    str     s0, [x0, x4]
+    add     w1, w1, #1
+    cmp     w1, #64
+    b.lo    .Lmw_fill
+    adrp    x0, t_tr_src
+    add     x0, x0, :lo12:t_tr_src
+    ldp     q0, q1, [x0]
+    ldp     q2, q3, [x0, #32]
+    ldp     q4, q5, [x0, #64]
+    ldp     q6, q7, [x0, #96]
+    ldp     q8, q9, [x0, #128]
+    ldp     q10, q11, [x0, #160]
+    ldp     q12, q13, [x0, #192]
+    ldp     q14, q15, [x0, #224]
+    adrp    x0, t_tr_dst
+    add     x0, x0, :lo12:t_tr_dst
+    mov     x1, #32
+    bl      transpose8x8_store_strided
+    ldr     s4, =0x358637BD
+    adrp    x3, t_tr_dst
+    add     x3, x3, :lo12:t_tr_dst
+    ldr     s1, [x3]
+    ldr     s2, =0x00000000
+    fsub    s3, s1, s2
+    fabs    s3, s3
+    fcmp    s3, s4
+    b.gt    .mw_fail
+    ldr     s1, [x3, #4]
+    ldr     s2, =0x41000000
+    fsub    s3, s1, s2
+    fabs    s3, s3
+    fcmp    s3, s4
+    b.gt    .mw_fail
+    ldr     s1, [x3, #224]
+    ldr     s2, =0x40E00000
+    fsub    s3, s1, s2
+    fabs    s3, s3
+    fcmp    s3, s4
+    b.gt    .mw_fail
+    ldr     s1, [x3, #252]
+    ldr     s2, =0x427C0000
+    fsub    s3, s1, s2
+    fabs    s3, s3
+    fcmp    s3, s4
+    b.gt    .mw_fail
+    ldr     s1, [x3, #104]
+    ldr     s2, =0x41980000
+    fsub    s3, s1, s2
+    fabs    s3, s3
+    fcmp    s3, s4
+    b.gt    .mw_fail
+    ldr     s1, [x3, #176]
+    ldr     s2, =0x42140000
+    fsub    s3, s1, s2
+    fabs    s3, s3
+    fcmp    s3, s4
+    b.gt    .mw_fail
+    adrp    x0, msg_mw_ok
+    add     x0, x0, :lo12:msg_mw_ok
+    bl      write_cstr
+    b       .mw_done
+.mw_fail:
+    adrp    x0, msg_mw_fail
+    add     x0, x0, :lo12:msg_mw_fail
+    bl      write_cstr
+.mw_done:
+
     /* ===== milestone 4h — NEON inference-kernel numerical golden =====
      * 06's zapp_llm port will build on shared/arm64 math.o + matmul.o
      * (NEON ports of shared/math.asm + matmul.asm; ARMv8.0 baseline /
@@ -2083,6 +2173,14 @@ t_mv:
 t_mscratch:
     .space 16640                          /* 4 partial AttnPartialSlot - m4v */
 
+    .align 4
+t_tr_src:
+    .space 256                            /* 8x8 f32 source M[i][j]=i*8+j - m4w */
+
+    .align 4
+t_tr_dst:
+    .space 256                            /* 8x8 f32 transposed output - m4w */
+
 .section .rodata
 msg_km3:   .asciz "ZERO-APP-OS ARM64 kernel_main (milestone 3: GIC timer PPI 27 - first interrupts)\n"
 msg_irq:   .asciz "timer IRQ count = "
@@ -2284,3 +2382,7 @@ msg_du_fail:        .asciz "decode_attn_run FAIL (driver xb)\n"
 /* ---- milestone 4v: decode_attn_run Split-K merge golden messages ---- */
 msg_mrg_ok:           .asciz "decode_attn_run merge golden OK (Split-K 2-chunk attention, T=97)\n"
 msg_mrg_fail:         .asciz "decode_attn_run merge FAIL (merged xb)\n"
+
+/* ---- milestone 4w: transpose8x8_store_strided golden messages ---- */
+msg_mw_ok:            .asciz "transpose8x8_store_strided golden OK (NEON 8x8 f32 transpose, columns-to-rows)\n"
+msg_mw_fail:          .asciz "transpose8x8_store_strided FAIL (transposed 8x8)\n"

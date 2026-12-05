@@ -1795,7 +1795,75 @@ decode_attn_run:
     ldp     x19, x20, [sp], #96
     ret
 
-    .section .bss
+    /* ---------------------------------------------------------------------------
+ * void transpose8x8_store_strided(v0..v15 = 8 rows x 2 q, x0 = dst, x1 = stride)
+ * - m4w.  NEON 8x8 f32 transpose, the ARM64 counterpart of the x86 AVX2
+ * transpose8x8_store_strided.  Caller loads row i as v[2i]=cols 0-3,
+ * v[2i+1]=cols 4-7.  Decomposes into four 4x4 f32 transposes (each = two
+ * stages of zip1/zip2).  q-group (v0,v2,v4,v6) is A^T -> C0-C3 lo, in place;
+ * (v9,v11,v13,v15) is D^T -> C4-C7 hi, in place; (v8,v10,v12,v14) is C^T ->
+ * C0-C3 hi, staged through v20-v23 because B overwrites v8/v10/v12/v14;
+ * (v1,v3,v5,v7) is B^T -> C4-C7 lo, in place.  Then C^T moves v20-v23 ->
+ * v1,v3,v5,v7.  stp q stores lo+hi (32B) per output row at dst + j*stride.
+ * Clobbers v0-v23 and x0.  zip is FEAT_AdvSIMD = base ARMv8.0, so Pi4
+ * Cortex-A72 is fine. */
+    .globl transpose8x8_store_strided
+transpose8x8_store_strided:
+    zip1 v16.4s, v0.4s, v4.4s
+    zip1 v17.4s, v2.4s, v6.4s
+    zip2 v18.4s, v0.4s, v4.4s
+    zip2 v19.4s, v2.4s, v6.4s
+    zip1 v0.4s, v16.4s, v17.4s
+    zip2 v2.4s, v16.4s, v17.4s
+    zip1 v4.4s, v18.4s, v19.4s
+    zip2 v6.4s, v18.4s, v19.4s
+    zip1 v16.4s, v9.4s, v13.4s
+    zip1 v17.4s, v11.4s, v15.4s
+    zip2 v18.4s, v9.4s, v13.4s
+    zip2 v19.4s, v11.4s, v15.4s
+    zip1 v9.4s, v16.4s, v17.4s
+    zip2 v11.4s, v16.4s, v17.4s
+    zip1 v13.4s, v18.4s, v19.4s
+    zip2 v15.4s, v18.4s, v19.4s
+    zip1 v16.4s, v8.4s, v12.4s
+    zip1 v17.4s, v10.4s, v14.4s
+    zip2 v18.4s, v8.4s, v12.4s
+    zip2 v19.4s, v10.4s, v14.4s
+    zip1 v20.4s, v16.4s, v17.4s
+    zip2 v21.4s, v16.4s, v17.4s
+    zip1 v22.4s, v18.4s, v19.4s
+    zip2 v23.4s, v18.4s, v19.4s
+    zip1 v16.4s, v1.4s, v5.4s
+    zip1 v17.4s, v3.4s, v7.4s
+    zip2 v18.4s, v1.4s, v5.4s
+    zip2 v19.4s, v3.4s, v7.4s
+    zip1 v8.4s, v16.4s, v17.4s
+    zip2 v10.4s, v16.4s, v17.4s
+    zip1 v12.4s, v18.4s, v19.4s
+    zip2 v14.4s, v18.4s, v19.4s
+    mov v1.16b, v20.16b
+    mov v3.16b, v21.16b
+    mov v5.16b, v22.16b
+    mov v7.16b, v23.16b
+    stp q0, q1, [x0]
+    add x0, x0, x1
+    stp q2, q3, [x0]
+    add x0, x0, x1
+    stp q4, q5, [x0]
+    add x0, x0, x1
+    stp q6, q7, [x0]
+    add x0, x0, x1
+    stp q8, q9, [x0]
+    add x0, x0, x1
+    stp q10, q11, [x0]
+    add x0, x0, x1
+    stp q12, q13, [x0]
+    add x0, x0, x1
+    stp q14, q15, [x0]
+    ret
+
+
+.section .bss
     .align 2
 g_cached_len:
     .space 4                              /* prefix KV-cache hit length (x86 resd) */
