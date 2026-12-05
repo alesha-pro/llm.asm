@@ -34,6 +34,8 @@ default rel
 %define GPU_ALLOC_LOW_VA    8
 %define GPU_ALLOC_WC        16
 %define GPU_ALLOC_CACHED    32
+%define GPU_ALLOC_PEER      64
+%define GPU_ALLOC_PEER_PROBE 128
 
 ; --- Global GPU Context Struct (g_gpu) ---
 %define GPU_FD_CTL          0       ; int32
@@ -92,8 +94,13 @@ str_dev_pfx:    db "/dev/nvidia", 0
 section .bss
 alignb 64
 global g_gpu
+global g_gpu1
+global g_peer_enabled
 g_gpu:          resb GPU_CTX_SIZE
+alignb 64
+g_gpu1:         resb GPU_CTX_SIZE
 g_active_gpu:   resq 1
+g_peer_enabled: resd 1
 
 ; Static ioctl scratch buffers (zero stack bloat!)
 alignb 64
@@ -106,6 +113,8 @@ g_dev_path:     resb 32                         ; "/dev/nvidiaX\0"
 
 section .text
 global gpu_init
+global gpu_init_peer
+global gpu_set_active
 global gpu_alloc
 global gpu_submit_compute
 global gpu_submit_copy
@@ -543,12 +552,36 @@ gpu_alloc:
     lea     rdi, [rel g_uvm_mapext]
     mov     [rdi + UVM_MAPEXT_BASE], r15
     mov     [rdi + UVM_MAPEXT_LENGTH], r12
+    ; Map BOTH GPUs when explicitly probing peer access OR when g_peer_enabled && (PEER|SYSMEM)
+    test    r13d, GPU_ALLOC_PEER_PROBE
+    jnz     .uvm_map_both
+    cmp     dword [rel g_peer_enabled], 0
+    je      .uvm_map_single
+    test    r13d, (GPU_ALLOC_PEER | GPU_ALLOC_SYSMEM)
+    jz      .uvm_map_single
+.uvm_map_both:
+    lea     rcx, [rel g_gpu]
+    mov     rax, [rcx + GPU_UUID]
+    mov     [rdi + UVM_MAPEXT_ATTRS], rax
+    mov     rax, [rcx + GPU_UUID + 8]
+    mov     [rdi + UVM_MAPEXT_ATTRS + 8], rax
+    mov     dword [rdi + UVM_MAPEXT_ATTR_MTYPE], 1
+    lea     rcx, [rel g_gpu1]
+    mov     rax, [rcx + GPU_UUID]
+    mov     [rdi + UVM_MAPEXT_ATTRS + UVM_MAPEXT_ATTR_STRIDE], rax
+    mov     rax, [rcx + GPU_UUID + 8]
+    mov     [rdi + UVM_MAPEXT_ATTRS + UVM_MAPEXT_ATTR_STRIDE + 8], rax
+    mov     dword [rdi + UVM_MAPEXT_ATTR_MTYPE + UVM_MAPEXT_ATTR_STRIDE], 1
+    mov     qword [rdi + UVM_MAPEXT_ATTR_CNT], 2
+    jmp     .uvm_map_do
+.uvm_map_single:
     mov     rax, [rbx + GPU_UUID]
     mov     [rdi + UVM_MAPEXT_ATTRS], rax
     mov     rax, [rbx + GPU_UUID + 8]
     mov     [rdi + UVM_MAPEXT_ATTRS + 8], rax
     mov     dword [rdi + UVM_MAPEXT_ATTR_MTYPE], 1  ; ReadWrite
     mov     qword [rdi + UVM_MAPEXT_ATTR_CNT], 1
+.uvm_map_do:
     mov     eax, [rbx + GPU_FD_CTL]
     mov     [rdi + UVM_MAPEXT_RMFD], eax
     mov     eax, [rbx + GPU_HROOT]
@@ -901,6 +934,234 @@ gpu_fill_qmd_base:
 ; ============================================================================
 ; gpu_init(rdi = gpu_index) -> rax = 0 on success, negative error step on fail
 ; ============================================================================
+gpu_set_active:
+    lea     rax, [rel g_gpu]
+    lea     rcx, [rel g_gpu1]
+    test    edi, edi
+    cmovnz  rax, rcx
+    mov     [rel g_active_gpu], rax
+    ret
+
+; ----------------------------------------------------------------------------
+; verify_peer_mapping() -> rax = 0 if bidirectional UVM peer mapping + P2P DMA
+; sentinel transfers succeed on both GPUs, -1 otherwise.
+; Runs with g_peer_enabled == 0 so peer access is NEVER assumed from RM error codes.
+; ----------------------------------------------------------------------------
+verify_peer_mapping:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 16                     ; [rsp+0] = saved UVM_PEER_STATUS (16B aligned)
+
+    ; Preserve UVM_ENABLE_PEER_ACCESS status before clearing GPU_LAST_ERR for probe
+    lea     rax, [rel g_gpu1]
+    mov     ecx, [rax + GPU_LAST_ERR]
+    mov     [rsp + 0], ecx
+    mov     dword [rax + GPU_LAST_ERR], 0
+    lea     rax, [rel g_gpu]
+    mov     dword [rax + GPU_LAST_ERR], 0
+
+    ; Probe 1: 64 KiB GPU 0 VRAM mapped into BOTH GPUs via UVM_MAP_EXTERNAL_ALLOCATION(cnt=2)
+    ; (64 KiB matches Volta big-page alignment and battle-tested test_nvlink.asm allocations)
+    xor     edi, edi
+    call    gpu_set_active
+    mov     rdi, 0x10000
+    mov     esi, GPU_ALLOC_PEER_PROBE
+    call    gpu_alloc
+    test    rax, rax
+    jz      .vp_fail_alloc
+    mov     r12, rax                    ; va0 (GPU 0 peer-mapped VRAM)
+
+    ; Probe 2: 64 KiB GPU 1 VRAM mapped into BOTH GPUs via UVM_MAP_EXTERNAL_ALLOCATION(cnt=2)
+    mov     edi, 1
+    call    gpu_set_active
+    mov     rdi, 0x10000
+    mov     esi, GPU_ALLOC_PEER_PROBE
+    call    gpu_alloc
+    test    rax, rax
+    jz      .vp_fail_alloc
+    mov     r13, rax                    ; va1 (GPU 1 peer-mapped VRAM)
+
+    ; Scratch sysmem slots inside each GPU's uncached 64 KiB init pushbuf (+0x4000)
+    lea     rax, [rel g_gpu]
+    mov     r14, [rax + GPU_INIT_PB_VA]
+    add     r14, 0x4000
+    lea     rax, [rel g_gpu1]
+    mov     r15, [rax + GPU_INIT_PB_VA]
+    add     r15, 0x4000
+
+    ; Probe 3 (GPU 0 -> GPU 1): pre-clear va1 locally, then sys0 -> va0 -> va1 (P2P!) -> sys1
+    mov     rbx, 0x5032505f534d3730     ; magic1
+    mov     [r14], rbx
+    mov     qword [r15], 0
+    sfence
+    mov     edi, 1
+    call    gpu_set_active
+    mov     rdi, r13
+    mov     rsi, r15
+    mov     edx, 64
+    call    gpu_dma_copy
+    test    rax, rax
+    js      .vp_fail_dma
+    xor     edi, edi
+    call    gpu_set_active
+    mov     rdi, r12
+    mov     rsi, r14
+    mov     edx, 64
+    call    gpu_dma_copy
+    test    rax, rax
+    js      .vp_fail_dma
+    mov     rdi, r13
+    mov     rsi, r12
+    mov     edx, 64
+    call    gpu_dma_copy
+    test    rax, rax
+    js      .vp_fail_dma
+    mov     edi, 1
+    call    gpu_set_active
+    mov     rdi, r15
+    mov     rsi, r13
+    mov     edx, 64
+    call    gpu_dma_copy
+    test    rax, rax
+    js      .vp_fail_dma
+    lfence
+    cmp     [r15], rbx
+    jne     .vp_fail_cmp
+
+    ; Probe 4 (GPU 1 -> GPU 0): pre-clear va0 locally, then sys1 -> va1 -> va0 (P2P!) -> sys0
+    mov     rbx, 0x4e564c4b5f313050     ; magic2
+    mov     [r15], rbx
+    mov     qword [r14], 0
+    sfence
+    xor     edi, edi
+    call    gpu_set_active
+    mov     rdi, r12
+    mov     rsi, r14
+    mov     edx, 64
+    call    gpu_dma_copy
+    test    rax, rax
+    js      .vp_fail_dma
+    mov     edi, 1
+    call    gpu_set_active
+    mov     rdi, r13
+    mov     rsi, r15
+    mov     edx, 64
+    call    gpu_dma_copy
+    test    rax, rax
+    js      .vp_fail_dma
+    mov     rdi, r12
+    mov     rsi, r13
+    mov     edx, 64
+    call    gpu_dma_copy
+    test    rax, rax
+    js      .vp_fail_dma
+    xor     edi, edi
+    call    gpu_set_active
+    mov     rdi, r14
+    mov     rsi, r12
+    mov     edx, 64
+    call    gpu_dma_copy
+    test    rax, rax
+    js      .vp_fail_dma
+    lfence
+    cmp     [r14], rbx
+    jne     .vp_fail_cmp
+
+    ; Scrub host scratch + both probe VRAM buffers so sentinels are never left in HBM2
+    mov     qword [r14], 0
+    mov     qword [r15], 0
+    sfence
+    xor     edi, edi
+    call    gpu_set_active
+    mov     rdi, r12
+    mov     rsi, r14
+    mov     edx, 64
+    call    gpu_dma_copy
+    test    rax, rax
+    js      .vp_fail_dma
+    mov     edi, 1
+    call    gpu_set_active
+    mov     rdi, r13
+    mov     rsi, r15
+    mov     edx, 64
+    call    gpu_dma_copy
+    test    rax, rax
+    js      .vp_fail_dma
+    xor     eax, eax
+    add     rsp, 16
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+.vp_fail_alloc:
+    mov     ecx, 0xdead0003
+    jmp     .vp_fail_record
+.vp_fail_dma:
+    mov     ecx, 0xdead0001
+    jmp     .vp_fail_record
+.vp_fail_cmp:
+    mov     ecx, 0xdead0002
+.vp_fail_record:
+    ; Preserve any RM/UVM error recorded by gpu_alloc; else report UVM_PEER_STATUS or sentinel
+    lea     rax, [rel g_gpu]
+    cmp     dword [rax + GPU_LAST_ERR], 0
+    jne     .vp_fail_ret
+    lea     rdx, [rel g_gpu1]
+    cmp     dword [rdx + GPU_LAST_ERR], 0
+    jne     .vp_fail_ret
+    mov     eax, [rsp + 0]
+    test    eax, eax
+    cmovnz  ecx, eax
+    mov     [rdx + GPU_LAST_ERR], ecx
+.vp_fail_ret:
+    mov     edi, 1
+    call    gpu_set_active
+    mov     rax, -1
+    add     rsp, 16
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+gpu_init_peer:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 40
+
+    lea     rbx, [rel g_gpu1]
+    mov     [rel g_active_gpu], rbx
+    mov     dword [rel g_peer_enabled], 0
+    mov     dword [rsp + 32], 1         ; is_peer = 1
+    cmp     rdi, 64                     ; peer gpu_index (0..63)
+    jae     gpu_init.err7
+    mov     r12d, edi
+    mov     rdi, rbx
+    mov     rcx, GPU_CTX_SIZE
+    call    zero_mem
+    lea     rcx, [rel g_gpu]
+    cmp     dword [rcx + GPU_HROOT], 0
+    je      gpu_init.err4
+    mov     eax, [rcx + GPU_FD_CTL]
+    mov     [rbx + GPU_FD_CTL], eax
+    mov     eax, [rcx + GPU_FD_UVM]
+    mov     [rbx + GPU_FD_UVM], eax
+    mov     eax, [rcx + GPU_FD_UVM2]
+    mov     [rbx + GPU_FD_UVM2], eax
+    mov     eax, [rcx + GPU_HROOT]
+    mov     [rbx + GPU_HROOT], eax
+    jmp     gpu_init.init_dev_common
+
 gpu_init:
     push    rbx
     push    rbp
@@ -912,6 +1173,8 @@ gpu_init:
 
     lea     rbx, [rel g_gpu]
     mov     [rel g_active_gpu], rbx
+    mov     dword [rel g_peer_enabled], 0
+    mov     dword [rsp + 32], 0         ; is_peer = 0
     cmp     rdi, 64                     ; requested gpu_index (0..63)
     jae     .err7
     mov     r12d, edi
@@ -978,6 +1241,7 @@ gpu_init:
     mov     rsi, IOCTL_UVM_MM_INITIALIZE
     call    do_ioctl                    ; non-fatal if EBUSY / already initialized
 
+.init_dev_common:
     ; Step 4: NV_ESC_CARD_INFO to find gpu_id & minor_number for gpu_index
     lea     rdi, [rel g_card_info]
     mov     rcx, CARDINFO_SIZE * 64
@@ -1028,6 +1292,17 @@ gpu_init:
     mov     [rbx + GPU_MINOR], eax
     mov     rax, [rsi + CARDINFO_FB_SIZE]
     mov     [rbx + GPU_FB_SIZE], rax
+    ; Reject duplicate physical GPU when initializing peer rank
+    cmp     dword [rsp + 32], 0
+    je      .card_distinct
+    lea     rcx, [rel g_gpu]
+    mov     eax, [rcx + GPU_ID]
+    cmp     eax, [rbx + GPU_ID]
+    je      .err38
+    mov     eax, [rcx + GPU_MINOR]
+    cmp     eax, [rbx + GPU_MINOR]
+    je      .err38
+.card_distinct:
 
     ; Build "/dev/nvidia<minor>" in g_dev_path
     lea     rdi, [rel g_dev_path]
@@ -1185,6 +1460,17 @@ gpu_init:
     mov     [rbx + GPU_UUID], rax
     mov     rax, [rdx + CTRL_GID_DATA + 8]
     mov     [rbx + GPU_UUID + 8], rax
+    ; Reject identical GPU UUIDs when initializing peer rank
+    cmp     dword [rsp + 32], 0
+    je      .uuid_distinct
+    lea     rcx, [rel g_gpu]
+    mov     rax, [rcx + GPU_UUID]
+    xor     rax, [rbx + GPU_UUID]
+    mov     rdx, [rcx + GPU_UUID + 8]
+    xor     rdx, [rbx + GPU_UUID + 8]
+    or      rax, rdx
+    jz      .err38
+.uuid_distinct:
 
     ; UVM_REGISTER_GPU
     lea     rdi, [rel g_tmp_params]
@@ -1609,6 +1895,44 @@ gpu_init:
     test    rax, rax
     js      .err37
 
+    cmp     dword [rsp + 32], 0
+    je      .init_ok_single
+
+    ; Request PCIe P2P enable (NVLink peers are auto-enabled at UVM_REGISTER_GPU,
+    ; so UVM_ENABLE_PEER_ACCESS may return non-zero on NVLink; NEVER trust any
+    ; non-zero status as proof of peer access — always validate explicitly below!)
+    lea     rdi, [rel g_tmp_params]
+    mov     rcx, UVM_PEER_SIZE
+    call    zero_mem
+    lea     rdx, [rel g_tmp_params]
+    lea     rcx, [rel g_gpu]
+    mov     rax, [rcx + GPU_UUID]
+    mov     [rdx + UVM_PEER_UUIDA], rax
+    mov     rax, [rcx + GPU_UUID + 8]
+    mov     [rdx + UVM_PEER_UUIDA + 8], rax
+    lea     rcx, [rel g_gpu1]
+    mov     rax, [rcx + GPU_UUID]
+    mov     [rdx + UVM_PEER_UUIDB], rax
+    mov     rax, [rcx + GPU_UUID + 8]
+    mov     [rdx + UVM_PEER_UUIDB + 8], rax
+    mov     edi, [rbx + GPU_FD_UVM]
+    mov     rsi, IOCTL_UVM_ENABLE_PEER_ACCESS
+    call    do_ioctl
+    test    rax, rax
+    js      .err35
+    lea     rdx, [rel g_tmp_params]
+    mov     eax, [rdx + UVM_PEER_STATUS]
+    mov     [rbx + GPU_LAST_ERR], eax
+
+    ; Explicit bidirectional UVM peer-mapping + P2P DMA sentinel verification!
+    call    verify_peer_mapping
+    test    rax, rax
+    js      .err35
+
+    mov     dword [rel g_peer_enabled], 1
+    lea     rax, [rel g_gpu]
+    mov     [rel g_active_gpu], rax
+.init_ok_single:
     xor     eax, eax                    ; SUCCESS!
     jmp     .ret
 
@@ -1651,10 +1975,24 @@ ERR_RET 31
 ERR_RET 32
 ERR_RET 33
 ERR_RET 34
+ERR_RET 35
 ERR_RET 36
 ERR_RET 37
+ERR_RET 38
 
 .ret:
+    cmp     dword [rsp + 32], 0
+    je      .ret_done
+    test    rax, rax
+    jns     .ret_done
+    mov     dword [rel g_peer_enabled], 0
+    lea     rcx, [rel g_gpu]
+    mov     [rel g_active_gpu], rcx
+    cmp     dword [rcx + GPU_LAST_ERR], 0
+    jne     .ret_done
+    mov     edx, [rbx + GPU_LAST_ERR]
+    mov     [rcx + GPU_LAST_ERR], edx
+.ret_done:
     add     rsp, 40
     pop     r15
     pop     r14

@@ -1679,4 +1679,5 @@ k_swiglu_vec:
 
 align 256
 %include "kernels_sample_sm70.inc"
+%include "kernels_nvlink_sm70.asm"
 sass_kernels_end:

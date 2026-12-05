@@ -22,6 +22,7 @@ extern gpu_model_init
 extern gpu_forward
 extern gpu_prefill_batch
 extern g_gmod
+extern g_dual_mode
 extern tok_build_chat_prompt
 extern tok_write_stdout
 extern sys_clock_ns
@@ -70,19 +71,20 @@ opt_help2:      db "--help", 0
 
 def_prompt:     db "Explain in 2 short sentences what x86-64 assembly is.", 0
 
-msg_usage: db "Usage: asm-llm-gpu -m MODEL.gguf|MODEL.asmbin [-p TEXT] [-n N] [--gpu N] [--max-seq N]",10
+msg_usage: db "Usage: asm-llm-gpu -m MODEL.gguf|MODEL.asmbin [-p TEXT] [-n N] [--gpu N|A,B] [--pp 2|--tp 2] [--max-seq N]",10
            db "       [--chat] [--raw] [--think] [--tokens] [--kv-fp16|--kv-fp32] [--pp-serial] [--bench-pp N] [--bench-tg N]",10
            db "       [--temp T] [--top-k K] [--top-p P] [--seed S] [--repeat-penalty R]",10,0
-msg_err_unknown:   db "[ERR] Unknown CLI argument: ", 0
-msg_err_missing:   db "[ERR] Missing value for option: ", 0
-msg_err_num:       db "[ERR] Invalid unsigned integer argument: ", 0
-msg_err_gpu_dup:   db "[ERR] Duplicate --gpu option specified", 10, 0
-msg_err_gpu_multi: db "[ERR] Multiple/duplicate GPU indices in --gpu are not supported in single-GPU build: ", 0
-msg_err_gpu_range: db "[ERR] Invalid or out-of-range --gpu index (expected 0..63): ", 0
-msg_err_par_dup:   db "[ERR] Conflicting or duplicate --pp/--tp options specified", 10, 0
-msg_err_par_dual:  db "[ERR] --pp/--tp > 1 requires the dual-GPU NVLink build (unsupported in single-GPU build)", 10, 0
-msg_err_par_bad:   db "[ERR] Unsupported --pp/--tp count (expected 1 in single-GPU build)", 10, 0
-msg_err_gpu_step:  db 10, "[FAIL] GPU inference step failed (wait timeout or invalid state)", 10, 0
+msg_err_unknown:     db "[ERR] Unknown CLI argument: ", 0
+msg_err_missing:     db "[ERR] Missing value for option: ", 0
+msg_err_num:         db "[ERR] Invalid unsigned integer argument: ", 0
+msg_err_gpu_dup:     db "[ERR] Duplicate --gpu option specified", 10, 0
+msg_err_gpu_same:    db "[ERR] Duplicate GPU index in --gpu pair: ", 0
+msg_err_gpu_range:   db "[ERR] Invalid or out-of-range --gpu index (expected 0..63 or A,B): ", 0
+msg_err_gpu_dual:    db "[ERR] Multiple --gpu indices (A,B) require --pp 2 or --tp 2", 10, 0
+msg_err_gpu_conflict:db "[ERR] Single-GPU --gpu N conflicts with --pp 2 / --tp 2 (omit --gpu for 0,1 or pass --gpu A,B)", 10, 0
+msg_err_par_dup:     db "[ERR] Conflicting or duplicate --pp/--tp options specified", 10, 0
+msg_err_par_bad:     db "[ERR] Unsupported --pp/--tp count (only 1 or 2 supported)", 10, 0
+msg_err_gpu_step:    db 10, "[FAIL] GPU inference step failed (wait timeout or invalid state)", 10, 0
 msg_banner:     db "=== llm.asm Phase 07: Pure x86-64 NASM + Hand-Assembled Volta SM70 SASS ===", 10
                 db "    Zero libcuda.so | Zero libc | Zero nvcc/ptxas | Direct NVRM+GPFIFO+QMDv02_02", 10, 0
 msg_load_ok:    db "[OK] Loaded model into VRAM + baked ", 0
@@ -125,7 +127,8 @@ cfg_model:      resq 1
 cfg_prompt:     resq 1
 cfg_max_gen:    resq 1
 cfg_gpu_idx:    resq 1
-cfg_gpu_set:    resq 1
+cfg_gpu1_idx:   resq 1
+cfg_gpu_cnt:    resq 1
 cfg_pp_set:     resq 1
 cfg_tp_set:     resq 1
 cfg_max_seq:    resq 1
@@ -150,9 +153,11 @@ _start:
     mov     [rel cfg_prompt], rax
     mov     qword [rel cfg_max_gen], 64
     mov     qword [rel cfg_gpu_idx], 0
-    mov     qword [rel cfg_gpu_set], 0
+    mov     qword [rel cfg_gpu1_idx], 1
+    mov     qword [rel cfg_gpu_cnt], 0
     mov     qword [rel cfg_pp_set], 0
     mov     qword [rel cfg_tp_set], 0
+    mov     dword [rel g_dual_mode], 0
     mov     qword [rel cfg_max_seq], 2048
     mov     qword [rel cfg_raw], 0
     mov     qword [rel cfg_think], 0
@@ -366,31 +371,40 @@ _start:
     jmp     .arg_lp
 
 .set_gpu:
-    cmp     qword [rel cfg_gpu_set], 0
+    cmp     qword [rel cfg_gpu_cnt], 0
     jne     .err_gpu_dup
     inc     rbx
     cmp     rbx, r12
     jae     .err_missing
     mov     r15, [r13 + rbx*8]
-    ; Reject comma-separated GPU lists (e.g. 0,0 or 0,1) explicitly
-    mov     rcx, r15
-.gpu_comma_scan:
-    movzx   eax, byte [rcx]
-    test    al, al
-    jz      .gpu_parse_single
-    cmp     al, ','
-    je      .err_gpu_multi
-    inc     rcx
-    jmp     .gpu_comma_scan
-.gpu_parse_single:
+    ; Parse either single GPU index N (0..63) or pair A,B (0..63, A != B)
     mov     rdi, r15
-    call    parse_u64_strict
+    mov     sil, ','
+    call    parse_u64_until
     test    rdx, rdx
     js      .err_gpu_range
     cmp     rax, 64
     jae     .err_gpu_range
+    cmp     byte [rdi], 0
+    je      .gpu_got_single
+    cmp     byte [rdi], ','
+    jne     .err_gpu_range
     mov     [rel cfg_gpu_idx], rax
-    mov     qword [rel cfg_gpu_set], 1
+    inc     rdi                         ; advance past ','
+    call    parse_u64_strict            ; second index must end at NUL (rejects A,B,C & A,)
+    test    rdx, rdx
+    js      .err_gpu_range
+    cmp     rax, 64
+    jae     .err_gpu_range
+    cmp     rax, [rel cfg_gpu_idx]
+    je      .err_gpu_same
+    mov     [rel cfg_gpu1_idx], rax
+    mov     qword [rel cfg_gpu_cnt], 2
+    inc     rbx
+    jmp     .arg_lp
+.gpu_got_single:
+    mov     [rel cfg_gpu_idx], rax
+    mov     qword [rel cfg_gpu_cnt], 1
     inc     rbx
     jmp     .arg_lp
 
@@ -408,10 +422,14 @@ _start:
     js      .err_par_bad
     cmp     rax, 1
     je      .pp_single
-    cmp     rax, 1
-    ja      .err_par_dual
-    jmp     .err_par_bad
+    cmp     rax, 2
+    jne     .err_par_bad
+    mov     dword [rel g_dual_mode], 1
+    mov     qword [rel cfg_pp_set], 1
+    inc     rbx
+    jmp     .arg_lp
 .pp_single:
+    mov     dword [rel g_dual_mode], 0
     mov     qword [rel cfg_pp_set], 1
     inc     rbx
     jmp     .arg_lp
@@ -430,10 +448,14 @@ _start:
     js      .err_par_bad
     cmp     rax, 1
     je      .tp_single
-    cmp     rax, 1
-    ja      .err_par_dual
-    jmp     .err_par_bad
+    cmp     rax, 2
+    jne     .err_par_bad
+    mov     dword [rel g_dual_mode], 2
+    mov     qword [rel cfg_tp_set], 1
+    inc     rbx
+    jmp     .arg_lp
 .tp_single:
+    mov     dword [rel g_dual_mode], 0
     mov     qword [rel cfg_tp_set], 1
     inc     rbx
     jmp     .arg_lp
@@ -516,15 +538,29 @@ _start:
     mov     edi, 1
     call    sys_exit_group
 
-.err_gpu_multi:
+.err_gpu_same:
     mov     edi, 2
-    lea     rsi, [rel msg_err_gpu_multi]
+    lea     rsi, [rel msg_err_gpu_same]
     call    write_cstr
     mov     edi, 2
     mov     rsi, r15
     call    write_cstr
     mov     edi, 2
     lea     rsi, [rel msg_nl]
+    call    write_cstr
+    mov     edi, 1
+    call    sys_exit_group
+
+.err_gpu_dual:
+    mov     edi, 2
+    lea     rsi, [rel msg_err_gpu_dual]
+    call    write_cstr
+    mov     edi, 1
+    call    sys_exit_group
+
+.err_gpu_conflict:
+    mov     edi, 2
+    lea     rsi, [rel msg_err_gpu_conflict]
     call    write_cstr
     mov     edi, 1
     call    sys_exit_group
@@ -549,13 +585,6 @@ _start:
     mov     edi, 1
     call    sys_exit_group
 
-.err_par_dual:
-    mov     edi, 2
-    lea     rsi, [rel msg_err_par_dual]
-    call    write_cstr
-    mov     edi, 1
-    call    sys_exit_group
-
 .err_par_bad:
     mov     edi, 2
     lea     rsi, [rel msg_err_par_bad]
@@ -571,6 +600,16 @@ _start:
     call    sys_exit_group
 
 .args_done:
+    ; Validate cross-flag device-selection consistency before opening model/GPUs
+    cmp     dword [rel g_dual_mode], 0
+    jne     .chk_dual_devs
+    cmp     qword [rel cfg_gpu_cnt], 2
+    je      .err_gpu_dual
+    jmp     .devs_ok
+.chk_dual_devs:
+    cmp     qword [rel cfg_gpu_cnt], 1
+    je      .err_gpu_conflict
+.devs_ok:
     cmp     qword [rel cfg_model], 0
     je      .show_usage
 
@@ -596,6 +635,7 @@ _start:
     mov     rdi, [rel cfg_model]
     mov     rsi, [rel cfg_max_seq]
     mov     edx, [rel cfg_gpu_idx]
+    mov     ecx, [rel cfg_gpu1_idx]
     call    gpu_model_init
     test    rax, rax
     jns     .loaded_ok
@@ -1162,30 +1202,39 @@ _start:
 ; Rejects empty strings, signs, non-digits, trailing garbage, and u64 overflow.
 ; ----------------------------------------------------------------------------
 parse_u64_strict:
+    xor     esi, esi
+; parse_u64_until(rdi = cstr, sil = optional delimiter byte or 0)
+; -> rax = value, rdx = 0 (ok) or -1 (error), rdi = pointer to terminating byte (0 or sil)
+parse_u64_until:
     xor     eax, eax
     movzx   ecx, byte [rdi]
     sub     ecx, '0'
     cmp     ecx, 9
     ja      .bad
-.lp:
+.lp_u:
     movzx   ecx, byte [rdi]
     test    cl, cl
-    jz      .ok
+    jz      .ok_u
+    test    sil, sil
+    jz      .chk_dig_u
+    cmp     cl, sil
+    je      .ok_u
+.chk_dig_u:
     sub     ecx, '0'
     cmp     ecx, 9
     ja      .bad
     mov     r8, 1844674407370955161
     cmp     rax, r8
     ja      .bad
-    jb      .mul_ok
+    jb      .mul_ok_u
     cmp     ecx, 5
     ja      .bad
-.mul_ok:
+.mul_ok_u:
     imul    rax, rax, 10
     add     rax, rcx
     inc     rdi
-    jmp     .lp
-.ok:
+    jmp     .lp_u
+.ok_u:
     xor     edx, edx
     ret
 .bad:

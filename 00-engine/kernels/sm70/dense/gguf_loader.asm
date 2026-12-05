@@ -5,7 +5,7 @@ default rel
 %include "gguf_consts.inc"
 extern g_ctx, gg_tokenizer_init, gpu_dma_copy
 global gg_emb, gg_fn, gg_out, gg_tied_embeddings, gg_add_bos
-global gg_parse, gg_upload, gg_tokens, gg_merges, gg_types, gg_bos
+global gg_parse, gg_upload, gg_upload_slice, gg_tokens, gg_merges, gg_types, gg_bos
 global gg_weights_size, gg_layers_offset, gg_norm_offset, gg_output_offset
 global gg_layer_tensors, gg_has_norm, gg_has_bias, gg_arch
 
@@ -842,6 +842,189 @@ gg_upload:
     pop rbp
     ret
 
+
+; ============================================================================
+; uint64 gg_upload_slice(rdi = gt *t, rsi = dst_vram_va, rdx = stage_va,
+;                        rcx = row_start, r8 = row_count, r9 = flags)
+;   flags & 3 = k_mode: 0 = full K, 1 = first half K, 2 = second half K
+;   flags & 4 = Llama Q/K row-reorder flag
+; Uploads a row/column slice of a GGUF tensor to the active GPU via 16 MiB
+; staged DMA. Returns total destination bytes written in rax.
+; ============================================================================
+gg_upload_slice:
+    push rbp
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 88
+    ; [rsp+0]  = stage_va
+    ; [rsp+8]  = cur_dst_va
+    ; [rsp+16] = cur_row
+    ; [rsp+24] = rem_rows
+    ; [rsp+32] = k_mode (0/1/2)
+    ; [rsp+40] = reorder (0/1)
+    ; [rsp+48] = dst_stride_eff
+    ; [rsp+56] = k_byte_off
+    ; [rsp+64] = total_bytes
+    ; [rsp+72] = pack_fn (preserved across gpu_dma_copy!)
+    mov rbx, rdi                        ; gt *t
+    mov [rsp+8], rsi                    ; cur_dst_va
+    mov [rsp+0], rdx                    ; stage_va
+    mov [rsp+16], rcx                   ; cur_row = row_start
+    mov [rsp+24], r8                    ; rem_rows = row_count
+    mov rax, r9
+    and eax, 3
+    mov [rsp+32], rax                   ; k_mode
+    mov rax, r9
+    shr eax, 2
+    and eax, 1
+    mov [rsp+40], rax                   ; reorder
+    mov qword [rsp+64], 0               ; total_bytes = 0
+
+    cmp dword [rbx + gt.rank], 0
+    je .sl_end
+    test r8, r8
+    jz .sl_end
+
+    cmp dword [rbx + gt.rank], 1
+    jne .sl_mat
+
+    ; --- 1D vector (norm or bias): row_start = elem_start, row_count = n_elems ---
+    mov rdi, [rsp+0]                    ; stage_va
+    mov rsi, [rbx + gt.src]
+    mov rcx, r8                         ; n_elems
+    cmp dword [rbx + gt.type], GGML_F16
+    je .sl_1d_f16
+    mov rax, [rsp+16]
+    shl rax, 2
+    add rsi, rax
+    rep movsd
+    jmp .sl_1d_dma
+.sl_1d_f16:
+    mov rax, [rsp+16]
+    shl rax, 1
+    add rsi, rax
+.sl_1d_f16_lp:
+    vcvtph2ps xmm0, [rsi]
+    vmovups [rdi], xmm0
+    add rsi, 8
+    add rdi, 16
+    sub rcx, 4
+    jnz .sl_1d_f16_lp
+.sl_1d_dma:
+    mov rax, [rsp+24]
+    shl rax, 2                          ; bytes = n_elems * 4
+    mov [rsp+64], rax
+    sfence
+    mov rdi, [rsp+8]
+    mov rsi, [rsp+0]
+    mov rdx, rax
+    call gpu_dma_copy
+    test rax, rax
+    js .sl_err
+    jmp .sl_end
+
+    ; --- 2D matrix: convert rows [row_start .. row_start+row_count-1] ---
+.sl_mat:
+    mov r15, [rbx + gt.cols]            ; K_eff
+    mov rax, [rbx + gt.dst_stride]
+    mov qword [rsp+56], 0               ; k_byte_off = 0
+    cmp qword [rsp+32], 0
+    je .sl_k_ok
+    shr r15, 1                          ; K_eff = cols / 2
+    shr rax, 1                          ; dst_stride_eff = dst_stride / 2
+    cmp qword [rsp+32], 2
+    jne .sl_k_ok
+    mov rcx, [rbx + gt.src_stride]
+    shr rcx, 1
+    mov [rsp+56], rcx                   ; k_byte_off = src_stride / 2
+.sl_k_ok:
+    mov [rsp+48], rax                   ; dst_stride_eff
+
+    imul eax, [rbx + gt.type], gf_size
+    lea r9, [gg_matrix_formats]
+    mov r10, [r9 + rax + gf.pack]       ; row codec
+    mov [rsp+72], r10
+
+.sl_chunk:
+    mov r14, [rsp+24]                   ; rem_rows
+    test r14, r14
+    jz .sl_end
+    mov eax, 16 << 20
+    xor edx, edx
+    div qword [rsp+48]                  ; max rows per 16 MiB chunk
+    cmp rax, r14
+    cmova rax, r14
+    mov r12, rax                        ; n_chunk
+    mov rdi, [rsp+0]                    ; stage_va
+    mov r13, [rsp+16]                   ; cur_row
+    mov rdx, r12                        ; row counter (preserved by r10!)
+
+.sl_row_lp:
+    mov rax, r13                        ; logical row
+    cmp qword [rsp+40], 0
+    je .sl_no_reord
+    mov rcx, rax
+    and ecx, 63
+    add ecx, ecx
+    bt eax, 6
+    adc ecx, 0
+    and rax, -128
+    add rax, rcx
+.sl_no_reord:
+    imul rax, [rbx + gt.src_stride]
+    add rax, [rsp+56]
+    mov rsi, [rbx + gt.src]
+    add rsi, rax
+    call [rsp+72]                       ; advances rdi by dst_stride_eff!
+    inc r13
+    dec rdx
+    jnz .sl_row_lp
+
+    mov [rsp+16], r13                   ; updated cur_row
+    sub [rsp+24], r12                   ; rem_rows -= n_chunk
+    mov rax, [rsp+48]
+    imul rax, r12                       ; chunk_bytes
+    add [rsp+64], rax                   ; total_bytes += chunk_bytes
+
+    push rax
+    sfence
+    mov rdi, [rsp+8+8]                  ; cur_dst_va
+    mov rsi, [rsp+0+8]                  ; stage_va
+    mov rdx, rax
+    call gpu_dma_copy
+    pop rcx
+    test rax, rax
+    js .sl_err
+    add [rsp+8], rcx                    ; cur_dst_va += chunk_bytes
+    jmp .sl_chunk
+
+.sl_end:
+    sfence
+    vzeroupper
+    mov rax, [rsp+64]
+    add rsp, 88
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    pop rbp
+    ret
+.sl_err:
+    sfence
+    vzeroupper
+    mov rax, -1
+    add rsp, 88
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    pop rbp
+    ret
 
 ; Row codec ABI: rsi = source, rdi = native destination, r15 = K.
 ; Advance both pointers and preserve rdx, r10 and callee-saved registers.

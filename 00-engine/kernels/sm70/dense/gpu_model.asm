@@ -82,6 +82,7 @@ extern k_causal_gqa_hmma_batch_outf16, k_causal_gqa_hmma_batch_f16_outf16
 extern k_embed_batch_q4_k, k_embed_batch_q6_k
 extern k_rmsnorm_batch_outf16, k_swiglu_batch_f32
 extern k_copy_last_x
+extern g_dual_mode, gpu_dual_init, gpu_dual_forward, gpu_dual_prefill_batch
 
 ; --- GPU Model State (g_gmod) ---
 %define GMOD_VRAM_WEIGHTS   0
@@ -1140,6 +1141,8 @@ bake_bp_rmsnorm_f16:
 ; Returns 0 on success, negative error code on failure.
 ; ============================================================================
 gpu_model_init:
+    cmp     dword [rel g_dual_mode], 0
+    jne     gpu_dual_init
     push    rbx
     push    rbp
     push    r12
@@ -3232,6 +3235,8 @@ gpu_model_init:
 ; Returns the predicted ID when compute_logits != 0, or UINT32_MAX on invalid input.
 ; ============================================================================
 gpu_forward:
+    cmp     dword [rel g_dual_mode], 0
+    jne     gpu_dual_forward
     cmp     rsi,[g_ctx+CTX_MAX_SEQ]
     jae     .invalid
     cmp     rdi,[g_ctx+CTX_VOCAB_SIZE]
@@ -3308,6 +3313,8 @@ gpu_forward:
 ; decode handoff. Returns argmax next_token_id in eax when compute_logits != 0.
 ; ============================================================================
 gpu_prefill_batch:
+    cmp     dword [rel g_dual_mode], 0
+    jne     gpu_dual_prefill_batch
     mov     rax,[g_ctx+CTX_MAX_SEQ]
     sub     rax,rdx
     jc      .invalid
