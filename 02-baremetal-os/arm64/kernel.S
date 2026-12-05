@@ -312,6 +312,67 @@ kernel_main:
     add     x0, x0, :lo12:msg_banner2
     bl      write_cstr_raw
 
+    /* --- PSCI conduit probe (round-91): QEMU virt selects the PSCI
+     * conduit by boot EL — SMC when virtualization=on (EL2), HVC when
+     * off (EL1, the default -M virt; hw/arm/virt.c psci_conduit).  02
+     * runs at EL1, so HVC is the candidate.  PSCI_VERSION FID
+     * 0x84000000 -> 0x10001 (v1.1) prints as decimal 65537; a trap
+     * lands in the sync vector (.panic). --- */
+    adrp    x0, msg_psci_probe
+    add     x0, x0, :lo12:msg_psci_probe
+    bl      write_cstr_raw
+    mov     w0, #0                    /* gas 2.44 cross-as rejects movw — movz+movk */
+    movk    w0, #0x8400, lsl #16        /* 0x84000000 PSCI_VERSION */
+    hvc     #0
+    bl      print_u64_raw
+    adrp    x0, msg_nl
+    add     x0, x0, :lo12:msg_nl
+    bl      write_cstr_raw
+
+    /* --- SMP bring-up (round-91): PSCI CPU_ON via HVC (the EL1
+     * conduit).  FID 0xC4000003 = CPU_ON 64-bit; target = the
+     * secondary's mp_affinity 0x00000001 (QEMU arm_get_cpu_by_id
+     * matches arm_cpu_mp_affinity, "MP ID without feature bits" — the
+     * MPIDR_EL1 readout adds V7MP bit31, so the secondary prints
+     * 0x80000001 while its affinity is 1).  Status 0 = SUCCESS; with
+     * -smp 1 the agent answers INVALID_PARAMS (-2). --- */
+    adrp    x0, msg_cpu_on
+    add     x0, x0, :lo12:msg_cpu_on
+    bl      write_cstr_raw
+    mov     w0, #3                    /* gas 2.44 cross-as rejects movw */
+    movk    w0, #0xc400, lsl #16        /* 0xC4000003 CPU_ON (64-bit) */
+    mov     w1, #1                    /* target MPIDR = secondary affinity */
+    adrp    x2, secondary_entry
+    add     x2, x2, :lo12:secondary_entry
+    mov     x3, xzr                   /* context_id */
+    hvc     #0
+    cmp     x0, #0                    /* status: 0 = SUCCESS */
+    b.ne    .cpu_on_failed
+    bl      print_u64_raw             /* prints 0 */
+    adrp    x0, msg_nl
+    add     x0, x0, :lo12:msg_nl
+    bl      write_cstr_raw
+    /* secondary released: let it print its banner before we continue, so
+     * the shared PL011 does not interleave the two streams. */
+    adrp    x0, sec_go
+    add     x0, x0, :lo12:sec_go
+    mov     w1, #1
+    str     w1, [x0]
+    dmb     ish
+    adrp    x0, sec_done
+    add     x0, x0, :lo12:sec_done
+.sec_wait_done:
+    ldr     w1, [x0]
+    cbz     w1, .sec_wait_done
+    dmb     ish
+    b       .cpu_on_done
+.cpu_on_failed:
+    bl      print_u64_raw             /* prints the error status */
+    adrp    x0, msg_nl
+    add     x0, x0, :lo12:msg_nl
+    bl      write_cstr_raw
+.cpu_on_done:
+
     /* model header from RAM (qemu -device loader) */
     mov     x19, #MODEL_RAM_BASE
     /* magic */
@@ -2011,7 +2072,47 @@ kernel_main:
     wfe
     b       .idle
 
+/* ----- secondary CPU (released by PSCI CPU_ON via HVC at EL1).  QEMU's
+ * arm_set_cpu_on_async_work does cpu_reset + arm_emulate_firmware_reset
+ * + cpu_set_pc, so the secondary enters with SP=0 and translation off
+ * (flat).  Verified: it lands at EL1 — QEMU's PSCI target_el follows the
+ * calling exception level (virtualization=off boots EL1, so the secondary
+ * matches the primary's EL1 context, which the matmul pool needs).
+ * write_cstr_raw / print_u64_raw both push to [sp,#-16], so a stack MUST
+ * exist before the first call.  Report the EL it landed on, then park;
+ * the lock-free spin-barrier matmul pool joins in a later increment. ----- */
+secondary_entry:
+    adrp    x0, sec_stack             /* 4 KiB secondary stack (.bss) */
+    add     x0, x0, #4096
+    mov     sp, x0
+    /* wait for the primary to finish its CPU_ON status print, then banner */
+    adrp    x0, sec_go
+    add     x0, x0, :lo12:sec_go
+.sec_wait_go:
+    ldr     w1, [x0]
+    cbz     w1, .sec_wait_go
+    dmb     ish
+    adrp    x0, msg_sec_online
+    add     x0, x0, :lo12:msg_sec_online
+    bl      write_cstr_raw
+    mrs     x0, CurrentEL
+    lsr     x0, x0, #2
+    and     x0, x0, #3
+    bl      print_u64_raw             /* 1 or 2 */
+    adrp    x0, msg_sec_el_close
+    add     x0, x0, :lo12:msg_sec_el_close
+    bl      write_cstr_raw
+    adrp    x0, sec_done
+    add     x0, x0, :lo12:sec_done
+    mov     w1, #1
+    str     w1, [x0]
+    dmb     ish
+    b       .                         /* park */
+
 .section .data
+    .align 4
+sec_go:     .quad 0                   /* primary->secondary: CPU_ON done, print now */
+sec_done:   .quad 0                   /* secondary->primary: banner printed */
 .align 6
 .align 2
 k_inv_sqrt_hd: .word 0x3DB504F3           /* f32(1/sqrt(128)) — phase-1 parity */
@@ -2108,9 +2209,16 @@ k_cos:
     .align 4
 k_sin:
     .space 4096
+    .align 4
+sec_stack:
+    .space 4096                        /* secondary CPU stack (PSCI CPU_ON) */
     .section .rodata
 msg_banner:    .asciz "ARM64 bare-metal Qwen3 OS (Phase 2)\n"
-msg_banner2:    .asciz "boot ok, MMU + GIC + timer IRQs on, no SMP yet\n"
+msg_banner2:    .asciz "boot ok, MMU + GIC + timer IRQs on\n"
+msg_psci_probe: .asciz "[dbg] PSCI HVC version="
+msg_cpu_on:     .asciz "[dbg] PSCI CPU_ON status="
+msg_sec_online: .asciz "SECONDARY ONLINE (EL"
+msg_sec_el_close: .asciz ")\n"
 msg_ok:        .asciz "[ok] model header parsed\n"
 msg_nl:        .asciz "\n"
 msg_prompt:    .asciz "> "

@@ -5,7 +5,7 @@
 
 include ../../shared/arm64/Makefile.defs
 
-.PHONY: all qemu-run run clean
+.PHONY: all qemu-run run qemu-run-smp verify-smp clean
 all: kernel.elf
 
 boot.o kernel.o: %.o: %.S linker.ld
@@ -26,6 +26,17 @@ qemu-run: kernel.elf
 	  -device loader,file=../../models/qwen3-0.6b-q8_0.asmbin,addr=0x48000000
 
 run: qemu-run
+
+# SMP bring-up probe (round-91): PSCI CPU_ON via HVC (EL1 conduit) releases
+# the secondary; -smp 2 required.
+qemu-run-smp: kernel.elf
+	timeout 60 qemu-system-aarch64 -M virt -cpu $(QEMU_CPU) -smp 2 -m 1024M -nographic \
+	  -kernel kernel.elf \
+	  -device loader,file=../../models/qwen3-0.6b-q8_0.asmbin,addr=0x48000000
+
+# SMP bring-up verification (round-91): PSCI CPU_ON via HVC at EL1.
+verify-smp: kernel.elf
+	bash tests/verify_smp.sh
 
 clean:
 	rm -f *.o kernel.elf
