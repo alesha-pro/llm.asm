@@ -688,9 +688,9 @@ align 16
     A5_VNNI_REDUCE 1
     A5_VNNI_REDUCE 2
     A5_VNNI_REDUCE 3
-    vinsertps xmm0, xmm0, xmm1, 0x40
-    vinsertps xmm0, xmm0, xmm2, 0x80
-    vinsertps xmm0, xmm0, xmm3, 0xC0
+    vinsertps xmm0, xmm0, xmm1, 0x10
+    vinsertps xmm0, xmm0, xmm2, 0x20
+    vinsertps xmm0, xmm0, xmm3, 0x30
 %if %1
     vcvtph2ps xmm2, qword [r8 + r9*2]
 %else
