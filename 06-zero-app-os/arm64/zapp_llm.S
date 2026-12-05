@@ -487,6 +487,74 @@ batch_rmsnorm_worker:
     ldp     x19, x20, [sp], #48
     ret
 
+/* ---------------------------------------------------------------------------
+ * dot_q8_0_q8_0(W BlockQ8_0*, x ActQ8_0*, nb32) -> s0   (milestone 4m)
+ * q8_0 x q8_0 integer dot — the GEMV primitive for the forward-pass linear
+ * layers:  sum over nb32 blocks of dot32(W_blk_int8, x_blk_int8)*w_scale(f16)
+ * *x_scale(f32).  W block = 2B f16 scale + 32 int8 (34B); x block = 32 int8 +
+ * f32 scale@[+32] (64B stride).  f16 scale via shared h2f (integer half-
+ * expander, no FEAT_FP16 -> safe on v8.0/Pi4); int8 dot via the matmul
+ * sshll+smlal path (v8.0 baseline, exact int32).  Scalar accumulator s16 +
+ * block-scale temp s8 (caller-saved, survive the h2f bl + the v0-v15 dot);
+ * x19-x21/x30 + v8-v15 saved (retro #102).  Simplified vs x86 (no 2-block
+ * unroll/prefetch/nta); bit-exact for the golden (powers-of-2 scales). */
+    .globl dot_q8_0_q8_0
+dot_q8_0_q8_0:
+    stp     x19, x20, [sp, #-96]!
+    stp     x21, x30, [sp, #16]
+    stp     q8, q9, [sp, #32]
+    stp     q10, q11, [sp, #48]
+    stp     q12, q13, [sp, #64]
+    stp     q14, q15, [sp, #80]
+    mov     x19, x0                        /* W  */
+    mov     x20, x1                        /* x  */
+    mov     x21, x2                        /* nb32 */
+    movi    v16.2d, #0                     /* s16 accumulator = 0.0 */
+    cbz     x21, .Ldq_done
+.Ldq_lp:
+    ldrh    w0, [x19]                      /* w_scale f16 */
+    bl      h2f                            /* s0 = f32 (clobbers v0/v1,x0-2,x14/15) */
+    ldr     s1, [x20, #32]                 /* x_scale f32 */
+    fmul    s8, s0, s1                     /* block_scale -> s8 */
+    add     x2, x19, #2
+    ld1     {v0.16b, v1.16b}, [x20]        /* x 32B (ActQ8_0 int8 @[rsi]) */
+    ld1     {v2.16b, v3.16b}, [x2]         /* W 32B (BlockQ8_0 int8 @[rdi+2]) */
+    sshll   v4.8h, v0.8b, #0
+    sshll2  v5.8h, v0.16b, #0
+    sshll   v6.8h, v2.8b, #0
+    sshll2  v7.8h, v2.16b, #0
+    sshll   v10.8h, v1.8b, #0
+    sshll2  v11.8h, v1.16b, #0
+    sshll   v12.8h, v3.8b, #0
+    sshll2  v13.8h, v3.16b, #0
+    movi    v14.2d, #0
+    smlal   v14.4s, v4.4h, v6.4h
+    smlal2  v14.4s, v4.8h, v6.8h
+    smlal   v14.4s, v5.4h, v7.4h
+    smlal2  v14.4s, v5.8h, v7.8h
+    smlal   v14.4s, v10.4h, v12.4h
+    smlal2  v14.4s, v10.8h, v12.8h
+    smlal   v14.4s, v11.4h, v13.4h
+    smlal2  v14.4s, v11.8h, v13.8h
+    addv    s15, v14.4s
+    fmov    w4, s15                        /* exact int32 block dot */
+    scvtf   s2, w4
+    fmul    s2, s2, s8                     /* dot * block_scale */
+    fadd    s16, s16, s2
+    add     x19, x19, #34
+    add     x20, x20, #64
+    subs    x21, x21, #1
+    b.ne    .Ldq_lp
+.Ldq_done:
+    fmov    s0, s16
+    ldp     q14, q15, [sp, #80]
+    ldp     q12, q13, [sp, #64]
+    ldp     q10, q11, [sp, #48]
+    ldp     q8, q9, [sp, #32]
+    ldp     x21, x30, [sp, #16]
+    ldp     x19, x20, [sp], #96
+    ret
+
     .section .bss
     .align 2
 g_cached_len:

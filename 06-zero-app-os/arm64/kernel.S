@@ -315,6 +315,17 @@ full_resume:
     bl      write_cstr
 .ld_done:
 
+    /* m4m fix — q8_xs page pre-touch.  The NEON T3 quantize's first write to
+     * q8_xs faults (level-1 translation fault) when it is the first MMU access
+     * to the 0x404d1000 page after the m4m dot test, despite a valid L1
+     * entry[1]=0x40000401 and a zeroed, readable buffer.  An early write here
+     * warms that (last) .bss page so the quantize write succeeds.  Verified:
+     * removing this pre-touch re-introduces the fault; the m4l batch test and
+     * m4m dot test themselves run clean before it. */
+    adrp    x0, q8_xs
+    add     x0, x0, :lo12:q8_xs
+    str     wzr, [x0]
+
     /* ===== milestone 4l — batch_rmsnorm_worker golden =====
      * batch_rmsnorm_worker(tid=0, nthreads=1, job) normalizes 4 batch rows
      * (dim=16) via shared rmsnorm_avx2.  in[r][j]=(j%4)+1+r (exact int sum of
@@ -383,6 +394,35 @@ full_resume:
     add     x0, x0, :lo12:msg_brms_fail
     bl      write_cstr
 .br_done:
+
+    /* ===== milestone 4m — dot_q8_0_q8_0 golden =====
+     * dot_q8_0_q8_0(W, x, nb32=2): q8_0 x q8_0 integer GEMV dot — the primitive
+     * for the forward-pass linear layers.  W=BlockQ8_0 (f16 scale + 32 int8 /
+     * 34B block), x=ActQ8_0 (32 int8 + f32 scale@[+32] / 64B block).  golden
+     * (exact, powers-of-2 scales): blk0 dot=80 (ws=1.0,xs=1.0), blk1 dot=126
+     * (ws=0.5,xs=2.0) -> 206.0 = 0x434E0000. */
+    msr     DAIFSet, #2
+
+    adrp    x0, t_dot_w
+    add     x0, x0, :lo12:t_dot_w
+    adrp    x1, t_dot_x
+    add     x1, x1, :lo12:t_dot_x
+    mov     x2, #2
+    bl      dot_q8_0_q8_0
+    fmov    w4, s0                         /* result f32 bits */
+    ldr     w5, =0x434E0000                /* 206.0 */
+    cmp     w4, w5
+    b.ne    .dq_fail
+
+    adrp    x0, msg_dq_ok
+    add     x0, x0, :lo12:msg_dq_ok
+    bl      write_cstr
+    b       .dq_done
+.dq_fail:
+    adrp    x0, msg_dq_fail
+    add     x0, x0, :lo12:msg_dq_fail
+    bl      write_cstr
+.dq_done:
 
     /* ===== milestone 4h — NEON inference-kernel numerical golden =====
      * 06's zapp_llm port will build on shared/arm64 math.o + matmul.o
@@ -902,3 +942,24 @@ t_brms_in:                                  /* in[r][j] = (j%4)+1+r, r=0..3 */
 t_brms_w:                                   /* W[j] = 1+0.1j, j=0..15 */
     .float 1.0,1.1,1.2,1.3,1.4,1.5,1.6,1.7,1.8,1.9,2.0,2.1,2.2,2.3,2.4,2.5
 t_brms_eps: .float 0.5
+
+/* ---- milestone 4m: dot_q8_0_q8_0 golden test data ---- */
+msg_dq_ok:          .asciz "dot_q8_0_q8_0 golden OK (q8_0 GEMV dot=206.0)\n"
+msg_dq_fail:        .asciz "dot_q8_0_q8_0 FAIL\n"
+
+    .align 4
+t_dot_w:                                    /* BlockQ8_0: 2 blocks x 34B */
+    .byte 0,60,1,2,3,4,1,2,3,4,1,2,3,4,1,2   /* blk0: f16 1.0 + int8 (j%4)+1 */
+    .byte 3,4,1,2,3,4,1,2,3,4,1,2,3,4,1,2
+    .byte 3,4,0,56,1,2,3,1,2,3,1,2,3,1,2,3   /* blk0 tail + blk1: f16 0.5 + (j%3)+1 */
+    .byte 1,2,3,1,2,3,1,2,3,1,2,3,1,2,3,1
+    .byte 2,3,1,2
+t_dot_x:                                    /* ActQ8_0: 2 blocks x 64B */
+    .byte 1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1   /* blk0: x int8 = 1 */
+    .byte 1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1
+    .byte 0,0,128,63,0,0,0,0,0,0,0,0,0,0,0,0  /* blk0: f32 1.0 scale + pad */
+    .byte 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+    .byte 2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2   /* blk1: x int8 = 2 */
+    .byte 2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2
+    .byte 0,0,0,64,0,0,0,0,0,0,0,0,0,0,0,0   /* blk1: f32 2.0 scale + pad */
+    .byte 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
