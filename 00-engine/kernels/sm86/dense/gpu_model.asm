@@ -2214,11 +2214,29 @@ gpu_model_init:
 %%done:
 %endmacro
     BIAS_POINTERS 0x1d8
+%ifdef SASS_SM120
+    ; The FP16-cache attention kernel quantizes its output for a K-quant O-proj.
+    xor     eax, eax
+    cmp     dword [rel li_qc_o], 0
+    je      .dec_att_q8_flag
+    cmp     dword [kv_fp16], 0
+    setne   al
+.dec_att_q8_flag:
+    mov     [rdx + 0x1d4], eax
+    mov     rax, [rbp + GMOD_VA_PX_Q8]
+    mov     [rdx + 0x1f0], rax
+    mov     rax, [rbp + GMOD_VA_PX_SC]
+    mov     [rdx + 0x1f8], rax
+%endif
     inc     qword [rsp + 168]
 
     ; O-proj: buf_x += W_o @ buf_att_out (M=dim, K=q_dim, add_res=1)
     cmp     dword [rel li_qc_o], 0
     je      .dec_o_matvec
+%ifdef SASS_SM120
+    cmp     dword [kv_fp16], 0
+    jne     .dec_o_matvec
+%endif
     BAKE_QUANT_Q8_1 [rbp + GMOD_VA_ATT_OUT], [rbx + CTX_Q_DIM]
 .dec_o_matvec:
     mov     eax, [rel li_str_o]
