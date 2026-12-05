@@ -1402,6 +1402,273 @@ compute_lmhead_best:
     ret
 
 
+/* ---------------------------------------------------------------------------
+ * transformer_forward(st x0, token w1, pos w2, compute_logits w3) - m5.
+ * Single-token decode forward pass (x86 transformer_forward L4656).  Per
+ * layer (l in [0,N_LAYERS)): 1 attn rmsnorm+quant, 2 fused QKV GEMV, 3 RoPE Q
+ * (rope_apply_avx2 multi-head, replaces x86 per-head loop), 4 RoPE K + FP16 KV
+ * cache store, 5 Split-K attention, 6 Wo GEMV+residual, 7 FFN rmsnorm+quant,
+ * 8 gate+up+SwiGLU, 9 W_down GEMV+residual.  Then compute_lmhead_best if
+ * compute_logits.  Frame 240 (x19=st x20=h x21=td_base x22=model_base); locals
+ * sp+48..; job union sp+128..208 (DQKV/DMV/DGU overlap).  Single-thread via
+ * dispatch_run (ST_DISPATCH null -> direct). */
+    .globl transformer_forward
+transformer_forward:
+    stp     x29, x30, [sp, #-240]!
+    stp     x19, x20, [sp, #16]
+    stp     x21, x22, [sp, #32]
+    mov     x19, x0
+    ldr     x20, [x19, #ST_HDR]
+    str     w2, [sp, #48]
+    str     w3, [sp, #52]
+    ldr     w4, [x20, #HDR_DIM]
+    str     w4, [sp, #96]
+    ldr     w4, [x20, #HDR_FFN_DIM]
+    str     w4, [sp, #100]
+    ldr     w4, [x20, #HDR_HEAD_DIM]
+    str     w4, [sp, #104]
+    ldr     w4, [x20, #HDR_N_HEADS]
+    str     w4, [sp, #108]
+    ldr     w5, [x20, #HDR_N_KV_HEADS]
+    str     w5, [sp, #112]
+    mul     w6, w5, w4
+    str     w6, [sp, #60]
+    ldr     w4, [sp, #104]
+    scvtf   s0, w4
+    fsqrt   s0, s0
+    ldr     s1, =0x3F800000
+    fdiv    s0, s1, s0
+    str     s0, [sp, #56]
+    ldr     w4, [sp, #48]
+    sxtw    x4, w4
+    ldr     w5, [sp, #104]
+    mul     x4, x4, x5
+    lsl     x4, x4, #2
+    ldr     x5, [x19, #ST_ROPE_COS]
+    add     x5, x5, x4
+    str     x5, [sp, #64]
+    ldr     x5, [x19, #ST_ROPE_SIN]
+    add     x5, x5, x4
+    str     x5, [sp, #72]
+    mov     x0, x19
+    ldr     x2, [x19, #ST_X]
+    ldr     w3, [sp, #96]
+    bl      dequant_emb_row
+    str     wzr, [sp, #80]
+.Ltf_layer:
+    ldr     w4, [sp, #80]
+    ldr     w5, [x20, #HDR_N_LAYERS]
+    cmp     w4, w5
+    b.ge    .Ltf_done
+    mov     w6, wzr
+    cmp     w4, #L3_RES_LAYERS
+    cset    w6, ge
+    str     w6, [sp, #84]
+    mov     w7, w4
+    mov     w8, #9
+    madd    w7, w7, w8, wzr
+    add     w7, w7, #3
+    lsl     x7, x7, #4
+    ldr     x8, [x19, #ST_TDESCS]
+    add     x21, x8, x7
+    ldr     x22, [x19, #ST_MODEL_BASE]
+    ldr     x0, [x19, #ST_XB]
+    ldr     x1, [x19, #ST_X]
+    ldr     x9, [x21, #0]
+    add     x2, x22, x9
+    ldr     w3, [sp, #96]
+    ldr     s0, [x20, #HDR_RMS_EPS]
+    bl      rmsnorm_avx2
+    ldr     x0, [x19, #ST_XB]
+    ldr     x1, [x19, #ST_Q8_0_BUF]
+    ldr     w2, [sp, #96]
+    bl      quantize_row_q8_0
+    add     x8, sp, #128
+    ldr     x9, [x21, #16]
+    add     x9, x22, x9
+    str     x9, [x8, #DQKV_WQ]
+    ldr     x9, [x21, #32]
+    add     x9, x22, x9
+    str     x9, [x8, #DQKV_WK]
+    ldr     x9, [x21, #48]
+    add     x9, x22, x9
+    str     x9, [x8, #DQKV_WV]
+    ldr     x9, [x19, #ST_Q8_0_BUF]
+    str     x9, [x8, #DQKV_QX0]
+    ldr     x9, [x19, #ST_Q]
+    str     x9, [x8, #DQKV_Q_OUT]
+    ldr     x9, [x19, #ST_K]
+    str     x9, [x8, #DQKV_K_OUT]
+    ldr     x9, [x19, #ST_V]
+    str     x9, [x8, #DQKV_V_OUT]
+    ldr     w9, [sp, #96]
+    str     w9, [x8, #DQKV_DIM]
+    lsr     w9, w9, #5
+    str     w9, [x8, #DQKV_NB32]
+    ldr     w9, [sp, #60]
+    str     w9, [x8, #DQKV_KV_DIM]
+    ldr     w9, [sp, #84]
+    str     w9, [x8, #DQKV_NTA]
+    mov     x0, x19
+    adrp    x1, decode_qkv_worker
+    add     x1, x1, :lo12:decode_qkv_worker
+    mov     x2, x8
+    bl      dispatch_run
+    ldr     x0, [x19, #ST_Q]
+    ldr     x1, [sp, #64]
+    ldr     x2, [sp, #72]
+    ldr     w3, [sp, #108]
+    ldr     w4, [sp, #104]
+    bl      rope_apply_avx2
+    ldr     x0, [x19, #ST_K]
+    ldr     x1, [sp, #64]
+    ldr     x2, [sp, #72]
+    ldr     w3, [sp, #112]
+    ldr     w4, [sp, #104]
+    bl      rope_apply_avx2
+    mov     w6, wzr
+.Ltf_kv:
+    ldr     w9, [sp, #112]
+    cmp     w6, w9
+    b.ge    .Ltf_kv_done
+    ldr     w10, [sp, #80]
+    ldr     w11, [sp, #112]
+    madd    w10, w10, w11, w6
+    mov     w11, #ZAPP_MAX_SEQ
+    mul     w10, w10, w11
+    ldr     w12, [sp, #48]
+    add     w10, w10, w12
+    ldr     w13, [sp, #104]
+    mul     w10, w10, w13
+    lsl     w10, w10, #1
+    str     w10, [sp, #208]
+    ldr     x0, [x19, #ST_K_CACHE]
+    add     x0, x0, x10
+    mul     w12, w6, w13
+    lsl     x12, x12, #2
+    ldr     x1, [x19, #ST_K]
+    add     x1, x1, x12
+    mov     w2, w13
+    bl      store_f32_as_f16
+    ldr     x0, [x19, #ST_V_CACHE]
+    ldr     x10, [sp, #208]
+    add     x0, x0, x10
+    mul     w12, w6, w13
+    lsl     x12, x12, #2
+    ldr     x1, [x19, #ST_V]
+    add     x1, x1, x12
+    mov     w2, w13
+    bl      store_f32_as_f16
+    add     w6, w6, #1
+    b       .Ltf_kv
+.Ltf_kv_done:
+    mov     x0, x19
+    ldr     w1, [sp, #80]
+    ldr     w2, [sp, #48]
+    ldr     s0, [sp, #56]
+    bl      decode_attn_run
+    ldr     x0, [x19, #ST_XB]
+    ldr     x1, [x19, #ST_Q8_0_BUF]
+    ldr     w2, [sp, #96]
+    bl      quantize_row_q8_0
+    add     x8, sp, #128
+    ldr     x9, [x21, #64]
+    add     x9, x22, x9
+    str     x9, [x8, #DMV_W]
+    ldr     x9, [x19, #ST_Q8_0_BUF]
+    str     x9, [x8, #DMV_QX0]
+    ldr     x9, [x19, #ST_X]
+    str     x9, [x8, #DMV_OUT]
+    ldr     w9, [sp, #96]
+    str     w9, [x8, #DMV_ROWS]
+    lsr     w9, w9, #5
+    str     w9, [x8, #DMV_NB32]
+    mov     w9, #1
+    str     w9, [x8, #DMV_ADD_RES]
+    ldr     w9, [sp, #84]
+    str     w9, [x8, #DMV_NTA]
+    mov     x0, x19
+    adrp    x1, decode_matvec_worker
+    add     x1, x1, :lo12:decode_matvec_worker
+    mov     x2, x8
+    bl      dispatch_run
+    ldr     x0, [x19, #ST_XB]
+    ldr     x1, [x19, #ST_X]
+    ldr     x9, [x21, #80]
+    add     x2, x22, x9
+    ldr     w3, [sp, #96]
+    ldr     s0, [x20, #HDR_RMS_EPS]
+    bl      rmsnorm_avx2
+    ldr     x0, [x19, #ST_XB]
+    ldr     x1, [x19, #ST_Q8_0_BUF]
+    ldr     w2, [sp, #96]
+    bl      quantize_row_q8_0
+    add     x8, sp, #128
+    ldr     x9, [x21, #96]
+    add     x9, x22, x9
+    str     x9, [x8, #DGU_WGATE]
+    ldr     x9, [x21, #112]
+    add     x9, x22, x9
+    str     x9, [x8, #DGU_WUP]
+    ldr     x9, [x19, #ST_Q8_0_BUF]
+    str     x9, [x8, #DGU_QX0]
+    ldr     x9, [x19, #ST_HB]
+    str     x9, [x8, #DGU_HB]
+    ldr     w9, [sp, #100]
+    str     w9, [x8, #DGU_FFN_DIM]
+    ldr     w9, [sp, #96]
+    lsr     w9, w9, #5
+    str     w9, [x8, #DGU_NB32]
+    ldr     w9, [sp, #84]
+    str     w9, [x8, #DGU_NTA]
+    mov     x0, x19
+    adrp    x1, decode_gate_up_worker
+    add     x1, x1, :lo12:decode_gate_up_worker
+    mov     x2, x8
+    bl      dispatch_run
+    ldr     x0, [x19, #ST_HB]
+    ldr     x1, [x19, #ST_Q8_0_BUF]
+    ldr     w2, [sp, #100]
+    bl      quantize_row_q8_0
+    add     x8, sp, #128
+    ldr     x9, [x21, #128]
+    add     x9, x22, x9
+    str     x9, [x8, #DMV_W]
+    ldr     x9, [x19, #ST_Q8_0_BUF]
+    str     x9, [x8, #DMV_QX0]
+    ldr     x9, [x19, #ST_X]
+    str     x9, [x8, #DMV_OUT]
+    ldr     w9, [sp, #96]
+    str     w9, [x8, #DMV_ROWS]
+    ldr     w9, [sp, #100]
+    lsr     w9, w9, #5
+    str     w9, [x8, #DMV_NB32]
+    mov     w9, #1
+    str     w9, [x8, #DMV_ADD_RES]
+    ldr     w9, [sp, #84]
+    str     w9, [x8, #DMV_NTA]
+    mov     x0, x19
+    adrp    x1, decode_matvec_worker
+    add     x1, x1, :lo12:decode_matvec_worker
+    mov     x2, x8
+    bl      dispatch_run
+    ldr     w4, [sp, #80]
+    add     w4, w4, #1
+    str     w4, [sp, #80]
+    b       .Ltf_layer
+.Ltf_done:
+    ldr     w4, [sp, #52]
+    cbz     w4, .Ltf_ret
+    mov     x0, x19
+    ldr     x1, [x19, #ST_X]
+    bl      compute_lmhead_best
+.Ltf_ret:
+    ldp     x21, x22, [sp, #32]
+    ldp     x19, x20, [sp, #16]
+    ldp     x29, x30, [sp], #240
+    ret
+
+
 
 /* ---------------------------------------------------------------------------
  * void dequant_8blocks_q8_0_avx2(src x0, dst x1) - m4r.
