@@ -30,7 +30,7 @@ A build for one ISA refuses to run on the other. `nvrm.asm` is shared by every L
 
 ## 2. SASS Encoding Delta (`-DSASS_SM120`)
 
-Every macro keeps its SM86 operands, so no kernel source changes for encoding. `nvdisasm -b SM120` decodes the whole pack (16,848 slots, 269,568 B) with 0 errors.
+Every macro keeps its SM86 operands, so no kernel source changes for encoding. `nvdisasm -b SM120` decodes the whole pack (16,864 slots, 269,824 B) with 0 errors.
 
 | Instruction / field | SM86 | SM120 |
 |---|---|---|
@@ -87,7 +87,7 @@ ptxas 13.1 emits `bar.sync 0` as `BAR.SYNC.DEFER_BLOCKING 0x0` for both `sm_86` 
 
 ### 3.5 HMMA operands need the HMMA's read scoreboard
 
-NVIDIA's SM100 register tables, as shipped in Mesa NAK (`src/nouveau/compiler/latencies/sm100/reg_war.csv`), say a decoupled writer (`LDG`, `LDSM`, `S2R`) of a register an `HMMA` reads must wait on the `HMMA`'s read scoreboard (`1 & sb`). The SM80 tables need one cycle. On SM120 the K-quant `HMMA` tiles now set read barrier 3, and the first operand reload of each group waits on it. A scoreboard-aware checker over `nvdisasm -b SM120` reports 0 such pairs in those kernels. This did not change the failure rate in 3.4 by itself, so it is model compliance, not a measured fix. The `k_causal_gqa_hmma_batch*` and Q8_0 `IMMA` kernels still have such pairs (follow-up).
+On SM120 the K-quant `HMMA` tiles set read barrier 3, and the first operand reload of each group waits on it. This came from reading NVIDIA's SM100 register tables, as shipped in Mesa NAK (`src/nouveau/compiler/latencies/sm100/reg_war.csv`), as requiring it. That reading was wrong. Rows are writers and columns are readers (the `imad_wide_read_*` rows are all `none`), and the `hmma` reader column is `1` for every writer. The `1 & sb` cells sit under the `branch`, `dmma`, `decoupled` and `decoupled_agu` reader columns, which is the rule in 3.8. The waits stay. They did not change the failure rate in 3.4.
 
 Checked and not a problem, all against ptxas sm_120 output:
 - `ISETP` -> `@P BRA` at 13 cycles (ptxas uses as few as 8).
@@ -139,7 +139,21 @@ A fixed stall does not bound when the memory pipe serves a store. The whole-kern
 
 Fix (SM120 builds only): the 32 epilogue `STS` set read scoreboard 4 (`CTRL_RD`) and the following `BAR.SYNC` waits on it. It covers the Q4_K and Q6_K 64x64 and 64x128 tiles. The SM86 `.rodata` is byte-identical before and after. On the two-chunk 779-token prompt (55 sentences) it gives 0 faults in 8,000 prefills, all the same token, where about 10 were expected before. The section 5 suite passes unchanged, with the same benchmarks.
 
-A scoreboard check that treats `STS`/`STG`/`LDG`/`LDS`/`LDSM`/`SHFL` as late readers flags about 170 other places, in 38 kernels, where a register is rewritten while such an instruction may still need it. Some are path-insensitive false positives. None is tied to a fault seen here; they are left for a separate change.
+The same pattern elsewhere is 3.8.
+
+
+### 3.8 Every decoupled read needs its barrier before the register is reused
+
+3.7 is one case of a rule in `reg_war.csv`: any writer that overwrites a register a decoupled instruction still reads must first wait on that instruction's read scoreboard, or on its write scoreboard for a load. Decoupled means what Mesa's `sm120_instr_latencies.rs` classes as decoupled: loads and stores, `SHFL`, `MUFU`, the `F2F`/`F2I`/`I2F` conversions, `LDC`, `ATOM` and a few more. The same wait covers a write to a register a pending load will write. `audit_sass.py --sm120` now checks this over every path of every kernel, including loop back edges. On `ff77aaf`, before the 3.7 fix, it flags 35 of the 62 dense-pack kernels and prints 2,748 reader, writer and register triples, including all 32 epilogue `STS` of each K-quant GEMM. The common shapes:
+
+- `STS` then `BAR.SYNC`, then a reload of the address or data register: the block reductions in `k_rmsnorm*`, the fused RMSNorm prologue, `k_argmax_p1`, the 4-warp matvec tails, `k_sample_candidates`, and the KV tile stores in `k_causal_gqa_batch*`.
+- `STS` or `STG` data reused by the next block of work: the `k_causal_gqa_hmma_batch*` Q8_0 quantizer, warp 1's K/V stores in `k_fused_qk_rope_gqa*`, `k_rmsnorm_q8_1`'s `out_xb` store.
+- A load address reused before the load is waited: the `pos`/`cos` loads in `k_fused_qk_rope_gqa*` and the `cos`/`sin` loads in `k_qk_norm_rope_kv_batch*`.
+- A pending load's destination overwritten: `R14` in `k_matvec_q4_k_indexed` and `k_matvec_q6_k_indexed`, which the index load writes and the constant load after it overwrites.
+
+Each site now sets a read barrier on the reader and waits on it at the first write, usually the `BAR.SYNC` that already follows. `sass_sm86.inc` adds `RB120(bar)` and `WB120(mask)`, which are the barrier and the wait on SM120 and expand to "no barrier" (7) and "no wait" (0) on SM86, so the SM86 dense and q4k packs stay byte-identical. Where the checker flagged a pair that a predicate rules out (a predicated prefetch whose loop exits on the same predicate, the fast and general paths of `k_rmsnorm`), the fix is a wait on a barrier that is idle on that path, so the audit needs no allowlist. Six write-after-write pairs in the Q8_0 `IMMA` kernels are left: two predicated loads into one register under `P2` (`tid < 64`) and `P3` (`128 <= tid < 192`), which never both hold. The audit does not check that class.
+
+None of these sites is tied to a fault seen here. With the changes, `Qwen3-4B-Q4_K_M` gives 0 faults in 4,000 prefills of the 429-token prompt and 4,000 of the 779-token prompt, one token throughout, and the section 5 suite gives the same output hashes as before on every determinism and repeat prompt. pp512 and tg128 do not change (three interleaved rounds, all within 0.2%).
 
 ---
 
@@ -168,6 +182,8 @@ python3 verify_gguf.py Qwen3-0.6B-Q8_0.gguf <llama.cpp>/build/bin --engine ../..
 python3 verify_gguf.py Qwen3-0.6B-Q8_0.gguf <llama.cpp>/build/bin --engine ../../../bin/asm-llm-gpu --only warp
 objcopy -O binary --only-section=.rodata build/kernels_sm86.o /tmp/pack.bin
 nvdisasm -b SM120 -raw /tmp/pack.bin > /dev/null
+python3 audit_sass.py build/kernels_sm86.o build/asm-llm-gpu --sm120
+python3 audit_sass.py q4k/build/kernels_q4k_sm86.o q4k/build/test_q4k_bench --sm120
 ```
 
 `verify_gguf.py` now accepts both one and two newlines after the echoed `llama-cli` prompt. llama.cpp `45b8962` prints one, and the old split raised `IndexError`.
@@ -175,7 +191,7 @@ nvdisasm -b SM120 -raw /tmp/pack.bin > /dev/null
 ### Live RTX 5090 Results
 
 - **Static binaries:** `asm-llm-gpu`, `asm-llm-server`, `llm-asm`, `multi-arch`, `qwen35`: no `INTERP`, `GNU_STACK` `RW`. `asm-llm-gpu-os` does not build on NASM 3.01 (`pid1_gpu_os.asm:2398: indirect address displacements cannot be RIP-relative`), the same error `PORTING_SM89.md` records on NASM 2.16. Not caused by this port.
-- **`nvdisasm -b SM120`:** 0 errors over the dense pack (16,848 slots). `tools/sass-toolchain/sass.py` does not know SM120 yet, so `make verify-sass TARGET=nvidia-gb20x` is not available.
+- **`nvdisasm -b SM120`:** 0 errors over the dense pack (16,864 slots). `audit_sass.py --sm120`: 62 dense and 15 q4k kernels, zero illegal stall/yield slots, zero XU write-barrier reuses, zero late register reads. `tools/sass-toolchain/sass.py` does not know SM120 yet, so `make verify-sass TARGET=nvidia-gb20x` is not available.
 - **`test_hello`:** 256/256 threads and the DMA roundtrip pass.
 - **`q4k/test_q4k_bench --test-only`:** 33/33 pass against the FP64 CPU reference (25 synthetic, 8 real `Qwen3-4B-Q4_K_M` tensors). Decode GEMV errors match the RTX 3090 table in `q4k/README.md` (for example `k_matvec_q4_k` `max_abs` `0.000019` / `0.000031`).
 - **`verify_gguf.py` on `Qwen3-0.6B-Q8_0`** (llama.cpp `45b8962` CPU build as reference): token parity with `llama-tokenize` (7 prompts); `"The capital of France is **Paris**."` token-identical to `llama-cli` in all four modes (`--kv-fp16`/`--kv-fp32`, batched/`--pp-serial`); incremental chat 3/3; needle at 4,115 and 8,210 tokens; seeded sampling; warp greedy prefix 32/32. 0 Xid.
