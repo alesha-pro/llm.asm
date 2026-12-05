@@ -138,7 +138,11 @@ arg_bench_only: db "--bench-only", 0
 
 msg_banner:     db "=== Pure NASM + Hand-Assembled SM86 SASS Q4_K / Q6_K Kernel Suite ===", 10, 0
 msg_gpu_init:   db "[..] Initializing GPU ", 0
+%ifdef SASS_SM120
+msg_init_ok:    db " -> OK (NVRM/UVM + Compute 0xCEC0 + Copy 0xCAB5, SM120 SASS code ", 0
+%else
 msg_init_ok:    db " -> OK (NVRM/UVM + Compute 0xC7C0 + Copy 0xC7B5, SASS code ", 0
+%endif
 msg_bytes_nl:   db " bytes)", 10, 0
 msg_init_fail:  db "[FAIL] gpu_init failed step=", 0
 msg_rmstat:     db " rmStatus=", 0
