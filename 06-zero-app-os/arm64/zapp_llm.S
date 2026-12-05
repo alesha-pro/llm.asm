@@ -1,0 +1,381 @@
+/* zapp_llm.S — arm64 port of 06-zero-app-os/src/zapp_llm.asm (MiniCPM5-2B
+ * Q8_0 engine), milestone 4j: model-loader core.  Constants (.equ) mirror the
+ * x86 %define block 1:1; ARENA_ALLOC is the 64B-aligned bump allocator; the
+ * llm_* helpers are zapp_llm's memory/string primitives (shared/arm64 has none).
+ *
+ * zapp_llm_init here does: zero state -> validate "ZAPP5M01" magic -> populate
+ * state pointers (ST_TDESCS/ST_BYTE_TO_TOK/ST_VOCAB_OFFS/LENS/POOL/ST_MERGE_HT/ST_DISPATCH)
+ * -> arena-allocate every buffer (KV cache, rope, x/q/k/v, prefill batch, ...).
+ * The RoPE cos/sin table computation (x86 627-720, scalar-double hv_pow_d /
+ * hv_sincos_d) is DEFERRED to milestone 4k — it will bind to shared/arm64
+ * init_rope_freqs/compute_rope_cs (already verified in 01) or a hv_* port.
+ * Numeric kernels (matmul/rmsnorm/rope/quant) live in shared/arm64 math.o +
+ * matmul.o (verified m4h/m4i); this file is the MiniCPM5-specific glue.
+ *
+ * AAPCS64: zapp_llm_init(x0=st, x1=model_base, x2=arena, x3=dispatch) -> w0=1/0.
+ * Preserves x19-x28 + v8-v15 (caller-saved contract of the x86 original). */
+
+/* ---- architectural / model constants (x86 zapp_llm.asm 18-35) ---- */
+    .equ ZAPP_MAX_SEQ,      3584
+    .equ PREFILL_B,         96
+    .equ MAX_THREADS,       32
+    .equ L3_RES_LAYERS,     7
+    .equ ATTN_TILE_T,       64
+    .equ ZAPP_DTYPE_F32,    0
+    .equ ZAPP_DTYPE_Q4K,    1
+    .equ ZAPP_DTYPE_Q6K,    2
+    .equ ZAPP_DTYPE_Q8_0,   3
+    .equ BLOCK_Q8_0_SIZE,   34
+    .equ ACT_Q8_0_SIZE,     64
+    .equ BLOCK_Q8K_SIZE,    320
+    .equ ATTN_SLOT_SIZE,    4160         /* m[8](32)+l[8](32)+o[8][128](4096) */
+    .equ ARGMAX_SLOT_SIZE,  64
+
+/* ---- ZappMHeader (148 bytes packed) ---- */
+    .equ HDR_MAGIC,         0x00
+    .equ HDR_DIM,           0x08
+    .equ HDR_N_LAYERS,      0x0C
+    .equ HDR_FFN_DIM,       0x10
+    .equ HDR_N_HEADS,       0x14
+    .equ HDR_N_KV_HEADS,    0x18
+    .equ HDR_HEAD_DIM,      0x1C
+    .equ HDR_VOCAB_SIZE,    0x20
+    .equ HDR_N_TENSORS,     0x24
+    .equ HDR_RMS_EPS,       0x28
+    .equ HDR_ROPE_THETA,    0x2C
+    .equ HDR_BOS_ID,        0x30
+    .equ HDR_EOS_ID,        0x34
+    .equ HDR_IM_START_ID,   0x38
+    .equ HDR_IM_END_ID,     0x3C
+    .equ HDR_THINK_START_ID,0x40
+    .equ HDR_THINK_END_ID,  0x44
+    .equ HDR_NL_NL_ID,      0x48
+    .equ HDR_MERGE_HT_CAP,  0x4C
+    .equ HDR_TDESC_OFF,     0x50
+    .equ HDR_B2T_OFF,       0x58
+    .equ HDR_VOFFS_OFF,     0x60
+    .equ HDR_VLENS_OFF,     0x68
+    .equ HDR_VPOOL_OFF,     0x70
+    .equ HDR_VPOOL_SIZE,    0x78
+    .equ HDR_MERGE_HT_OFF,  0x80
+    .equ HDR_TOTAL_USED,    0x88
+    .equ HDR_FLAGS,         0x90
+
+/* ---- ZappMTensorDesc (16B) / ZappMMergeSlot (16B) ---- */
+    .equ TD_OFFSET,         0x00
+    .equ TD_DTYPE,          0x08
+    .equ TD_NBYTES,         0x0C
+    .equ MS_LEFT_ID,        0x00
+    .equ MS_RIGHT_ID,       0x04
+    .equ MS_MERGED_ID,      0x08
+    .equ MS_RANK,           0x0C
+
+/* ---- ZappLlmState (304 bytes, matches src/zapp_llm.h) ---- */
+    .equ ST_MODEL_BASE,     0x000
+    .equ ST_HDR,            0x008
+    .equ ST_TDESCS,         0x010
+    .equ ST_BYTE_TO_TOK,    0x018
+    .equ ST_VOCAB_OFFS,     0x020
+    .equ ST_VOCAB_LENS,     0x028
+    .equ ST_VOCAB_POOL,     0x030
+    .equ ST_MERGE_HT,       0x038
+    .equ ST_K_CACHE,        0x040
+    .equ ST_V_CACHE,        0x048
+    .equ ST_ROPE_COS,       0x050
+    .equ ST_ROPE_SIN,       0x058
+    .equ ST_X,              0x060
+    .equ ST_XB,             0x068
+    .equ ST_XB2,            0x070
+    .equ ST_Q,              0x078
+    .equ ST_K,              0x080
+    .equ ST_V,              0x088
+    .equ ST_HB,             0x090
+    .equ ST_HB2,            0x098
+    .equ ST_ATT,            0x0A0
+    .equ ST_LOGITS,         0x0A8
+    .equ ST_BX,             0x0B0
+    .equ ST_BXB,            0x0B8
+    .equ ST_BXB2,           0x0C0
+    .equ ST_BQ,             0x0C8
+    .equ ST_BK,             0x0D0
+    .equ ST_BV,             0x0D8
+    .equ ST_BHB,            0x0E0
+    .equ ST_BHB2,           0x0E8
+    .equ ST_X_PACK,         0x0F0
+    .equ ST_Q8_BUF,         0x0F8
+    .equ ST_Q8_0_BUF,       0x100
+    .equ ST_ATTN_SCRATCH,   0x108
+    .equ ST_BEST_TOKEN,     0x110
+    .equ ST_DISPATCH,       0x118
+    .equ ST_READY,          0x120
+    .equ ST_ARENA_USED,     0x128
+    .equ ST_SIZE,           304
+
+/* ARENA_ALLOC st, field, ptr, size — 64B-aligned bump (x86 463-468):
+ *   ptr = (ptr + 63) & ~63 ; *st.field = ptr ; ptr += size.
+ *   ARM64: add #63 ; bic #63  (== and #-64, but #63 is a clean bitmask). */
+    .macro ARENA_ALLOC st, field, ptr, size
+    add     \ptr, \ptr, #63
+    bic     \ptr, \ptr, #63
+    str     \ptr, [\st, #\field]
+    add     \ptr, \ptr, \size
+    .endm
+
+    .text
+
+/* ---------------------------------------------------------------------------
+ * zapp_llm_init(st, model_base, arena, dispatch) -> 1 ok / 0 bad magic
+ * Loader core (RoPE table fill deferred to 4k). */
+    .globl zapp_llm_init
+zapp_llm_init:
+    stp     x19, x20, [sp, #-64]!
+    stp     x21, x22, [sp, #16]
+    stp     x23, x24, [sp, #32]
+    str     x30, [sp, #48]
+    mov     x19, x0                       /* st               */
+    mov     x20, x1                       /* model_base       */
+    mov     x21, x2                       /* arena base       */
+    mov     x22, x3                       /* dispatch         */
+
+    /* zero *st (304B) + reset Prefix KV-Cache counters */
+    mov     x0, x19
+    mov     w1, wzr
+    mov     x2, #ST_SIZE
+    bl      llm_memset
+    adrp    x8, g_cached_len
+    add     x8, x8, :lo12:g_cached_len
+    str     wzr, [x8]
+    adrp    x8, g_last_kv_hits
+    add     x8, x8, :lo12:g_last_kv_hits
+    str     wzr, [x8]
+
+    /* validate magic == "ZAPP5M01" (little-endian) */
+    ldr     x8, [x20, #HDR_MAGIC]
+    ldr     x9, =0x31304D355050415A
+    cmp     x8, x9
+    b.ne    .init_fail
+
+    /* populate header & table pointers */
+    str     x20, [x19, #ST_MODEL_BASE]
+    str     x20, [x19, #ST_HDR]
+    ldr     x8, [x20, #HDR_TDESC_OFF]
+    add     x8, x20, x8
+    str     x8, [x19, #ST_TDESCS]
+    ldr     x8, [x20, #HDR_B2T_OFF]
+    add     x8, x20, x8
+    str     x8, [x19, #ST_BYTE_TO_TOK]
+    ldr     x8, [x20, #HDR_VOFFS_OFF]
+    add     x8, x20, x8
+    str     x8, [x19, #ST_VOCAB_OFFS]
+    ldr     x8, [x20, #HDR_VLENS_OFF]
+    add     x8, x20, x8
+    str     x8, [x19, #ST_VOCAB_LENS]
+    ldr     x8, [x20, #HDR_VPOOL_OFF]
+    add     x8, x20, x8
+    str     x8, [x19, #ST_VOCAB_POOL]
+    ldr     x8, [x20, #HDR_MERGE_HT_OFF]
+    add     x8, x20, x8
+    str     x8, [x19, #ST_MERGE_HT]
+    str     x22, [x19, #ST_DISPATCH]
+
+    /* arena bump allocator */
+    mov     x23, x21
+
+    /* kv_dim = n_kv_heads * head_dim */
+    ldr     w8, [x20, #HDR_N_KV_HEADS]
+    ldr     w9, [x20, #HDR_HEAD_DIM]
+    mul     x24, x8, x9                   /* x24 = kv_dim */
+
+    /* k_cache & v_cache: n_layers * ZAPP_MAX_SEQ * kv_dim * 2 */
+    ldr     w8, [x20, #HDR_N_LAYERS]
+    mov     x9, #ZAPP_MAX_SEQ
+    mul     x8, x8, x9
+    mul     x8, x8, x24
+    mov     x9, #2
+    mul     x8, x8, x9
+    ARENA_ALLOC x19, ST_K_CACHE, x23, x8
+    ARENA_ALLOC x19, ST_V_CACHE, x23, x8
+
+    /* rope_cos & rope_sin: head_dim * ZAPP_MAX_SEQ * 4 */
+    ldr     w8, [x20, #HDR_HEAD_DIM]
+    mov     x9, #ZAPP_MAX_SEQ
+    mul     x8, x8, x9
+    mov     x9, #4
+    mul     x8, x8, x9
+    ARENA_ALLOC x19, ST_ROPE_COS, x23, x8
+    ARENA_ALLOC x19, ST_ROPE_SIN, x23, x8
+
+    /* x, xb, xb2, q: dim * 4 */
+    ldr     w8, [x20, #HDR_DIM]
+    mov     x9, #4
+    mul     x8, x8, x9
+    mov     x10, x8                       /* x10 = dim*4 */
+    ARENA_ALLOC x19, ST_X,   x23, x8
+    ARENA_ALLOC x19, ST_XB,  x23, x8
+    ARENA_ALLOC x19, ST_XB2, x23, x8
+    ARENA_ALLOC x19, ST_Q,   x23, x8
+
+    /* k, v: kv_dim * 4 */
+    mov     x8, x24
+    mov     x9, #4
+    mul     x8, x8, x9
+    mov     x11, x8                       /* x11 = kv_dim*4 */
+    ARENA_ALLOC x19, ST_K, x23, x8
+    ARENA_ALLOC x19, ST_V, x23, x8
+
+    /* hb: ffn_dim * 4 */
+    ldr     w8, [x20, #HDR_FFN_DIM]
+    mov     x9, #4
+    mul     x8, x8, x9
+    mov     x12, x8                       /* x12 = ffn_dim*4 */
+    ARENA_ALLOC x19, ST_HB, x23, x8
+
+    /* hb2, att, logits: 64 */
+    mov     x8, #64
+    ARENA_ALLOC x19, ST_HB2,    x23, x8
+    ARENA_ALLOC x19, ST_ATT,    x23, x8
+    ARENA_ALLOC x19, ST_LOGITS, x23, x8
+
+    /* bx, bxb: PREFILL_B * dim * 4 */
+    mov     x8, x10
+    mov     x9, #PREFILL_B
+    mul     x8, x8, x9
+    ARENA_ALLOC x19, ST_BX,  x23, x8
+    ARENA_ALLOC x19, ST_BXB, x23, x8
+
+    /* bxb2: 64 */
+    mov     x8, #64
+    ARENA_ALLOC x19, ST_BXB2, x23, x8
+
+    /* bq: PREFILL_B * dim * 4  (== bx size, x8) */
+    ARENA_ALLOC x19, ST_BQ, x23, x8
+
+    /* bk, bv: PREFILL_B * kv_dim * 4 */
+    mov     x8, x11
+    mov     x9, #PREFILL_B
+    mul     x8, x8, x9
+    ARENA_ALLOC x19, ST_BK, x23, x8
+    ARENA_ALLOC x19, ST_BV, x23, x8
+
+    /* bhb: PREFILL_B * ffn_dim * 4 */
+    mov     x8, x12
+    mov     x9, #PREFILL_B
+    mul     x8, x8, x9
+    ARENA_ALLOC x19, ST_BHB, x23, x8
+
+    /* bhb2: 64 */
+    mov     x8, #64
+    ARENA_ALLOC x19, ST_BHB2, x23, x8
+
+    /* x_pack: PREFILL_B * dim * 4 (== bx size, x8) */
+    ARENA_ALLOC x19, ST_X_PACK, x23, x8
+
+    /* q8_buf: ((ffn_dim >> 8) + 1) * BLOCK_Q8K_SIZE */
+    ldr     w8, [x20, #HDR_FFN_DIM]
+    lsr     x8, x8, #8
+    add     x8, x8, #1
+    mov     x9, #BLOCK_Q8K_SIZE
+    mul     x8, x8, x9
+    ARENA_ALLOC x19, ST_Q8_BUF, x23, x8
+
+    /* q8_0_buf: ((ffn_dim >> 5) + 1) * 64 */
+    ldr     w8, [x20, #HDR_FFN_DIM]
+    lsr     x8, x8, #5
+    add     x8, x8, #1
+    mov     x9, #64
+    mul     x8, x8, x9
+    ARENA_ALLOC x19, ST_Q8_0_BUF, x23, x8
+
+    /* attn_scratch: MAX_THREADS * ATTN_SLOT_SIZE */
+    mov     x8, #MAX_THREADS
+    mov     x9, #ATTN_SLOT_SIZE
+    mul     x8, x8, x9
+    ARENA_ALLOC x19, ST_ATTN_SCRATCH, x23, x8
+
+    /* store arena_used_bytes = bump - base */
+    sub     x8, x23, x21
+    str     x8, [x19, #ST_ARENA_USED]
+
+    /* RoPE cos/sin table fill (x86 627-720) — DEFERRED to milestone 4k. */
+
+    mov     w8, #1
+    strb    w8, [x19, #ST_READY]
+    mov     w0, #1
+    b       .init_ret
+.init_fail:
+    mov     w0, wzr
+.init_ret:
+    ldr     x30, [sp, #48]
+    ldp     x23, x24, [sp, #32]
+    ldp     x21, x22, [sp, #16]
+    ldp     x19, x20, [sp], #64
+    ret
+
+/* ---------------------------------------------------------------------------
+ * zapp_llm memory/string primitives (shared/arm64 has none).  Byte-correct;
+ * llm_memset is the 304B state zeroer (init) — NEON widening optional later. */
+
+/* void* llm_memset(void* dst, int c, size_t n) -> dst */
+    .globl llm_memset
+llm_memset:
+    mov     x3, x0
+    and     w4, w1, #0xFF
+    cbz     x2, .Lms_done
+.Lms_lp:
+    strb    w4, [x0], #1
+    subs    x2, x2, #1
+    b.ne    .Lms_lp
+.Lms_done:
+    mov     x0, x3
+    ret
+
+/* void llm_memcpy(void* dst, const void* src, size_t n) */
+    .globl llm_memcpy
+llm_memcpy:
+    cbz     x2, .Lmc_done
+.Lmc_lp:
+    ldrb    w3, [x1], #1
+    strb    w3, [x0], #1
+    subs    x2, x2, #1
+    b.ne    .Lmc_lp
+.Lmc_done:
+    ret
+
+/* size_t llm_strlen(const char* s) */
+    .globl llm_strlen
+llm_strlen:
+    mov     x1, xzr
+.Lsl_lp:
+    ldrb    w2, [x0, x1]
+    cbz     w2, .Lsl_done
+    add     x1, x1, #1
+    b       .Lsl_lp
+.Lsl_done:
+    mov     x0, x1
+    ret
+
+/* int llm_strncmp(const char* a, const char* b, size_t n) -> 0 if equal */
+    .globl llm_strncmp
+llm_strncmp:
+    cbz     x2, .Lsn_eq
+.Lsn_lp:
+    ldrb    w3, [x0], #1
+    ldrb    w4, [x1], #1
+    cmp     w3, w4
+    b.ne    .Lsn_diff
+    cbz     w3, .Lsn_eq
+    subs    x2, x2, #1
+    b.ne    .Lsn_lp
+.Lsn_eq:
+    mov     w0, wzr
+    ret
+.Lsn_diff:
+    sub     w0, w3, w4
+    ret
+
+    .section .bss
+    .align 2
+g_cached_len:
+    .space 4                              /* prefix KV-cache hit length (x86 resd) */
+g_last_kv_hits:
+    .space 4                              /* last call's KV hits */

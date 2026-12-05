@@ -174,6 +174,120 @@ full_resume:
     add     x0, x0, :lo12:msg_ticks
     bl      write_cstr
 
+    /* ===== milestone 4j — zapp_llm model-loader + helper golden =====
+     * zapp_llm.S: synthetic ZAPP5M01 header -> zapp_llm_init validates magic,
+     * populates state pointers, bump-allocates buffers 64B-aligned.  RoPE fill
+     * deferred to 4k, so this checks pointers + arena, plus the llm_* helpers
+     * (llm_memset zeroes the state, so init exercises it).  IRQ-masked.
+     * State-field offsets are zapp_llm.S .equ (ST_MODEL_BASE=0, ST_TDESCS=0x10,
+     * ST_K_CACHE=0x40, ST_ARENA_USED=0x128) — hard-coded here (kernel.S does
+     * not include zapp_llm.S constants). */
+    msr     DAIFSet, #2
+
+    /* llm_memcpy: 8B t_help_src -> t_help, verify equal.  llm_memcpy
+     * post-increments x0/x1, so reload both bases before comparing. */
+    adrp    x0, t_help
+    add     x0, x0, :lo12:t_help
+    adrp    x1, t_help_src
+    add     x1, x1, :lo12:t_help_src
+    mov     x2, #8
+    bl      llm_memcpy
+    adrp    x0, t_help
+    add     x0, x0, :lo12:t_help
+    adrp    x1, t_help_src
+    add     x1, x1, :lo12:t_help_src
+    ldr     x4, [x0]
+    ldr     x5, [x1]
+    cmp     x4, x5
+    b.ne    .ld_helper_fail
+
+    /* llm_memset: zero 16B t_help (now holding the nonzero pattern above),
+     * verify the pattern is gone — a real write test, not a bss=0 tautology */
+    adrp    x0, t_help
+    add     x0, x0, :lo12:t_help
+    mov     w1, wzr
+    mov     x2, #16
+    bl      llm_memset
+    ldr     x4, [x0]
+    ldr     x5, [x0, #8]
+    orr     x4, x4, x5
+    cbnz    x4, .ld_helper_fail
+
+    /* llm_strlen("ZAPP5M01") == 8 */
+    adrp    x0, t_help_str
+    add     x0, x0, :lo12:t_help_str
+    bl      llm_strlen
+    cmp     x0, #8
+    b.ne    .ld_helper_fail
+
+    /* llm_strncmp(s, s, 8) == 0 */
+    adrp    x0, t_help_str
+    add     x0, x0, :lo12:t_help_str
+    adrp    x1, t_help_str
+    add     x1, x1, :lo12:t_help_str
+    mov     x2, #8
+    bl      llm_strncmp
+    cbnz    x0, .ld_helper_fail
+
+    /* zapp_llm_init(t_state, t_hdr, t_arena, t_dispatch) -> 1 */
+    adrp    x19, t_state
+    add     x19, x19, :lo12:t_state
+    adrp    x20, t_hdr
+    add     x20, x20, :lo12:t_hdr
+    mov     x0, x19
+    mov     x1, x20
+    adrp    x2, t_arena
+    add     x2, x2, :lo12:t_arena
+    adrp    x3, t_dispatch
+    add     x3, x3, :lo12:t_dispatch
+    bl      zapp_llm_init
+    cmp     w0, #1
+    b.ne    .ld_init_fail
+
+    /* ST_MODEL_BASE (off 0) == t_hdr */
+    ldr     x4, [x19, #0]
+    cmp     x4, x20
+    b.ne    .ld_init_fail
+    /* ST_TDESCS (off 0x10) == t_hdr + HDR_TDESC_OFF(0x98) */
+    ldr     x4, [x19, #0x10]
+    add     x5, x20, #0x98
+    cmp     x4, x5
+    b.ne    .ld_init_fail
+    /* ST_K_CACHE (off 0x40) 64B-aligned */
+    ldr     x4, [x19, #0x40]
+    and     x4, x4, #63
+    cbnz    x4, .ld_init_fail
+    /* ST_ARENA_USED (off 0x128) > 0 */
+    ldr     x4, [x19, #0x128]
+    cbz     x4, .ld_init_fail
+
+    /* bad magic -> zapp_llm_init returns 0 */
+    adrp    x0, t_state
+    add     x0, x0, :lo12:t_state
+    adrp    x1, t_hdr_bad
+    add     x1, x1, :lo12:t_hdr_bad
+    adrp    x2, t_arena
+    add     x2, x2, :lo12:t_arena
+    adrp    x3, t_dispatch
+    add     x3, x3, :lo12:t_dispatch
+    bl      zapp_llm_init
+    cbnz    w0, .ld_init_fail
+
+    adrp    x0, msg_ld_ok
+    add     x0, x0, :lo12:msg_ld_ok
+    bl      write_cstr
+    b       .ld_done
+.ld_init_fail:
+    adrp    x0, msg_ld_init_fail
+    add     x0, x0, :lo12:msg_ld_init_fail
+    bl      write_cstr
+    b       .ld_done
+.ld_helper_fail:
+    adrp    x0, msg_ld_helper_fail
+    add     x0, x0, :lo12:msg_ld_helper_fail
+    bl      write_cstr
+.ld_done:
+
     /* ===== milestone 4h — NEON inference-kernel numerical golden =====
      * 06's zapp_llm port will build on shared/arm64 math.o + matmul.o
      * (NEON ports of shared/math.asm + matmul.asm; ARMv8.0 baseline /
@@ -581,6 +695,22 @@ t_rms_out:
 t_mm_out:
     .space 8                              /* matmul out buf (2 f32) — m4i q8_0 matmul golden */
 
+    .align 3
+t_help:
+    .space 32                             /* llm_memset/memcpy scratch (m4j) */
+
+    .align 3
+t_dispatch:
+    .space 8                              /* dummy dispatch pointer (m4j) */
+
+    .align 3
+t_state:
+    .space 304                            /* ZappLlmState, ST_SIZE (m4j) */
+
+    .align 12
+t_arena:
+    .space 4194304                        /* 4 MiB arena, loader bump alloc (m4j) */
+
 .section .rodata
 msg_km3:   .asciz "ZERO-APP-OS ARM64 kernel_main (milestone 3: GIC timer PPI 27 - first interrupts)\n"
 msg_irq:   .asciz "timer IRQ count = "
@@ -623,3 +753,34 @@ t_mm_w:
     .byte 0,0,128,63                  /* row0 scale = f32 1.0 (0x3F800000 LE) */
     .byte 2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2
     .byte 0,0,128,63                  /* row1 scale = f32 1.0 */
+
+/* ---- milestone 4j: zapp_llm loader + helper golden test data ---- */
+msg_ld_ok:          .asciz "zapp_llm loader golden OK (init magic/pointers/arena + llm_* helpers)\n"
+msg_ld_init_fail:   .asciz "zapp_llm loader FAIL (init/pointer/arena)\n"
+msg_ld_helper_fail: .asciz "zapp_llm loader FAIL (llm_* helper)\n"
+
+    .align 3
+t_help_src: .quad 0xDEADBEEFCAFEBABE
+t_help_str: .asciz "ZAPP5M01"
+
+    .align 4
+t_hdr:                                     /* synthetic ZappMHeader (148B) */
+    .quad   0x31304D355050415A             /* HDR_MAGIC "ZAPP5M01" */
+    .long   64, 1                          /* HDR_DIM, HDR_N_LAYERS */
+    .long   256, 4                         /* HDR_FFN_DIM, HDR_N_HEADS */
+    .long   1, 16                          /* HDR_N_KV_HEADS, HDR_HEAD_DIM */
+    .zero   8                              /* HDR_VOCAB_SIZE, HDR_N_TENSORS */
+    .zero   8                              /* HDR_RMS_EPS, HDR_ROPE_THETA */
+    .zero   32                             /* HDR_BOS_ID .. HDR_MERGE_HT_CAP */
+    .quad   0x98                           /* HDR_TDESC_OFF */
+    .quad   0x98                           /* HDR_B2T_OFF */
+    .quad   0x98                           /* HDR_VOFFS_OFF */
+    .quad   0x98                           /* HDR_VLENS_OFF */
+    .quad   0x98                           /* HDR_VPOOL_OFF */
+    .quad   0                              /* HDR_VPOOL_SIZE */
+    .quad   0x98                           /* HDR_MERGE_HT_OFF */
+    .quad   0                              /* HDR_TOTAL_USED */
+    .long   0                              /* HDR_FLAGS */
+t_hdr_bad:
+    .quad   0                              /* bad magic -> init returns 0 */
+    .zero   8
