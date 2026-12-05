@@ -1073,6 +1073,120 @@ decode_gate_up_worker:
     ldp     x19, x20, [sp], #128
     ret
 
+
+/* ---------------------------------------------------------------------------
+ * void dequant_8blocks_q8_0_avx2(src x0, dst x1) - m4r.
+ * Dequantizes 8 BlockQ8_0 blocks (34B each: f16 scale + 32 int8) to 256 f32
+ * (out[b*32+j] = f32(int8 * f32(scale_b))).  NEON port mirroring
+ * dequant_row_q8_0's sshll/sxtl/scvtf/fmul body but BlockQ8_0 layout (inline
+ * per-block f16 scale via h2f, 34B stride).  h2f clobbers x0,x1,x2,x14,x15,
+ * s0,s1 (fact #116: its docstring under-reports); src/dst live in
+ * callee-saved x19/x20 across the 8-iteration loop.  Frame 32. */
+    .globl dequant_8blocks_q8_0_avx2
+dequant_8blocks_q8_0_avx2:
+    stp     x19, x20, [sp, #-32]!
+    str     x30, [sp, #16]
+    mov     x19, x0
+    mov     x20, x1
+    mov     w8, #8
+.Ldb_lp:
+    ldrh    w0, [x19]
+    bl      h2f                            /* s0 = f32(f16 scale) */
+    dup     v0.4s, v0.s[0]
+    ldr     q1, [x19, #2]
+    ldr     q2, [x19, #18]
+    sshll   v3.8h, v1.8b, #0
+    sshll2  v4.8h, v1.16b, #0
+    sshll   v5.8h, v2.8b, #0
+    sshll2  v6.8h, v2.16b, #0
+    sxtl    v7.4s, v3.4h
+    sxtl2   v8.4s, v3.8h
+    sxtl    v9.4s, v4.4h
+    sxtl2   v10.4s, v4.8h
+    sxtl    v11.4s, v5.4h
+    sxtl2   v12.4s, v5.8h
+    sxtl    v13.4s, v6.4h
+    sxtl2   v14.4s, v6.8h
+    scvtf   v7.4s, v7.4s
+    scvtf   v8.4s, v8.4s
+    scvtf   v9.4s, v9.4s
+    scvtf   v10.4s, v10.4s
+    scvtf   v11.4s, v11.4s
+    scvtf   v12.4s, v12.4s
+    scvtf   v13.4s, v13.4s
+    scvtf   v14.4s, v14.4s
+    fmul    v7.4s, v7.4s, v0.4s
+    fmul    v8.4s, v8.4s, v0.4s
+    fmul    v9.4s, v9.4s, v0.4s
+    fmul    v10.4s, v10.4s, v0.4s
+    fmul    v11.4s, v11.4s, v0.4s
+    fmul    v12.4s, v12.4s, v0.4s
+    fmul    v13.4s, v13.4s, v0.4s
+    fmul    v14.4s, v14.4s, v0.4s
+    stp     q7, q8, [x20]
+    stp     q9, q10, [x20, #32]
+    stp     q11, q12, [x20, #64]
+    stp     q13, q14, [x20, #96]
+    add     x19, x19, #BLOCK_Q8_0_SIZE
+    add     x20, x20, #128
+    subs    w8, w8, #1
+    b.ne    .Ldb_lp
+    ldr     x30, [sp, #16]
+    ldp     x19, x20, [sp], #32
+    ret
+
+/* ---------------------------------------------------------------------------
+ * void dequant_emb_row(st x0, token w1, dst x2, dim w3) - m4r.
+ * Dequantizes one embedding row.  base = model_base + tdescs[0].TD_OFFSET;
+ * dtype = tdescs[0].TD_DTYPE.  F32: llm_memcpy(dst, base+token*dim*4, dim*4).
+ * Q8_0 (and other packed): blk = base + token*(dim>>5)*34, then (dim>>8)
+ * iterations of dequant_8blocks_q8_0_avx2 (8 blocks = 256 f32 each, dst +=
+ * 1024).  blk/dst/nb256 in callee-saved x19/x20/x21 across the bl (the
+ * dequant_8blocks + h2f chain preserves x19-x28).  Frame 32. */
+    .globl dequant_emb_row
+dequant_emb_row:
+    stp     x19, x20, [sp, #-32]!
+    stp     x21, x30, [sp, #16]
+    ldr     x8, [x0, #ST_TDESCS]
+    ldr     x9, [x0, #ST_MODEL_BASE]
+    ldr     w10, [x8, #TD_DTYPE]
+    ldr     x11, [x8]                      /* TD_OFFSET */
+    add     x9, x9, x11                    /* base */
+    cmp     w10, #ZAPP_DTYPE_F32
+    b.eq    .Ldeq_f32
+    mov     w11, w3
+    lsr     w11, w11, #5                   /* nb32 = dim>>5 */
+    mov     w12, w1                        /* token (zero-extend) */
+    mul     x12, x12, x11
+    mov     w13, #BLOCK_Q8_0_SIZE
+    mul     x12, x12, x13
+    add     x19, x9, x12                   /* blk */
+    mov     x20, x2                        /* dst */
+    mov     w21, w3
+    lsr     w21, w21, #8                   /* nb256 = dim>>8 */
+.Ldeq_lp:
+    mov     x0, x19
+    mov     x1, x20
+    bl      dequant_8blocks_q8_0_avx2
+    add     x19, x19, #272                 /* 8*BLOCK_Q8_0_SIZE */
+    add     x20, x20, #1024                /* 256 f32 */
+    subs    w21, w21, #1
+    b.ne    .Ldeq_lp
+    b       .Ldeq_done
+.Ldeq_f32:
+    mov     x11, x3                        /* dim */
+    mov     w12, w1                        /* token */
+    mul     x12, x12, x11
+    lsl     x12, x12, #2
+    add     x1, x9, x12                    /* src */
+    mov     x0, x2                         /* dst */
+    lsl     x2, x11, #2                    /* dim*4 */
+    bl      llm_memcpy
+.Ldeq_done:
+    ldp     x21, x30, [sp, #16]
+    ldp     x19, x20, [sp], #32
+    ret
+
     .section .bss
     .align 2
 g_cached_len:

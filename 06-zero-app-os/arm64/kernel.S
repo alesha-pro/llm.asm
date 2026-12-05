@@ -770,6 +770,88 @@ full_resume:
     bl      write_cstr
 .gu_done:
 
+    /* ===== milestone 4r - dequant_8blocks + dequant_emb_row golden =====
+     * dequant_8blocks_q8_0_avx2(t_gu_w, t_deq_out): 8 BlockQ8_0 blocks
+     * (t_gu_w rows 0-3, scales [1.0,0.5,1.0,1.0,2.0,0.5,1.0,0.25]) -> 256
+     * f32, all exact (rule 2: tests/golden_dequant.py).  dequant_emb_row
+     * Q8_0 path (dim=256, token=0) wraps ONE dequant_8blocks call so its out
+     * matches.  Spot checks out[0]=1.0 out[1]=2.0 out[32]=0.5 out[128]=2.0
+     * out[224]=0.25.  Pre-touch t_deq_out first (retro #113). */
+    msr     DAIFSet, #2
+    adrp    x8, t_deq_out
+    add     x8, x8, :lo12:t_deq_out
+    mov     w9, #0
+.Ldq_pt:
+    str     wzr, [x8, x9]
+    add     x9, x9, #64
+    cmp     x9, #1024
+    b.lo    .Ldq_pt
+    adrp    x0, t_gu_w
+    add     x0, x0, :lo12:t_gu_w
+    adrp    x1, t_deq_out
+    add     x1, x1, :lo12:t_deq_out
+    bl      dequant_8blocks_q8_0_avx2
+    adrp    x3, t_deq_out
+    add     x3, x3, :lo12:t_deq_out
+    ldr     w4, [x3]
+    ldr     w5, =0x3F800000
+    cmp     w4, w5
+    b.ne    .deq_fail
+    ldr     w4, [x3, #4]
+    ldr     w5, =0x40000000
+    cmp     w4, w5
+    b.ne    .deq_fail
+    ldr     w4, [x3, #128]
+    ldr     w5, =0x3F000000
+    cmp     w4, w5
+    b.ne    .deq_fail
+    ldr     w4, [x3, #512]
+    ldr     w5, =0x40000000
+    cmp     w4, w5
+    b.ne    .deq_fail
+    ldr     w4, [x3, #896]
+    ldr     w5, =0x3E800000
+    cmp     w4, w5
+    b.ne    .deq_fail
+    /* minimal state: model_base=t_gu_w, tdescs[0]={offset=0, dtype=Q8_0} */
+    adrp    x8, t_gu_w
+    add     x8, x8, :lo12:t_gu_w
+    adrp    x9, t_deq_st
+    add     x9, x9, :lo12:t_deq_st
+    str     x8, [x9]                       /* ST_MODEL_BASE */
+    adrp    x8, t_deq_tdesc
+    add     x8, x8, :lo12:t_deq_tdesc
+    str     x8, [x9, #0x10]                /* ST_TDESCS */
+    str     wzr, [x8]                      /* TD_OFFSET = 0 */
+    mov     w9, #3
+    str     w9, [x8, #8]                   /* TD_DTYPE = Q8_0 */
+    adrp    x0, t_deq_st
+    add     x0, x0, :lo12:t_deq_st
+    mov     w1, wzr
+    adrp    x2, t_deq_out
+    add     x2, x2, :lo12:t_deq_out
+    mov     w3, #256
+    bl      dequant_emb_row
+    adrp    x3, t_deq_out
+    add     x3, x3, :lo12:t_deq_out
+    ldr     w4, [x3]
+    ldr     w5, =0x3F800000
+    cmp     w4, w5
+    b.ne    .deq_fail
+    ldr     w4, [x3, #128]
+    ldr     w5, =0x3F000000
+    cmp     w4, w5
+    b.ne    .deq_fail
+    adrp    x0, msg_deq_ok
+    add     x0, x0, :lo12:msg_deq_ok
+    bl      write_cstr
+    b       .deq_done
+.deq_fail:
+    adrp    x0, msg_deq_fail
+    add     x0, x0, :lo12:msg_deq_fail
+    bl      write_cstr
+.deq_done:
+
     /* ===== milestone 4h — NEON inference-kernel numerical golden =====
      * 06's zapp_llm port will build on shared/arm64 math.o + matmul.o
      * (NEON ports of shared/math.asm + matmul.asm; ARMv8.0 baseline /
@@ -1241,6 +1323,18 @@ t_gu_job:
 t_gu_hb:
     .space 32                              /* gate_up HB out (8 f32) - m4q */
 
+    .align 4
+t_deq_out:
+    .space 1024                            /* dequant out (256 f32) - m4r */
+
+    .align 3
+t_deq_st:
+    .space 32                              /* minimal state (ST_MODEL_BASE+ST_TDESCS) - m4r */
+
+    .align 3
+t_deq_tdesc:
+    .space 16                              /* tdesc[0] (TD_OFFSET+TD_DTYPE) - m4r */
+
 .section .rodata
 msg_km3:   .asciz "ZERO-APP-OS ARM64 kernel_main (milestone 3: GIC timer PPI 27 - first interrupts)\n"
 msg_irq:   .asciz "timer IRQ count = "
@@ -1422,3 +1516,7 @@ t_gu_w:
 /* ---- milestone 4q: decode_gate_up_worker golden messages ---- */
 msg_gu_ok:          .asciz "decode_gate_up_worker golden OK (SwiGLU MLP, HB=d^2 saturation)\n"
 msg_gu_fail:        .asciz "decode_gate_up FAIL (swiglu)\n"
+
+/* ---- milestone 4r: dequant golden messages ---- */
+msg_deq_ok:          .asciz "dequant_8blocks + dequant_emb_row golden OK (BlockQ8_0 to f32, exact)\n"
+msg_deq_fail:        .asciz "dequant FAIL (emb row)\n"
