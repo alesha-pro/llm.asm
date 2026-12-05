@@ -21,7 +21,7 @@ OBJS := \
 	$(BUILD)/pretok.o \
 	$(BUILD)/math.o
 
-.PHONY: all clean test-hello test-gguf-cpu test-sampling FORCE
+.PHONY: all clean test-hello test-gguf-cpu test-sampling test-prefill-repeat FORCE
 
 all: $(BUILD)/asm-llm-gpu
 
@@ -86,6 +86,13 @@ test-hello: $(BUILD)/nvrm.o | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $(BUILD)/test_hello.o test_hello.asm
 	$(LD) $(LDFLAGS) -o $(BUILD)/test_hello $(BUILD)/nvrm.o $(BUILD)/test_hello.o
 	$(BUILD)/test_hello
+
+# GPU repeat test on the prompts behind PORTING_SM120.md 3.4-3.7, about 80 seconds:
+#   make test-prefill-repeat SASS_DEFINES=-DSASS_SM120 MODEL=Qwen3-4B-Q4_K_M.gguf [RUNS=40 TURNS=1000]
+test-prefill-repeat: RUNS ?= 40
+test-prefill-repeat: TURNS ?= 1000
+test-prefill-repeat: $(BUILD)/asm-llm-gpu
+	./test_prefill_repeat.sh $(BUILD)/asm-llm-gpu "$(MODEL)" $(RUNS) $(TURNS)
 
 clean:
 	rm -rf $(BUILD)

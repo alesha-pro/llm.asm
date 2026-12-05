@@ -161,6 +161,7 @@ make TARGET=nvidia-gb20x                      # asm-llm-gpu-os fails on NASM 3.0
 make -C kernels/sm86/dense test-hello SASS_DEFINES=-DSASS_SM120
 make -C kernels/sm86/dense/q4k SASS_DEFINES=-DSASS_SM120
 kernels/sm86/dense/q4k/build/test_q4k_bench --gpu 0 --test-only --gguf Qwen3-4B-Q4_K_M.gguf
+make -C kernels/sm86/dense test-prefill-repeat SASS_DEFINES=-DSASS_SM120 MODEL=Qwen3-4B-Q4_K_M.gguf  # 3.4-3.7, ~80 s
 cd kernels/sm86/dense
 python3 verify_gguf.py Qwen3-0.6B-Q8_0.gguf <llama.cpp>/build/bin --engine ../../../bin/asm-llm-gpu --long
 python3 verify_gguf.py Qwen3-0.6B-Q8_0.gguf <llama.cpp>/build/bin --engine ../../../bin/asm-llm-gpu --only sampling
