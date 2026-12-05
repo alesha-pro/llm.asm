@@ -60,6 +60,27 @@ kernel_main:
     add   x0, x0, :lo12:msg_fb_fail
     bl    write_cstr
 .fb_done:
+
+    /* Sandbox walk test (m4c): sandbox_init repoints L1[0] -> L2 -> L3, so the
+     * live TTBR0 now maps user VA 0x10010000 -> g_user_code_buf.  Write through
+     * the user VA, read back via the kernel identity map, confirm VA->PA. */
+    bl    sandbox_init
+    ldr   x0, =0x10010000                /* user VA (code page, L3[16]) */
+    ldr   x1, =0xDEADBEEFCAFEBABE
+    str   x1, [x0]                       /* user VA write -> PA g_user_code_buf[0] */
+    ldr   x2, =g_user_code_buf           /* kernel identity view of the same PA */
+    ldr   x3, [x2]
+    cmp   x3, x1
+    b.ne  .walk_fail
+    adrp  x0, msg_walk_ok
+    add   x0, x0, :lo12:msg_walk_ok
+    bl    write_cstr
+    b     .walk_done
+.walk_fail:
+    adrp  x0, msg_walk_fail
+    add   x0, x0, :lo12:msg_walk_fail
+    bl    write_cstr
+.walk_done:
     mrs     x19, CNTPCT_EL0                /* baseline.  x19/x21 are callee-saved
                                             * and irq_handler saves only x0-x18
                                             * +x30, so they survive an IRQ. */
@@ -226,6 +247,52 @@ print_u64:
 3:  add     sp, sp, #32
     ret
 
+/* sandbox_init (m4c) — Zero-App-OS stage-1 page table for the user regions.
+ * m4a's pagetab_l1 is already TTBR0.  We rewrite L1[0] (the 1 GiB block) into
+ * a table descriptor -> L2, so the LIVE TTBR0 now walks into the user VA space:
+ *   L2[64]  = GIC  0x08000000  2 MiB block (NormalWB)  — keep kernel MMIO live
+ *   L2[72]  = UART 0x09000000  2 MiB block (NormalWB)
+ *   L2[128] = -> pt_user_main (table) for VA 0x10000000..0x101FFFFF
+ * pt_user_main (L3 pages): [0]=g_abi_page (EL0 RO+NX), [16..31]=g_user_code_buf
+ * (EL0 RX).  All NormalWB (AttrIndx=0) so no MAIR field is needed; a TLB
+ * invalidate follows the L1[0] rewrite.  (x86 sandbox_init hooked 4 PTs into
+ * pd_tables[0]; ARM64 needs one L1->L2->L3 hierarchy under TTBR0.) */
+.globl sandbox_init
+sandbox_init:
+    ldr   x5, =0x403                    /* L3 page desc: page|AF, AttrIndx=0 (NormalWB) */
+    ldr   x6, =(1<<54)                  /* UXN bit (bit 54) */
+    ldr   x7, =0x3                      /* table descriptor bits (-> next level) */
+    ldr   x0, =pagetab_l2
+    ldr   x1, =0x08000401               /* L2[64]: GIC 2 MiB block, NormalWB */
+    str   x1, [x0, #512]                /* STR X imm = BYTE offset = entry*8 */
+    ldr   x1, =0x09000401               /* L2[72]: UART 2 MiB block, NormalWB */
+    str   x1, [x0, #576]                /* 72*8 */
+    ldr   x1, =pt_user_main
+    orr   x1, x1, x7                    /* L2[128]: table descriptor -> L3 */
+    str   x1, [x0, #1024]               /* 128*8 */
+    ldr   x0, =pt_user_main
+    ldr   x1, =g_abi_page
+    orr   x1, x1, x5
+    orr   x1, x1, x6                    /* UXN=1: ABI non-exec */
+    str   x1, [x0]                      /* L3[0] = VA 0x10000000 */
+    ldr   x2, =g_user_code_buf
+    mov   x3, #16
+.sb_code:
+    orr   x1, x2, x5                    /* code page, UXN=0 -> executable (RX) */
+    str   x1, [x0, x3, lsl #3]
+    add   x2, x2, #4096
+    add   x3, x3, #1
+    cmp   x3, #32                       /* 16 pages: 0x10010000..0x1001FFFF */
+    b.lt  .sb_code
+    ldr   x0, =pagetab_l1
+    ldr   x1, =pagetab_l2
+    orr   x1, x1, x7                    /* L1[0]: block -> table descriptor */
+    str   x1, [x0]
+    tlbi  vmalle1                       /* drop stale L1[0] block + user TLB */
+    dsb   ish
+    isb
+    ret
+
 .section .bss
 .align 3
 g_timer_irqs:
@@ -235,6 +302,22 @@ g_timer_irqs:
 g_fb160_buf:
     .space 76800                          /* app drawing FB 160x120x32bpp (m4b) */
 
+.align 12
+g_abi_page:
+    .space 4096                           /* user ABI + InputState (VA 0x10000000) */
+
+.align 12
+g_user_code_buf:
+    .space 65536                          /* user code 64 KiB RX (VA 0x10010000) */
+
+.align 12
+pagetab_l2:
+    .space 4096                           /* L2 table: GIC/UART blocks + ->L3 (m4c) */
+
+.align 12
+pt_user_main:
+    .space 4096                           /* L3 user pages: ABI + code (m4c) */
+
 .section .rodata
 msg_km3:   .asciz "ZERO-APP-OS ARM64 kernel_main (milestone 3: GIC timer PPI 27 - first interrupts)\n"
 msg_irq:   .asciz "timer IRQ count = "
@@ -242,3 +325,5 @@ msg_fired: .asciz ", elapsed = "
 msg_ticks: .asciz " ticks\n"
 msg_fb_ok:   .asciz "FB clear OK (g_fb160_buf 160x120, first+last px verified)\n"
 msg_fb_fail: .asciz "FB FAIL (pixel mismatch)\n"
+msg_walk_ok:   .asciz "sandbox PT walk OK (user VA 0x10010000 -> g_user_code_buf)\n"
+msg_walk_fail: .asciz "sandbox PT walk FAIL (VA->PA mismatch)\n"

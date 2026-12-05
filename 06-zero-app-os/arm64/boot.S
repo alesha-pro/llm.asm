@@ -146,5 +146,6 @@ stack_start:
 stack_end:
 
 .align 12
+.globl pagetab_l1
 pagetab_l1:
     .space 4096                      /* L1 block table (TTBR0, identity 1GiB map) */
