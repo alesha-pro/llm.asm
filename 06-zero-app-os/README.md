@@ -1,4 +1,4 @@
-# 06 · Zero-App Ephemeral OS (116 KB Pure x86-64 NASM)
+# 06 · Zero-App Ephemeral OS (120 KB Pure x86-64 NASM)
 
 > **0 preinstalled apps. 0 GB disk. 0 lines of C. 0 `gcc` calls. 123,352 bytes of handwritten x86-64 NASM that boots a 2.5B LLM on bare-metal CPU, writes playable x86-64 assembly apps at runtime, and self-heals Ring-0 `#PF`/`#UD` faults in ~0.3s.**
 
