@@ -89,6 +89,10 @@ def main():
         out_cs1 = take("<f4", 128)
         out_sn1 = take("<f4", 128)
         out_ropex = take("<f4", 2048)
+        # section 9: i8mm UMMLA parity (all ISA arm builds emit it): the
+        # prep-layout matmul must equal the section-6 v1 result bit-exact
+        # (v86 = UMMLA path; v80/v82 ignore the prep flag, same path)
+        out_i8mm = take("<f4", 8)
     assert off == len(raw), f"Extra output bytes: {len(raw) - off}"
 
     # References
@@ -173,6 +177,9 @@ def main():
     assert rel_silu < 1e-6, f"silu error too high: {rel_silu}"
     assert err_mm < 1e-5, f"matmul v1 error too high: {err_mm}"
     assert err_mm16 < 1e-5, f"matmul v2 error too high: {err_mm16}"
+    if is_arm:
+        assert np.array_equal(out_i8mm, out_mm), "i8mm SMMLA matmul != v1 matmul (bit-exact parity)"
+        print("i8mm SMMLA parity   bit-exact vs matmul v1  (all ISA builds)")
     print("\nALL PURE-ASM MATH & SIMD KERNEL UNIT TESTS PASSED!")
 
 

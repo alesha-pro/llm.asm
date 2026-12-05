@@ -28,11 +28,13 @@
     .set OUT_CS1,   1856
     .set OUT_SN1,   2368
     .set OUT_ROPEX, 2880
+    .set OUT_MMI8MM, 11072                /* 2880+8192: i8mm parity result */
 
     .extern sys_write_all, sys_exit_group
     .extern fast_expf_avx2, fast_sincosf, init_rope_freqs
     .extern rmsnorm_avx2, silu_mul_avx2
     .extern quantize_x_q8_0, matmul_q8_0_range, matmul_set_fp16
+    .extern matmul_q8_0_prep, matmul_set_i8mm_prep
     .extern compute_rope_cs, rope_apply_avx2
 
     .text
@@ -263,6 +265,38 @@ _start:
     add     x1, x19, x8
     mov     x2, #8192
     bl      sys_write_all
+    /* ---- section 9: i8mm SMMLA matmul parity (arm-only; ALL ISA builds
+     * emit it).  Prep IN_MMW (fp32 scales — restore the flag section 7 left
+     * at fp16), install the prep layout, re-run the section-6 matmul into
+     * OUT_MMI8MM.  v86 takes the SMMLA path; v80/v82 ignore the flag and
+     * take the existing path — OUT_MMI8MM must equal OUT_MM bit-exact
+     * either way (integer-exact int8 dots).  Driver compares the two. ---- */
+    mov     x0, xzr
+    bl      matmul_set_fp16
+    add     x0, x19, #IN_MMW
+    mov     x1, #160
+    mov     x2, #8
+    adrp    x3, mm_prep_buf
+    add     x3, x3, :lo12:mm_prep_buf
+    bl      matmul_q8_0_prep
+    adrp    x0, mm_prep_buf
+    add     x0, x0, :lo12:mm_prep_buf
+    bl      matmul_set_i8mm_prep
+    add     x0, x19, #IN_MMW
+    add     x1, x19, #IN_MMX
+    mov     w9, #OUT_MMI8MM               /* 11072 > imm12 */
+    add     x2, x22, x9
+    mov     x3, #160
+    mov     x4, xzr
+    mov     x5, #8
+    bl      matmul_q8_0_range
+    mov     x0, xzr
+    bl      matmul_set_i8mm_prep
+    mov     x0, #1
+    mov     w9, #OUT_MMI8MM
+    add     x1, x22, x9
+    mov     x2, #32
+    bl      sys_write_all
     mov     x0, xzr
     bl      sys_exit_group
 
@@ -276,4 +310,6 @@ tags:    .ascii "rscqmvx"
     .align 6
 in_block:  .space 13680
     .align 6
-out_block: .space 11072
+out_block: .space 11104                   /* +32: OUT_MMI8MM @ 11072 */
+    .align 6
+mm_prep_buf: .space 1280                  /* 4 pairs x 2K(320) SMMLA layout */

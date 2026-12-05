@@ -7,17 +7,19 @@
 #   v88  armv8.8-a+sve+dotprod+i8mm - SVE target (SVE path not yet wired; same kernels as v82)
 
 ISA ?= v80
+# ISA_I8MM / ISA_SVE are ALWAYS defined (0/1) so kernels can .if-test them
+# under every variant (gas: .if on an undefined symbol = non-constant expr).
 ifeq ($(ISA),v80)
 MARCH   := armv8-a
-DEFINES := --defsym ISA_DOTPROD=0
+DEFINES := --defsym ISA_DOTPROD=0 --defsym ISA_I8MM=0 --defsym ISA_SVE=0
 QEMU_CPU := cortex-a72
 else ifeq ($(ISA),v82)
 MARCH   := armv8.2-a+dotprod
-DEFINES := --defsym ISA_DOTPROD=1
+DEFINES := --defsym ISA_DOTPROD=1 --defsym ISA_I8MM=0 --defsym ISA_SVE=0
 QEMU_CPU := cortex-a76
 else ifeq ($(ISA),v86)
 MARCH   := armv8.6-a+dotprod+i8mm
-DEFINES := --defsym ISA_DOTPROD=1 --defsym ISA_I8MM=1
+DEFINES := --defsym ISA_DOTPROD=1 --defsym ISA_I8MM=1 --defsym ISA_SVE=0
 QEMU_CPU := cortex-a710
 else ifeq ($(ISA),v88)
 MARCH   := armv8.8-a+sve+dotprod+i8mm

@@ -1,7 +1,11 @@
 /*
  * matmul.S — arm64 port of shared/matmul.asm, FAST_Q8=1 path, ARMv8.0
- * baseline NEON only (Cortex-A72 / RPi4). All ISA variants (v80/v82/v86/v88)
- * use the same sshll+smlal int8 dot path.
+ * baseline NEON only (Cortex-A72 / RPi4).  v80/v82/v88 use the sshll+smlal
+ * int8 dot path (v82+ compiles the real SDOT variant); v86+ ADDITIONALLY
+ * compiles a FEAT_I8MM SMMLA matmul path (matmul_q8_0_range), installed per
+ * model via matmul_set_i8mm_prep + matmul_q8_0_prep (2-row pair layout,
+ * TRN1-duplicated x hoisted per block; flag unset -> existing path, so a
+ * v86 binary stays safe on non-i8mm silicon).
  *   int8 dot per 32B block: sshll(2) -> smlal(2) accumulate -> addv -> s32
  *   v1 fp32 / v2 fp16 weight scales (integer half-expander, no FEAT_FP16)
  * ABI: x0..x5 args (rdi..r9), s0 float args, x0/s0 returns.
@@ -10,6 +14,8 @@
 
     .text
     .globl matmul_set_fp16
+    .globl matmul_set_i8mm_prep
+    .globl matmul_q8_0_prep
     .globl quantize_x_q8_0
     .globl dequant_row_q8_0
     .globl matmul_q8_0_range
@@ -23,6 +29,14 @@ matmul_set_fp16:
     cmp     x0, #0
     cset    w0, ne
     str     w0, [x1]
+    ret
+
+/* void matmul_set_i8mm_prep(uint64 ptr) — install/clear the SMMLA pair-prep
+ * layout pointer (0 = clear).  Only read under ISA_I8MM; v80/v82 ignore it. */
+matmul_set_i8mm_prep:
+    adrp    x1, g_i8mm_prep
+    add     x1, x1, :lo12:g_i8mm_prep
+    str     x0, [x1]
     ret
 
 /* --------------------------------------------------------------------
@@ -332,6 +346,147 @@ matmul_q8_0_range:
     lsr     x29, x22, #5                  /* nb (frame: careful x29 saved below; it's inside stp #80 — reuse) */
     mov     x4, x29                       /* (x29 now nb; saved copy harmless) */
 
+.if ISA_I8MM
+    /* ---- FEAT_I8MM (v86+) SMMLA path — active only when a prep layout was
+     * installed via matmul_set_i8mm_prep (flag unset -> .Lmm_row below).
+     * prep layout (matmul_q8_0_prep): per row pair p, per 32-col block b,
+     * per 8-col slice s: 16B = W[2p][b*32+8s..+8) || W[2p+1][b*32+8s..+8).
+     * SMMLA hardware semantics (microtest-verified on qemu a710 — the
+     * "8x2 matrix" doc wording misleads): Vd[2e+f] += sum_g Vn[8e+g] *
+     * Vm[8f+g] — a ROW dot product, both operands read as 2x8 row-major
+     * SIGNED int8 (SMMLA = signed x signed; UMMLA reads the same bytes as
+     * UNSIGNED uint8 — round 89: negative weights/activations were
+     * misread as 128..255 until the switch to SMMLA).
+     * So Vn = prep slice [W[2p] 8B || W[2p+1] 8B] and Vm = [xs || xs] (the
+     * x slice in BOTH rows) -> lanes [0,1] = dot(W[2p] slice, xs), [2,3] =
+     * dot(W[2p+1] slice, xs); accumulating the 4 slices gives each row's
+     * full 32-way int32 block dot — exact, bit-identical to SDOT/sshll.
+     * The [xs||xs] build is a 32B-table TBL (v8/v9) + 4 hoisted index
+     * vectors v4-v7 (smmla_idx .rodata), once per block for all pairs.
+     * Scales/accumulation mirror v1 exactly: sw*sx pre-multiplied, then
+     * FMADD (fused) per block — bit-exact parity, no fmul+fadd ulp drift.  BLOCKS OUTER: the 4 dup vectors + s_x[b] are built once
+     * per block and reused across all row pairs (x traffic O(K) instead of
+     * O(rows*K)); f32 accumulation goes through out (zeroed first) because
+     * every block carries its own scale pair.  Odd tail row -> .Lmm_row.
+     * h2f (fp16 scales) clobbers x1/x2/x14/x15/s0/s1 — the Vn pair acc
+     * lives in x17, srow0 is recomputed per pair, w5/w6/s9/v20-v23 safe. */
+    adrp    x9, g_i8mm_prep
+    add     x9, x9, :lo12:g_i8mm_prep
+    ldr     x9, [x9]
+    cbz     x9, .Lmm_row
+    lsr     x12, x20, #1                  /* pairs */
+    mov     x7, xzr                       /* 2p*row_stride acc */
+    mov     x28, xzr                      /* p*8 out-offset acc */
+    /* TBL index vectors for the [xs||xs] Vm build — once per call */
+    adrp    x14, smmla_idx
+    add     x14, x14, :lo12:smmla_idx
+    ld1     {v4.16b}, [x14]
+    add     x14, x14, #16
+    ld1     {v5.16b}, [x14]
+    add     x14, x14, #16
+    ld1     {v6.16b}, [x14]
+    add     x14, x14, #16
+    ld1     {v7.16b}, [x14]
+    cbz     x12, .Lmm_um_tail
+    /* zero out[0..rows*4): RMW accumulation needs a clean base */
+    mov     x14, x21
+    lsl     x15, x20, #2
+    add     x15, x15, x14
+    movi    v0.4s, #0
+.Lmm_um_zero:
+    cmp     x14, x15
+    b.ge    .Lmm_um_zero_done
+    str     s0, [x14], #4
+    b       .Lmm_um_zero
+.Lmm_um_zero_done:
+    mov     x17, x9                       /* Vn pair acc = prep + p*2K */
+    mov     x10, xzr                      /* b */
+.Lmm_um_blk:
+    cmp     x10, x4
+    b.ge    .Lmm_um_blk_done
+    /* BLOCKS ARE OUTER: the per-pair accumulators must be re-based every
+     * block — they advanced to "end" values during the previous block's
+     * pair loop (x17=prep+p*2K, x7=2p*row_stride, x28=p*8). */
+    mov     x17, x9
+    mov     x7, xzr
+    mov     x28, xzr
+    add     x13, x25, x10, lsl #5         /* xq + b*32 */
+    ldp     q8, q9, [x13]                 /* raw x block = TBL table (v8/v9 frame-saved) */
+    tbl     v20.16b, {v8.16b, v9.16b}, v4.16b   /* [x0..8,   x0..8)   */
+    tbl     v21.16b, {v8.16b, v9.16b}, v5.16b   /* [x8..16,  x8..16)  */
+    tbl     v22.16b, {v8.16b, v9.16b}, v6.16b   /* [x16..24, x16..24) */
+    tbl     v23.16b, {v8.16b, v9.16b}, v7.16b   /* [x24..32, x24..32) */
+    ldr     s9, [x26, x10, lsl #2]        /* s_x[b] — hoisted across pairs */
+    mul     x29, x10, x27                 /* b*scale_stride (hoisted) */
+    mov     x11, xzr                      /* p */
+.Lmm_um_pair:
+    add     x8, x24, x22                  /* wcur + K */
+    add     x8, x8, x7                    /* srow0(p) scale base */
+    add     x8, x8, x29                   /* + b*ss */
+    add     x16, x17, x10, lsl #6         /* Vn block base = prep+p*2K+b*64 */
+    ldp     q0, q1, [x16]                 /* LD1 .16b has no imm-offset form */
+    ldp     q2, q3, [x16, #32]
+    movi    v16.4s, #0
+    smmla   v16.4s, v0.16b, v20.16b       /* slice s=0 x [xs||xs] */
+    smmla   v16.4s, v1.16b, v21.16b       /* s=1 */
+    smmla   v16.4s, v2.16b, v22.16b       /* s=2 */
+    smmla   v16.4s, v3.16b, v23.16b       /* s=3 */
+    umov    w5, v16.s[0]                  /* row 2p int32 block dot */
+    umov    w6, v16.s[2]                  /* row 2p+1 */
+    ldr     w1, [sp, #120]
+    cbnz    w1, .Lmm_um_sc16
+    ldr     s1, [x8]
+    ldr     s2, [x8, x23]
+    b       .Lmm_um_sco
+.Lmm_um_sc16:
+    ldrh    w0, [x8]
+    bl      h2f
+    fmov    s1, s0
+    ldrh    w0, [x8, x23]
+    bl      h2f
+    fmov    s2, s0
+.Lmm_um_sco:
+    fmul    s1, s1, s9                   /* s1 = sw*sx — same rounding v1 does */
+    fmul    s2, s2, s9
+    scvtf   s3, w5
+    scvtf   s0, w6
+    /* fmadd, NOT fmul+fadd: the v1 path accumulates out += dot*(sw*sx) with
+     * ONE rounding (fmla v8.4s, v2, v1); fmul-then-fadd rounds twice and
+     * drifts 1 ulp — bit-exact parity needs the same fusion.
+     * s10 (NOT s4): s4 aliases v4, a TBL index vector that must survive to
+     * the next block's dup build (round-89: RMW clobbered it). */
+    ldr     s10, [x21, x28]
+    fmadd   s10, s3, s1, s10             /* out[2p] += dot*(sw*sx), fused:
+                                          * FMADD Sd,Sn,Sm,Sa = Sn*Sm+Sa —
+                                          * scalar twin of v1's fmla lane0,
+                                          * one rounding, bit-exact parity */
+    str     s10, [x21, x28]
+    add     x16, x28, #4                  /* reg-offset form takes no imm */
+    ldr     s10, [x21, x16]
+    fmadd   s10, s0, s2, s10
+    str     s10, [x21, x16]
+    add     x17, x17, x22, lsl #1         /* prep pair stride = 2K */
+    add     x7, x7, x23, lsl #1           /* 2p*row_stride += 2*row_stride */
+    add     x28, x28, #8
+    add     x11, x11, #1
+    cmp     x11, x12
+    b.lt    .Lmm_um_pair
+    add     x10, x10, #1
+    b       .Lmm_um_blk
+.Lmm_um_blk_done:
+.Lmm_um_tail:
+    mov     x14, x20
+    ands    x14, x14, #1
+    b.eq    .Lmm_um_exit
+    /* odd tail row: existing per-row path for row r0+2*pairs */
+    add     x21, x21, x28
+    add     x24, x24, x7
+    mov     x20, #1
+    b       .Lmm_row
+.Lmm_um_exit:
+    b       .Lmm_exit
+.endif
+
 .Lmm_row:
     add     x13, x24, x22                 /* s_cur */
     movi    v8.2d, #0
@@ -422,6 +577,77 @@ matmul_q8_0_range:
     ldp     x19, x20, [sp], #128
     ret
 
+/* --------------------------------------------------------------------
+ * void matmul_q8_0_prep(W x0, K x1, rows x2, dst x3) — reorder q8_0 weight
+ * rows into the SMMLA 2-row-pair layout (matmul.S ISA_I8MM path):
+ *   dst[pair*2K + b*64 + s*16 + 0..8)   = W[2p][b*32+8s .. +8)
+ *   dst[pair*2K + b*64 + s*16 + 8..16)  = W[2p+1][b*32+8s .. +8)
+ * floor(rows/2) pairs (odd tail row stays in the original layout — the
+ * kernel's tail path reads it there).  Scales are NOT moved (the kernel
+ * indexes them in the original W via row_stride, fp16/fp32 per flag).
+ * Caller-saved registers only; no bl inside. */
+matmul_q8_0_prep:
+    adrp    x9, g_fp16_scales
+    add     x9, x9, :lo12:g_fp16_scales
+    ldr     w9, [x9]
+    mov     x12, #4                       /* K>>4 = fp16 scale bytes/row */
+    cbnz    w9, .Lmp_st
+    mov     x12, #3                       /* K>>3 = fp32 */
+.Lmp_st:
+    lsr     x9, x1, x12
+    add     x9, x1, x9                    /* row_stride */
+    mov     x10, x2
+    lsr     x11, x10, #1                  /* pairs */
+    cbz     x11, .Lmp_ret
+    lsl     x13, x1, #1                   /* dst pair_stride = 2K */
+    mov     x14, xzr                      /* p */
+.Lmp_pair:
+    mov     x15, x14
+    lsl     x15, x15, #1                  /* 2p */
+    madd    x15, x15, x9, x0              /* src0 = W + 2p*row_stride */
+    add     x16, x15, x9                  /* src1 = src0 + row_stride */
+    madd    x17, x14, x13, x3             /* dst pair base */
+    lsr     x18, x1, #5                   /* nb */
+    mov     x8, xzr                       /* b */
+.Lmp_blk:
+    cmp     x8, x18
+    b.ge    .Lmp_blk_done
+    lsl     x10, x8, #5                   /* b*32 */
+    /* REGISTER-OFFSET loads [x15/x16, x10]: different addressing mode than
+     * the accumulator form, which qemu miscompiles for the src1 side
+     * (round-89 microtest — ldr [x23] returned stale data 2-3 slices back) */
+    ldr     x6, [x16, x10]                /* W1 slice 0 */
+    ldr     x7, [x15, x10]                /* W0 slice 0 */
+    str     x7, [x17]
+    str     x6, [x17, #8]
+    add     x10, x10, #8
+    ldr     x6, [x16, x10]
+    ldr     x7, [x15, x10]
+    str     x7, [x17, #16]
+    str     x6, [x17, #24]
+    add     x10, x10, #8
+    ldr     x6, [x16, x10]
+    ldr     x7, [x15, x10]
+    str     x7, [x17, #32]
+    str     x6, [x17, #40]
+    add     x10, x10, #8
+    ldr     x6, [x16, x10]
+    ldr     x7, [x15, x10]
+    str     x7, [x17, #48]
+    str     x6, [x17, #56]
+    add     x8, x8, #1
+    add     x17, x17, #64
+    b       .Lmp_blk
+.Lmp_blk_done:
+    add     x14, x14, #1
+    add     x15, x15, x9, lsl #1          /* src0 += 2*row_stride */
+    add     x16, x16, x9, lsl #1
+    add     x17, x17, x13                 /* dst += 2K */
+    cmp     x14, x11
+    b.lt    .Lmp_pair
+.Lmp_ret:
+    ret
+
 /* float dot_f32_avx2(a x0, b x1, n x2) -> s0 */
 dot_f32_avx2:
     lsl     x2, x2, #2
@@ -464,6 +690,12 @@ saxpy_f32_avx2:
 
     .section .rodata
     .align 4
+/* SMMLA [xs||xs] TBL indices: slice s -> bytes [8s..8s+8) repeated */
+smmla_idx:
+    .byte 0,1,2,3,4,5,6,7,     0,1,2,3,4,5,6,7
+    .byte 8,9,10,11,12,13,14,15, 8,9,10,11,12,13,14,15
+    .byte 16,17,18,19,20,21,22,23, 16,17,18,19,20,21,22,23
+    .byte 24,25,26,27,28,29,30,31, 24,25,26,27,28,29,30,31
     .set C_127,    0
     .set C_1PN127, 4
     .set C_2PN24,  8
@@ -475,6 +707,11 @@ mm_c:
     .section .bss
     .align 6
 g_fp16_scales: .space 8
+    .align 6
+.globl g_prep_dbg
+g_prep_dbg: .space 512                    /* scratch dump buffer (microtests) */
+    .align 3
+g_i8mm_prep: .space 8
     .align 6
 .globl q8_xq                     /* quantize_x_q8_0 output int8[K] — exported for m4h test / zapp_llm */
 q8_xq:  .space 16384
