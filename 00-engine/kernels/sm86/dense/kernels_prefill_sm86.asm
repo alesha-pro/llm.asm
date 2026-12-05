@@ -166,6 +166,30 @@ k_rmsnorm_quant_q8_batch:
     ; Pass 1: accumulate sum_sq (R18) over off = tid, tid+256, ... < dim
     S_MOV_I             R18, F32_ZERO, CTRL_ALU(1)
     S_MOV_R             R19, R0, CTRL_WAIT(1, 6)        ; off = tid (wait bar 0)
+%ifdef SASS_SM120
+    ; SM120: four loads in flight per trip while off + 768 < dim. The FFMAs keep
+    ; the one-element loop's order, so sum_sq is bit-identical.
+    S_IADD3_I           R17, R19, 768, RZ, CTRL_ALU(6)
+    S_ISETP_U32_R       CMP_LT, P1, R17, R14, CTRL_YLD(13)
+    S_BRA               .rq_ss_tail, PRED_NP1, CTRL_ALU(5)
+.rq_ss4_lp:
+    S_IMAD_WIDE_U32_I   R20, R19, 4, R8, CTRL_ALU(6)
+    S_LDG_E             R22, R20, 0, CTRL_WR(0, 1)
+    S_LDG_E             R23, R20, 1024, CTRL_WR(0, 1)
+    S_LDG_E             R24, R20, 2048, CTRL_WR(0, 1)
+    S_LDG_E             R25, R20, 3072, CTRL_WR(0, 4)
+    S_IADD3_I           R19, R19, 1024, RZ, CTRL_ALU(6)
+    S_IADD3_I           R17, R19, 768, RZ, CTRL_ALU(6)
+    S_ISETP_U32_R       CMP_LT, P1, R17, R14, CTRL_ALU(4)
+    S_FFMA_R            R18, R22, R22, R18, CTRL_WAIT(1, 6)
+    S_FFMA_R            R18, R23, R23, R18, CTRL_ALU(6)
+    S_FFMA_R            R18, R24, R24, R18, CTRL_ALU(6)
+    S_FFMA_R            R18, R25, R25, R18, CTRL_YLD(13)
+    S_BRA               .rq_ss4_lp, PRED_P1, CTRL_ALU(5)
+.rq_ss_tail:
+    S_ISETP_U32_R       CMP_LT, P1, R19, R14, CTRL_YLD(13)
+    S_BRA               .rq_ss_done, PRED_NP1, CTRL_ALU(5)
+%endif
 .rq_ss_lp:
     S_IMAD_WIDE_U32_I   R20, R19, 4, R8, CTRL_ALU(6)
     S_LDG_E             R22, R20, 0, CTRL_WR(0, 4)
@@ -173,6 +197,9 @@ k_rmsnorm_quant_q8_batch:
     S_ISETP_U32_R       CMP_LT, P1, R19, R14, CTRL_ALU(4)
     S_FFMA_R            R18, R22, R22, R18, CTRL_WAIT_YLD(1, 13)
     S_BRA               .rq_ss_lp, PRED_P1, CTRL_ALU(5)
+%ifdef SASS_SM120
+.rq_ss_done:
+%endif
 
     ; Warp reduce sum_sq (R18)
     S_SHFL_BFLY         R22, R18, 16, CTRL_WR(0, 4)
@@ -222,6 +249,131 @@ k_rmsnorm_quant_q8_batch:
     S_MOV_R             R19, R0, CTRL_WAIT(1, 6)        ; off = tid
 
     ; Pass 2: normalize + per-32-block Q8_0 quantize -> out_q8 + out_sc
+%ifdef SASS_SM120
+    ; SM120: four Q8_0 blocks per trip (eight loads in flight) while
+    ; off + 768 < dim, each quantized exactly as in the one-block loop.
+    S_IADD3_I           R17, R19, 768, RZ, CTRL_ALU(6)
+    S_ISETP_U32_R       CMP_LT, P1, R17, R14, CTRL_YLD(13)
+    S_BRA               .rq_q_tail, PRED_NP1, CTRL_ALU(5)
+.rq_q4_lp:
+    S_IMAD_WIDE_U32_I   R12, R19, 4, R8, CTRL_WAIT(32, 6) ; &in_x[b, off] (wait prev STG rd bar 5)
+    S_IMAD_WIDE_U32_I   R32, R19, 4, R10, CTRL_ALU(6)   ; &norm_w[off]
+    S_LDG_E             R20, R12, 0, CTRL_WR(0, 1)
+    S_LDG_E             R21, R12, 1024, CTRL_WR(0, 1)
+    S_LDG_E             R22, R12, 2048, CTRL_WR(0, 1)
+    S_LDG_E             R23, R12, 3072, CTRL_WR(0, 1)
+    S_LDG_E             R24, R32, 0, CTRL_WR(1, 1)
+    S_LDG_E             R25, R32, 1024, CTRL_WR(1, 1)
+    S_LDG_E             R26, R32, 2048, CTRL_WR(1, 1)
+    S_LDG_E             R27, R32, 3072, CTRL_WR(1, 4)
+    S_IMAD_WIDE_U32_I   R28, R19, 1, R4, CTRL_ALU(6)    ; &out_q8[b, off]
+    S_SHF_R_U32_I       R30, R19, 5, CTRL_ALU(6)        ; blk = off >> 5
+    S_IMAD_WIDE_U32_I   R30, R30, 4, R6, CTRL_ALU(6)    ; &out_sc[b, blk]
+    S_FMUL_R            R20, R20, R18, CTRL_WAIT(3, 6)
+    S_FMUL_R            R20, R20, R24, CTRL_ALU(6)      ; val
+    S_FMAX_ABS_R        R34, RZ, R20, CTRL_ALU(6)
+    S_SHFL_BFLY         R35, R34, 16, CTRL_WR(2, 4)
+    S_FMAX_R            R34, R34, R35, CTRL_WAIT(4, 6)
+    S_SHFL_BFLY         R35, R34, 8, CTRL_WR(2, 4)
+    S_FMAX_R            R34, R34, R35, CTRL_WAIT(4, 6)
+    S_SHFL_BFLY         R35, R34, 4, CTRL_WR(2, 4)
+    S_FMAX_R            R34, R34, R35, CTRL_WAIT(4, 6)
+    S_SHFL_BFLY         R35, R34, 2, CTRL_WR(2, 4)
+    S_FMAX_R            R34, R34, R35, CTRL_WAIT(4, 6)
+    S_SHFL_BFLY         R35, R34, 1, CTRL_WR(2, 4)
+    S_FMAX_R            R34, R34, R35, CTRL_WAIT(4, 6)  ; amax
+    S_FMUL_I            R24, R34, F32_INV_127, CTRL_ALU(4) ; scale (w consumed)
+    S_MUFU              MUFU_RCP, R36, R34, CTRL_WR(3, 4)
+    S_FSETP_R           CMP_GT, P2, R34, RZ, CTRL_YLD(13)
+    S_STG_E             R30, 0, R24, CTRL_RD(5, 4), PRED_P5
+    S_FSEL_R            R36, R36, RZ, P2, CTRL_WAIT(8, 6)
+    S_FMUL_I            R36, R36, F32_127, CTRL_ALU(6)
+    S_FMUL_R            R20, R20, R36, CTRL_ALU(6)
+    S_F2I_S32_RN        R20, R20, CTRL_WR(4, 4)
+    S_IMIN_S32_I        R20, R20, 127, CTRL_WAIT(16, 6)
+    S_IMAX_S32_I        R20, R20, -127, CTRL_ALU(6)
+    S_STG_E_U8          R28, 0, R20, CTRL_RD(5, 4)
+    S_FMUL_R            R21, R21, R18, CTRL_ALU(6)
+    S_FMUL_R            R21, R21, R25, CTRL_ALU(6)      ; val
+    S_FMAX_ABS_R        R34, RZ, R21, CTRL_ALU(6)
+    S_SHFL_BFLY         R35, R34, 16, CTRL_WR(2, 4)
+    S_FMAX_R            R34, R34, R35, CTRL_WAIT(4, 6)
+    S_SHFL_BFLY         R35, R34, 8, CTRL_WR(2, 4)
+    S_FMAX_R            R34, R34, R35, CTRL_WAIT(4, 6)
+    S_SHFL_BFLY         R35, R34, 4, CTRL_WR(2, 4)
+    S_FMAX_R            R34, R34, R35, CTRL_WAIT(4, 6)
+    S_SHFL_BFLY         R35, R34, 2, CTRL_WR(2, 4)
+    S_FMAX_R            R34, R34, R35, CTRL_WAIT(4, 6)
+    S_SHFL_BFLY         R35, R34, 1, CTRL_WR(2, 4)
+    S_FMAX_R            R34, R34, R35, CTRL_WAIT(4, 6)  ; amax
+    S_FMUL_I            R25, R34, F32_INV_127, CTRL_ALU(4) ; scale (w consumed)
+    S_MUFU              MUFU_RCP, R36, R34, CTRL_WR(3, 4)
+    S_FSETP_R           CMP_GT, P2, R34, RZ, CTRL_YLD(13)
+    S_STG_E             R30, 32, R25, CTRL_RD(5, 4), PRED_P5
+    S_FSEL_R            R36, R36, RZ, P2, CTRL_WAIT(8, 6)
+    S_FMUL_I            R36, R36, F32_127, CTRL_ALU(6)
+    S_FMUL_R            R21, R21, R36, CTRL_ALU(6)
+    S_F2I_S32_RN        R21, R21, CTRL_WR(4, 4)
+    S_IMIN_S32_I        R21, R21, 127, CTRL_WAIT(16, 6)
+    S_IMAX_S32_I        R21, R21, -127, CTRL_ALU(6)
+    S_STG_E_U8          R28, 256, R21, CTRL_RD(5, 4)
+    S_FMUL_R            R22, R22, R18, CTRL_ALU(6)
+    S_FMUL_R            R22, R22, R26, CTRL_ALU(6)      ; val
+    S_FMAX_ABS_R        R34, RZ, R22, CTRL_ALU(6)
+    S_SHFL_BFLY         R35, R34, 16, CTRL_WR(2, 4)
+    S_FMAX_R            R34, R34, R35, CTRL_WAIT(4, 6)
+    S_SHFL_BFLY         R35, R34, 8, CTRL_WR(2, 4)
+    S_FMAX_R            R34, R34, R35, CTRL_WAIT(4, 6)
+    S_SHFL_BFLY         R35, R34, 4, CTRL_WR(2, 4)
+    S_FMAX_R            R34, R34, R35, CTRL_WAIT(4, 6)
+    S_SHFL_BFLY         R35, R34, 2, CTRL_WR(2, 4)
+    S_FMAX_R            R34, R34, R35, CTRL_WAIT(4, 6)
+    S_SHFL_BFLY         R35, R34, 1, CTRL_WR(2, 4)
+    S_FMAX_R            R34, R34, R35, CTRL_WAIT(4, 6)  ; amax
+    S_FMUL_I            R26, R34, F32_INV_127, CTRL_ALU(4) ; scale (w consumed)
+    S_MUFU              MUFU_RCP, R36, R34, CTRL_WR(3, 4)
+    S_FSETP_R           CMP_GT, P2, R34, RZ, CTRL_YLD(13)
+    S_STG_E             R30, 64, R26, CTRL_RD(5, 4), PRED_P5
+    S_FSEL_R            R36, R36, RZ, P2, CTRL_WAIT(8, 6)
+    S_FMUL_I            R36, R36, F32_127, CTRL_ALU(6)
+    S_FMUL_R            R22, R22, R36, CTRL_ALU(6)
+    S_F2I_S32_RN        R22, R22, CTRL_WR(4, 4)
+    S_IMIN_S32_I        R22, R22, 127, CTRL_WAIT(16, 6)
+    S_IMAX_S32_I        R22, R22, -127, CTRL_ALU(6)
+    S_STG_E_U8          R28, 512, R22, CTRL_RD(5, 4)
+    S_FMUL_R            R23, R23, R18, CTRL_ALU(6)
+    S_FMUL_R            R23, R23, R27, CTRL_ALU(6)      ; val
+    S_FMAX_ABS_R        R34, RZ, R23, CTRL_ALU(6)
+    S_SHFL_BFLY         R35, R34, 16, CTRL_WR(2, 4)
+    S_FMAX_R            R34, R34, R35, CTRL_WAIT(4, 6)
+    S_SHFL_BFLY         R35, R34, 8, CTRL_WR(2, 4)
+    S_FMAX_R            R34, R34, R35, CTRL_WAIT(4, 6)
+    S_SHFL_BFLY         R35, R34, 4, CTRL_WR(2, 4)
+    S_FMAX_R            R34, R34, R35, CTRL_WAIT(4, 6)
+    S_SHFL_BFLY         R35, R34, 2, CTRL_WR(2, 4)
+    S_FMAX_R            R34, R34, R35, CTRL_WAIT(4, 6)
+    S_SHFL_BFLY         R35, R34, 1, CTRL_WR(2, 4)
+    S_FMAX_R            R34, R34, R35, CTRL_WAIT(4, 6)  ; amax
+    S_FMUL_I            R27, R34, F32_INV_127, CTRL_ALU(4) ; scale (w consumed)
+    S_MUFU              MUFU_RCP, R36, R34, CTRL_WR(3, 4)
+    S_FSETP_R           CMP_GT, P2, R34, RZ, CTRL_YLD(13)
+    S_STG_E             R30, 96, R27, CTRL_RD(5, 4), PRED_P5
+    S_FSEL_R            R36, R36, RZ, P2, CTRL_WAIT(8, 6)
+    S_FMUL_I            R36, R36, F32_127, CTRL_ALU(6)
+    S_FMUL_R            R23, R23, R36, CTRL_ALU(6)
+    S_F2I_S32_RN        R23, R23, CTRL_WR(4, 4)
+    S_IMIN_S32_I        R23, R23, 127, CTRL_WAIT(16, 6)
+    S_IMAX_S32_I        R23, R23, -127, CTRL_ALU(6)
+    S_STG_E_U8          R28, 768, R23, CTRL_RD(5, 4)
+    S_IADD3_I           R19, R19, 1024, RZ, CTRL_ALU(6)
+    S_IADD3_I           R17, R19, 768, RZ, CTRL_ALU(6)
+    S_ISETP_U32_R       CMP_LT, P1, R17, R14, CTRL_YLD(13)
+    S_BRA               .rq_q4_lp, PRED_P1, CTRL_ALU(5)
+.rq_q_tail:
+    S_ISETP_U32_R       CMP_LT, P1, R19, R14, CTRL_YLD(13)
+    S_BRA               .rq_q_lp, PRED_P1, CTRL_ALU(5)
+    S_EXIT              PRED_PT, CTRL_ALU(5)
+%endif
 .rq_q_lp:
     S_IMAD_WIDE_U32_I   R20, R19, 4, R8, CTRL_WAIT(32, 6) ; &in_x[b, off] (wait prev STG.U8 rd bar 5)
     S_IMAD_WIDE_U32_I   R22, R19, 4, R10, CTRL_ALU(6)   ; &norm_w[off]
@@ -418,6 +570,158 @@ k_swiglu_quant_q8_batch:
     S_IMAD_WIDE_U32_I   R8, R15, 4, R8, CTRL_ALU(6)     ; gate_row
     S_IMAD_WIDE_U32_I   R10, R12, 4, R8, CTRL_ALU(6)    ; up_row
     S_MOV_R             R16, R0, CTRL_WAIT(1, 6)        ; off = tid
+%ifdef SASS_SM120
+    ; SM120: four Q8_0 blocks per trip (eight loads in flight) while
+    ; off + 768 < H, each computed exactly as in the one-block loop.
+    S_MOV_I             R14, F32_NEG_80, CTRL_ALU(1)
+    S_MOV_I             R15, F32_POS_80, CTRL_ALU(1)
+    S_IADD3_I           R13, R16, 768, RZ, CTRL_ALU(6)
+    S_ISETP_U32_R       CMP_LT, P1, R13, R12, CTRL_YLD(13)
+    S_BRA               .sq_tail, PRED_NP1, CTRL_ALU(5)
+.sq4_lp:
+    S_IMAD_WIDE_U32_I   R18, R16, 4, R8, CTRL_WAIT(8, 6) ; &gate (wait prev STG rd bar 3)
+    S_IMAD_WIDE_U32_I   R28, R16, 4, R10, CTRL_ALU(6)   ; &up
+    S_LDG_E             R20, R18, 0, CTRL_WR(0, 1)
+    S_LDG_E             R21, R18, 1024, CTRL_WR(0, 1)
+    S_LDG_E             R22, R18, 2048, CTRL_WR(0, 1)
+    S_LDG_E             R23, R18, 3072, CTRL_WR(0, 1)
+    S_LDG_E             R24, R28, 0, CTRL_WR(1, 1)
+    S_LDG_E             R25, R28, 1024, CTRL_WR(1, 1)
+    S_LDG_E             R26, R28, 2048, CTRL_WR(1, 1)
+    S_LDG_E             R27, R28, 3072, CTRL_WR(1, 4)
+    ; Store addresses once every load has landed (their address reads are done)
+    S_IMAD_WIDE_U32_I   R18, R16, 1, R4, CTRL_WAIT(3, 6) ; &out_q8[b, off]
+    S_SHF_R_U32_I       R28, R16, 5, CTRL_ALU(6)
+    S_IMAD_WIDE_U32_I   R28, R28, 4, R6, CTRL_ALU(6)    ; &out_sc[b, off >> 5]
+    S_FMUL_I            R30, R20, F32_NEG_LOG2E, CTRL_ALU(6)
+    S_FMAX_R            R30, R30, R14, CTRL_ALU(6)
+    S_FMIN_R            R30, R30, R15, CTRL_ALU(6)
+    S_MUFU              MUFU_EX2, R30, R30, CTRL_WR(2, 4)
+    S_FADD_I            R30, R30, F32_ONE, CTRL_WAIT(4, 6)
+    S_MUFU              MUFU_RCP, R30, R30, CTRL_WR(2, 4)
+    S_FMUL_R            R20, R20, R30, CTRL_WAIT(4, 6)  ; silu(g)
+    S_FMUL_R            R20, R20, R24, CTRL_ALU(6)     ; val = silu(g) * u
+    S_FMAX_ABS_R        R30, RZ, R20, CTRL_ALU(6)
+    S_SHFL_BFLY         R31, R30, 16, CTRL_WR(3, 4)
+    S_FMAX_R            R30, R30, R31, CTRL_WAIT(8, 6)
+    S_SHFL_BFLY         R31, R30, 8, CTRL_WR(3, 4)
+    S_FMAX_R            R30, R30, R31, CTRL_WAIT(8, 6)
+    S_SHFL_BFLY         R31, R30, 4, CTRL_WR(3, 4)
+    S_FMAX_R            R30, R30, R31, CTRL_WAIT(8, 6)
+    S_SHFL_BFLY         R31, R30, 2, CTRL_WR(3, 4)
+    S_FMAX_R            R30, R30, R31, CTRL_WAIT(8, 6)
+    S_SHFL_BFLY         R31, R30, 1, CTRL_WR(3, 4)
+    S_FMAX_R            R30, R30, R31, CTRL_WAIT(8, 6)  ; amax
+    S_FMUL_I            R24, R30, F32_INV_127, CTRL_ALU(4) ; scale (u consumed)
+    S_MUFU              MUFU_RCP, R17, R30, CTRL_WR(4, 4)
+    S_FSETP_R           CMP_GT, P2, R30, RZ, CTRL_YLD(13)
+    S_STG_E             R28, 0, R24, CTRL_RD(3, 4), PRED_P5
+    S_FSEL_R            R17, R17, RZ, P2, CTRL_WAIT(16, 6)
+    S_FMUL_I            R17, R17, F32_127, CTRL_ALU(6)
+    S_FMUL_R            R20, R20, R17, CTRL_ALU(6)
+    S_F2I_S32_RN        R20, R20, CTRL_WR(5, 4)
+    S_IMIN_S32_I        R20, R20, 127, CTRL_WAIT(32, 6)
+    S_IMAX_S32_I        R20, R20, -127, CTRL_ALU(6)
+    S_STG_E_U8          R18, 0, R20, CTRL_RD(3, 4)
+    S_FMUL_I            R30, R21, F32_NEG_LOG2E, CTRL_ALU(6)
+    S_FMAX_R            R30, R30, R14, CTRL_ALU(6)
+    S_FMIN_R            R30, R30, R15, CTRL_ALU(6)
+    S_MUFU              MUFU_EX2, R30, R30, CTRL_WR(2, 4)
+    S_FADD_I            R30, R30, F32_ONE, CTRL_WAIT(4, 6)
+    S_MUFU              MUFU_RCP, R30, R30, CTRL_WR(2, 4)
+    S_FMUL_R            R21, R21, R30, CTRL_WAIT(4, 6)  ; silu(g)
+    S_FMUL_R            R21, R21, R25, CTRL_ALU(6)     ; val = silu(g) * u
+    S_FMAX_ABS_R        R30, RZ, R21, CTRL_ALU(6)
+    S_SHFL_BFLY         R31, R30, 16, CTRL_WR(3, 4)
+    S_FMAX_R            R30, R30, R31, CTRL_WAIT(8, 6)
+    S_SHFL_BFLY         R31, R30, 8, CTRL_WR(3, 4)
+    S_FMAX_R            R30, R30, R31, CTRL_WAIT(8, 6)
+    S_SHFL_BFLY         R31, R30, 4, CTRL_WR(3, 4)
+    S_FMAX_R            R30, R30, R31, CTRL_WAIT(8, 6)
+    S_SHFL_BFLY         R31, R30, 2, CTRL_WR(3, 4)
+    S_FMAX_R            R30, R30, R31, CTRL_WAIT(8, 6)
+    S_SHFL_BFLY         R31, R30, 1, CTRL_WR(3, 4)
+    S_FMAX_R            R30, R30, R31, CTRL_WAIT(8, 6)  ; amax
+    S_FMUL_I            R25, R30, F32_INV_127, CTRL_ALU(4) ; scale (u consumed)
+    S_MUFU              MUFU_RCP, R17, R30, CTRL_WR(4, 4)
+    S_FSETP_R           CMP_GT, P2, R30, RZ, CTRL_YLD(13)
+    S_STG_E             R28, 32, R25, CTRL_RD(3, 4), PRED_P5
+    S_FSEL_R            R17, R17, RZ, P2, CTRL_WAIT(16, 6)
+    S_FMUL_I            R17, R17, F32_127, CTRL_ALU(6)
+    S_FMUL_R            R21, R21, R17, CTRL_ALU(6)
+    S_F2I_S32_RN        R21, R21, CTRL_WR(5, 4)
+    S_IMIN_S32_I        R21, R21, 127, CTRL_WAIT(32, 6)
+    S_IMAX_S32_I        R21, R21, -127, CTRL_ALU(6)
+    S_STG_E_U8          R18, 256, R21, CTRL_RD(3, 4)
+    S_FMUL_I            R30, R22, F32_NEG_LOG2E, CTRL_ALU(6)
+    S_FMAX_R            R30, R30, R14, CTRL_ALU(6)
+    S_FMIN_R            R30, R30, R15, CTRL_ALU(6)
+    S_MUFU              MUFU_EX2, R30, R30, CTRL_WR(2, 4)
+    S_FADD_I            R30, R30, F32_ONE, CTRL_WAIT(4, 6)
+    S_MUFU              MUFU_RCP, R30, R30, CTRL_WR(2, 4)
+    S_FMUL_R            R22, R22, R30, CTRL_WAIT(4, 6)  ; silu(g)
+    S_FMUL_R            R22, R22, R26, CTRL_ALU(6)     ; val = silu(g) * u
+    S_FMAX_ABS_R        R30, RZ, R22, CTRL_ALU(6)
+    S_SHFL_BFLY         R31, R30, 16, CTRL_WR(3, 4)
+    S_FMAX_R            R30, R30, R31, CTRL_WAIT(8, 6)
+    S_SHFL_BFLY         R31, R30, 8, CTRL_WR(3, 4)
+    S_FMAX_R            R30, R30, R31, CTRL_WAIT(8, 6)
+    S_SHFL_BFLY         R31, R30, 4, CTRL_WR(3, 4)
+    S_FMAX_R            R30, R30, R31, CTRL_WAIT(8, 6)
+    S_SHFL_BFLY         R31, R30, 2, CTRL_WR(3, 4)
+    S_FMAX_R            R30, R30, R31, CTRL_WAIT(8, 6)
+    S_SHFL_BFLY         R31, R30, 1, CTRL_WR(3, 4)
+    S_FMAX_R            R30, R30, R31, CTRL_WAIT(8, 6)  ; amax
+    S_FMUL_I            R26, R30, F32_INV_127, CTRL_ALU(4) ; scale (u consumed)
+    S_MUFU              MUFU_RCP, R17, R30, CTRL_WR(4, 4)
+    S_FSETP_R           CMP_GT, P2, R30, RZ, CTRL_YLD(13)
+    S_STG_E             R28, 64, R26, CTRL_RD(3, 4), PRED_P5
+    S_FSEL_R            R17, R17, RZ, P2, CTRL_WAIT(16, 6)
+    S_FMUL_I            R17, R17, F32_127, CTRL_ALU(6)
+    S_FMUL_R            R22, R22, R17, CTRL_ALU(6)
+    S_F2I_S32_RN        R22, R22, CTRL_WR(5, 4)
+    S_IMIN_S32_I        R22, R22, 127, CTRL_WAIT(32, 6)
+    S_IMAX_S32_I        R22, R22, -127, CTRL_ALU(6)
+    S_STG_E_U8          R18, 512, R22, CTRL_RD(3, 4)
+    S_FMUL_I            R30, R23, F32_NEG_LOG2E, CTRL_ALU(6)
+    S_FMAX_R            R30, R30, R14, CTRL_ALU(6)
+    S_FMIN_R            R30, R30, R15, CTRL_ALU(6)
+    S_MUFU              MUFU_EX2, R30, R30, CTRL_WR(2, 4)
+    S_FADD_I            R30, R30, F32_ONE, CTRL_WAIT(4, 6)
+    S_MUFU              MUFU_RCP, R30, R30, CTRL_WR(2, 4)
+    S_FMUL_R            R23, R23, R30, CTRL_WAIT(4, 6)  ; silu(g)
+    S_FMUL_R            R23, R23, R27, CTRL_ALU(6)     ; val = silu(g) * u
+    S_FMAX_ABS_R        R30, RZ, R23, CTRL_ALU(6)
+    S_SHFL_BFLY         R31, R30, 16, CTRL_WR(3, 4)
+    S_FMAX_R            R30, R30, R31, CTRL_WAIT(8, 6)
+    S_SHFL_BFLY         R31, R30, 8, CTRL_WR(3, 4)
+    S_FMAX_R            R30, R30, R31, CTRL_WAIT(8, 6)
+    S_SHFL_BFLY         R31, R30, 4, CTRL_WR(3, 4)
+    S_FMAX_R            R30, R30, R31, CTRL_WAIT(8, 6)
+    S_SHFL_BFLY         R31, R30, 2, CTRL_WR(3, 4)
+    S_FMAX_R            R30, R30, R31, CTRL_WAIT(8, 6)
+    S_SHFL_BFLY         R31, R30, 1, CTRL_WR(3, 4)
+    S_FMAX_R            R30, R30, R31, CTRL_WAIT(8, 6)  ; amax
+    S_FMUL_I            R27, R30, F32_INV_127, CTRL_ALU(4) ; scale (u consumed)
+    S_MUFU              MUFU_RCP, R17, R30, CTRL_WR(4, 4)
+    S_FSETP_R           CMP_GT, P2, R30, RZ, CTRL_YLD(13)
+    S_STG_E             R28, 96, R27, CTRL_RD(3, 4), PRED_P5
+    S_FSEL_R            R17, R17, RZ, P2, CTRL_WAIT(16, 6)
+    S_FMUL_I            R17, R17, F32_127, CTRL_ALU(6)
+    S_FMUL_R            R23, R23, R17, CTRL_ALU(6)
+    S_F2I_S32_RN        R23, R23, CTRL_WR(5, 4)
+    S_IMIN_S32_I        R23, R23, 127, CTRL_WAIT(32, 6)
+    S_IMAX_S32_I        R23, R23, -127, CTRL_ALU(6)
+    S_STG_E_U8          R18, 768, R23, CTRL_RD(3, 4)
+    S_IADD3_I           R16, R16, 1024, RZ, CTRL_ALU(6)
+    S_IADD3_I           R13, R16, 768, RZ, CTRL_ALU(6)
+    S_ISETP_U32_R       CMP_LT, P1, R13, R12, CTRL_YLD(13)
+    S_BRA               .sq4_lp, PRED_P1, CTRL_ALU(5)
+.sq_tail:
+    S_ISETP_U32_R       CMP_LT, P1, R16, R12, CTRL_YLD(13)
+    S_BRA               .sq_lp, PRED_P1, CTRL_ALU(5)
+    S_EXIT              PRED_PT, CTRL_ALU(5)
+%endif
 .sq_lp:
     S_IMAD_WIDE_U32_I   R18, R16, 4, R8, CTRL_WAIT(8, 6) ; wait prev STG rd bar 3
     S_IMAD_WIDE_U32_I   R20, R16, 4, R10, CTRL_ALU(6)
