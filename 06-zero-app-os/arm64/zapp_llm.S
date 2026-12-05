@@ -120,6 +120,30 @@
     .equ BRMS_EPS,        0x20
     .equ BRMS_SIZE,       0x28
 
+/* ---- DecodeMatvecJob (matvec-worker job, 40 bytes) - m4o ---- */
+    .equ DMV_W,          0x00
+    .equ DMV_QX0,        0x08
+    .equ DMV_OUT,        0x10
+    .equ DMV_ROWS,       0x18
+    .equ DMV_NB32,       0x1C
+    .equ DMV_ADD_RES,    0x20
+    .equ DMV_NTA,        0x24
+    .equ DMV_SIZE,       0x28
+
+/* ---- DecodeQkvJob (QKV-projection worker job, 72 bytes) - m4o ---- */
+    .equ DQKV_WQ,        0x00
+    .equ DQKV_WK,        0x08
+    .equ DQKV_WV,        0x10
+    .equ DQKV_QX0,       0x18
+    .equ DQKV_Q_OUT,     0x20
+    .equ DQKV_K_OUT,     0x28
+    .equ DQKV_V_OUT,     0x30
+    .equ DQKV_DIM,       0x38
+    .equ DQKV_KV_DIM,    0x3C
+    .equ DQKV_NB32,      0x40
+    .equ DQKV_NTA,       0x44
+    .equ DQKV_SIZE,      0x48
+
 /* ARENA_ALLOC st, field, ptr, size — 64B-aligned bump (x86 463-468):
  *   ptr = (ptr + 63) & ~63 ; *st.field = ptr ; ptr += size.
  *   ARM64: add #63 ; bic #63  (== and #-64, but #63 is a clean bitmask). */
@@ -736,6 +760,127 @@ matvec_q8_0_slice:
     ldp     x19, x20, [sp], #96
     ret
 .Lmv_empty:
+    ret
+
+/* ---------------------------------------------------------------------------
+ * decode_matvec_worker(tid w0, nthreads w1, job x2) - forward-pass worker (m4o).
+ * SECOND worker + first matvec-based one: COMPUTE_RANGE partitions DMV_ROWS and
+ * the WHOLE slice runs in ONE matvec_q8_0_slice call (matvec loops rows [r0,r1)
+ * internally, so no per-row bl here).  add_res/nta come from the job.  Frame
+ * 16: x19 (job) + x30 saved (retro #102 - the internal bl rewrites x30); r0/r1
+ * land in caller-saved x9/x11 and are copied to w3/w4 before the bl. */
+    .globl decode_matvec_worker
+decode_matvec_worker:
+    stp     x19, x30, [sp, #-16]!
+    mov     x19, x2                        /* job */
+    ldr     w8, [x19, #DMV_ROWS]
+    COMPUTE_RANGE x8, x0, x1, x9, x11, x10 /* r0=x9, r1=x11 */
+    ldr     x0, [x19, #DMV_W]
+    ldr     x1, [x19, #DMV_QX0]
+    ldr     x2, [x19, #DMV_OUT]
+    mov     w3, w9                         /* r0 */
+    mov     w4, w11                        /* r1 */
+    ldr     w5, [x19, #DMV_NB32]
+    ldr     w6, [x19, #DMV_ADD_RES]
+    ldr     w7, [x19, #DMV_NTA]
+    bl      matvec_q8_0_slice
+    ldp     x19, x30, [sp], #16
+    ret
+
+
+/* ---------------------------------------------------------------------------
+ * decode_qkv_worker(tid w0, nthreads w1, job x2) - forward-pass worker (m4o).
+ * Projects the thread's slice of the COMBINED QKV row space [0, dim+2*kv_dim)
+ * into Q/K/V: Q=rows[0,dim), K=rows[dim,dim+kv_dim), V=rows[dim+kv_dim,..).
+ * COMPUTE_RANGE partitions [0,total) into [r0,r1) kept in CALLEE-SAVED x23/x24
+ * (matvec preserves x19-x28, so they survive the three bls); each band takes
+ * the intersection of [r0,r1) with its row range and calls matvec_q8_0_slice
+ * with LOCAL indices (band start subtracted).  add_res=0 (overwrite), nta from
+ * job.  Frame 64: x19-x24 + x30 saved (retro #102).  Scratch x8/x9/x10 are
+ * caller-saved and recomputed per band. */
+    .globl decode_qkv_worker
+decode_qkv_worker:
+    stp     x19, x20, [sp, #-64]!
+    stp     x21, x22, [sp, #16]
+    stp     x23, x24, [sp, #32]
+    str     x30, [sp, #48]
+    mov     x19, x2                        /* job */
+    ldr     w20, [x19, #DQKV_DIM]
+    ldr     w21, [x19, #DQKV_KV_DIM]
+    add     w22, w20, w21, lsl #1          /* total = dim + 2*kv_dim */
+    COMPUTE_RANGE x22, x0, x1, x23, x24, x8 /* r0=x23, r1=x24 */
+    /* --- Q band: [r0, min(r1, dim)) --- */
+    cmp     x23, x20
+    b.ge    .Lqkv_k
+    mov     w8, w24
+    cmp     x8, x20
+    b.le    .Lqkv_qhi
+    mov     w8, w20                        /* min(r1, dim) */
+.Lqkv_qhi:
+    ldr     x0, [x19, #DQKV_WQ]
+    ldr     x1, [x19, #DQKV_QX0]
+    ldr     x2, [x19, #DQKV_Q_OUT]
+    mov     w3, w23
+    mov     w4, w8
+    ldr     w5, [x19, #DQKV_NB32]
+    mov     w6, wzr
+    ldr     w7, [x19, #DQKV_NTA]
+    bl      matvec_q8_0_slice
+    /* --- K band: [max(r0,dim), min(r1,dim+kv_dim)) - dim --- */
+.Lqkv_k:
+    add     w9, w20, w21                   /* dim + kv_dim */
+    cmp     x24, x20
+    b.le    .Lqkv_v
+    cmp     x23, x9
+    b.ge    .Lqkv_v
+    mov     w8, w23
+    cmp     x8, x20
+    b.ge    .Lqkv_klo
+    mov     w8, w20
+.Lqkv_klo:
+    sub     w8, w8, w20                    /* kr0 */
+    mov     w10, w24
+    cmp     x10, x9
+    b.le    .Lqkv_khi
+    mov     w10, w9
+.Lqkv_khi:
+    sub     w10, w10, w20                  /* kr1 */
+    ldr     x0, [x19, #DQKV_WK]
+    ldr     x1, [x19, #DQKV_QX0]
+    ldr     x2, [x19, #DQKV_K_OUT]
+    mov     w3, w8
+    mov     w4, w10
+    ldr     w5, [x19, #DQKV_NB32]
+    mov     w6, wzr
+    ldr     w7, [x19, #DQKV_NTA]
+    bl      matvec_q8_0_slice
+    /* --- V band: [max(r0,dim+kv_dim), r1) - (dim+kv_dim) --- */
+.Lqkv_v:
+    add     w9, w20, w21                   /* dim + kv_dim (V start) */
+    cmp     x24, x9
+    b.le    .Lqkv_done
+    mov     w8, w23
+    cmp     x8, x9
+    b.ge    .Lqkv_vlo
+    mov     w8, w9
+.Lqkv_vlo:
+    sub     w8, w8, w9                     /* vr0 */
+    mov     w10, w24
+    sub     w10, w10, w9                   /* vr1 */
+    ldr     x0, [x19, #DQKV_WV]
+    ldr     x1, [x19, #DQKV_QX0]
+    ldr     x2, [x19, #DQKV_V_OUT]
+    mov     w3, w8
+    mov     w4, w10
+    ldr     w5, [x19, #DQKV_NB32]
+    mov     w6, wzr
+    ldr     w7, [x19, #DQKV_NTA]
+    bl      matvec_q8_0_slice
+.Lqkv_done:
+    ldr     x30, [sp, #48]
+    ldp     x23, x24, [sp, #32]
+    ldp     x21, x22, [sp, #16]
+    ldp     x19, x20, [sp], #64
     ret
 
     .section .bss

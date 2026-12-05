@@ -498,6 +498,138 @@ full_resume:
     bl      write_cstr
 .mv_done:
 
+    /* ===== milestone 4o - decode_matvec_worker + decode_qkv_worker golden =====
+     * The two matvec-based forward-pass workers (tid w0, nthreads w1, job x2).
+     * decode_matvec_worker: COMPUTE_RANGE over DMV_ROWS then ONE matvec call
+     * (matvec loops rows internally).  decode_qkv_worker: splits the combined
+     * QKV space [0, dim+2*kv_dim) into Q/K/V bands, one matvec per band with
+     * LOCAL row indices.  Both tested single-thread (tid=0/nthreads=1 -> full
+     * range), reusing t_mv_w (4 BlockQ8_0 rows) + t_dot_x (ActQ8_0 nb32=2);
+     * WQ=WK=WV=t_mv_w so Q=[206,332,128,143], K=V=[206,332] (m4n goldens).
+     * Job-field offsets are zapp_llm.S .equ (DMV_ / DQKV_ offsets, literal here). */
+    msr     DAIFSet, #2
+
+    /* decode_matvec_worker: ROWS=4, nb32=2, add_res=0, nta=0 -> [206,332,128,143] */
+    adrp    x2, t_dm_job
+    add     x2, x2, :lo12:t_dm_job
+    adrp    x3, t_mv_w
+    add     x3, x3, :lo12:t_mv_w
+    str     x3, [x2, #0x00]                /* DMV_W */
+    adrp    x3, t_dot_x
+    add     x3, x3, :lo12:t_dot_x
+    str     x3, [x2, #0x08]                /* DMV_QX0 */
+    adrp    x3, t_dm_out
+    add     x3, x3, :lo12:t_dm_out
+    str     x3, [x2, #0x10]                /* DMV_OUT */
+    mov     w3, #4
+    str     w3, [x2, #0x18]                /* DMV_ROWS */
+    mov     w3, #2
+    str     w3, [x2, #0x1C]                /* DMV_NB32 */
+    mov     w3, #0
+    str     w3, [x2, #0x20]                /* DMV_ADD_RES */
+    str     w3, [x2, #0x24]                /* DMV_NTA */
+    mov     w0, wzr
+    mov     w1, #1
+    bl      decode_matvec_worker
+    adrp    x3, t_dm_out
+    add     x3, x3, :lo12:t_dm_out
+    ldr     w4, [x3]
+    ldr     w5, =0x434E0000
+    cmp     w4, w5
+    b.ne    .dw_fail
+    ldr     w4, [x3, #4]
+    ldr     w5, =0x43A60000
+    cmp     w4, w5
+    b.ne    .dw_fail
+    ldr     w4, [x3, #8]
+    ldr     w5, =0x43000000
+    cmp     w4, w5
+    b.ne    .dw_fail
+    ldr     w4, [x3, #12]
+    ldr     w5, =0x430F0000
+    cmp     w4, w5
+    b.ne    .dw_fail
+
+    /* decode_qkv_worker: DIM=4, KV_DIM=2, nb32=2, WQ=WK=WV=t_mv_w */
+    adrp    x2, t_qkv_job
+    add     x2, x2, :lo12:t_qkv_job
+    adrp    x3, t_mv_w
+    add     x3, x3, :lo12:t_mv_w
+    str     x3, [x2, #0x00]                /* DQKV_WQ */
+    str     x3, [x2, #0x08]                /* DQKV_WK */
+    str     x3, [x2, #0x10]                /* DQKV_WV */
+    adrp    x3, t_dot_x
+    add     x3, x3, :lo12:t_dot_x
+    str     x3, [x2, #0x18]                /* DQKV_QX0 */
+    adrp    x3, t_qkv_q
+    add     x3, x3, :lo12:t_qkv_q
+    str     x3, [x2, #0x20]                /* DQKV_Q_OUT */
+    adrp    x3, t_qkv_k
+    add     x3, x3, :lo12:t_qkv_k
+    str     x3, [x2, #0x28]                /* DQKV_K_OUT */
+    adrp    x3, t_qkv_v
+    add     x3, x3, :lo12:t_qkv_v
+    str     x3, [x2, #0x30]                /* DQKV_V_OUT */
+    mov     w3, #4
+    str     w3, [x2, #0x38]                /* DQKV_DIM */
+    mov     w3, #2
+    str     w3, [x2, #0x3C]                /* DQKV_KV_DIM */
+    mov     w3, #2
+    str     w3, [x2, #0x40]                /* DQKV_NB32 */
+    mov     w3, #0
+    str     w3, [x2, #0x44]                /* DQKV_NTA */
+    mov     w0, wzr
+    mov     w1, #1
+    bl      decode_qkv_worker
+    adrp    x3, t_qkv_q
+    add     x3, x3, :lo12:t_qkv_q
+    ldr     w4, [x3]
+    ldr     w5, =0x434E0000
+    cmp     w4, w5
+    b.ne    .dw_fail
+    ldr     w4, [x3, #4]
+    ldr     w5, =0x43A60000
+    cmp     w4, w5
+    b.ne    .dw_fail
+    ldr     w4, [x3, #8]
+    ldr     w5, =0x43000000
+    cmp     w4, w5
+    b.ne    .dw_fail
+    ldr     w4, [x3, #12]
+    ldr     w5, =0x430F0000
+    cmp     w4, w5
+    b.ne    .dw_fail
+    adrp    x3, t_qkv_k
+    add     x3, x3, :lo12:t_qkv_k
+    ldr     w4, [x3]
+    ldr     w5, =0x434E0000
+    cmp     w4, w5
+    b.ne    .dw_fail
+    ldr     w4, [x3, #4]
+    ldr     w5, =0x43A60000
+    cmp     w4, w5
+    b.ne    .dw_fail
+    adrp    x3, t_qkv_v
+    add     x3, x3, :lo12:t_qkv_v
+    ldr     w4, [x3]
+    ldr     w5, =0x434E0000
+    cmp     w4, w5
+    b.ne    .dw_fail
+    ldr     w4, [x3, #4]
+    ldr     w5, =0x43A60000
+    cmp     w4, w5
+    b.ne    .dw_fail
+
+    adrp    x0, msg_dw_ok
+    add     x0, x0, :lo12:msg_dw_ok
+    bl      write_cstr
+    b       .dw_done
+.dw_fail:
+    adrp    x0, msg_dw_fail
+    add     x0, x0, :lo12:msg_dw_fail
+    bl      write_cstr
+.dw_done:
+
     /* ===== milestone 4h — NEON inference-kernel numerical golden =====
      * 06's zapp_llm port will build on shared/arm64 math.o + matmul.o
      * (NEON ports of shared/math.asm + matmul.asm; ARMv8.0 baseline /
@@ -933,6 +1065,30 @@ t_brms_job:
 t_mv_out:
     .space 16                              /* matvec out (4 f32) - m4n GEMV golden */
 
+    .align 4
+t_dm_out:
+    .space 16                              /* decode_matvec_worker out (4 f32) - m4o */
+
+    .align 3
+t_dm_job:
+    .space 40                              /* DecodeMatvecJob (DMV_SIZE) - m4o */
+
+    .align 4
+t_qkv_q:
+    .space 16                              /* decode_qkv Q out (4 f32) - m4o */
+
+    .align 3
+t_qkv_k:
+    .space 8                               /* decode_qkv K out (2 f32) - m4o */
+
+    .align 3
+t_qkv_v:
+    .space 8                               /* decode_qkv V out (2 f32) - m4o */
+
+    .align 3
+t_qkv_job:
+    .space 72                              /* DecodeQkvJob (DQKV_SIZE) - m4o */
+
 .section .rodata
 msg_km3:   .asciz "ZERO-APP-OS ARM64 kernel_main (milestone 3: GIC timer PPI 27 - first interrupts)\n"
 msg_irq:   .asciz "timer IRQ count = "
@@ -1065,3 +1221,7 @@ t_mv_w:                                      /* BlockQ8_0: 4 rows x 68B (row_str
     .byte 3,4,1,2,3,4,1,2,3,4,1,2,3,4,0,52
     .byte 1,2,3,1,2,3,1,2,3,1,2,3,1,2,3,1
     .byte 2,3,1,2,3,1,2,3,1,2,3,1,2,3,1,2
+
+/* ---- milestone 4o: decode worker golden messages ---- */
+msg_dw_ok:          .asciz "decode_matvec_worker + decode_qkv_worker golden OK (QKV projection)\n"
+msg_dw_fail:        .asciz "decode worker FAIL (matvec/qkv)\n"
