@@ -630,6 +630,73 @@ full_resume:
     bl      write_cstr
 .dw_done:
 
+    /* ===== milestone 4p - decode_lmhead_worker golden =====
+     * LM-head argmax: COMPUTE_RANGE over DLM_VOCAB, max-dot search via
+     * dot_q8_0_q8_0_x2 pair loop + dot_q8_0_q8_0 tail.  Reuses t_mv_w
+     * (4 BlockQ8_0 rows, dots [206,332,128,143]) + t_dot_x.  Two calls:
+     *   VOCAB=4 tid=0 nt=1 -> range [0,4), 2 pairs, argmax=332@1
+     *   VOCAB=3 tid=0 nt=2 -> range [0,1) via COMPUTE_RANGE(3,0,2), tail
+     *                         path, argmax=206@0 (tail wins for this thread)
+     * Slot is inline in the job at +DLM_SLOTS(0x40): slot[0]=best_v f32,
+     * slot[4]=best_i i32.  Golden bits 332.0=0x43A60000, 206.0=0x434E0000.
+     * Offsets are zapp_llm.S .equ (DLM_ / literal here). */
+    msr     DAIFSet, #2
+
+    /* call 1: VOCAB=4, tid=0, nthreads=1 -> slot[0]=(332.0, 1) */
+    adrp    x2, t_lm_job
+    add     x2, x2, :lo12:t_lm_job
+    adrp    x3, t_mv_w
+    add     x3, x3, :lo12:t_mv_w
+    str     x3, [x2, #0x00]                /* DLM_W */
+    adrp    x3, t_dot_x
+    add     x3, x3, :lo12:t_dot_x
+    str     x3, [x2, #0x08]                /* DLM_QX0 */
+    mov     w3, #4
+    str     w3, [x2, #0x10]                /* DLM_VOCAB */
+    mov     w3, #2
+    str     w3, [x2, #0x14]                /* DLM_NB32 */
+    mov     w0, wzr
+    mov     w1, #1
+    bl      decode_lmhead_worker
+    adrp    x3, t_lm_job
+    add     x3, x3, :lo12:t_lm_job
+    add     x3, x3, #0x40                  /* slot[0] */
+    ldr     w4, [x3]
+    ldr     w5, =0x43A60000
+    cmp     w4, w5
+    b.ne    .lm_fail
+    ldr     w4, [x3, #4]
+    cmp     w4, #1
+    b.ne    .lm_fail
+
+    /* call 2: VOCAB=3, tid=0, nthreads=2 -> slot[0]=(206.0, 0) tail path */
+    adrp    x2, t_lm_job
+    add     x2, x2, :lo12:t_lm_job
+    mov     w3, #3
+    str     w3, [x2, #0x10]                /* DLM_VOCAB=3 */
+    mov     w0, wzr
+    mov     w1, #2
+    bl      decode_lmhead_worker
+    adrp    x3, t_lm_job
+    add     x3, x3, :lo12:t_lm_job
+    add     x3, x3, #0x40
+    ldr     w4, [x3]
+    ldr     w5, =0x434E0000
+    cmp     w4, w5
+    b.ne    .lm_fail
+    ldr     w4, [x3, #4]
+    cbnz    w4, .lm_fail
+
+    adrp    x0, msg_lm_ok
+    add     x0, x0, :lo12:msg_lm_ok
+    bl      write_cstr
+    b       .lm_done
+.lm_fail:
+    adrp    x0, msg_lm_fail
+    add     x0, x0, :lo12:msg_lm_fail
+    bl      write_cstr
+.lm_done:
+
     /* ===== milestone 4h — NEON inference-kernel numerical golden =====
      * 06's zapp_llm port will build on shared/arm64 math.o + matmul.o
      * (NEON ports of shared/math.asm + matmul.asm; ARMv8.0 baseline /
@@ -1089,6 +1156,10 @@ t_qkv_v:
 t_qkv_job:
     .space 72                              /* DecodeQkvJob (DQKV_SIZE) - m4o */
 
+    .align 3
+t_lm_job:
+    .space 128                             /* DecodeLmHeadJob fields + slot[0] (DLM_SLOTS+64) - m4p */
+
 .section .rodata
 msg_km3:   .asciz "ZERO-APP-OS ARM64 kernel_main (milestone 3: GIC timer PPI 27 - first interrupts)\n"
 msg_irq:   .asciz "timer IRQ count = "
@@ -1225,3 +1296,7 @@ t_mv_w:                                      /* BlockQ8_0: 4 rows x 68B (row_str
 /* ---- milestone 4o: decode worker golden messages ---- */
 msg_dw_ok:          .asciz "decode_matvec_worker + decode_qkv_worker golden OK (QKV projection)\n"
 msg_dw_fail:        .asciz "decode worker FAIL (matvec/qkv)\n"
+
+/* ---- milestone 4p: decode_lmhead_worker golden message ---- */
+msg_lm_ok:          .asciz "decode_lmhead_worker golden OK (LM-head argmax 332@1 / 206@0 tail)\n"
+msg_lm_fail:        .asciz "decode_lmhead FAIL (argmax)\n"

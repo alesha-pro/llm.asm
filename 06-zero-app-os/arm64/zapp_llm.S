@@ -144,6 +144,14 @@
     .equ DQKV_NTA,       0x44
     .equ DQKV_SIZE,      0x48
 
+/* ---- DecodeLmHeadJob (LM-head argmax worker: fields + 32 inline slots) - m4p ---- */
+    .equ DLM_W,          0x00
+    .equ DLM_QX0,        0x08
+    .equ DLM_VOCAB,      0x10
+    .equ DLM_NB32,       0x14
+    .equ DLM_SLOTS,      0x40
+    .equ DLM_SIZE,       0x840
+
 /* ARENA_ALLOC st, field, ptr, size — 64B-aligned bump (x86 463-468):
  *   ptr = (ptr + 63) & ~63 ; *st.field = ptr ; ptr += size.
  *   ARM64: add #63 ; bic #63  (== and #-64, but #63 is a clean bitmask). */
@@ -881,6 +889,91 @@ decode_qkv_worker:
     ldp     x23, x24, [sp, #32]
     ldp     x21, x22, [sp, #16]
     ldp     x19, x20, [sp], #64
+    ret
+
+
+/* ---------------------------------------------------------------------------
+ * decode_lmhead_worker(tid w0, nthreads w1, job x2) - forward-pass worker (m4p).
+ * LM-head argmax: COMPUTE_RANGE partitions DLM_VOCAB into [r0,r1); the thread
+ * finds max dot(W_row, qx0) over its rows via a dot_q8_0_q8_0_x2 pair loop +
+ * dot_q8_0_q8_0 scalar tail (same shape as matvec_q8_0_slice, but tracking
+ * best_v/best_i instead of storing).  Result -> inline ArgmaxSlot at
+ * job + DLM_SLOTS + tid*64 (slot[0]=best_v f32, slot[4]=best_i i32).
+ * best_i lives in callee-saved x27; best_v in a stack slot [sp,#80] because
+ * dot_x2 uses v8-v15 as temps + v16/v17 as accumulators (no callee-saved
+ * vector survives a bl unscathed).  Frame 96: x19-x27 + x30 (retro #102). */
+    .globl decode_lmhead_worker
+decode_lmhead_worker:
+    stp     x19, x20, [sp, #-96]!
+    stp     x21, x22, [sp, #16]
+    stp     x23, x24, [sp, #32]
+    stp     x25, x26, [sp, #48]
+    stp     x27, x30, [sp, #64]
+    mov     x19, x2                        /* job */
+    mov     x20, x0                        /* tid */
+    ldr     w8, [x19, #DLM_VOCAB]
+    COMPUTE_RANGE x8, x0, x1, x23, x24, x9 /* r0=x23, r1=x24 */
+    ldr     w26, [x19, #DLM_NB32]          /* nb32 */
+    mov     w8, #BLOCK_Q8_0_SIZE
+    mul     x25, x26, x8                   /* row_stride */
+    ldr     x21, [x19, #DLM_W]
+    mov     x8, x23
+    mul     x8, x8, x25
+    add     x21, x21, x8                   /* w_ptr = W + r0*stride */
+    ldr     x22, [x19, #DLM_QX0]           /* qx0 */
+    ldr     s0, =0xF149F2CA                /* best_v = -1e30 */
+    str     s0, [sp, #80]
+    mov     x27, x23                       /* best_i = r0 */
+.Llm_pair:
+    add     x8, x23, #1
+    cmp     x8, x24
+    b.ge    .Llm_tail
+    mov     x0, x21
+    mov     x1, x21
+    add     x1, x1, x25                    /* W1 = w_ptr + stride */
+    mov     x2, x22
+    mov     x3, x26
+    bl      dot_q8_0_q8_0_x2               /* s0=dot0, s1=dot1 */
+    ldr     s2, [sp, #80]
+    fcmp    s0, s2
+    b.le    .Llm_chk1
+    str     s0, [sp, #80]                  /* best_v = dot0 */
+    mov     x27, x23                       /* best_i = r */
+.Llm_chk1:
+    ldr     s2, [sp, #80]
+    fcmp    s1, s2
+    b.le    .Llm_next
+    str     s1, [sp, #80]                  /* best_v = dot1 */
+    add     x27, x23, #1                   /* best_i = r+1 */
+.Llm_next:
+    add     x21, x21, x25, lsl #1          /* w_ptr += 2*stride */
+    add     x23, x23, #2
+    b       .Llm_pair
+.Llm_tail:
+    cmp     x23, x24
+    b.ge    .Llm_store
+    mov     x0, x21
+    mov     x1, x22
+    mov     x2, x26
+    bl      dot_q8_0_q8_0                  /* s0=dot */
+    ldr     s2, [sp, #80]
+    fcmp    s0, s2
+    b.le    .Llm_store
+    str     s0, [sp, #80]
+    mov     x27, x23
+.Llm_store:
+    add     x8, x19, #DLM_SLOTS            /* job + 0x40 (inline slot array) */
+    mov     x9, x20
+    lsl     x9, x9, #6                     /* tid*64 */
+    add     x8, x8, x9
+    ldr     s0, [sp, #80]
+    str     s0, [x8]                       /* slot[0] = best_v */
+    str     w27, [x8, #4]                  /* slot[4] = best_i */
+    ldp     x27, x30, [sp, #64]
+    ldp     x25, x26, [sp, #48]
+    ldp     x23, x24, [sp, #32]
+    ldp     x21, x22, [sp, #16]
+    ldp     x19, x20, [sp], #96
     ret
 
     .section .bss
