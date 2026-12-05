@@ -49,6 +49,7 @@
 %define IOCTL_UVM_REGISTER_GPU              0x00000025
 %define IOCTL_UVM_REGISTER_GPU_VASPACE      0x00000019
 %define IOCTL_UVM_REGISTER_CHANNEL          0x0000001b
+%define IOCTL_UVM_ENABLE_PEER_ACCESS        0x0000001d
 %define IOCTL_UVM_CREATE_EXTERNAL_RANGE     0x00000049
 %define IOCTL_UVM_MAP_EXTERNAL_ALLOCATION   0x00000021
 %define IOCTL_UVM_FREE                      0x00000022
@@ -248,6 +249,11 @@
 %define UVM_EXTRANGE_BASE       0
 %define UVM_EXTRANGE_LENGTH     8
 %define UVM_EXTRANGE_STATUS     16
+
+%define UVM_PEER_SIZE           36
+%define UVM_PEER_UUIDA          0
+%define UVM_PEER_UUIDB          16
+%define UVM_PEER_STATUS         32
 
 %define UVM_MAPEXT_SIZE         9264
 %define UVM_MAPEXT_BASE         0

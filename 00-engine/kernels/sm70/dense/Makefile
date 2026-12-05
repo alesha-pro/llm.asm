@@ -14,13 +14,14 @@ OBJS := \
 	$(BUILD)/kernels_sm70.o \
 	$(BUILD)/gguf_loader.o $(BUILD)/tokenizer_gguf.o \
 	$(BUILD)/gpu_model.o \
+	$(BUILD)/gpu_dual.o \
 	$(BUILD)/main.o \
 	$(BUILD)/syscalls.o \
 	$(BUILD)/tokenizer.o \
 	$(BUILD)/pretok.o \
 	$(BUILD)/math.o
 
-.PHONY: all clean audit test-hello test-gguf-cpu test-sampling
+.PHONY: all clean audit test-hello test-nvlink test-gguf-cpu test-sampling
 
 all: $(BUILD)/asm-llm-gpu
 
@@ -33,7 +34,7 @@ $(BUILD)/nvrm.o: nvrm.asm nvrm_consts.inc | $(BUILD)
 $(BUILD)/sampling.o: sampling.asm | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
-$(BUILD)/kernels_sm70.o: kernels_sm70.asm kernels_sample_sm70.inc kernels_prefill_sm70.asm matvec_128.inc sass_sm70.inc q4k/kernels_q4k_sm70.asm q4k/kernels_q4k_prefill_sm70.asm q4k/kernels_q4k_dp4a_sm70.asm q4k/kernels_gqa_hmma_sm70.asm | $(BUILD)
+$(BUILD)/kernels_sm70.o: kernels_sm70.asm kernels_sample_sm70.inc kernels_prefill_sm70.asm matvec_128.inc sass_sm70.inc q4k/kernels_q4k_sm70.asm q4k/kernels_q4k_prefill_sm70.asm q4k/kernels_q4k_dp4a_sm70.asm q4k/kernels_gqa_hmma_sm70.asm kernels_nvlink_sm70.asm | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
 $(BUILD)/gguf_loader.o: gguf_loader.asm gguf_consts.inc $(SHARED)/constants.inc | $(BUILD)
@@ -43,6 +44,9 @@ $(BUILD)/tokenizer_gguf.o: tokenizer_gguf.asm pretokenizer.inc unicode_categorie
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
 $(BUILD)/gpu_model.o: gpu_model.asm gguf_consts.inc nvrm_consts.inc $(SHARED)/constants.inc | $(BUILD)
+	$(NASM) $(NASMFLAGS) -o $@ $<
+
+$(BUILD)/gpu_dual.o: gpu_dual.asm gguf_consts.inc nvrm_consts.inc $(SHARED)/constants.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
 $(BUILD)/main.o: main.asm chat_io.inc serve_abi.inc $(SHARED)/constants.inc | $(BUILD)
@@ -84,6 +88,11 @@ test-hello: $(BUILD)/nvrm.o | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $(BUILD)/test_hello.o test_hello.asm
 	$(LD) $(LDFLAGS) -o $(BUILD)/test_hello $(BUILD)/nvrm.o $(BUILD)/test_hello.o
 	$(BUILD)/test_hello
+
+test-nvlink: $(BUILD)/nvrm.o | $(BUILD)
+	$(NASM) $(NASMFLAGS) -o $(BUILD)/test_nvlink.o test_nvlink.asm
+	$(LD) $(LDFLAGS) -o $(BUILD)/test_nvlink $(BUILD)/nvrm.o $(BUILD)/test_nvlink.o
+	$(BUILD)/test_nvlink
 
 clean:
 	rm -rf $(BUILD)
