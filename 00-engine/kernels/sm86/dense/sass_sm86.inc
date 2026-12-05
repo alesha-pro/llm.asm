@@ -301,6 +301,14 @@
     dq (0x0981 | (((%5) & 15) << 12) | (((%1) & 255) << 16) | (((%2) & 255) << 24) | (S_URZ << 32) | (((%3) & 0xffffff) << 40))
     dq (0x000000000c1ef900 | (%4))
 %endmacro
+%macro S_LDG_E_64_STRONG_GPU 4-5 PRED_PT
+    dq (0x0981 | (((%5) & 15) << 12) | (((%1) & 255) << 16) | (((%2) & 255) << 24) | (S_URZ << 32) | (((%3) & 0xffffff) << 40))
+    dq (0x000000000c1efb00 | (%4))
+%endmacro
+%macro S_LDG_E_128_STRONG_GPU 4-5 PRED_PT
+    dq (0x0981 | (((%5) & 15) << 12) | (((%1) & 255) << 16) | (((%2) & 255) << 24) | (S_URZ << 32) | (((%3) & 0xffffff) << 40))
+    dq (0x000000000c1efd00 | (%4))
+%endmacro
 
 ; S_EXIT [pred, ctrl]
 %macro S_EXIT 0-2 PRED_PT, CTRL_ALU(5)
