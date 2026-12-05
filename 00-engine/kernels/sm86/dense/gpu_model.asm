@@ -1924,6 +1924,25 @@ gpu_model_init:
     mov     rcx,rax
 %endif
     mov     [rbp+GMOD_CHAIN5_VA],rcx
+%ifdef SASS_SM120
+    ; Kernels load state (token, pos, batch size, start_pos) from every warp.
+    ; In uncached sysmem each of those loads crosses PCIe: k_rmsnorm_quant_q8_batch
+    ; spent 11 of its 13 us on the batch_B load at Qwen3-0.6B pp512. On SM120 the
+    ; state block lives in VRAM behind a write-combined BAR1 mapping. The host
+    ; writes it before each submit (sfence first) and reads the argmax at +8 once
+    ; per call. Semaphores, tail flag and pushbuffers stay in SYS_CTRL.
+    mov     edi, 4096
+    mov     esi, GPU_ALLOC_CPU | GPU_ALLOC_WC
+    call    gpu_alloc
+    test    rax, rax
+    jz      .err_alloc
+    mov     [rbp + GMOD_STATE_VA], rax
+    mov     rdi, rax
+    xor     eax, eax
+    mov     ecx, 4096 / 8
+    rep     stosq
+    sfence
+%endif
 
     ; ========================================================================
     ; Resolve embedding & LM-head quant classes and row strides
