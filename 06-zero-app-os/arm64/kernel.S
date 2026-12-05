@@ -81,6 +81,22 @@ kernel_main:
     add   x0, x0, :lo12:msg_walk_fail
     bl    write_cstr
 .walk_done:
+
+    /* EL0 sandbox run (m4d): write `svc #0` into the user code page (mapped RX
+     * by m4c), enter EL0 at VA 0x10010000; the SVC traps to el0_exit which
+     * returns here.  Proves the EL0 entry/exit + lower-EL vector path. */
+    ldr   x0, =g_user_code_buf
+    ldr   x1, =0xD4000001               /* svc #0 */
+    str   x1, [x0]
+    ldr   x0, =0x10010000               /* user entry (code page, L3[16]) */
+    msr   ELR_EL1, x0
+    ldr   x0, =0x3C0                    /* SPSR: EL0t */
+    msr   SPSR_EL1, x0
+    eret                                /* -> EL0 */
+el0_resume:
+    adrp  x0, msg_el0_ok
+    add   x0, x0, :lo12:msg_el0_ok
+    bl    write_cstr
     mrs     x19, CNTPCT_EL0                /* baseline.  x19/x21 are callee-saved
                                             * and irq_handler saves only x0-x18
                                             * +x30, so they survive an IRQ. */
@@ -293,6 +309,18 @@ sandbox_init:
     isb
     ret
 
+/* el0_exit (m4d) — vector slot 0x400: SVC taken from EL0 (lower EL, AArch64).
+ * The user ran `svc #0`; unwind to the kernel resume point (el0_resume) in
+ * EL1h.  A real sandbox would save/restore user state + dispatch; this is the
+ * minimal EL0 entry/exit proof. */
+.globl el0_exit
+el0_exit:
+    ldr   x0, =el0_resume
+    msr   ELR_EL1, x0
+    ldr   x0, =0x345                    /* SPSR: EL1h, DAIF.I clear (bit7=0) so timer IRQ stays unmasked after EL0 */
+    msr   SPSR_EL1, x0
+    eret
+
 .section .bss
 .align 3
 g_timer_irqs:
@@ -327,3 +355,4 @@ msg_fb_ok:   .asciz "FB clear OK (g_fb160_buf 160x120, first+last px verified)\n
 msg_fb_fail: .asciz "FB FAIL (pixel mismatch)\n"
 msg_walk_ok:   .asciz "sandbox PT walk OK (user VA 0x10010000 -> g_user_code_buf)\n"
 msg_walk_fail: .asciz "sandbox PT walk FAIL (VA->PA mismatch)\n"
+msg_el0_ok:   .asciz "EL0 sandbox run OK (user svc #0 -> el0_exit -> resume)\n"

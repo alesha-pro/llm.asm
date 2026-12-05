@@ -31,7 +31,8 @@ vector_table:
     b     irq_handler                      /* 0x280 IRQ EL1 SPx (milestone 3) */
     Vec   0x300
     Vec   0x380
-    Vec   0x400
+    .org  vector_table + 0x400
+    b     el0_exit                         /* 0x400 SVC from EL0 (m4d) */
     Vec   0x480
     Vec   0x500
     Vec   0x580
