@@ -1599,6 +1599,105 @@ full_resume:
     bl      write_cstr
 .mw_done:
 
+    /* ===== milestone 4x - pack_x_worker golden =====
+     * NEON 8x8-transpose X packing (golden_pack.py): X[r][c]=r*16+c (B=20,
+     * cols=16, B_pad=24) packed into the 24-wide blocked X_pack.  Exercises
+     * the k8 loop (n_k8=2), the g loop (g=0/8/16), and the partial_8 zero
+     * path (g=16 -> rows 20..23 >= B zeroed).  Spot-checks X_pack at the
+     * blocked-tile offsets (exact integers, lossless permutation, tol 1e-6):
+     * [0]=0 [7]=112 [8]=128 [16]=256 [20]=0(partial) [168]=7 [192]=8. */
+    msr     DAIFSet, #2
+    adrp    x8, t_xpack
+    add     x8, x8, :lo12:t_xpack
+    mov     w9, #0
+.Lmx_pt:
+    str     wzr, [x8, x9]
+    add     w9, w9, #64
+    cmp     w9, #24576
+    b.lo    .Lmx_pt
+    adrp    x0, t_pack_x
+    add     x0, x0, :lo12:t_pack_x
+    mov     w1, #0
+.Lmx_fill:
+    scvtf   s0, w1
+    lsl     x4, x1, #2
+    str     s0, [x0, x4]
+    add     w1, w1, #1
+    cmp     w1, #320
+    b.lo    .Lmx_fill
+    sub     sp, sp, #48
+    adrp    x0, t_pack_x
+    add     x0, x0, :lo12:t_pack_x
+    str     x0, [sp, #0]
+    adrp    x1, t_xpack
+    add     x1, x1, :lo12:t_xpack
+    str     x1, [sp, #8]
+    mov     w2, #20
+    str     w2, [sp, #16]
+    mov     w2, #24
+    str     w2, [sp, #20]
+    mov     w2, #16
+    str     w2, [sp, #24]
+    mov     w0, #0
+    mov     w1, #1
+    mov     x2, sp
+    bl      pack_x_worker
+    add     sp, sp, #48
+    ldr     s4, =0x358637BD
+    adrp    x3, t_xpack
+    add     x3, x3, :lo12:t_xpack
+    ldr     s1, [x3]
+    ldr     s2, =0x00000000
+    fsub    s3, s1, s2
+    fabs    s3, s3
+    fcmp    s3, s4
+    b.gt    .mx_fail
+    ldr     s1, [x3, #28]
+    ldr     s2, =0x42E00000
+    fsub    s3, s1, s2
+    fabs    s3, s3
+    fcmp    s3, s4
+    b.gt    .mx_fail
+    ldr     s1, [x3, #32]
+    ldr     s2, =0x43000000
+    fsub    s3, s1, s2
+    fabs    s3, s3
+    fcmp    s3, s4
+    b.gt    .mx_fail
+    ldr     s1, [x3, #64]
+    ldr     s2, =0x43800000
+    fsub    s3, s1, s2
+    fabs    s3, s3
+    fcmp    s3, s4
+    b.gt    .mx_fail
+    ldr     s1, [x3, #80]
+    ldr     s2, =0x00000000
+    fsub    s3, s1, s2
+    fabs    s3, s3
+    fcmp    s3, s4
+    b.gt    .mx_fail
+    ldr     s1, [x3, #672]
+    ldr     s2, =0x40E00000
+    fsub    s3, s1, s2
+    fabs    s3, s3
+    fcmp    s3, s4
+    b.gt    .mx_fail
+    ldr     s1, [x3, #768]
+    ldr     s2, =0x41000000
+    fsub    s3, s1, s2
+    fabs    s3, s3
+    fcmp    s3, s4
+    b.gt    .mx_fail
+    adrp    x0, msg_mx_ok
+    add     x0, x0, :lo12:msg_mx_ok
+    bl      write_cstr
+    b       .mx_done
+.mx_fail:
+    adrp    x0, msg_mx_fail
+    add     x0, x0, :lo12:msg_mx_fail
+    bl      write_cstr
+.mx_done:
+
     /* ===== milestone 4h — NEON inference-kernel numerical golden =====
      * 06's zapp_llm port will build on shared/arm64 math.o + matmul.o
      * (NEON ports of shared/math.asm + matmul.asm; ARMv8.0 baseline /
@@ -2181,6 +2280,14 @@ t_tr_src:
 t_tr_dst:
     .space 256                            /* 8x8 f32 transposed output - m4w */
 
+    .align 4
+t_pack_x:
+    .space 1280                          /* 20x16 f32 X source - m4x */
+
+    .align 4
+t_xpack:
+    .space 24576                         /* 256*24 f32 packed X (24-wide blocked) - m4x */
+
 .section .rodata
 msg_km3:   .asciz "ZERO-APP-OS ARM64 kernel_main (milestone 3: GIC timer PPI 27 - first interrupts)\n"
 msg_irq:   .asciz "timer IRQ count = "
@@ -2386,3 +2493,8 @@ msg_mrg_fail:         .asciz "decode_attn_run merge FAIL (merged xb)\n"
 /* ---- milestone 4w: transpose8x8_store_strided golden messages ---- */
 msg_mw_ok:            .asciz "transpose8x8_store_strided golden OK (NEON 8x8 f32 transpose, columns-to-rows)\n"
 msg_mw_fail:          .asciz "transpose8x8_store_strided FAIL (transposed 8x8)\n"
+
+/* ---- milestone 4x: pack_x_worker golden messages ---- */
+msg_mx_ok:            .asciz "pack_x_worker golden OK (NEON 8x8-transpose X packing, blocked 24-wide)\n"
+msg_mx_fail:          .asciz "pack_x_worker FAIL (packed X_pack)\n"
+

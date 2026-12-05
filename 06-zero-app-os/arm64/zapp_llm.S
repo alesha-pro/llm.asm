@@ -162,6 +162,14 @@
     .equ DGU_NTA,        0x28
     .equ DGU_SIZE,       0x30
 
+/* ---- PackXJob (X-packing worker job, 32 bytes) - m4x ---- */
+    .equ PKX_X,          0x00
+    .equ PKX_X_PACK,     0x08
+    .equ PKX_B,          0x10
+    .equ PKX_B_PAD,      0x14
+    .equ PKX_COLS,       0x18
+    .equ PKX_SIZE,       0x20
+
 /* ARENA_ALLOC st, field, ptr, size — 64B-aligned bump (x86 463-468):
  *   ptr = (ptr + 63) & ~63 ; *st.field = ptr ; ptr += size.
  *   ARM64: add #63 ; bic #63  (== and #-64, but #63 is a clean bitmask). */
@@ -1072,6 +1080,161 @@ decode_gate_up_worker:
     ldp     x21, x22, [sp, #16]
     ldp     x19, x20, [sp], #128
     ret
+
+
+/* ---------------------------------------------------------------------------
+ * pack_x_worker(tid w0, nthreads w1, job x2) - forward-pass worker (m4x).
+ * Packs the thread's slice of the 8-col block space [0, n_k8) of X (B x cols)
+ * into the contiguous 24-wide L1d-optimal X_pack via the 8x8 NEON transpose
+ * (transpose8x8_store_strided, m4w).  For each k8 (8-col block): k_abs=k8*8,
+ * blk=k_abs>>8, kin=k_abs&255, blk_base=X_pack+blk*blk_stride.  For each b0
+ * (24-row block): nr=min(24,B_pad-b0), tile_base=blk_base+(b0*256+kin*nr)*4.
+ * For each g (8-row sub-block, g<nr): the 8x8 X block [bs:bs+8, k_abs:k_abs+8]
+ * (bs=b0+g, zero-padded past B) loads into v0-v15 and transposes to
+ * tile_base+g*4 with row stride nr*4.  Frame 96: x19-x28 + x30 saved.  The
+ * transpose clobbers v0-v23 + x0 only, so x19-x28 survive the bl (retro #102).
+ * State: x19=job x20=k8 x21=k8_1 x22=cols_bytes x23=blk_stride x24=b0 x25=nr
+ * x26=tile_base x27=k_abs x28=g.  Scratch x8-x13 recomputed per iteration. */
+    .globl pack_x_worker
+pack_x_worker:
+    stp     x19, x20, [sp, #-96]!
+    stp     x21, x22, [sp, #16]
+    stp     x23, x24, [sp, #32]
+    stp     x25, x26, [sp, #48]
+    stp     x27, x28, [sp, #64]
+    str     x30, [sp, #80]
+    mov     x19, x2
+    ldr     w8, [x19, #PKX_COLS]
+    lsr     w8, w8, #3
+    COMPUTE_RANGE x8, x0, x1, x20, x21, x9
+    ldr     w22, [x19, #PKX_COLS]
+    lsl     x22, x22, #2
+    ldr     w23, [x19, #PKX_B_PAD]
+    lsl     x23, x23, #10
+.Lpkx_k8:
+    cmp     x20, x21
+    b.ge    .Lpkx_done
+    lsl     w27, w20, #3
+    mov     w24, wzr
+.Lpkx_b0:
+    ldr     w8, [x19, #PKX_B_PAD]
+    cmp     x24, x8
+    b.ge    .Lpkx_k8next
+    sub     w8, w8, w24
+    cmp     w8, #24
+    b.le    .Lpkx_nr
+    mov     w8, #24
+.Lpkx_nr:
+    mov     x25, x8
+    lsr     w9, w27, #8
+    and     w10, w27, #255
+    ldr     x11, [x19, #PKX_X_PACK]
+    madd    x11, x9, x23, x11
+    lsl     x12, x24, #8
+    madd    x12, x10, x25, x12
+    lsl     x12, x12, #2
+    add     x26, x11, x12
+    mov     w28, wzr
+.Lpkx_g:
+    cmp     x28, x25
+    b.ge    .Lpkx_b0next
+    add     w9, w24, w28
+    ldr     x10, [x19, #PKX_X]
+    madd    x10, x9, x22, x10
+    lsl     x11, x27, #2
+    add     x10, x10, x11
+    ldr     w12, [x19, #PKX_B]
+    add     w13, w9, #7
+    cmp     w13, w12
+    b.ge    .Lpkx_partial
+    ldp     q0, q1, [x10]
+    add     x10, x10, x22
+    ldp     q2, q3, [x10]
+    add     x10, x10, x22
+    ldp     q4, q5, [x10]
+    add     x10, x10, x22
+    ldp     q6, q7, [x10]
+    add     x10, x10, x22
+    ldp     q8, q9, [x10]
+    add     x10, x10, x22
+    ldp     q10, q11, [x10]
+    add     x10, x10, x22
+    ldp     q12, q13, [x10]
+    add     x10, x10, x22
+    ldp     q14, q15, [x10]
+    b       .Lpkx_transpose
+.Lpkx_partial:
+    movi    v0.16b, #0
+    movi    v1.16b, #0
+    movi    v2.16b, #0
+    movi    v3.16b, #0
+    movi    v4.16b, #0
+    movi    v5.16b, #0
+    movi    v6.16b, #0
+    movi    v7.16b, #0
+    movi    v8.16b, #0
+    movi    v9.16b, #0
+    movi    v10.16b, #0
+    movi    v11.16b, #0
+    movi    v12.16b, #0
+    movi    v13.16b, #0
+    movi    v14.16b, #0
+    movi    v15.16b, #0
+    cmp     w9, w12
+    b.ge    .Lpkx_transpose
+    ldp     q0, q1, [x10]
+    add     x10, x10, x22
+    add     w9, w9, #1
+    cmp     w9, w12
+    b.ge    .Lpkx_transpose
+    ldp     q2, q3, [x10]
+    add     x10, x10, x22
+    add     w9, w9, #1
+    cmp     w9, w12
+    b.ge    .Lpkx_transpose
+    ldp     q4, q5, [x10]
+    add     x10, x10, x22
+    add     w9, w9, #1
+    cmp     w9, w12
+    b.ge    .Lpkx_transpose
+    ldp     q6, q7, [x10]
+    add     x10, x10, x22
+    add     w9, w9, #1
+    cmp     w9, w12
+    b.ge    .Lpkx_transpose
+    ldp     q8, q9, [x10]
+    add     x10, x10, x22
+    add     w9, w9, #1
+    cmp     w9, w12
+    b.ge    .Lpkx_transpose
+    ldp     q10, q11, [x10]
+    add     x10, x10, x22
+    add     w9, w9, #1
+    cmp     w9, w12
+    b.ge    .Lpkx_transpose
+    ldp     q12, q13, [x10]
+.Lpkx_transpose:
+    lsl     x11, x28, #2
+    add     x0, x26, x11
+    lsl     x1, x25, #2
+    bl      transpose8x8_store_strided
+    add     w28, w28, #8
+    b       .Lpkx_g
+.Lpkx_b0next:
+    add     x24, x24, x25
+    b       .Lpkx_b0
+.Lpkx_k8next:
+    add     x20, x20, #1
+    b       .Lpkx_k8
+.Lpkx_done:
+    ldr     x30, [sp, #80]
+    ldp     x27, x28, [sp, #64]
+    ldp     x25, x26, [sp, #48]
+    ldp     x23, x24, [sp, #32]
+    ldp     x21, x22, [sp, #16]
+    ldp     x19, x20, [sp], #96
+    ret
+
 
 
 /* ---------------------------------------------------------------------------
