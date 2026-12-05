@@ -312,7 +312,11 @@ k_chip_th_on:  db ` 64K CTX | THINK:ON  `,0
 k_st_online:   db `GPU ONLINE`,0
 k_st_prefill:  db `PREFILLING`,0
 k_st_decode:   db `INFERRING `,0
+%ifdef GPU_TARGET_POLARIS
+k_hud_c1:      db ` GPU 0 :: RX 580 Polaris10 `,0
+%else
 k_hud_c1:      db ` GPU 0 :: RTX 3090 GA102 `,0
+%endif
 k_hud_c2:      db ` GPU COMPUTE UTIL (NVTOP) `,0
 %ifdef GPU_TARGET_POLARIS
 k_hud_c3:      db ` GDDR5 MEMORY (8 GB) `,0

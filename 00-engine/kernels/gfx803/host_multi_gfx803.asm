@@ -30,9 +30,9 @@
 %define G8_NACT         26              ; sx .. s_moe_out (host_graph.asm)
 %define G8_CTX_N        (G8_CTX_Q + G8_NACT)
 %define G8_CTX_ROPE     6               ; rope_va's index in g8_ctx_vars
-%define ENV_GPU_SELECT  208
-%define ENV_GPU_COUNT   216
-%define ENV_VRAM_FREE_DEV 240     ; free VRAM per engine device (qwords), 0: ENV_VRAM_FREE
+%define ENV_GPU_SELECT  240
+%define ENV_GPU_COUNT   248
+%define ENV_VRAM_FREE_DEV 272     ; free VRAM per engine device (qwords), 0: ENV_VRAM_FREE
 G8_TL_MAX equ 64*40 + 4
 %define G8_L_QKV 16                ; host_graph.asm FIELD QKV (checked there)
 G8_CTX_RESERVE equ (260+350)<<20   ; per card past its weights: activations, DeltaNet state, slack

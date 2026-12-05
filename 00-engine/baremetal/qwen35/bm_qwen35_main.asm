@@ -83,8 +83,10 @@ extern k_gemv_q8_b4,k_gemv_q5k_b4,k_gemv_q6k_b4,k_gemv_q8_b2,k_gemv_q5k_b2,k_gem
 %define ENV_OS_RUN          216
 %define ENV_PLE_BASE        224
 %define ENV_PLE_SIZE        232
-%define ENV_DISK_READ       224     ; (buf, file offset, bytes) -> data in buf; 0: GGUF in RAM
-%define ENV_DISK_BUF        232     ; 16 MiB + 8 KiB host buffer for ENV_DISK_READ
+; 240.. gfx803 (Polaris) only: ENV_GPU_SELECT 240, ENV_GPU_COUNT 248 and
+; ENV_VRAM_FREE_DEV 272 are in kernels/gfx803/host_multi_gfx803.asm
+%define ENV_DISK_READ       256     ; (buf, file offset, bytes) -> data in buf; 0: GGUF in RAM
+%define ENV_DISK_BUF        264     ; 16 MiB + 8 KiB host buffer for ENV_DISK_READ
 
 ; Shared HUD metrics struct offsets (matches ui/tui_hud.inc)
 %define HM_CTX_POS          0

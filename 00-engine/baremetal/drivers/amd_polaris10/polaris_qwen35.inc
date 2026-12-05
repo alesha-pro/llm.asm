@@ -384,13 +384,19 @@ pol_run_qwen35:
     mov [rbx+192],rax
     lea rax,[net_stack_init]
     mov [rbx+200],rax
+    lea rax,[llm_ops_table]
+    mov [rbx+208],rax                   ; ENV_LLM_OPS
+    lea rax,[os_main_run]
+    mov [rbx+216],rax                   ; ENV_OS_RUN
+    mov qword [rbx+224],0               ; ENV_PLE_BASE: no PLE table yet
+    mov qword [rbx+232],0               ; ENV_PLE_SIZE
     lea rax,[pol_q35_select]
-    mov [rbx+208],rax                   ; ENV_GPU_SELECT
+    mov [rbx+240],rax                   ; ENV_GPU_SELECT
     movzx eax,byte [pol_gpus_want]
     shl rax,32
     mov ecx,[pol_q35_ndev]
     or rax,rcx
-    mov [rbx+216],rax                   ; ENV_GPU_COUNT: devices | wanted << 32
+    mov [rbx+248],rax                   ; ENV_GPU_COUNT: devices | wanted << 32
     xor eax,eax
     xor ecx,ecx
     cmp qword [pol_disk_map],0
@@ -398,10 +404,10 @@ pol_run_qwen35:
     lea rax,[pol_disk_read]
     mov rcx,[pol_disk_buf]
 .env_disk:
-    mov [rbx+224],rax                   ; ENV_DISK_READ (0: the GGUF is in RAM)
-    mov [rbx+232],rcx                   ; ENV_DISK_BUF
+    mov [rbx+256],rax                   ; ENV_DISK_READ (0: the GGUF is in RAM)
+    mov [rbx+264],rcx                   ; ENV_DISK_BUF
     lea rax,[pol_q35_free]
-    mov [rbx+240],rax                   ; ENV_VRAM_FREE_DEV
+    mov [rbx+272],rax                   ; ENV_VRAM_FREE_DEV
     lea rdi,[k_pol_q35_go]
     call puts
     call nl
