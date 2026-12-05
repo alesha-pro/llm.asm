@@ -293,7 +293,8 @@ pol_m4_clocks:
 ; ----------------------------------------------------------------------------
 ; pol_run_m4 -> eax = 1 when DPM runs at the top levels, 0 otherwise
 ; ----------------------------------------------------------------------------
-; DPM board descriptor (polaris_dpm_b<bus><devfn>.inc, one per card)
+; DPM board descriptor (boards/b<bus><devfn>.inc, one per card, local to the
+; machine it was captured on: see polaris_dpm_board.inc)
 POL_DB_BUS      equ 0
 POL_DB_DEVFN    equ 4
 POL_DB_DIGEST   equ 8
@@ -309,32 +310,39 @@ POL_DB_IX       equ 44
 POL_DB_DIDT     equ 48
 POL_DB_REGIONS  equ 52
 POL_DB_NEXT     equ 56
+POL_DB_SUBSYS   equ 60                  ; PCI subsystem id << 16 | subsystem vendor
+POL_DB_ROMHASH  equ 64                  ; FNV-1a of the VBIOS part number strings (pol_post_all)
+POL_DB_SCLK_MAX equ 68                  ; SCLK DPM levels M4 may use on this board
+
+; pol_rom_hash_of_card -> eax: the VBIOS hash pol_post_all took for this
+; card's PCI address (0 if none)
+pol_rom_hash_of_card:
+    mov rax,[pol_pci_rec]
+    movzx ecx,byte [rax+1]              ; bus
+    shl ecx,8
+    mov cl,[rax]                        ; devfn
+    lea rdx,[pol_rom_ids]
+    xor eax,eax
+.r:
+    cmp dword [rdx+4],0
+    je .out
+    cmp [rdx],ecx
+    je .hit
+    add rdx,8
+    jmp .r
+.hit:
+    mov eax,[rdx+4]
+.out:
+    ret
 
 ; pol_m4_sclk_levels -> eax: SCLK DPM levels M4 ramps through on this card:
-; the board's levels, or fewer if pol_dpm_sclk_caps lists the board
+; the board's levels, at most the capture's SCLK_MAX
 pol_m4_sclk_levels:
     mov rax,[pol_dpm_brd]
-    mov ecx,[rax+POL_DB_BUS]
-    mov edx,[rax+POL_DB_DEVFN]
+    mov ecx,[rax+POL_DB_SCLK_MAX]
     mov eax,[rax+POL_DB_SCLK]
-    push rsi
-    lea rsi,[pol_dpm_sclk_caps]
-.cap:
-    cmp dword [rsi],-1
-    je .out
-    cmp [rsi],ecx
-    jne .next
-    cmp [rsi+4],edx
-    jne .next
-    cmp eax,[rsi+8]
-    jbe .out
-    mov eax,[rsi+8]
-    jmp .out
-.next:
-    add rsi,12
-    jmp .cap
-.out:
-    pop rsi
+    cmp eax,ecx
+    cmova eax,ecx
     ret
 
 pol_run_m4:
@@ -382,6 +390,16 @@ pol_run_m4:
     mov edi,SMU_HDR_DPM_TABLE
     call pol_smc_rd
     cmp eax,[rbx+POL_DB_TABLE]
+    jne .mismatch
+    ; the same board model and VBIOS: PCI subsystem ids and VBIOS hash
+    mov rax,[pol_ecam]
+    test rax,rax
+    jz .mismatch
+    mov eax,[rax+0x2c]
+    cmp eax,[rbx+POL_DB_SUBSYS]
+    jne .mismatch
+    call pol_rom_hash_of_card
+    cmp eax,[rbx+POL_DB_ROMHASH]
     jne .mismatch
 
     ; 2a. ACPI power management + voltage control
