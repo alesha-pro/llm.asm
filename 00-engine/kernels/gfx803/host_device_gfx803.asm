@@ -27,6 +27,7 @@ extern k_gemv_q8_1w_bt,k_gemv_q8_swiglu_1w_bt,k_gemm_q8_g8
 section .rodata
 bad_gpu: db 'GPU selection, initialization or VRAM allocation failed',10,0
 bad_disk: db 'model read from disk failed',10,0
+g8_bad_qwen4: db 'gfx803: Qwen4 static graph pools are not ported yet',10,0
 g8_m_alloc: db 'gfx803: allocation failed on card ',0
 g8_m_abytes: db ' bytes ',0
 g8_m_flags: db ' flags ',0
@@ -302,6 +303,13 @@ fail_gpu:
     jmp fatal
 fail_disk:
     lea rdi,[bad_disk]
+    jmp fatal
+
+; Qwen4 (host_qwen4.asm) bakes and replays static graph pools; not ported to
+; gfx803 yet.
+bake_static_pool:
+run_static_pool:
+    lea rdi,[g8_bad_qwen4]
     jmp fatal
 
 ; Legacy 32-thread launch wrapper: same as launch_ex here (the gfx803 table
