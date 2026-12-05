@@ -48,6 +48,9 @@ extern gpu_alloc
 extern gpu_submit_compute
 extern gpu_wait_u64
 extern gpu_fill_qmd_base
+%ifdef SASS_SM120
+extern gpu_qmd_to_v5
+%endif
 extern gpu_dma_copy
 extern sys_print_hex64
 extern sys_write_str
@@ -142,6 +145,7 @@ extern k_copy_last_x
 %define GMOD_CHAIN_BPL_VA   384     ; packed batched prefill chain (+ logits)
 %define GMOD_NUM_QMDS_BP    392     ; u32 (e.g. 281)
 %define GMOD_NUM_QMDS_BPL   396     ; u32 (e.g. 286)
+%define GMOD_CHAIN5_VA      400     ; Blackwell: v05 shadows of all packed chains, 512B stride
 %define GMOD_SIZE           416
 
 %define MAX_PREFILL_CHUNK   512
@@ -533,12 +537,60 @@ bake_packed_chain:
     ret
 
 ; ----------------------------------------------------------------------------
+; Internal helper: chain_v5_va(rsi = packed v03 chain VA) -> rsi = launch VA
+; Blackwell (SASS 0xA4) only accepts QMD v05_00 (384 B), so each packed chain
+; has a v05 shadow at twice the stride: CHAIN5 + 2 * (va - CHAIN_PREF).
+; Other builds launch the v03 chain itself. Clobbers nothing else.
+; ----------------------------------------------------------------------------
+chain_v5_va:
+%ifdef SASS_SM120
+    sub     rsi, [rel g_gmod + GMOD_CHAIN_PREF_VA]
+    add     rsi, rsi
+    add     rsi, [rel g_gmod + GMOD_CHAIN5_VA]
+%endif
+    ret
+
+; ----------------------------------------------------------------------------
+; Internal helper: chain_to_v5(rdi = packed v03 chain VA, edx = num_qmds)
+; Rewrites the chain's v05 shadow from its v03 QMDs (no-op in other builds).
+; Each v03 QMD links to the next at +256; its shadow links to the next at +512.
+; Preserves rbx, rbp, r12-r15.
+; ----------------------------------------------------------------------------
+chain_to_v5:
+%ifdef SASS_SM120
+    push    r12
+    push    r13
+    push    r14
+    mov     r12, rdi
+    mov     r13d, edx
+    mov     rsi, rdi
+    call    chain_v5_va
+    mov     r14, rsi
+.lp:
+    mov     rdi, r12
+    mov     rsi, r14
+    lea     rdx, [r14 + 2*QMD_SIZE]
+    sub     rdx, r12
+    sub     rdx, QMD_SIZE               ; child shadow - child v03 = dst - src + 256
+    call    gpu_qmd_to_v5
+    add     r12, QMD_SIZE
+    add     r14, 2*QMD_SIZE
+    dec     r13d
+    jnz     .lp
+    pop     r14
+    pop     r13
+    pop     r12
+%endif
+    ret
+
+; ----------------------------------------------------------------------------
 ; Internal helper: build_pushbuf(rdi = pb_ptr, rsi = chain_root_va) -> eax = dwords
 ; 6-dword (24-byte!) pushbuffer: invalidates global L1 once, kicks root QMD 0;
 ; Ampere CWD hardware chains all 169/173 QMDs autonomously and tail QMD RELEASE0
 ; writes u64(1) to tail_flag_va with FE_SYSMEMBAR!
 ; ----------------------------------------------------------------------------
 build_pushbuf:
+    call    chain_v5_va
     mov     r8, rdi                     ; pb_ptr
     mov     rax, rsi                    ; chain_root_va
     shr     rax, 8                      ; root_va >> 8
@@ -569,6 +621,7 @@ build_pushbuf:
 ; invalidates L1 global data + SKED QMD cache (0x0298) before kicking root QMD 0!
 ; ----------------------------------------------------------------------------
 build_pushbuf_sked:
+    call    chain_v5_va
     mov     r8, rdi
     mov     rax, rsi
     shr     rax, 8
@@ -1715,7 +1768,12 @@ gpu_model_init:
     imul    r13, [rbx + CTX_N_LAYERS], 18
     add     r13, 8
     lea     rdi,[r12+r13]
-    imul    rdi,1536                    ; slot plus two packed chain copies
+    mov     eax,1536                    ; slot plus two packed chain copies
+    cmp     byte [rel g_gpu + GPU_SASS_VERSION], QMD_SASS_SM120
+    jne     .ctrl_size
+    add     eax,1024                    ; plus two 512B v05 shadow copies (Blackwell)
+.ctrl_size:
+    imul    rdi,rax
     add     rdi,8192
     mov     rsi, (GPU_ALLOC_SYSMEM | GPU_ALLOC_CPU | GPU_ALLOC_LOW_VA)
     call    gpu_alloc
@@ -1754,6 +1812,8 @@ gpu_model_init:
     mov     [rbp+GMOD_CHAIN_BP_VA],rcx
     add     rcx,r13
     mov     [rbp+GMOD_CHAIN_BPL_VA],rcx
+    add     rcx,r13
+    mov     [rbp+GMOD_CHAIN5_VA],rcx
 
     ; ========================================================================
     ; Resolve embedding & LM-head quant classes and row strides
@@ -3083,6 +3143,13 @@ gpu_model_init:
     mov     r8,  [rbp + GMOD_TAIL_FLAG_VA]
     call    bake_packed_chain
 
+    mov     rdi, [rbp + GMOD_CHAIN_PREF_VA]
+    mov     edx, [rbp + GMOD_NUM_QMDS_PREF]
+    call    chain_to_v5
+    mov     rdi, [rbp + GMOD_CHAIN_DEC_VA]
+    mov     edx, [rbp + GMOD_NUM_QMDS_DEC]
+    call    chain_to_v5
+
     mov     rdi, [rbp + GMOD_PB_PREFILL_VA]
     mov     rsi, [rbp + GMOD_CHAIN_PREF_VA]
     call    build_pushbuf
@@ -3584,6 +3651,11 @@ gpu_prefill_batch:
     jmp     .patch_lp
 
 .patch_done:
+    mov     rdi, [rsp + 104]            ; cur_chain_va: refresh its v05 shadow
+    mov     edx, [rbx + GMOD_NUM_QMDS_BP]
+    cmp     rdi, [rbx + GMOD_CHAIN_BPL_VA]
+    cmove   edx, [rbx + GMOD_NUM_QMDS_BPL]
+    call    chain_to_v5
     sfence
     mov     rdi, [rsp + 88]             ; pb_va
     mov     esi, [rsp + 96]             ; pb_dw
