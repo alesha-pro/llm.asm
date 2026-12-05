@@ -88,6 +88,7 @@ P1_DIR  := 01-qwen3-inference
 TARGET  := $(BUILD)/asm-llm
 TEST    := $(BUILD)/test_math
 TEST_Q4 := $(BUILD)/test_q4
+TEST_Q8R := $(BUILD)/test_q8r
 
 P1_SHARED_OBJS := \
 	$(BUILD)/syscalls.o \
@@ -111,6 +112,12 @@ TEST_Q4_OBJS := \
 	$(BUILD)/math.o \
 	$(BUILD)/matmul.o \
 	$(BUILD)/test_q4.o
+
+TEST_Q8R_OBJS := \
+	$(BUILD)/syscalls.o \
+	$(BUILD)/math.o \
+	$(BUILD)/matmul.o \
+	$(BUILD)/test_q8r.o
 
 # --- Phase 2: Bare-Metal Bootable LLM OS (22 KB Multiboot 1 kernel) ---
 P2_DIR     := 02-baremetal-os
@@ -156,7 +163,7 @@ TRAIN_OBJS := \
 	$(TRAIN_BUILD)/tui.o \
 	$(TRAIN_BUILD)/main.o
 
-.PHONY: all inference test-math test-q4 check os os-qwen35 os-check os-iso os-iso-dual os-run isa-check train train-check check-all export-check qwen3-8b-check pretok-check long-prompt-check clean
+.PHONY: all inference test-math test-q4 test-q8r check os os-qwen35 os-check os-iso os-iso-dual os-run isa-check train train-check check-all export-check qwen3-8b-check pretok-check long-prompt-check clean
 
 all: inference $(TEST) os train
 
@@ -203,6 +210,17 @@ q4-avx-guard:
 
 test-q4: $(TEST_Q4)
 	python3 scripts/test_q4.py --bin $(TEST_Q4)
+
+# Batched Q8_0 matmul vs the 1-token kernel at 15/16/17 rows x tokens
+# (q8r_vnni_range's tile edges on AVX-512 VNNI CPUs, AVX2 elsewhere)
+$(BUILD)/test_q8r.o: $(P1_DIR)/test_q8r.asm $(SHARED_DIR)/constants.inc $(FAST_Q8_STAMP) | $(BUILD) q4-avx-guard
+	$(NASM) $(AFLAGS) $< -o $@
+
+$(TEST_Q8R): $(TEST_Q8R_OBJS) | q4-avx-guard
+	$(LD) $(LDFLAGS) $(TEST_Q8R_OBJS) -o $@
+
+test-q8r: $(TEST_Q8R)
+	python3 scripts/test_q8r.py --bin $(TEST_Q8R)
 
 check: $(TARGET)
 	ls -la $(TARGET)

@@ -17,10 +17,10 @@
 ;                        1-row sequential 4-block (128B) unrolled with
 ;                        next-row software prefetch for max DRAM streaming BW.
 ;                        Auto-detects v1 (fp32) and v2 (fp16) scales.
-;   FAST_Q8=0 (legacy) : Q8_0 x FP32 AVX2+FMA exact FP32-activation matmul,
-;                        auto-detects v1 (fp32) and v2 (fp16) scales.
 ;                        Batched prefill runs q8r_vnni_range instead on CPUs
 ;                        with AVX-512 VNNI (detected at run time, same bytes).
+;   FAST_Q8=0 (legacy) : Q8_0 x FP32 AVX2+FMA exact FP32-activation matmul,
+;                        auto-detects v1 (fp32) and v2 (fp16) scales.
 ;   AVX1=1             : FAST_Q8=1 kernel on AVX + VEX-128 SSSE3/SSE4.1 only
 ;                        (Sandy/Ivy Bridge): two 16-byte halves per Q8_0
 ;                        block, separate mul+add, software fp16 scales.
@@ -77,6 +77,9 @@ default rel
 ; slot strides Q8B_XQ_STRIDE / Q8B_XS_STRIDE (constants.inc).
 %include "constants.inc"
 %define Q8B_MAX_N     PREFILL_BATCH_MAX
+%if (Q8B_MAX_N % 16) != 0
+%error "q8r_vnni_range loads 16 token slots at a time: Q8B_MAX_N must be a multiple of 16"
+%endif
 
 section .text
 

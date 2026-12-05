@@ -59,11 +59,12 @@ jobs:
           make -C 06-zero-app-os
           test -f 06-zero-app-os/build/zero-app-os.elf
           ls -lh 06-zero-app-os/build/zero-app-os.elf
-      - name: Kernel unit tests (math, Q8_0 and Q4_0 matmul vs NumPy)
+      - name: Kernel unit tests (math, Q8_0 and Q4_0 matmul vs NumPy, batched Q8_0 tile edges)
         run: |
           sudo apt-get install -y --no-install-recommends python3-numpy
           python3 scripts/test_math.py
           make test-q4
+          make test-q8r
       - name: Kernel is a valid Multiboot 1 image
         run: |
           sudo apt-get install -y --no-install-recommends grub-common
