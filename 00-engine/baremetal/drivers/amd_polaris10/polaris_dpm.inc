@@ -21,6 +21,9 @@
 %define PPSMC_MSG_Voltage_Cntl_Enable   0x109
 %define PPSMC_MSG_PCIeDPM_Disable       0x13d
 %define PPSMC_MSG_SCLKDPM_SetEnabledMask 0x145
+%ifndef POL_M4_SCLK_CAP
+%define POL_M4_SCLK_CAP 99              ; SCLK DPM levels the ramp may use (tests)
+%endif
 %define PPSMC_MSG_MCLKDPM_SetEnabledMask 0x146
 %define PPSMC_MSG_DPM_Enable            0x14e
 %define PPSMC_MSG_MCLKDPM_Enable        0x150
@@ -306,6 +309,33 @@ POL_DB_IX       equ 44
 POL_DB_DIDT     equ 48
 POL_DB_REGIONS  equ 52
 POL_DB_NEXT     equ 56
+
+; pol_m4_sclk_levels -> eax: SCLK DPM levels M4 ramps through on this card:
+; the board's levels, or fewer if pol_dpm_sclk_caps lists the board
+pol_m4_sclk_levels:
+    mov rax,[pol_dpm_brd]
+    mov ecx,[rax+POL_DB_BUS]
+    mov edx,[rax+POL_DB_DEVFN]
+    mov eax,[rax+POL_DB_SCLK]
+    push rsi
+    lea rsi,[pol_dpm_sclk_caps]
+.cap:
+    cmp dword [rsi],-1
+    je .out
+    cmp [rsi],ecx
+    jne .next
+    cmp [rsi+4],edx
+    jne .next
+    cmp eax,[rsi+8]
+    jbe .out
+    mov eax,[rsi+8]
+    jmp .out
+.next:
+    add rsi,12
+    jmp .cap
+.out:
+    pop rsi
+    ret
 
 pol_run_m4:
     push rbx
@@ -656,8 +686,10 @@ pol_run_m4:
     call pol_delay_ms
     call pol_m4_level
     inc r13d
-    mov rax,[pol_dpm_brd]
-    cmp r13d,[rax+POL_DB_SCLK]
+    cmp r13d,POL_M4_SCLK_CAP
+    jae .ramp_end
+    call pol_m4_sclk_levels
+    cmp r13d,eax
     jb .ramp
 .ramp_end:
     call nl
