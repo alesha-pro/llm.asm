@@ -3,6 +3,22 @@
 %else
 %assign KQ_FRAG 0
 %endif
+%assign KQ_SPLIT 0
+; SM120 can read HMMA A/B/C operands after later instructions issue, so a
+; decoupled write (LDG, LDSM, S2R) to an operand register must wait on the
+; HMMA's read scoreboard (NVIDIA SM100 register table, Mesa NAK
+; latencies/sm100/reg_war.csv: hmma -> decoupled = "1 & sb"; SM80 needs 1 cycle).
+; On SM120 every HMMA here sets read barrier 3 and those writers wait on it.
+; Barrier 3 is otherwise only the k1 LDSM write barrier, which the k1 HMMAs
+; already wait on. SM86 bytes are unchanged.
+%ifdef SASS_SM120
+%define KQ_MMA_RD 3
+%define KQ_MMA_WT 8
+%else
+%define KQ_MMA_RD 7
+%define KQ_MMA_WT 0
+%endif
+%define CTRL_MMA(wt, st) SASS_CTRL(st, 1, 7, KQ_MMA_RD, wt)
 ; ============================================================================
 ; kernels_q4k_prefill_sm86.asm - Hand-Assembled Ampere SM86 (GA102) Tensor Core
 ;                                HMMA.16816.F32.F16 Prefill GEMMs for Native
@@ -63,7 +79,7 @@
 %macro KQ_PREFETCH_B 0
 %if KQ_FRAG
     ; Issue both K16 fragments while the cooperative loaders expand A.
-    S_LDG_E_128 R32, R104, 0, CTRL_WR(4,1)
+    S_LDG_E_128 R32, R104, 0, CTRL_WR_WAIT(4, KQ_MMA_WT, 1)
     S_LDG_E_128 R36, R124, 0, CTRL_WR(4,1)
     S_LDG_E_128 R24, R104, 512, CTRL_WR(4,1)
     S_LDG_E_128 R28, R124, 512, CTRL_WR(4,1)
@@ -71,7 +87,7 @@
 %endmacro
 %macro EMIT_HMMA_64x64_BK32_DB 1
     ; Issue k0 (bar 2) and k1 (bar 3) LDSMs back-to-back
-    S_LDSM_16_M88_4     R0,  R96, (%1 + 0x000), CTRL_WR(2, 1)      ; A0_k0
+    S_LDSM_16_M88_4     R0,  R96, (%1 + 0x000), CTRL_WR_WAIT(2, KQ_MMA_WT, 1)      ; A0_k0
     S_LDSM_16_M88_4     R4,  R96, (%1 + 0x400), CTRL_WR(2, 1)      ; A1_k0
 %if !KQ_FRAG
     S_LDSM_16_M88_4     R8,  R98, (%1 + 0x000), CTRL_WR(2, 1)      ; B01_k0
@@ -91,35 +107,35 @@
 
     ; Wait bar 2 (mask=4): 8 independent k0 HMMAs (8 * 4 = 32c spacing before k1!)
 %if KQ_FRAG
-    S_HMMA_16816_F32    R64, R0,  R32,  R64, CTRL_WAIT(20, 4)
-    S_HMMA_16816_F32    R68, R0,  R34, R68, CTRL_ALU(4)
-    S_HMMA_16816_F32    R72, R0,  R36, R72, CTRL_ALU(4)
-    S_HMMA_16816_F32    R76, R0,  R38, R76, CTRL_ALU(4)
-    S_HMMA_16816_F32    R80, R4,  R32,  R80, CTRL_ALU(4)
-    S_HMMA_16816_F32    R84, R4,  R34, R84, CTRL_ALU(4)
-    S_HMMA_16816_F32    R88, R4,  R36, R88, CTRL_ALU(4)
-    S_HMMA_16816_F32    R92, R4,  R38, R92, CTRL_ALU(4)
+    S_HMMA_16816_F32    R64, R0,  R32,  R64, CTRL_MMA(20, 4)
+    S_HMMA_16816_F32    R68, R0,  R34, R68, CTRL_MMA(0, 4)
+    S_HMMA_16816_F32    R72, R0,  R36, R72, CTRL_MMA(0, 4)
+    S_HMMA_16816_F32    R76, R0,  R38, R76, CTRL_MMA(0, 4)
+    S_HMMA_16816_F32    R80, R4,  R32,  R80, CTRL_MMA(0, 4)
+    S_HMMA_16816_F32    R84, R4,  R34, R84, CTRL_MMA(0, 4)
+    S_HMMA_16816_F32    R88, R4,  R36, R88, CTRL_MMA(0, 4)
+    S_HMMA_16816_F32    R92, R4,  R38, R92, CTRL_MMA(0, 4)
 
 %else
-    S_HMMA_16816_F32    R64, R0,  R8,  R64, CTRL_WAIT(4, 4)
-    S_HMMA_16816_F32    R68, R0,  R10, R68, CTRL_ALU(4)
-    S_HMMA_16816_F32    R72, R0,  R12, R72, CTRL_ALU(4)
-    S_HMMA_16816_F32    R76, R0,  R14, R76, CTRL_ALU(4)
-    S_HMMA_16816_F32    R80, R4,  R8,  R80, CTRL_ALU(4)
-    S_HMMA_16816_F32    R84, R4,  R10, R84, CTRL_ALU(4)
-    S_HMMA_16816_F32    R88, R4,  R12, R88, CTRL_ALU(4)
-    S_HMMA_16816_F32    R92, R4,  R14, R92, CTRL_ALU(4)
+    S_HMMA_16816_F32    R64, R0,  R8,  R64, CTRL_MMA(4, 4)
+    S_HMMA_16816_F32    R68, R0,  R10, R68, CTRL_MMA(0, 4)
+    S_HMMA_16816_F32    R72, R0,  R12, R72, CTRL_MMA(0, 4)
+    S_HMMA_16816_F32    R76, R0,  R14, R76, CTRL_MMA(0, 4)
+    S_HMMA_16816_F32    R80, R4,  R8,  R80, CTRL_MMA(0, 4)
+    S_HMMA_16816_F32    R84, R4,  R10, R84, CTRL_MMA(0, 4)
+    S_HMMA_16816_F32    R88, R4,  R12, R88, CTRL_MMA(0, 4)
+    S_HMMA_16816_F32    R92, R4,  R14, R92, CTRL_MMA(0, 4)
 
 %endif
     ; Wait bar 3 (mask=8): 8 independent k1 HMMAs
-    S_HMMA_16816_F32    R64, R16, R24, R64, CTRL_WAIT(8, 4)
-    S_HMMA_16816_F32    R68, R16, R26, R68, CTRL_ALU(4)
-    S_HMMA_16816_F32    R72, R16, R28, R72, CTRL_ALU(4)
-    S_HMMA_16816_F32    R76, R16, R30, R76, CTRL_ALU(4)
-    S_HMMA_16816_F32    R80, R20, R24, R80, CTRL_ALU(4)
-    S_HMMA_16816_F32    R84, R20, R26, R84, CTRL_ALU(4)
-    S_HMMA_16816_F32    R88, R20, R28, R88, CTRL_ALU(4)
-    S_HMMA_16816_F32    R92, R20, R30, R92, CTRL_ALU(4)
+    S_HMMA_16816_F32    R64, R16, R24, R64, CTRL_MMA(8, 4)
+    S_HMMA_16816_F32    R68, R16, R26, R68, CTRL_MMA(0, 4)
+    S_HMMA_16816_F32    R72, R16, R28, R72, CTRL_MMA(0, 4)
+    S_HMMA_16816_F32    R76, R16, R30, R76, CTRL_MMA(0, 4)
+    S_HMMA_16816_F32    R80, R20, R24, R80, CTRL_MMA(0, 4)
+    S_HMMA_16816_F32    R84, R20, R26, R84, CTRL_MMA(0, 4)
+    S_HMMA_16816_F32    R88, R20, R28, R88, CTRL_MMA(0, 4)
+    S_HMMA_16816_F32    R92, R20, R30, R92, CTRL_MMA(0, 4)
 %if KQ_FRAG
     S_IMAD_WIDE_U32_I R104, R112, 1024, R104, CTRL_ALU(1)
     S_IMAD_WIDE_U32_I R124, R112, 1024, R124, CTRL_ALU(6)
@@ -133,34 +149,34 @@
 ; ============================================================================
 %macro EMIT_HMMA_64x64_BK32_SB 1
     ; k0 LDSM (bar 2) -> 8 HMMAs
-    S_LDSM_16_M88_4     R0,  R96, (%1 + 0x000), CTRL_WR(2, 1)
+    S_LDSM_16_M88_4     R0,  R96, (%1 + 0x000), CTRL_WR_WAIT(2, KQ_MMA_WT, 1)
     S_LDSM_16_M88_4     R4,  R96, (%1 + 0x400), CTRL_WR(2, 1)
     S_LDSM_16_M88_4     R8,  R98, (%1 + 0x000), CTRL_WR(2, 1)
     S_LDSM_16_M88_4     R12, R98, (%1 + 0x400), CTRL_WR(2, 2)
 
-    S_HMMA_16816_F32    R64, R0, R8,  R64, CTRL_WAIT(4, 4)
-    S_HMMA_16816_F32    R68, R0, R10, R68, CTRL_ALU(4)
-    S_HMMA_16816_F32    R72, R0, R12, R72, CTRL_ALU(4)
-    S_HMMA_16816_F32    R76, R0, R14, R76, CTRL_ALU(4)
-    S_HMMA_16816_F32    R80, R4, R8,  R80, CTRL_ALU(4)
-    S_HMMA_16816_F32    R84, R4, R10, R84, CTRL_ALU(4)
-    S_HMMA_16816_F32    R88, R4, R12, R88, CTRL_ALU(4)
-    S_HMMA_16816_F32    R92, R4, R14, R92, CTRL_ALU(6)
+    S_HMMA_16816_F32    R64, R0, R8,  R64, CTRL_MMA(4, 4)
+    S_HMMA_16816_F32    R68, R0, R10, R68, CTRL_MMA(0, 4)
+    S_HMMA_16816_F32    R72, R0, R12, R72, CTRL_MMA(0, 4)
+    S_HMMA_16816_F32    R76, R0, R14, R76, CTRL_MMA(0, 4)
+    S_HMMA_16816_F32    R80, R4, R8,  R80, CTRL_MMA(0, 4)
+    S_HMMA_16816_F32    R84, R4, R10, R84, CTRL_MMA(0, 4)
+    S_HMMA_16816_F32    R88, R4, R12, R88, CTRL_MMA(0, 4)
+    S_HMMA_16816_F32    R92, R4, R14, R92, CTRL_MMA(0, 6)
 
     ; k1 LDSM (bar 2, safe: HMMA sources latched before LDSM writes back!) -> 8 HMMAs
-    S_LDSM_16_M88_4     R0,  R97, (%1 + 0x000), CTRL_WR(2, 1)
+    S_LDSM_16_M88_4     R0,  R97, (%1 + 0x000), CTRL_WR_WAIT(2, KQ_MMA_WT, 1)
     S_LDSM_16_M88_4     R8,  R99, (%1 + 0x000), CTRL_WR(2, 1)
     S_LDSM_16_M88_4     R4,  R97, (%1 + 0x400), CTRL_WR(2, 1)
     S_LDSM_16_M88_4     R12, R99, (%1 + 0x400), CTRL_WR(2, 2)
 
-    S_HMMA_16816_F32    R64, R0, R8,  R64, CTRL_WAIT(4, 4)
-    S_HMMA_16816_F32    R68, R0, R10, R68, CTRL_ALU(4)
-    S_HMMA_16816_F32    R72, R0, R12, R72, CTRL_ALU(4)
-    S_HMMA_16816_F32    R76, R0, R14, R76, CTRL_ALU(4)
-    S_HMMA_16816_F32    R80, R4, R8,  R80, CTRL_ALU(4)
-    S_HMMA_16816_F32    R84, R4, R10, R84, CTRL_ALU(4)
-    S_HMMA_16816_F32    R88, R4, R12, R88, CTRL_ALU(4)
-    S_HMMA_16816_F32    R92, R4, R14, R92, CTRL_ALU(6)
+    S_HMMA_16816_F32    R64, R0, R8,  R64, CTRL_MMA(4, 4)
+    S_HMMA_16816_F32    R68, R0, R10, R68, CTRL_MMA(0, 4)
+    S_HMMA_16816_F32    R72, R0, R12, R72, CTRL_MMA(0, 4)
+    S_HMMA_16816_F32    R76, R0, R14, R76, CTRL_MMA(0, 4)
+    S_HMMA_16816_F32    R80, R4, R8,  R80, CTRL_MMA(0, 4)
+    S_HMMA_16816_F32    R84, R4, R10, R84, CTRL_MMA(0, 4)
+    S_HMMA_16816_F32    R88, R4, R12, R88, CTRL_MMA(0, 4)
+    S_HMMA_16816_F32    R92, R4, R14, R92, CTRL_MMA(0, 6)
 %endmacro
 
 ; ============================================================================
@@ -207,6 +223,13 @@
 ; Outputs temporary: R14 = half (0..1), R15 = K (u32), R16 = W_row_stride
 ; ============================================================================
 %macro EMIT_GEMM_64x64_COMMON_SETUP 0
+%ifdef SASS_SM120
+    ; On SM120 the QMD's INVALIDATE_SHADER_DATA_CACHE is not complete when a
+    ; chained kernel's first CTAs issue loads. X lives in a buffer that earlier
+    ; GEMMs of the layer read with other contents, so the first X loads can hit
+    ; their L1 lines. Invalidate L1 here before any load.
+    S_CCTL_IVALL
+%endif
     S_S2R               R0, SR_TID_X, CTRL_WR(0, 1)         ; tid = 0..127
     S_S2R               R1, SR_CTAID_X, CTRL_WR(1, 1)       ; bm_idx
     S_S2R               R2, SR_CTAID_Y, CTRL_WR(2, 1)       ; bn_idx
@@ -342,8 +365,19 @@
 ; followed by 100% coalesced global write Y[b, m] (+ optional add_res!).
 ; Parameter %1 = unique label prefix!
 ; ============================================================================
-%macro EMIT_GEMM_64x64_EPILOGUE 1
-    S_NOP               CTRL_YLD(12)                        ; ensure final HMMAs >= 24c done
+; SM120 stores read their address and data registers when the memory pipe
+; serves them, not at issue, and BAR.SYNC does not wait for that. The epilogue
+; reuses R12..R15 for Y_va/state_va right after the barrier, so on SM120 the
+; STS set read scoreboard 4 and the barrier waits on it.
+%ifdef SASS_SM120
+%define EP_STS_CTRL(st) CTRL_RD(4, st)
+%define EP_STS_WAIT 16
+%else
+%define EP_STS_CTRL(st) CTRL_ALU(st)
+%define EP_STS_WAIT 0
+%endif
+%macro EMIT_GEMM_64x64_EP_TRANSPOSE 0
+    S_NOP               SASS_CTRL(12, 0, 7, 7, KQ_MMA_WT)   ; ensure final HMMAs >= 24c done
     S_BAR_SYNC          CTRL_ALU(6)                         ; all warps done reading SMEM!
 
     S_S2R               R0, SR_TID_X, CTRL_WR(0, 1)
@@ -376,40 +410,44 @@
     S_LOP3_I            R15, R12, 96, LOP3_XOR, CTRL_ALU(6) ; ep3 (m0+24)
 
     ; 32 back-to-back bank-conflict-free STS to smem_ep[0x0000..0x3FFF]!
-    S_STS               R12, 0,    R64, CTRL_ALU(1)
-    S_STS               R12, 256,  R65, CTRL_ALU(1)
-    S_STS               R13, 0,    R66, CTRL_ALU(1)
-    S_STS               R13, 256,  R67, CTRL_ALU(1)
-    S_STS               R12, 2048, R68, CTRL_ALU(1)
-    S_STS               R12, 2304, R69, CTRL_ALU(1)
-    S_STS               R13, 2048, R70, CTRL_ALU(1)
-    S_STS               R13, 2304, R71, CTRL_ALU(1)
-    S_STS               R12, 4096, R72, CTRL_ALU(1)
-    S_STS               R12, 4352, R73, CTRL_ALU(1)
-    S_STS               R13, 4096, R74, CTRL_ALU(1)
-    S_STS               R13, 4352, R75, CTRL_ALU(1)
-    S_STS               R12, 6144, R76, CTRL_ALU(1)
-    S_STS               R12, 6400, R77, CTRL_ALU(1)
-    S_STS               R13, 6144, R78, CTRL_ALU(1)
-    S_STS               R13, 6400, R79, CTRL_ALU(1)
+    S_STS               R12, 0,    R64, EP_STS_CTRL(1)
+    S_STS               R12, 256,  R65, EP_STS_CTRL(1)
+    S_STS               R13, 0,    R66, EP_STS_CTRL(1)
+    S_STS               R13, 256,  R67, EP_STS_CTRL(1)
+    S_STS               R12, 2048, R68, EP_STS_CTRL(1)
+    S_STS               R12, 2304, R69, EP_STS_CTRL(1)
+    S_STS               R13, 2048, R70, EP_STS_CTRL(1)
+    S_STS               R13, 2304, R71, EP_STS_CTRL(1)
+    S_STS               R12, 4096, R72, EP_STS_CTRL(1)
+    S_STS               R12, 4352, R73, EP_STS_CTRL(1)
+    S_STS               R13, 4096, R74, EP_STS_CTRL(1)
+    S_STS               R13, 4352, R75, EP_STS_CTRL(1)
+    S_STS               R12, 6144, R76, EP_STS_CTRL(1)
+    S_STS               R12, 6400, R77, EP_STS_CTRL(1)
+    S_STS               R13, 6144, R78, EP_STS_CTRL(1)
+    S_STS               R13, 6400, R79, EP_STS_CTRL(1)
 
-    S_STS               R14, 0,    R80, CTRL_ALU(1)
-    S_STS               R14, 256,  R81, CTRL_ALU(1)
-    S_STS               R15, 0,    R82, CTRL_ALU(1)
-    S_STS               R15, 256,  R83, CTRL_ALU(1)
-    S_STS               R14, 2048, R84, CTRL_ALU(1)
-    S_STS               R14, 2304, R85, CTRL_ALU(1)
-    S_STS               R15, 2048, R86, CTRL_ALU(1)
-    S_STS               R15, 2304, R87, CTRL_ALU(1)
-    S_STS               R14, 4096, R88, CTRL_ALU(1)
-    S_STS               R14, 4352, R89, CTRL_ALU(1)
-    S_STS               R15, 4096, R90, CTRL_ALU(1)
-    S_STS               R15, 4352, R91, CTRL_ALU(1)
-    S_STS               R14, 6144, R92, CTRL_ALU(1)
-    S_STS               R14, 6400, R93, CTRL_ALU(1)
-    S_STS               R15, 6144, R94, CTRL_ALU(1)
-    S_STS               R15, 6400, R95, CTRL_ALU(6)
-    S_BAR_SYNC          CTRL_ALU(6)
+    S_STS               R14, 0,    R80, EP_STS_CTRL(1)
+    S_STS               R14, 256,  R81, EP_STS_CTRL(1)
+    S_STS               R15, 0,    R82, EP_STS_CTRL(1)
+    S_STS               R15, 256,  R83, EP_STS_CTRL(1)
+    S_STS               R14, 2048, R84, EP_STS_CTRL(1)
+    S_STS               R14, 2304, R85, EP_STS_CTRL(1)
+    S_STS               R15, 2048, R86, EP_STS_CTRL(1)
+    S_STS               R15, 2304, R87, EP_STS_CTRL(1)
+    S_STS               R14, 4096, R88, EP_STS_CTRL(1)
+    S_STS               R14, 4352, R89, EP_STS_CTRL(1)
+    S_STS               R15, 4096, R90, EP_STS_CTRL(1)
+    S_STS               R15, 4352, R91, EP_STS_CTRL(1)
+    S_STS               R14, 6144, R92, EP_STS_CTRL(1)
+    S_STS               R14, 6400, R93, EP_STS_CTRL(1)
+    S_STS               R15, 6144, R94, EP_STS_CTRL(1)
+    S_STS               R15, 6400, R95, EP_STS_CTRL(6)
+    S_BAR_SYNC          CTRL_WAIT(EP_STS_WAIT, 6)          ; SM120: STS read R12..R15 before they are reused
+%endmacro
+
+%macro EMIT_GEMM_64x64_EPILOGUE 1
+    EMIT_GEMM_64x64_EP_TRANSPOSE
 
     ; Load Y_va, state_va -> batch_B, M (or optional ldY at 0x190), add_res
     S_MOV_C0            R12, 0x160, CTRL_ALU(1)             ; Y_va
@@ -488,6 +526,163 @@
     S_END_KERNEL
     S_Q4K_PAD_256
 %endmacro
+
+%ifdef SASS_SM120
+; ============================================================================
+; SHARED MACRO: EMIT_GEMM_64x64_EPILOGUE_SK (SM120 split-K, KQ_SPLIT kernels)
+; Split ctaid.z of S = c0[0x19c] + 1 = 2 computes this tile over its half of K.
+; Each CTA writes its 64x64 fp32 partial to tile slot (tile * S + split) of
+; P = c0[0x1a0] (16 KB per slot, rows of 256 B, tile = bm * 8 + bn), then
+; counts itself on the tile's u32 at c0[0x1a8] once every partial store is
+; visible at gpu scope. The last CTA to arrive adds the two partials in split
+; order (+ Y when add_res) into Y. Every split and row offset is a constant,
+; so the reduce runs off one address. The counter wraps back to 0.
+; ============================================================================
+%macro EMIT_GEMM_64x64_EPILOGUE_SK 1
+    EMIT_GEMM_64x64_EP_TRANSPOSE
+
+    S_S2R               R24, SR_CTAID_Z, CTRL_WR(5, 1)      ; split (bar 5)
+    S_MOV_C0            R12, 0x160, CTRL_ALU(1)             ; Y_va
+    S_MOV_C0            R13, 0x164, CTRL_ALU(1)
+    S_MOV_C0            R14, 0x178, CTRL_ALU(1)             ; state_va
+    S_MOV_C0            R15, 0x17c, CTRL_ALU(1)
+    S_MOV_C0            R16, 0x180, CTRL_ALU(1)             ; M
+    S_MOV_C0            R17, 0x18c, CTRL_ALU(1)             ; add_res
+    S_MOV_C0            R23, 0x190, CTRL_ALU(1)             ; optional ldY (0 -> M)
+    S_MOV_C0            R25, 0x194, CTRL_ALU(1)             ; optional swizzle_xy
+    S_MOV_C0            R26, 0x1a0, CTRL_ALU(1)             ; P_va
+    S_MOV_C0            R27, 0x1a4, CTRL_ALU(1)
+    S_MOV_C0            R38, 0x19c, CTRL_ALU(6)             ; splits - 1
+    S_LDG_E             R18, R14, 16, CTRL_WR(4, 1)         ; batch_B (bar 4)
+
+    S_ISETP_U32_I       CMP_NE, P4, R23, 0, CTRL_ALU(1)
+    S_ISETP_U32_I       CMP_NE, P5, R17, 0, CTRL_ALU(1)     ; P5 = (add_res != 0)
+    S_ISETP_U32_I       CMP_NE, P1, R25, 0, CTRL_YLD(13)    ; P1 = swizzle_xy
+    S_SEL_R             R16, R23, R16, P4, CTRL_ALU(2)      ; R16 = ldY ? ldY : M
+
+    S_LOP3_I            R19, R0, 15, LOP3_AND, CTRL_ALU(1)  ; m4_idx (0..15)
+    S_SHF_R_U32_I       R20, R0, 4, CTRL_ALU(6)             ; b_loc  (0..7)
+    S_SHL_I             R19, R19, 2, CTRL_ALU(6)            ; m_loc = m4_idx * 4
+    ; Wait bar 1+2 (mask=6): optional CTA swizzle
+    S_MOV_R             R23, R1, CTRL_WAIT(6, 6)
+    S_SEL_R             R1, R2, R23, P1, CTRL_ALU(1)        ; bm_idx
+    S_SEL_R             R2, R23, R2, P1, CTRL_ALU(6)        ; bn_idx
+    S_IMAD_I            R21, R1, 64, R19, CTRL_ALU(1)       ; m_glob
+    S_SHL_I             R22, R2, 6, CTRL_ALU(1)             ; b_base
+    S_IMAD_I            R39, R1, 8, R2, CTRL_ALU(6)         ; tile = bm_idx * 8 + bn_idx
+    S_IMAD_WIDE_U32_I   R12, R21, 4, R12, CTRL_ALU(1)       ; &Y[0, m_glob]
+    S_IMAD_R            R40, R39, R38, R39, CTRL_ALU(1)     ; tile * S
+    S_IMAD_I            R30, R20, 64, R19, CTRL_ALU(6)      ; b_loc * 64 + m_loc (floats)
+    S_IADD3_R           R41, R40, R24, RZ, CTRL_WAIT(32, 6) ; tile * S + split (wait bar 5)
+    S_IMAD_I            R40, R40, 4096, R30, CTRL_ALU(1)    ; slot (tile * S) + thread offset
+    S_IMAD_I            R41, R41, 4096, R30, CTRL_ALU(6)    ; slot (tile * S + split) + thread offset
+    S_IMAD_WIDE_U32_I   R46, R40, 4, R26, CTRL_ALU(1)       ; &P[split 0] (reduce)
+    S_IMAD_WIDE_U32_I   R44, R41, 4, R26, CTRL_ALU(1)       ; &P[split]
+
+    ; s_off of row b_loc; rows b_loc + 8i sit at + 2048 i (the swizzle repeats every 8 rows)
+    S_SHF_R_U32_I       R23, R20, 1, CTRL_ALU(6)
+    S_LOP3_I            R23, R23, 3, LOP3_AND, CTRL_ALU(6)
+    S_SHL_I             R23, R23, 3, CTRL_ALU(6)            ; sw (0,8,16,24)
+    S_LOP3_R            R23, R19, R23, LOP3_XOR, CTRL_ALU(6); m_swiz
+    S_SHL_I             R23, R23, 2, CTRL_ALU(6)            ; m_swiz * 4
+    S_IMAD_I            R23, R20, 256, R23, CTRL_ALU(6)     ; s_off
+%assign _sk_i 0
+%rep 8
+    S_LDS_128           (R64 + 4*_sk_i), R23, (2048*_sk_i), CTRL_WR(0, 1)
+%assign _sk_i _sk_i + 1
+%endrep
+    S_STG_E_128         R44, 0, R64, CTRL_RD_WAIT(2, 1, 1)  ; wait bar 0 (LDS)
+%assign _sk_i 1
+%rep 7
+    S_STG_E_128         R44, (2048*_sk_i), (R64 + 4*_sk_i), CTRL_RD(2, 1)
+%assign _sk_i _sk_i + 1
+%endrep
+
+    ; Count this CTA once every thread's partial stores are visible at gpu
+    ; scope, broadcast the old count through shared memory (word 0; every LDS
+    ; of the tile has returned before the first barrier).
+    S_MOV_C0            R36, 0x1a8, CTRL_ALU(1)             ; tile counters
+    S_MOV_C0            R37, 0x1ac, CTRL_ALU(1)
+    S_ISETP_U32_I       CMP_EQ, P0, R0, 0, CTRL_ALU(1)      ; thread 0 counts
+    S_IMAD_WIDE_U32_I   R36, R39, 4, R36, CTRL_ALU(6)
+    S_MEMBAR_ALL_GPU    CTRL_WAIT(4, 6)                     ; last STG has read its registers
+    S_ERRBAR
+    S_CGAERRBAR         CTRL_ALU(6)
+    S_BAR_SYNC          CTRL_ALU(6)
+    S_ATOMG_E_INC_STRONG_GPU R42, R36, R38, CTRL_WR(0, 2), PRED_P0
+    S_STS               RZ, 0, R42, CTRL_RD_WAIT(3, 1, 2), PRED_P0
+    S_BAR_SYNC          CTRL_WAIT(8, 6)                     ; STS has read R42
+    S_LDS               R42, RZ, 0, CTRL_WR(0, 2)
+    S_ISETP_U32_R       CMP_NE, P1, R42, R38, CTRL_WAIT_YLD(1, 13)
+    S_EXIT              PRED_P1, CTRL_ALU(5)
+
+    ; Last CTA: rows b_loc + 8k (k = 0..3) per batch with every load in flight,
+    ; partials from L2 into R64 + 16k (split 0) and R68 + 16k (split 1), Y into
+    ; R48 + 4k; then rows + 32. Row k > 0 is guarded by P1..P3 (rows left > 8k).
+    S_SHL_I             R24, R16, 5, CTRL_ALU(6)            ; 8 rows of Y = 8 * ldY * 4 bytes
+%assign _sk_b 0
+%rep 2
+    S_IADD3_I           R26, R20, (32*_sk_b), R22, CTRL_ALU(6)  ; b_0
+    S_ISETP_U32_R       CMP_LT, P0, R26, R18, CTRL_WAIT(16, 1)  ; b_0 < batch_B (wait bar 4)
+    S_ISUB_R            R23, R18, R26, CTRL_ALU(5)          ; rows left from b_0
+    S_ISETP_U32_I       CMP_GE, P1, R23, 9, CTRL_ALU(1)
+    S_ISETP_U32_I       CMP_GE, P2, R23, 17, CTRL_ALU(1)
+    S_ISETP_U32_I       CMP_GE, P3, R23, 25, CTRL_YLD(13)
+    S_BRA               .%1_sk_done, PRED_NP0, CTRL_ALU(5)
+    ; Wait the previous batch's STGs (rd bar 2) before their registers are rewritten.
+    S_IMAD_R            R27, R26, R16, RZ, CTRL_WAIT(4, 6)  ; b_0 * ldY
+    S_IMAD_WIDE_U32_I   R4,  R27, 4, R12, CTRL_ALU(1)       ; &Y[b_0, m_glob]
+%assign _sk_k 0
+%rep 4
+%if _sk_k == 1
+    S_IMAD_WIDE_U32_I   R6,  R24, 1, R4,  CTRL_ALU(1)       ; &Y[b_1]
+%elif _sk_k == 2
+    S_IMAD_WIDE_U32_I   R8,  R24, 1, R6,  CTRL_ALU(1)       ; &Y[b_2]
+%elif _sk_k == 3
+    S_IMAD_WIDE_U32_I   R10, R24, 1, R8,  CTRL_ALU(1)       ; &Y[b_3]
+%endif
+    S_LDG_E_128_STRONG_GPU (R64 + 16*_sk_k), R46, (8192*_sk_b + 2048*_sk_k), CTRL_WR(1, 1)
+    S_LDG_E_128_STRONG_GPU (R68 + 16*_sk_k), R46, (8192*_sk_b + 2048*_sk_k + 16384), CTRL_WR(1, 1)
+%assign _sk_k _sk_k + 1
+%endrep
+    S_LDG_E_128         R48, R4,  0, CTRL_WR(1, 1)
+    S_LDG_E_128         R52, R6,  0, CTRL_WR(1, 1), PRED_P1
+    S_LDG_E_128         R56, R8,  0, CTRL_WR(1, 1), PRED_P2
+    S_LDG_E_128         R60, R10, 0, CTRL_WR(1, 2), PRED_P3
+    ; p0 + p1, then + Y, per element in that order.
+%assign _sk_k 0
+%rep 4
+%if _sk_k == 0
+    S_FADD_R            R64, R64, R68, CTRL_WAIT(2, 1)      ; wait bar 1 (loads)
+%else
+    S_FADD_R            (R64 + 16*_sk_k), (R64 + 16*_sk_k), (R68 + 16*_sk_k), CTRL_ALU(1)
+%endif
+    S_FADD_R            (R65 + 16*_sk_k), (R65 + 16*_sk_k), (R69 + 16*_sk_k), CTRL_ALU(1)
+    S_FADD_R            (R66 + 16*_sk_k), (R66 + 16*_sk_k), (R70 + 16*_sk_k), CTRL_ALU(1)
+    S_FADD_R            (R67 + 16*_sk_k), (R67 + 16*_sk_k), (R71 + 16*_sk_k), CTRL_ALU(1)
+%assign _sk_k _sk_k + 1
+%endrep
+%assign _sk_k 0
+%rep 4
+    S_FADD_R            (R64 + 16*_sk_k), (R64 + 16*_sk_k), (R48 + 4*_sk_k), CTRL_ALU(1), PRED_P5
+    S_FADD_R            (R65 + 16*_sk_k), (R65 + 16*_sk_k), (R49 + 4*_sk_k), CTRL_ALU(1), PRED_P5
+    S_FADD_R            (R66 + 16*_sk_k), (R66 + 16*_sk_k), (R50 + 4*_sk_k), CTRL_ALU(1), PRED_P5
+    S_FADD_R            (R67 + 16*_sk_k), (R67 + 16*_sk_k), (R51 + 4*_sk_k), CTRL_ALU(1), PRED_P5
+%assign _sk_k _sk_k + 1
+%endrep
+    S_NOP               CTRL_ALU(4)
+    S_STG_E_128         R4,  0, R64,  CTRL_RD(2, 1)
+    S_STG_E_128         R6,  0, R80,  CTRL_RD(2, 1), PRED_P1
+    S_STG_E_128         R8,  0, R96,  CTRL_RD(2, 1), PRED_P2
+    S_STG_E_128         R10, 0, R112, CTRL_RD(2, 2), PRED_P3
+%assign _sk_b _sk_b + 1
+%endrep
+.%1_sk_done:
+    S_EXIT              PRED_PT, CTRL_ALU(5)
+    S_END_KERNEL
+    S_Q4K_PAD_256
+%endmacro
+%endif
 
 ; ============================================================================
 ; Q4_K HELPER MACROS (Unpack 16B header & Dequantize 16 nibbles -> 2x STS.128)
@@ -669,6 +864,18 @@
     S_MOV_I             R117, 0xd400d400, CTRL_ALU(1)
     S_MOV_I             R118, F32_MAGIC_B0, CTRL_ALU(1)
     S_MOV_I             R119, F32_MAGIC_B1, CTRL_ALU(6)
+%if KQ_SPLIT
+    ; Split ctaid.z takes super-blocks [z * n, (z + 1) * n), n = c0[0x198]:
+    ; headers +32, quants +128 and X fragments +8192 bytes per super-block.
+    S_S2R               R20, SR_CTAID_Z, CTRL_WR(0, 1)
+    S_MOV_C0            R21, 0x198, CTRL_ALU(6)
+    S_IMAD_R            R20, R20, R21, RZ, CTRL_WAIT(1, 6)  ; first super-block (wait bar 0)
+    S_SHL_I             R111, R21, 2, CTRL_ALU(1)           ; n_chunks = 4 * n
+    S_IMAD_WIDE_U32_I   R106, R20, 32, R106, CTRL_ALU(1)
+    S_IMAD_WIDE_U32_I   R108, R20, 128, R108, CTRL_ALU(1)
+    S_IMAD_WIDE_U32_I   R104, R20, 8192, R104, CTRL_ALU(1)
+    S_IMAD_WIDE_U32_I   R124, R20, 8192, R124, CTRL_ALU(6)
+%endif
 
     ; --- PROLOGUE: Load super-block 0 header + chunk 0 qs + X_lo[0..15] -> Stage 0 ---
     Q4K_HEADER
@@ -744,7 +951,11 @@
     S_BRA .q4g_lp, PRED_PT, CTRL_ALU(5)
 
 .q4g_epilogue:
+%if KQ_SPLIT
+    EMIT_GEMM_64x64_EPILOGUE_SK q4g
+%else
     EMIT_GEMM_64x64_EPILOGUE q4g
+%endif
 %endmacro
 
 %assign KQ_WIDE 0
@@ -757,6 +968,17 @@ align 256
 global k_gemm_q4_k_hmma_64x128
 k_gemm_q4_k_hmma_64x128:
     EMIT_Q4K_PREFILL
+
+%if KQ_FRAG
+%ifdef SASS_SM120
+%assign KQ_WIDE 0
+%assign KQ_SPLIT 1
+align 256
+k_gemm_q4_k_hmma_sk:
+    EMIT_Q4K_PREFILL
+%assign KQ_SPLIT 0
+%endif
+%endif
 
 %undef KQ_WIDE
 
@@ -922,6 +1144,20 @@ k_gemm_q4_k_hmma_64x128:
     S_MOV_I             R110, 0, CTRL_ALU(1)                ; h_iter = 0
     S_MOV_I             R119, 0x64006400, CTRL_ALU(1)       ; +1024h2
     S_MOV_I             R120, 0xe420e420, CTRL_ALU(6)       ; -1056h2 (fuses -32!)
+%if KQ_SPLIT
+    ; Split ctaid.z takes super-blocks [z * n, (z + 1) * n), n = c0[0x198]:
+    ; d +2, ql and qh +192, scales +16, X fragments +8192 bytes per super-block.
+    S_S2R               R20, SR_CTAID_Z, CTRL_WR(0, 1)
+    S_MOV_C0            R21, 0x198, CTRL_ALU(6)
+    S_IMAD_R            R20, R20, R21, RZ, CTRL_WAIT(1, 6)  ; first super-block (wait bar 0)
+    S_SHL_I             R111, R21, 1, CTRL_ALU(1)           ; n_halves = 2 * n
+    S_IMAD_WIDE_U32_I   R106, R20, 2, R106, CTRL_ALU(1)
+    S_IMAD_WIDE_U32_I   R108, R20, 192, R108, CTRL_ALU(1)
+    S_IMAD_WIDE_U32_I   R114, R20, 192, R114, CTRL_ALU(1)
+    S_IMAD_WIDE_U32_I   R116, R20, 16, R116, CTRL_ALU(1)
+    S_IMAD_WIDE_U32_I   R104, R20, 8192, R104, CTRL_ALU(1)
+    S_IMAD_WIDE_U32_I   R124, R20, 8192, R124, CTRL_ALU(6)
+%endif
 
 %ifndef KERNELS_Q4K_EMBEDDED
     ; Compute 8-byte-aligned base pointers (R28:R29 = ql&~7, R30:R31 = qh&~7) & P1/P2!
@@ -1155,7 +1391,11 @@ k_gemm_q4_k_hmma_64x128:
     S_BRA               .q6g_lp, PRED_PT, CTRL_ALU(5)
 
 .q6g_epilogue:
+%if KQ_SPLIT
+    EMIT_GEMM_64x64_EPILOGUE_SK q6g
+%else
     EMIT_GEMM_64x64_EPILOGUE q6g
+%endif
 %endmacro
 
 %assign KQ_WIDE 0
@@ -1168,5 +1408,16 @@ align 256
 global k_gemm_q6_k_hmma_64x128
 k_gemm_q6_k_hmma_64x128:
     EMIT_Q6K_PREFILL
+
+%if KQ_FRAG
+%ifdef SASS_SM120
+%assign KQ_WIDE 0
+%assign KQ_SPLIT 1
+align 256
+k_gemm_q6_k_hmma_sk:
+    EMIT_Q6K_PREFILL
+%assign KQ_SPLIT 0
+%endif
+%endif
 
 %undef KQ_WIDE
