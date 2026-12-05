@@ -30,6 +30,7 @@ extern k_matvec_q6_k_q8_1, k_matvec_q6_k_q8_1_4w
 %define GPU_ALLOC_LOW_VA    8
 %define GPU_ALLOC_WC        16
 %define GPU_ALLOC_CACHED    32
+%define GPU_ALLOC_SYS_WC    64
 %ifdef SASS_SM120
 ; Split-KV decode attention (k_fused_qk_rope_gqa*_f16): gpu_forward picks
 ; splits per token, the largest power of two <= 8 with heads * splits <=
@@ -1853,11 +1854,11 @@ gpu_model_init:
     imul    r13, [rbx + CTX_N_LAYERS], 18
     add     r13, 8
     lea     rdi,[r12+r13]
+%ifdef SASS_SM120
+    mov     eax,1024                    ; slot only: chains and shadows are separate below
+%else
     mov     eax,1536                    ; slot plus two packed chain copies
-    cmp     byte [rel g_gpu + GPU_SASS_VERSION], QMD_SASS_SM120
-    jne     .ctrl_size
-    add     eax,1024                    ; plus two 512B v05 shadow copies (Blackwell)
-.ctrl_size:
+%endif
     imul    rdi,rax
     add     rdi,8192
     mov     rsi, (GPU_ALLOC_SYSMEM | GPU_ALLOC_CPU | GPU_ALLOC_LOW_VA)
@@ -1890,6 +1891,21 @@ gpu_model_init:
     add     rcx,rax
     shl     r12,8
     shl     r13,8
+%ifdef SASS_SM120
+    ; Blackwell launches the v05 shadows, so the packed v03 chains are host-side
+    ; staging that gpu_prefill_batch patches and converts on every chunk. In
+    ; uncached sysmem that took 0.7 ms per Qwen3-0.6B chunk. The v03 chains now
+    ; sit in cached memory, and the shadows the GPU reads are written through a
+    ; write-combined mapping (submits fence first). Both keep the GPU VA = CPU
+    ; VA mapping that gpu_qmd_to_v5's DEPENDENT_QMD0 offset relies on.
+    lea     rdi,[r12+r13]
+    add     rdi,rdi                     ; four v03 chains
+    mov     rsi,(GPU_ALLOC_SYSMEM | GPU_ALLOC_CPU | GPU_ALLOC_LOW_VA | GPU_ALLOC_CACHED)
+    call    gpu_alloc
+    test    rax,rax
+    jz      .err_alloc
+    mov     rcx,rax
+%endif
     mov     [rbp+GMOD_CHAIN_PREF_VA],rcx
     add     rcx,r12
     mov     [rbp+GMOD_CHAIN_DEC_VA],rcx
@@ -1898,6 +1914,15 @@ gpu_model_init:
     add     rcx,r13
     mov     [rbp+GMOD_CHAIN_BPL_VA],rcx
     add     rcx,r13
+%ifdef SASS_SM120
+    lea     rdi,[r12+r13]
+    shl     rdi,2                       ; four shadows at a 512 B stride
+    mov     rsi,(GPU_ALLOC_SYSMEM | GPU_ALLOC_CPU | GPU_ALLOC_LOW_VA | GPU_ALLOC_SYS_WC)
+    call    gpu_alloc
+    test    rax,rax
+    jz      .err_alloc
+    mov     rcx,rax
+%endif
     mov     [rbp+GMOD_CHAIN5_VA],rcx
 
     ; ========================================================================
