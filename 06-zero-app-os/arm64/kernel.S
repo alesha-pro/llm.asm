@@ -114,6 +114,41 @@ fault_resume:
     adrp  x0, msg_recovery
     add   x0, x0, :lo12:msg_recovery
     bl    write_cstr
+
+    /* full-user-mode (m4f): third EL0 entry; SP_EL0 = user stack top, user
+     * code pushes x0 (=0xC0FFEE) to the stack + svc.  el0_exit routes on
+     * SP_EL0==stack-top to full_resume; kernel verifies the stack write. */
+    ldr   x0, =g_user_code_buf
+    ldr   x1, =0xF81F03E0                /* stur x0, [sp, #-16] no-writeback: SP_EL0 stays 0x10310000 for el0_exit routing */
+    str   x1, [x0]
+    ldr   x1, =0xD4000001                /* svc #0 */
+    str   x1, [x0, #4]
+    ldr   x2, =0x10310000                /* SP_EL0 = user stack top */
+    msr   SP_EL0, x2
+    ldr   x3, =0x10010000                /* user entry */
+    msr   ELR_EL1, x3
+    ldr   x3, =0x3C0                     /* SPSR: EL0t */
+    msr   SPSR_EL1, x3
+    ldr   x0, =0xC0FFEE                  /* the value the user pushes */
+    eret
+full_resume:
+    /* verify the user's stack write landed at g_user_stack_buf[0xFFF0] */
+    ldr   x0, =g_user_stack_buf
+    ldr   x1, =0xFFF0
+    add   x0, x0, x1
+    ldr   x1, [x0]
+    ldr   x2, =0xC0FFEE
+    cmp   x1, x2
+    b.ne  .full_fail
+    adrp  x0, msg_full_ok
+    add   x0, x0, :lo12:msg_full_ok
+    bl    write_cstr
+    b     .full_done
+.full_fail:
+    adrp  x0, msg_full_fail
+    add   x0, x0, :lo12:msg_full_fail
+    bl    write_cstr
+.full_done:
     mrs     x19, CNTPCT_EL0                /* baseline.  x19/x21 are callee-saved
                                             * and irq_handler saves only x0-x18
                                             * +x30, so they survive an IRQ. */
@@ -317,6 +352,25 @@ sandbox_init:
     add   x3, x3, #1
     cmp   x3, #32                       /* 16 pages: 0x10010000..0x1001FFFF */
     b.lt  .sb_code
+
+    /* m4f: user stack VA 0x10300000 (L2[129] -> pt_user_stack L3[256..271],
+     * RW+NX).  L2[129] covers 0x10200000..0x103FFFFF; 0x10300000 = L3[256]. */
+    ldr   x0, =pagetab_l2
+    ldr   x1, =pt_user_stack
+    orr   x1, x1, x7
+    str   x1, [x0, #1032]                 /* L2[129]: 129*8 */
+    ldr   x0, =pt_user_stack
+    ldr   x2, =g_user_stack_buf
+    ldr   x8, =0x443                      /* stack page desc: AP[1]=1 (EL0 user), AP[2]=0 (RW) — m4f fix: 0x403 bit6=0 was EL0-no-access -> write permission fault */
+    mov   x3, #256
+.sb_stack:
+    orr   x1, x2, x8
+    orr   x1, x1, x6                      /* UXN=1: stack non-exec (RW+NX) */
+    str   x1, [x0, x3, lsl #3]
+    add   x2, x2, #4096
+    add   x3, x3, #1
+    cmp   x3, #272                        /* 16 pages: 0x10300000..0x1030FFFF */
+    b.lt  .sb_stack
     ldr   x0, =pagetab_l1
     ldr   x1, =pagetab_l2
     orr   x1, x1, x7                    /* L1[0]: block -> table descriptor */
@@ -351,7 +405,14 @@ el0_exit:
     ldr   x0, =fault_resume
     b     .el0_unwind
 .el0_svc:
-    ldr   x0, =el0_resume
+    mrs   x0, SP_EL0                    /* user stack pointer (m4f test sets it) */
+    ldr   x1, =0x10310000               /* user stack top = the m4f full-user-mode test */
+    cmp   x0, x1
+    b.eq  .el0_full
+    ldr   x0, =el0_resume               /* m4d svc test (SP_EL0 unset) */
+    b     .el0_unwind
+.el0_full:
+    ldr   x0, =full_resume
 .el0_unwind:
     msr   ELR_EL1, x0
     ldr   x0, =0x345                    /* SPSR: EL1h, DAIF.I clear (bit7=0) so timer IRQ stays unmasked after EL0 */
@@ -383,6 +444,14 @@ pagetab_l2:
 pt_user_main:
     .space 4096                           /* L3 user pages: ABI + code (m4c) */
 
+.align 12
+g_user_stack_buf:
+    .space 65536                          /* user stack 64 KiB RW+NX (VA 0x10300000) (m4f) */
+
+.align 12
+pt_user_stack:
+    .space 4096                           /* L3 user stack pages (m4f) */
+
 .section .rodata
 msg_km3:   .asciz "ZERO-APP-OS ARM64 kernel_main (milestone 3: GIC timer PPI 27 - first interrupts)\n"
 msg_irq:   .asciz "timer IRQ count = "
@@ -396,3 +465,5 @@ msg_el0_ok:   .asciz "EL0 sandbox run OK (user svc #0 -> el0_exit -> resume)\n"
 msg_fault:    .asciz "user data abort, FAR="
 msg_fault_nl: .asciz "\n"
 msg_recovery: .asciz "trap-recovery OK (user fault unwound to kernel)\n"
+msg_full_ok:   .asciz "full-user-mode OK (user ran with stack, write verified)\n"
+msg_full_fail: .asciz "full-user-mode FAIL (stack write mismatch)\n"
