@@ -10,7 +10,7 @@ Unlike Ada, Blackwell is not binary compatible with the SM86 pack. The pack keep
 make TARGET=nvidia-gb20x          # passes SASS_DEFINES=-DSASS_SM120 to kernels/sm86/dense
 ```
 
-A build for one ISA refuses to run on the other: `gpu_model_init` returns `-9` and `test_hello` prints the `make` line to use.
+A build for one ISA refuses to run on the other. `nvrm.asm` is shared by every Linux binary, so `gpu_init` attaches only the compute and copy classes its build runs on: `0xCEC0`/`0xCAB5` with `-DSASS_SM120`, `0xC9C0` or `0xC7C0` with `0xC7B5` without it. Any other GPU fails at that step, before anything is submitted, with a message naming the `make` line to use. `qwen35` and `multi-arch` never get `-DSASS_SM120`, so they fail the same way on a 5090.
 
 ---
 
@@ -18,7 +18,7 @@ A build for one ISA refuses to run on the other: `gpu_model_init` returns `-9` a
 
 | Component | Ampere (`sm86` / GA10x) | Blackwell (`sm120` / GB20x) | Where |
 |---|---|---|---|
-| Compute class | `0xC7C0` `AMPERE_COMPUTE_B` | **`0xCEC0` `BLACKWELL_COMPUTE_B`** (`0xCD97` is the 3D class; `0xCDC0` is GB10x) | `nvrm.asm` probes `0xCEC0`, `0xC9C0`, `0xC7C0` |
+| Compute class | `0xC7C0` `AMPERE_COMPUTE_B` | **`0xCEC0` `BLACKWELL_COMPUTE_B`** (`0xCD97` is the 3D class; `0xCDC0` is GB10x) | `nvrm.asm`: `0xCEC0` only with `-DSASS_SM120`, else `0xC9C0`, `0xC7C0` |
 | Copy class | `0xC7B5` | **`0xCAB5` `BLACKWELL_DMA_COPY_B`** | `nvrm.asm` |
 | GPFIFO / usermode class | `0xC56F` / `0xC461` | unchanged (RM still accepts them on GB202) | - |
 | QMD | v03_00, 256 B | **v05_00, 384 B** (every field moved; several shifted) | `gpu_qmd_to_v5` |

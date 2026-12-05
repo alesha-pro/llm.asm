@@ -32,7 +32,9 @@ extern gpu_alloc
 extern gpu_submit_compute
 extern gpu_wait_u64
 extern gpu_fill_qmd_base
+%ifdef SASS_SM120
 extern gpu_qmd_to_v5
+%endif
 extern gpu_dma_copy
 extern sys_print_hex64
 
