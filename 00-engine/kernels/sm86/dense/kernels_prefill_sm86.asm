@@ -2566,6 +2566,42 @@ k_causal_gqa_batch:
 %endif
 %endmacro
 
+; SM120, FP16 cache: K and V tiles in one round trip. HMMA_LOAD_KV_TILE issues each
+; LDG only after the previous STS has read its registers, so a 16-key tile costs eight
+; dependent global loads. Here the four K loads (R40..R55, bar 0) and the four V loads
+; (R0..R15, bar 1) issue together. R0..R15 hold only per-iteration LDSM/HMMA values and
+; the epilogue re-reads its inputs, so they are free at the top of the loop.
+;   Requires P0 as for HMMA_LOAD_KV_TILE. Clobbers R0..R15, R40..R55.
+%macro HMMA_LOAD_KV_TILES_F16 0
+    S_LDG_E_128 R40,R32,0,CTRL_WR(0,1),PRED_P0
+    S_LDG_E_128 R44,R32,64,CTRL_WR(0,1),PRED_P0
+    S_LDG_E_128 R48,R32,128,CTRL_WR(0,1),PRED_P0
+    S_LDG_E_128 R52,R32,192,CTRL_WR(0,1),PRED_P0
+    S_LDG_E_128 R0,R34,0,CTRL_WR(1,1),PRED_P0
+    S_LDG_E_128 R4,R34,64,CTRL_WR(1,1),PRED_P0
+    S_LDG_E_128 R8,R34,128,CTRL_WR(1,1),PRED_P0
+    S_LDG_E_128 R12,R34,192,CTRL_WR(1,1),PRED_P0
+    %assign kv_zi 40
+    %rep 16
+        S_MOV_I kv_zi,0,CTRL_ALU(1),PRED_NP0
+        %assign kv_zi kv_zi+1
+    %endrep
+    %assign kv_zi 0
+    %rep 15
+        S_MOV_I kv_zi,0,CTRL_ALU(1),PRED_NP0
+        %assign kv_zi kv_zi+1
+    %endrep
+    S_MOV_I R15,0,CTRL_ALU(6),PRED_NP0
+    S_STS_128 R39,0x0000,R40,CTRL_RD_WAIT(5,1,1)
+    S_STS_128 R39,0x0400,R44,CTRL_RD(5,1)
+    S_STS_128 R39,0x0800,R48,CTRL_RD(5,1)
+    S_STS_128 R39,0x0c00,R52,CTRL_RD(5,1)
+    S_STS_128 R39,0x1000,R0,CTRL_RD_WAIT(5,2,1)
+    S_STS_128 R39,0x1400,R4,CTRL_RD(5,1)
+    S_STS_128 R39,0x1800,R8,CTRL_RD(5,1)
+    S_STS_128 R39,0x1c00,R12,CTRL_RD(5,2)
+%endmacro
+
 ; Helper macro: quantize one 32-float Q8_0 block (8 floats/lane across 4 lanes t=0..3)
 ;   %1 = base O reg (60 + 16*blk + row_off, where row_off=0 for row0, 2 for row1)
 ;   %2 = smem_out base reg for this row (R24 or R25)
@@ -2834,10 +2870,19 @@ k_causal_gqa_hmma_batch:
     S_ISETP_U32_R       CMP_LE, P0, R40, R29, CTRL_YLD(13)
 
     ; Cooperatively load K -> 0x2000..0x2FFF and V -> 0x3000..0x3FFF (FP32 -> FP16)
+%ifdef SASS_SM120
+%define HMMA_KV_ONE_TRIP CACHE_HALF
+%else
+%define HMMA_KV_ONE_TRIP 0
+%endif
+%if HMMA_KV_ONE_TRIP
+    HMMA_LOAD_KV_TILES_F16
+%else
     HMMA_LOAD_KV_TILE   R32, 0x0000
     ; Wait bar 5 (mask=32) before reusing R40..R55 for V!
     S_NOP               CTRL_WAIT(32, 1)
     HMMA_LOAD_KV_TILE   R34, 0x1000
+%endif
     ; Wait bar 5 (mask=32) before advancing K/V pointers by 16*512 = 8192 bytes!
     S_IMAD_WIDE_U32_I   R32, R56, (8192 >> CACHE_HALF), R32, CTRL_WAIT(32, 1)
     S_IMAD_WIDE_U32_I   R34, R56, (8192 >> CACHE_HALF), R34, CTRL_ALU(6)
