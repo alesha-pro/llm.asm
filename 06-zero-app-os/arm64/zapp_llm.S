@@ -1588,6 +1588,213 @@ decode_attn_splitk_worker:
     ldp     x19, x20, [sp], #96
     ret
 
+
+/* ---------------------------------------------------------------------------
+ * void decode_attn_run(st x0, layer w1, pos w2, inv_sqrt_hd s0) - m4u.
+ * Decode-attention driver: builds a DecodeAttnJob on the stack from the model
+ * state (ST_Q -> DATT_Q, ST_K/V_CACHE + layer_off -> DATT_K/V_LAYER, ST_XB ->
+ * DATT_OUT, ST_ATTN_SCRATCH, T = pos+1), dispatches decode_attn_splitk_worker
+ * (ST_DISPATCH fn(worker,job)) or calls it directly (tid=0,nthreads=1), then
+ * runs the flash-attention Split-K merge when the worker produced more than
+ * one chunk per kv head (ACTUAL_NT>1 and sub_n>1).  layer_off =
+ * n_kv_heads*head_dim*ZAPP_MAX_SEQ*layer*2.  The merge combines the partial
+ * AttnPartialSlots sc[s]: gmax = max m[s] over l[s]>0, scales[s]=exp(m[s]-gmax)
+ * (0 where l[s]<=0), gsum = sum scales[s]*l[s], and
+ * xb[(kvh*8+h)*512 ..] = (sum_s scales[s]*o[s][h]) / gsum.  The o reduction is
+ * register-blocked: 4 q accumulators, 64 bytes (16 f32) per step, 8 steps over
+ * the 512-byte head row.  Frame 224: job [sp+0..56], scales [sp+64..192],
+ * s0 [sp+192], s1 [sp+196], gmax [sp+200], gsum [sp+204]. */
+    .globl decode_attn_run
+decode_attn_run:
+    stp     x19, x20, [sp, #-96]!
+    stp     x21, x22, [sp, #16]
+    stp     x23, x24, [sp, #32]
+    stp     x25, x26, [sp, #48]
+    stp     x27, x28, [sp, #64]
+    stp     x29, x30, [sp, #80]
+    sub     sp, sp, #224
+    mov     x19, x0                     /* st */
+    mov     w20, w1                     /* layer */
+    mov     w21, w2                     /* pos */
+    ldr     x8, [x19, #ST_HDR]
+    ldr     w0, [x8, #HDR_N_KV_HEADS]
+    ldr     w1, [x8, #HDR_HEAD_DIM]
+    mul     w0, w0, w1
+    sxtw    x0, w0
+    mov     w9, #ZAPP_MAX_SEQ
+    mul     x0, x0, x9
+    mul     x0, x0, x20                 /* * layer */
+    lsl     x0, x0, #1                  /* layer_off */
+    ldr     x9, [x19, #ST_K_CACHE]
+    add     x9, x9, x0
+    ldr     x10, [x19, #ST_V_CACHE]
+    add     x10, x10, x0
+    mov     x8, sp                      /* job */
+    ldr     x11, [x19, #ST_Q]
+    str     x11, [x8, #DATT_Q]
+    str     x9, [x8, #DATT_K_LAYER]
+    str     x10, [x8, #DATT_V_LAYER]
+    ldr     x11, [x19, #ST_XB]
+    str     x11, [x8, #DATT_OUT]
+    ldr     x11, [x19, #ST_ATTN_SCRATCH]
+    str     x11, [x8, #DATT_SCRATCH]
+    add     w11, w21, #1
+    str     w11, [x8, #DATT_T]          /* T = pos+1 */
+    str     s0, [x8, #DATT_INV_SQRT]
+    mov     w11, #1
+    str     w11, [x8, #DATT_N_SUB]
+    str     w11, [x8, #DATT_ACTUAL_NT]
+    ldr     x11, [x19, #ST_DISPATCH]
+    cbz     x11, .Ldar_direct
+    adrp    x0, decode_attn_splitk_worker
+    add     x0, x0, :lo12:decode_attn_splitk_worker
+    mov     x1, x8
+    blr     x11
+    b       .Ldar_after
+.Ldar_direct:
+    mov     w0, #0
+    mov     w1, #1
+    mov     x2, x8
+    bl      decode_attn_splitk_worker
+.Ldar_after:
+    ldr     w11, [x8, #DATT_ACTUAL_NT]
+    cmp     w11, #1
+    b.le    .Ldar_done
+    ldr     w26, [x8, #DATT_N_SUB]
+    cmp     w26, #1
+    b.le    .Ldar_done
+    /* ---- Split-K merge ---- */
+    ldr     x27, [x8, #DATT_SCRATCH]    /* sc */
+    mov     x28, #ATTN_SLOT_SIZE        /* 4160 */
+    add     x22, sp, #64                /* scales base */
+    mov     x23, #0                     /* kvh */
+.Ldar_kvh:
+    mul     w0, w23, w26
+    str     w0, [sp, #192]              /* s0 */
+    add     w0, w0, w26
+    str     w0, [sp, #196]              /* s1 */
+    mov     x24, #0                     /* h */
+.Ldar_h:
+    ldr     s5, =0xF149F2CA             /* gmax = -1e30 */
+    ldr     w25, [sp, #192]             /* s = s0 */
+.Ldar_max:
+    ldr     w10, [sp, #196]
+    cmp     w25, w10
+    b.ge    .Ldar_sum_init
+    mul     x0, x25, x28
+    add     x1, x27, x0                 /* slot base */
+    lsl     x2, x24, #2                 /* h*4 */
+    add     x3, x2, #32
+    ldr     s7, [x1, x3]                /* l[s][h] */
+    fcmp    s7, #0.0
+    ble     .Ldar_max_next
+    ldr     s8, [x1, x2]                /* m[s][h] */
+    fmax    s5, s5, s8
+.Ldar_max_next:
+    add     x25, x25, #1
+    b       .Ldar_max
+.Ldar_sum_init:
+    str     s5, [sp, #200]              /* gmax */
+    str     wzr, [sp, #204]             /* gsum = 0.0 */
+    ldr     w25, [sp, #192]
+.Ldar_sum:
+    ldr     w10, [sp, #196]
+    cmp     w25, w10
+    b.ge    .Ldar_merge_o
+    mul     x0, x25, x28
+    add     x1, x27, x0
+    lsl     x2, x24, #2
+    add     x3, x2, #32
+    ldr     s7, [x1, x3]                /* l[s][h] */
+    fcmp    s7, #0.0
+    ble     .Ldar_zero_sc
+    ldr     s0, [x1, x2]                /* m[s][h] */
+    ldr     s8, [sp, #200]              /* gmax */
+    fsub    s0, s0, s8
+    bl      fast_expf_scalar            /* s0 = exp(m-gmax) */
+    str     s0, [x22, x25, lsl #2]      /* scales[s] */
+    ldr     s1, [sp, #204]
+    fmadd   s1, s0, s7, s1              /* gsum += exp * l */
+    str     s1, [sp, #204]
+    b       .Ldar_sum_next
+.Ldar_zero_sc:
+    str     wzr, [x22, x25, lsl #2]     /* scales[s] = 0 */
+.Ldar_sum_next:
+    add     x25, x25, #1
+    b       .Ldar_sum
+.Ldar_merge_o:
+    ldr     s0, =0x3F800000             /* 1.0 */
+    ldr     s1, [sp, #204]
+    fdiv    s0, s0, s1                  /* vinv = 1/gsum */
+    dup     v10.4s, v0.s[0]
+    lsl     x0, x23, #3
+    add     x0, x0, x24
+    lsl     x0, x0, #9                  /* (kvh*8+h)*512 */
+    ldr     x8, [x19, #ST_XB]
+    add     x8, x8, x0                  /* dst */
+    lsl     x9, x24, #9
+    add     x9, x9, #64                 /* o[h] offset in slot */
+    mov     x0, xzr                     /* i = 0 */
+.Ldar_i:
+    movi    v0.4s, #0
+    movi    v1.4s, #0
+    movi    v2.4s, #0
+    movi    v3.4s, #0
+    ldr     w25, [sp, #192]             /* s = s0 */
+.Ldar_s:
+    ldr     w10, [sp, #196]
+    cmp     w25, w10
+    b.ge    .Ldar_store_i
+    ldr     s4, [x22, x25, lsl #2]      /* scales[s] */
+    fcmp    s4, #0.0
+    beq     .Ldar_s_next
+    dup     v4.4s, v4.s[0]
+    mul     x5, x25, x28
+    add     x6, x27, x5
+    add     x6, x6, x9
+    add     x6, x6, x0                  /* &sc[s].o[h][i] */
+    ldr     q5, [x6]
+    fmla    v0.4s, v4.4s, v5.4s
+    ldr     q6, [x6, #16]
+    fmla    v1.4s, v4.4s, v6.4s
+    ldr     q7, [x6, #32]
+    fmla    v2.4s, v4.4s, v7.4s
+    ldr     q8, [x6, #48]
+    fmla    v3.4s, v4.4s, v8.4s
+.Ldar_s_next:
+    add     x25, x25, #1
+    b       .Ldar_s
+.Ldar_store_i:
+    fmul    v0.4s, v0.4s, v10.4s
+    fmul    v1.4s, v1.4s, v10.4s
+    fmul    v2.4s, v2.4s, v10.4s
+    fmul    v3.4s, v3.4s, v10.4s
+    str     q0, [x8, x0]
+    add     x11, x0, #16
+    str     q1, [x8, x11]
+    add     x11, x0, #32
+    str     q2, [x8, x11]
+    add     x11, x0, #48
+    str     q3, [x8, x11]
+    add     x0, x0, #64
+    cmp     x0, #512
+    b.lo    .Ldar_i
+    add     x24, x24, #1
+    cmp     x24, #8
+    b.lt    .Ldar_h
+    add     x23, x23, #1
+    cmp     x23, #2
+    b.lt    .Ldar_kvh
+.Ldar_done:
+    add     sp, sp, #224
+    ldp     x29, x30, [sp, #80]
+    ldp     x27, x28, [sp, #64]
+    ldp     x25, x26, [sp, #48]
+    ldp     x23, x24, [sp, #32]
+    ldp     x21, x22, [sp, #16]
+    ldp     x19, x20, [sp], #96
+    ret
+
     .section .bss
     .align 2
 g_cached_len:

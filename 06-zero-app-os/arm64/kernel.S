@@ -1154,6 +1154,180 @@ full_resume:
     bl      write_cstr
 .da_done:
 
+/* ---- m4u driver-test constants: model-header + state offsets ----
+ * (mirror the zapp_llm.S .equ; kernel.S is a separate translation unit) */
+    .equ HDR_N_KV_HEADS,  0x18
+    .equ HDR_HEAD_DIM,    0x1C
+    .equ ST_HDR,          0x008
+    .equ ST_K_CACHE,      0x040
+    .equ ST_V_CACHE,      0x048
+    .equ ST_XB,           0x068
+    .equ ST_Q,            0x078
+    .equ ST_ATTN_SCRATCH, 0x108
+    .equ ST_DISPATCH,     0x118
+    /* ===== milestone 4u - decode_attn_run golden (single-thread) =====
+     * decode_attn_run(st, layer=0, pos=3, inv_sqrt) builds a DecodeAttnJob
+     * from a synthetic state; ST_DISPATCH=0 makes it call
+     * decode_attn_splitk_worker(tid=0,nthreads=1) directly, routing to the
+     * single-thread attention path.  Self-contained: re-fills t_wq/t_wk/t_wv
+     * with the m4t pattern (q[h][d]=h / k[j][d]=j / v[j][d]=j+(d&7), T=4,
+     * kvh=1 by llm_memcpy), so xb == the flash_attn result (golden_attn.py).
+     * Header carries n_kv_heads=2 / head_dim=128 (layer_off=0 at layer 0).
+     * Spot-checks both kvh, tolerance 1e-3. */
+    msr     DAIFSet, #2
+    /* pre-touch t_dstate + t_dhdr (retro #113) */
+    adrp    x8, t_dstate
+    add     x8, x8, :lo12:t_dstate
+    mov     w9, #0
+.Ldu_pt:
+    str     wzr, [x8, x9]
+    add     w9, w9, #16
+    cmp     w9, #304
+    b.lo    .Ldu_pt
+    adrp    x8, t_dhdr
+    add     x8, x8, :lo12:t_dhdr
+    mov     w9, #0
+.Ldu_pt2:
+    str     wzr, [x8, x9]
+    add     w9, w9, #8
+    cmp     w9, #32
+    b.lo    .Ldu_pt2
+    /* fill q_group[i]=f32((i>>7)&7), i=0..2047 (2 kvh) */
+    adrp    x0, t_wq
+    add     x0, x0, :lo12:t_wq
+    mov     w1, #0
+.Ldu_qf:
+    lsr     w3, w1, #7
+    and     w3, w3, #7
+    scvtf   s0, w3
+    lsl     x4, x1, #2
+    str     s0, [x0, x4]
+    add     w1, w1, #1
+    cmp     w1, #2048
+    b.lo    .Ldu_qf
+    /* fill t_wk kvh=0: k[j][d]=f16(j), then memcpy to kvh=1 */
+    adrp    x0, t_wk
+    add     x0, x0, :lo12:t_wk
+    mov     w1, #0
+.Ldu_kfj:
+    scvtf   s0, w1
+    fcvt    h0, s0
+    lsl     x2, x1, #8
+    add     x2, x0, x2
+    mov     w3, #0
+.Ldu_kfd:
+    str     h0, [x2, x3]
+    add     w3, w3, #2
+    cmp     w3, #256
+    b.lo    .Ldu_kfd
+    add     w1, w1, #1
+    cmp     w1, #4
+    b.lo    .Ldu_kfj
+    mov     x1, x0
+    mov     x9, #ZAPP_MAX_SEQ
+    lsl     x9, x9, #8
+    add     x0, x1, x9
+    mov     x2, #1024
+    bl      llm_memcpy
+    /* fill t_wv kvh=0: v[j][d]=f16(j+(d&7)), then memcpy to kvh=1 */
+    adrp    x0, t_wv
+    add     x0, x0, :lo12:t_wv
+    mov     w1, #0
+.Ldu_vfj:
+    lsl     x2, x1, #8
+    add     x2, x0, x2
+    mov     w3, #0
+.Ldu_vfd:
+    lsr     w5, w3, #1
+    and     w6, w5, #7
+    add     w4, w1, w6
+    scvtf   s0, w4
+    fcvt    h0, s0
+    str     h0, [x2, x3]
+    add     w3, w3, #2
+    cmp     w3, #256
+    b.lo    .Ldu_vfd
+    add     w1, w1, #1
+    cmp     w1, #4
+    b.lo    .Ldu_vfj
+    mov     x1, x0
+    mov     x9, #ZAPP_MAX_SEQ
+    lsl     x9, x9, #8
+    add     x0, x1, x9
+    mov     x2, #1024
+    bl      llm_memcpy
+    /* header: n_kv_heads=2, head_dim=128 */
+    adrp    x8, t_dhdr
+    add     x8, x8, :lo12:t_dhdr
+    mov     w9, #2
+    str     w9, [x8, #HDR_N_KV_HEADS]
+    mov     w9, #128
+    str     w9, [x8, #HDR_HEAD_DIM]
+    /* state: route ST_* to the m4t buffers, ST_DISPATCH=0 (direct) */
+    adrp    x8, t_dstate
+    add     x8, x8, :lo12:t_dstate
+    adrp    x9, t_dhdr
+    add     x9, x9, :lo12:t_dhdr
+    str     x9, [x8, #ST_HDR]
+    adrp    x9, t_wk
+    add     x9, x9, :lo12:t_wk
+    str     x9, [x8, #ST_K_CACHE]
+    adrp    x9, t_wv
+    add     x9, x9, :lo12:t_wv
+    str     x9, [x8, #ST_V_CACHE]
+    adrp    x9, t_wout
+    add     x9, x9, :lo12:t_wout
+    str     x9, [x8, #ST_XB]
+    str     x9, [x8, #ST_ATTN_SCRATCH]
+    adrp    x9, t_wq
+    add     x9, x9, :lo12:t_wq
+    str     x9, [x8, #ST_Q]
+    str     wzr, [x8, #ST_DISPATCH]
+    /* decode_attn_run(t_dstate, layer=0, pos=3, inv_sqrt=0x3DB504F3) */
+    adrp    x0, t_dstate
+    add     x0, x0, :lo12:t_dstate
+    mov     w1, #0
+    mov     w2, #3
+    ldr     s0, =0x3DB504F3
+    bl      decode_attn_run
+    /* spot-check xb (both kvh), tol 1e-3 */
+    ldr     s4, =0x3A83126F
+    adrp    x3, t_wout
+    add     x3, x3, :lo12:t_wout
+    ldr     s1, [x3]
+    ldr     s2, =0x3FC00000
+    fsub    s3, s1, s2
+    fabs    s3, s3
+    fcmp    s3, s4
+    b.gt    .du_fail
+    ldr     s1, [x3, #1564]
+    ldr     s2, =0x41200000
+    fsub    s3, s1, s2
+    fabs    s3, s3
+    fcmp    s3, s4
+    b.gt    .du_fail
+    ldr     s1, [x3, #4096]
+    ldr     s2, =0x3FC00000
+    fsub    s3, s1, s2
+    fabs    s3, s3
+    fcmp    s3, s4
+    b.gt    .du_fail
+    ldr     s1, [x3, #5660]
+    ldr     s2, =0x41200000
+    fsub    s3, s1, s2
+    fabs    s3, s3
+    fcmp    s3, s4
+    b.gt    .du_fail
+    adrp    x0, msg_du_ok
+    add     x0, x0, :lo12:msg_du_ok
+    bl      write_cstr
+    b       .du_done
+.du_fail:
+    adrp    x0, msg_du_fail
+    add     x0, x0, :lo12:msg_du_fail
+    bl      write_cstr
+.du_done:
+
     /* ===== milestone 4h — NEON inference-kernel numerical golden =====
      * 06's zapp_llm port will build on shared/arm64 math.o + matmul.o
      * (NEON ports of shared/math.asm + matmul.asm; ARMv8.0 baseline /
@@ -1677,6 +1851,14 @@ t_wjob:
 t_wout:
     .space 8192                            /* attn out [2kvh][8][128] f32 - m4t */
 
+    .align 4
+t_dstate:
+    .space 304                           /* DecodeState - m4u */
+
+    .align 4
+t_dhdr:
+    .space 32                            /* model header (n_kv_heads/head_dim) - m4u */
+
 .section .rodata
 msg_km3:   .asciz "ZERO-APP-OS ARM64 kernel_main (milestone 3: GIC timer PPI 27 - first interrupts)\n"
 msg_irq:   .asciz "timer IRQ count = "
@@ -1870,3 +2052,7 @@ msg_fa_fail:       .asciz "flash_attn FAIL (attn out)\n"
 /* ---- milestone 4t: split-K attention worker golden messages ---- */
 msg_da_ok:         .asciz "decode_attn_splitk_worker golden OK (single-thread 2-kvh GQA attention)\n"
 msg_da_fail:       .asciz "decode_attn_splitk_worker FAIL (attn out)\n"
+
+/* ---- milestone 4u: decode_attn_run driver golden messages ---- */
+msg_du_ok:          .asciz "decode_attn_run golden OK (single-thread driver -> split-K attention)\n"
+msg_du_fail:        .asciz "decode_attn_run FAIL (driver xb)\n"
