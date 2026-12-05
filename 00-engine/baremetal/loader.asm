@@ -512,6 +512,7 @@ check_model:
 %include "drivers/amd_polaris10/polaris_m2.inc"
 %ifdef QWEN35_ENGINE
 %include "drivers/amd_polaris10/polaris_qwen35.inc"
+%include "drivers/amd_polaris10/polaris_disk.inc"
 %include "ui/tui_hud.inc"
 %endif
 %else
