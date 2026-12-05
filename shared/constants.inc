@@ -177,7 +177,11 @@
 %define TOK_NL2             271
 
 ; --- Model shape limits (model_check in transformer.asm) ---
-%define MODEL_MAX_K         16384       ; = Q8_MAX_K in matmul.asm (q8_xq size)
+%ifdef QWEN35
+%define MODEL_MAX_K         32768       ; Qwen3.8-27B down_proj rows are 17408 wide
+%else
+%define MODEL_MAX_K         16384
+%endif                                  ; = Q8_MAX_K in matmul.asm (q8_xq size)
 %define MODEL_MAX_LAYERS    255         ; sanity bound; Qwen3-32B has 64
 %define MODEL_HT_MASK       0x7FFFF     ; 2^19 - 1 (HT_SHIFT)
 %define TOK_HEADER_BYTES    64          ; tokenizer section header
@@ -260,14 +264,14 @@
 ; --- Qwen3.5 additions (relocated arena pointers first, 4 entries) ---
 %define CTX_BUF_DN_STATE    384         ; DeltaNet S [n_lin][H][128][128] f32 (zeroed at pos 0)
 %define CTX_BUF_DN_CONV     392         ; conv state [n_lin][3][conv_dim] f32 (adjacent to DN_STATE, zeroed with it)
-%define CTX_BUF_MISC        400         ; 1 KiB scratch: +0 a[H], +128 b[H], +512 delta[128]
+%define CTX_BUF_MISC        400         ; 1 KiB scratch: +0 a[Hv], +256 b[Hv]
 %define CTX_BUF_ONES        408         ; conv_dim x 1.0f (silu(x) = silu_mul(x, ones))
 %define CTX_N_RELOC2        4
 %define CTX_N_FULL          416         ; number of full-attention layers (KV cache layers)
 %define CTX_N_LIN           424         ; number of DeltaNet layers
 %define CTX_ROT_DIM         432
 %define CTX_FLAGS2          440
-%define CTX_LIN_HEADS       448         ; Hk == Hv
+%define CTX_LIN_HEADS       448         ; Hv (a multiple of Hk)
 %define CTX_LIN_DIM         456         ; Dk == Dv == 128 (asserted)
 %define CTX_CONV_DIM        464         ; 2*Hk*Dk + Hv*Dv
 %define CTX_VAL_DIM         472         ; Hv*Dv
@@ -290,6 +294,7 @@
 %define CTX_KV_HEAD_BYTES   600         ; uint64: stride between kv heads (Linux: a whole context of positions)
 %define CTX_KV_V_OFF        608         ; uint64: offset of the V half from a block's K
 %define CTX_KV_BLOCK_BYTES  616         ; uint64: total bytes per block (K half + V half)
+%define CTX_KEY_DIM         624         ; Hk*Dk: q and k region size in the DeltaNet projection
 %define CTX_SIZE            640
 %else
 ; Q4_0 / Q4_K (v4): row_stride(K) = (K >> q4) + (K >> scale_shift), q4 = 1 for Q4, 0 for Q8_0

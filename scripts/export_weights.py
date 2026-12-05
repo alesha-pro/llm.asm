@@ -52,7 +52,7 @@ flags2 FLAG2_EXT_QUANT (4) plus the per-slot weight types in the descriptor.
 
 Usage:
   Qwen3-0.6B  -> v2 (FP16 scales, default) or v1 (--scale-dtype fp32); the original uniform-layer layout.
-  Qwen3.5-2B  -> v3, auto-detected from config.json (needs the kernel built with MODEL_ARCH=qwen35).
+  Qwen3.5-2B, Qwen3.8-27B -> v3, auto-detected from config.json (needs the kernel built with MODEL_ARCH=qwen35).
   python3 scripts/export_weights.py --model-dir models/qwen3-0.6b-bf16 --out models/qwen3-0.6b-q8_0.asmbin
   python3 scripts/export_weights.py --model-dir models/qwen3.5-2b-bf16 --out models/qwen35-2b-q8_0-v3.asmbin
 
@@ -514,6 +514,7 @@ def build_tokenizer_blob(tok_json_path: str, vocab_size: int, tok_cfg_path: str 
 
 # Engine limits
 MAX_K = 16384            # Q8_MAX_K: longest matrix row (dim, hidden_dim, n_heads*head_dim)
+MAX_K_V3 = 32768         # the qwen35 kernel's limit (MODEL_MAX_K with -DQWEN35), .asmbin v3 only
 MAX_LAYERS = 255
 TOK_THINK_END = 151668   # highest special token id the engines hardcode
 CHUNK_ELEMS = 1 << 23    # elements quantized per step (bounds peak RAM)
@@ -1067,16 +1068,13 @@ def export_model_v3(model_dir: str, out_path: str, max_seq_len: int = 4096, scal
     rope_theta = float(rp["rope_theta"] if "rope_theta" in rp else tcfg["rope_theta"])
     rot_dim = int(head_dim * float(rp.get("partial_rotary_factor", 1.0)))
     tie_emb = bool(cfg.get("tie_word_embeddings", tcfg.get("tie_word_embeddings", True)))
-    if not tie_emb:
-        raise ExportError("tie_word_embeddings is false (untied lm_head); the .asmbin v3 layout has no "
-                          "separate lm_head slot, so this model is not supported")
     n_lk, n_lv = int(tcfg.get("linear_num_key_heads", 0)), int(tcfg.get("linear_num_value_heads", 0))
     lk_dim, lv_dim = int(tcfg.get("linear_key_head_dim", 0)), int(tcfg.get("linear_value_head_dim", 0))
     conv_k = int(tcfg.get("linear_conv_kernel_dim", 0))
     gate = bool(tcfg.get("attn_output_gate", False)) and is35
     one_pw = 1.0 if is35 else 0.0  # Qwen3.5 RMSNorm is x*(1+w): bake +1.0 (all but the DeltaNet gated norm)
     if is35:
-        assert n_lk == n_lv and lk_dim == lv_dim, "Hv != Hk needs a head-repeat, not supported by this layout"
+        assert n_lv % n_lk == 0 and lk_dim == lv_dim, "Hv must be a multiple of Hk"
     mask = sum(1 << l for l, t in enumerate(layer_types) if t == "linear_attention")
     assert n_layers <= 64
     if q4_slots and any(k % 64 for k in (dim, hidden_dim, n_heads * head_dim)):
@@ -1106,7 +1104,7 @@ def export_model_v3(model_dir: str, out_path: str, max_seq_len: int = 4096, scal
             in q4_slots. Returns start offset."""
             off = pad64(out)
             for m in mats:
-                assert m.ndim == 2 and m.shape[1] == K and K % 32 == 0 and K <= 16384, m.shape
+                assert m.ndim == 2 and m.shape[1] == K and K % 32 == 0 and K <= MAX_K_V3, m.shape
                 for r in range(0, m.shape[0], 8192):
                     if slot in q4_slots:
                         out.write(quantize_matrix_q4_0_row_split(m[r:r + 8192], search=q4_search))
@@ -1144,6 +1142,11 @@ def export_model_v3(model_dir: str, out_path: str, max_seq_len: int = 4096, scal
         print(f"Quantizing embed_tokens ({vocab_size}, {dim}) -> Q8_0 (scale_dtype={scale_dtype}, v{version})...")
         for r in range(0, vocab_size, 8192):
             out.write(quantize_matrix_q8_0_row_split(T(ename, r, min(r + 8192, vocab_size)), scale_dtype=scale_dtype))
+        off_lm_head = 0
+        if not tie_emb:  # untied (e.g. Qwen3.8-27B): Q8_0 [vocab, dim] at header offset 112
+            off_lm_head = pad64(out)
+            print(f"Quantizing untied lm_head ({vocab_size}, {dim}) -> Q8_0 (scale_dtype={scale_dtype})...")
+            write_q8_matrix(out, ck, "lm_head.weight", (vocab_size, dim), scale_dtype)
 
         # 3. Transformer layers: each tensor 64-byte aligned, located only through the descriptor table
         off_layers = pad64(out)
@@ -1214,7 +1217,7 @@ def export_model_v3(model_dir: str, out_path: str, max_seq_len: int = 4096, scal
         flags = (FLAG_TIED_EMB if tie_emb else 0) | FLAG_QK_NORM | (FLAG_FP16_SCALES if use_fp16 else 0)
         eos_1, eos_2 = (tids["im_end"], tids["endoftext"]) if is35 else (151645, 151643)  # <|im_end|>, <|endoftext|>
         header = struct.pack(
-            "<4sIIIIIIIIIffIIIIQQQQQQ16s",
+            "<4sIIIIIIIIIffIIIIQQQQQQQ8s",
             MAGIC,
             version,
             dim,
@@ -1237,7 +1240,8 @@ def export_model_v3(model_dir: str, out_path: str, max_seq_len: int = 4096, scal
             layer_stride,
             off_final_norm,
             file_size,
-            b"\x00" * 16,
+            off_lm_head,
+            b"\x00" * 8,
         )
         assert len(header) == 128
         # v3 extension (offsets 128..): layer table, type map, linear-attn dims, rotary, flags2
