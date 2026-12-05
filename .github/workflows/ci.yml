@@ -101,8 +101,11 @@ jobs:
             nasm qemu-system-x86 python3-numpy \
             grub-common grub-pc-bin xorriso mtools
 
-      - name: Build the OS kernel
-        run: make os
+      - name: Build the OS kernel (diagnostic AVX2-only baseline)
+        run: make os AVX_VNNI=0
+
+      - name: Record runner CPU flags
+        run: grep -m1 '^flags' /proc/cpuinfo
 
       - name: Enable KVM
         run: |
