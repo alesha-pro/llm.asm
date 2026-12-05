@@ -8,7 +8,18 @@ all: kernel.elf
 boot.o kernel.o: %.o: %.S linker.ld
 	$(AS) $(ASFLAGS) $< -o $@
 
-kernel.elf: boot.o kernel.o
+# shared/arm64 NEON inference kernels (math.S + matmul.S) — milestone 4h.
+# Built into this dir as *.o so `clean` (rm -f *.o) catches them; ASFLAGS
+# already carries -I$(ARM64_SHARED) + the ISA defines from Makefile.defs.
+SHARED_DIR := ../../shared/arm64
+
+math.o: $(SHARED_DIR)/math.S $(SHARED_DIR)/constants.inc
+	$(AS) $(ASFLAGS) $< -o $@
+
+matmul.o: $(SHARED_DIR)/matmul.S $(SHARED_DIR)/constants.inc
+	$(AS) $(ASFLAGS) $< -o $@
+
+kernel.elf: boot.o kernel.o math.o matmul.o
 	$(LD) -T linker.ld -o $@ $^
 
 qemu-run: kernel.elf

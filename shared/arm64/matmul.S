@@ -401,6 +401,8 @@ mm_c:
     .align 6
 g_fp16_scales: .space 8
     .align 6
+.globl q8_xq                     /* quantize_x_q8_0 output int8[K] — exported for m4h test / zapp_llm */
 q8_xq:  .space 16384
     .align 6
+.globl q8_xs                     /* q8_0 x-scales f32[K/32] — exported for m4h test / zapp_llm */
 q8_xs:  .space 2048

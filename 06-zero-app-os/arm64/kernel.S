@@ -173,6 +173,94 @@ full_resume:
     adrp    x0, msg_ticks
     add     x0, x0, :lo12:msg_ticks
     bl      write_cstr
+
+    /* ===== milestone 4h — NEON inference-kernel numerical golden =====
+     * 06's zapp_llm port will build on shared/arm64 math.o + matmul.o
+     * (NEON ports of shared/math.asm + matmul.asm; ARMv8.0 baseline /
+     * Cortex-A72).  This proves the compute layer links + is numerically
+     * correct IN THIS BUILD with self-contained synthesized vectors
+     * (goldens: tests/neon_golden.py).  IRQ masked — the gic storm is
+     * already complete and the kernels must run deterministically. */
+    msr     DAIFSet, #2
+
+    /* T1 dot_f32_avx2(a,b,8) == 474.0f (0x43ED0000): integer vectors,
+     * partial sums < 2^24 -> f32-exact, reduction-order independent. */
+    adrp    x0, t_dot_a
+    add     x0, x0, :lo12:t_dot_a
+    adrp    x1, t_dot_b
+    add     x1, x1, :lo12:t_dot_b
+    mov     x2, #8
+    bl      dot_f32_avx2
+    fmov    w3, s0
+    ldr     w4, =0x43ED0000
+    cmp     w3, w4
+    b.ne    .neon_dot_fail
+
+    /* T2 rmsnorm_avx2(out,x,w,16,eps=3.0): x=16x1.0, w=1..16 ->
+     * mean=1,+eps=4,fsqrt=2,inv=0.5 -> out=0.5*w.  out[0]=0.5
+     * (0x3F000000), out[15]=8.0 (0x41000000).  eps dropped -> out[0]=1.0,
+     * so this catches the RMSNorm eps gap (closed in wave 3h). */
+    adrp    x0, t_rms_out
+    add     x0, x0, :lo12:t_rms_out
+    adrp    x1, t_rms_x
+    add     x1, x1, :lo12:t_rms_x
+    adrp    x2, t_rms_w
+    add     x2, x2, :lo12:t_rms_w
+    mov     x3, #16
+    adrp    x8, f_eps3
+    add     x8, x8, :lo12:f_eps3
+    ldr     s0, [x8]
+    bl      rmsnorm_avx2
+    adrp    x1, t_rms_out
+    add     x1, x1, :lo12:t_rms_out
+    ldr     w5, [x1]
+    ldr     w6, =0x3F000000
+    cmp     w5, w6
+    b.ne    .neon_rms_fail
+    ldr     w5, [x1, #60]
+    ldr     w6, =0x41000000
+    cmp     w5, w6
+    b.ne    .neon_rms_fail
+
+    /* T3 quantize_x_q8_0(x,32): max=8 -> scale=f32(8/127)=0x3D810204,
+     * inv=127/8=15.875, q=[127,-64,32,16] packed LE = 0x1020C07F.
+     * Proves the q8_0 quant path (matmul.o) behind zapp_llm's int8 mm. */
+    adrp    x0, t_q_x
+    add     x0, x0, :lo12:t_q_x
+    mov     x1, #32
+    bl      quantize_x_q8_0
+    adrp    x2, q8_xs
+    add     x2, x2, :lo12:q8_xs
+    ldr     w5, [x2]
+    ldr     w6, =0x3D810204
+    cmp     w5, w6
+    b.ne    .neon_quant_fail
+    adrp    x2, q8_xq
+    add     x2, x2, :lo12:q8_xq
+    ldr     w5, [x2]
+    ldr     w6, =0x1020C07F
+    cmp     w5, w6
+    b.ne    .neon_quant_fail
+
+    adrp    x0, msg_neon_ok
+    add     x0, x0, :lo12:msg_neon_ok
+    bl      write_cstr
+    b       .neon_end
+.neon_dot_fail:
+    adrp    x0, msg_neon_dot_fail
+    add     x0, x0, :lo12:msg_neon_dot_fail
+    bl      write_cstr
+    b       .neon_end
+.neon_rms_fail:
+    adrp    x0, msg_neon_rms_fail
+    add     x0, x0, :lo12:msg_neon_rms_fail
+    bl      write_cstr
+    b       .neon_end
+.neon_quant_fail:
+    adrp    x0, msg_neon_quant_fail
+    add     x0, x0, :lo12:msg_neon_quant_fail
+    bl      write_cstr
+.neon_end:
     b       .                              /* halt */
 
 /* irq_handler (02 :162) — EL1 IRQ vector (boot.S @0x280).  Save EVERY
@@ -452,6 +540,10 @@ g_user_stack_buf:
 pt_user_stack:
     .space 4096                           /* L3 user stack pages (m4f) */
 
+.align 4
+t_rms_out:
+    .space 64                             /* rmsnorm out buf (16 f32) — m4h NEON golden */
+
 .section .rodata
 msg_km3:   .asciz "ZERO-APP-OS ARM64 kernel_main (milestone 3: GIC timer PPI 27 - first interrupts)\n"
 msg_irq:   .asciz "timer IRQ count = "
@@ -467,3 +559,19 @@ msg_fault_nl: .asciz "\n"
 msg_recovery: .asciz "trap-recovery OK (user fault unwound to kernel)\n"
 msg_full_ok:   .asciz "full-user-mode OK (user ran with stack, write verified)\n"
 msg_full_fail: .asciz "full-user-mode FAIL (stack write mismatch)\n"
+
+/* ---- milestone 4h: NEON kernel golden test data (goldens: tests/neon_golden.py) ---- */
+msg_neon_ok:         .asciz "NEON kernel golden OK (dot=474, rmsnorm+eps, q8_0 quant)\n"
+msg_neon_dot_fail:   .asciz "NEON FAIL: dot_f32_avx2\n"
+msg_neon_rms_fail:   .asciz "NEON FAIL: rmsnorm_avx2 (eps)\n"
+msg_neon_quant_fail: .asciz "NEON FAIL: quantize_x_q8_0\n"
+
+    .align 2
+f_eps3:  .float 3.0
+
+    .align 4
+t_dot_a: .float 1,2,3,4,5,6,7,9
+t_dot_b: .float 2,3,5,7,11,13,17,19
+t_rms_x: .float 1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1
+t_rms_w: .float 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16
+t_q_x:   .float 8,-4,2,1,3,-5,6,-7,4,-3,2,-1,5,-6,7,-8,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1
