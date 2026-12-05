@@ -325,6 +325,7 @@ qwen3-8b-check:
 # tied lm_head.weight, untied lm_head (offset 112), engine loads the result.
 export-check: $(TARGET) qwen3-8b-check
 	python3 scripts/test_export.py --work $(BUILD)/export-test --engine $(TARGET)
+	python3 scripts/test_verify_export_qwen35.py --work $(BUILD)/verify-qwen35-test
 
 # --pretok against the reference tokenizer (Hugging Face `tokenizers`; skipped
 # without it) and the default against plain BPE, on a fabricated model.
