@@ -919,6 +919,11 @@ k_matvec_swiglu_q8_0:
 ;   c0[0x1c8] f32 inv_head_dim  (1/128)
 ; ============================================================================
 align 256
+%ifdef SASS_SM120
+%define ATT_UNROLL4 1
+%else
+%define ATT_UNROLL4 0
+%endif
 %macro EXPAND_HALF4 3
     S_F16_TO_F32_H0 %1,%2,CTRL_WAIT(%3,1)
     S_F16_TO_F32_H1 (%1+1),%2,CTRL_ALU(1)
@@ -1183,7 +1188,7 @@ k_fused_qk_rope_gqa:
     ; Warp 0 seeds (m_prev=score_pos, l_prev=1.0, o=v_cur) directly from smem_k_cur/smem_v_cur!
     ; (Zero global race on KV cache[pos], zero MUFU.EX2 needed for t=pos!)
     S_ISETP_U32_I       CMP_NE, P0, R37, 0, CTRL_WAIT_YLD(8, 13) ; also waits bar 3 (q0..3)!
-    S_BRA               .att_t_lp, PRED_P0, CTRL_ALU(5)
+    S_BRA               .att_t4_lp, PRED_P0, CTRL_ALU(5)
 
     S_LDS_128           R16, R33, 0x2280, CTRL_WR(1, 1) ; k_cur[0..3] (bar 1)
     S_LDS_128           R24, R33, 0x2480, CTRL_WR(2, 4) ; o0..o3 = v_cur[0..3] (bar 2)
@@ -1203,6 +1208,145 @@ k_fused_qk_rope_gqa:
     S_SHFL_BFLY         R34, R30, 1,  CTRL_WR(3, 4)
     S_FADD_R            R30, R30, R34, CTRL_WAIT(12, 4) ; waits bar 3 + bar 2 (o0..3 ready!)
     S_MOV_I             R31, F32_ONE, CTRL_ALU(4)       ; l_prev = 1.0f!
+
+    ; SM120, FP16 cache: four past timesteps t, t+16, t+32, t+48 per warp and
+    ; iteration while t+48 < pos, so each warp keeps 1 KiB of K/V loads in flight
+    ; instead of 256 B. The loop below finishes the remaining timesteps.
+.att_t4_lp:
+%if CACHE_HALF && ATT_UNROLL4
+    S_IADD3_I           R10, R29, 48, RZ, CTRL_ALU(5)
+    S_ISETP_U32_R       CMP_GE, P3, R10, R38, CTRL_YLD(13)
+    S_BRA               .att_t_lp, PRED_P3, CTRL_ALU(5)
+    S_LDG_E_64          R40, R6, 0, CTRL_WR_RD_WAIT(1, 0, 0, 1) ; k[t+0]
+    S_LDG_E_64          R42, R6, 4096, CTRL_WR_RD_WAIT(1, 0, 0, 1) ; k[t+16]
+    S_LDG_E_64          R44, R6, 8192, CTRL_WR_RD_WAIT(1, 0, 0, 1) ; k[t+32]
+    S_LDG_E_64          R46, R6, 12288, CTRL_WR_RD_WAIT(1, 0, 0, 1) ; k[t+48]
+    S_LDG_E_64          R48, R8, 0, CTRL_WR_RD_WAIT(2, 0, 0, 1) ; v[t+0]
+    S_LDG_E_64          R50, R8, 4096, CTRL_WR_RD_WAIT(2, 0, 0, 1) ; v[t+16]
+    S_LDG_E_64          R52, R8, 8192, CTRL_WR_RD_WAIT(2, 0, 0, 1) ; v[t+32]
+    S_LDG_E_64          R54, R8, 12288, CTRL_WR_RD_WAIT(2, 0, 0, 1) ; v[t+48]
+    S_IMAD_WIDE_U32_I   R6, R28, 16384, R6, CTRL_WAIT(1, 2)
+    S_IMAD_WIDE_U32_I   R8, R28, 16384, R8, CTRL_ALU(2)
+    S_IADD3_I           R29, R29, 64, RZ, CTRL_ALU(2)
+    EXPAND_HALF4 R56,R40,2
+    EXPAND_HALF4 R60,R42,0
+    EXPAND_HALF4 R64,R44,0
+    EXPAND_HALF4 R68,R46,0
+    S_FMUL_R            R84, R12, R56, CTRL_ALU(1)
+    S_FMUL_R            R85, R12, R60, CTRL_ALU(1)
+    S_FMUL_R            R86, R12, R64, CTRL_ALU(1)
+    S_FMUL_R            R87, R12, R68, CTRL_ALU(1)
+    S_FMUL_R            R88, R13, R57, CTRL_ALU(1)
+    S_FMUL_R            R89, R13, R61, CTRL_ALU(1)
+    S_FMUL_R            R90, R13, R65, CTRL_ALU(1)
+    S_FMUL_R            R91, R13, R69, CTRL_ALU(1)
+    S_FFMA_R            R84, R14, R58, R84, CTRL_ALU(1)
+    S_FFMA_R            R85, R14, R62, R85, CTRL_ALU(1)
+    S_FFMA_R            R86, R14, R66, R86, CTRL_ALU(1)
+    S_FFMA_R            R87, R14, R70, R87, CTRL_ALU(1)
+    S_FFMA_R            R88, R15, R59, R88, CTRL_ALU(1)
+    S_FFMA_R            R89, R15, R63, R89, CTRL_ALU(1)
+    S_FFMA_R            R90, R15, R67, R90, CTRL_ALU(1)
+    S_FFMA_R            R91, R15, R71, R91, CTRL_ALU(1)
+    S_FADD_R            R84, R84, R88, CTRL_ALU(1)
+    S_FADD_R            R85, R85, R89, CTRL_ALU(1)
+    S_FADD_R            R86, R86, R90, CTRL_ALU(1)
+    S_FADD_R            R87, R87, R91, CTRL_ALU(3)
+    S_SHFL_BFLY         R88, R84, 16, CTRL_WR(3, 1)
+    S_SHFL_BFLY         R89, R85, 16, CTRL_WR(4, 1)
+    S_SHFL_BFLY         R90, R86, 16, CTRL_WR(5, 1)
+    S_SHFL_BFLY         R91, R87, 16, CTRL_WR(1, 1)
+    S_FADD_R            R84, R84, R88, CTRL_WAIT(8, 1)
+    S_FADD_R            R85, R85, R89, CTRL_WAIT(16, 1)
+    S_FADD_R            R86, R86, R90, CTRL_WAIT(32, 1)
+    S_FADD_R            R87, R87, R91, CTRL_WAIT(2, 3)
+    S_SHFL_BFLY         R88, R84, 8, CTRL_WR(3, 1)
+    S_SHFL_BFLY         R89, R85, 8, CTRL_WR(4, 1)
+    S_SHFL_BFLY         R90, R86, 8, CTRL_WR(5, 1)
+    S_SHFL_BFLY         R91, R87, 8, CTRL_WR(1, 1)
+    S_FADD_R            R84, R84, R88, CTRL_WAIT(8, 1)
+    S_FADD_R            R85, R85, R89, CTRL_WAIT(16, 1)
+    S_FADD_R            R86, R86, R90, CTRL_WAIT(32, 1)
+    S_FADD_R            R87, R87, R91, CTRL_WAIT(2, 3)
+    S_SHFL_BFLY         R88, R84, 4, CTRL_WR(3, 1)
+    S_SHFL_BFLY         R89, R85, 4, CTRL_WR(4, 1)
+    S_SHFL_BFLY         R90, R86, 4, CTRL_WR(5, 1)
+    S_SHFL_BFLY         R91, R87, 4, CTRL_WR(1, 1)
+    S_FADD_R            R84, R84, R88, CTRL_WAIT(8, 1)
+    S_FADD_R            R85, R85, R89, CTRL_WAIT(16, 1)
+    S_FADD_R            R86, R86, R90, CTRL_WAIT(32, 1)
+    S_FADD_R            R87, R87, R91, CTRL_WAIT(2, 3)
+    S_SHFL_BFLY         R88, R84, 2, CTRL_WR(3, 1)
+    S_SHFL_BFLY         R89, R85, 2, CTRL_WR(4, 1)
+    S_SHFL_BFLY         R90, R86, 2, CTRL_WR(5, 1)
+    S_SHFL_BFLY         R91, R87, 2, CTRL_WR(1, 1)
+    S_FADD_R            R84, R84, R88, CTRL_WAIT(8, 1)
+    S_FADD_R            R85, R85, R89, CTRL_WAIT(16, 1)
+    S_FADD_R            R86, R86, R90, CTRL_WAIT(32, 1)
+    S_FADD_R            R87, R87, R91, CTRL_WAIT(2, 3)
+    S_SHFL_BFLY         R88, R84, 1, CTRL_WR(3, 1)
+    S_SHFL_BFLY         R89, R85, 1, CTRL_WR(4, 1)
+    S_SHFL_BFLY         R90, R86, 1, CTRL_WR(5, 1)
+    S_SHFL_BFLY         R91, R87, 1, CTRL_WR(1, 1)
+    S_FADD_R            R84, R84, R88, CTRL_WAIT(8, 1)
+    S_FADD_R            R85, R85, R89, CTRL_WAIT(16, 1)
+    S_FADD_R            R86, R86, R90, CTRL_WAIT(32, 1)
+    S_FADD_R            R87, R87, R91, CTRL_WAIT(2, 5)
+    S_FMAX_R            R88, R84, R85, CTRL_ALU(1)
+    S_FMAX_R            R89, R86, R87, CTRL_ALU(5)
+    S_FMAX_R            R88, R88, R89, CTRL_ALU(5)
+    S_FMAX_R            R34, R30, R88, CTRL_ALU(5)  ; m_new
+    S_FSUB_R            R35, R30, R34, CTRL_ALU(1)
+    S_FSUB_R            R84, R84, R34, CTRL_ALU(1)
+    S_FSUB_R            R85, R85, R34, CTRL_ALU(1)
+    S_FSUB_R            R86, R86, R34, CTRL_ALU(1)
+    S_FSUB_R            R87, R87, R34, CTRL_ALU(1)
+    S_FMAX_R            R35, R35, R32, CTRL_ALU(1)
+    S_FMAX_R            R84, R84, R32, CTRL_ALU(1)
+    S_FMAX_R            R85, R85, R32, CTRL_ALU(1)
+    S_FMAX_R            R86, R86, R32, CTRL_ALU(1)
+    S_FMAX_R            R87, R87, R32, CTRL_ALU(1)
+    S_MOV_R             R30, R34, CTRL_ALU(1)
+    S_FMUL_I            R35, R35, F32_LOG2E, CTRL_ALU(1)
+    S_FMUL_I            R84, R84, F32_LOG2E, CTRL_ALU(1)
+    S_FMUL_I            R85, R85, F32_LOG2E, CTRL_ALU(1)
+    S_FMUL_I            R86, R86, F32_LOG2E, CTRL_ALU(1)
+    S_FMUL_I            R87, R87, F32_LOG2E, CTRL_ALU(2)
+    S_MUFU              MUFU_EX2, R35, R35, CTRL_WR(0, 2)
+    S_MUFU              MUFU_EX2, R84, R84, CTRL_WR(1, 2)
+    S_MUFU              MUFU_EX2, R85, R85, CTRL_WR(3, 2)
+    S_MUFU              MUFU_EX2, R86, R86, CTRL_WR(4, 2)
+    S_MUFU              MUFU_EX2, R87, R87, CTRL_WR(5, 2)
+    EXPAND_HALF4 R16,R48,4
+    EXPAND_HALF4 R20,R50,0
+    EXPAND_HALF4 R76,R52,0
+    EXPAND_HALF4 R80,R54,0
+    S_FFMA_R            R31, R31, R35, R84, CTRL_WAIT(59, 1)
+    S_FMUL_R            R24, R24, R35, CTRL_ALU(1)
+    S_FMUL_R            R25, R25, R35, CTRL_ALU(1)
+    S_FMUL_R            R26, R26, R35, CTRL_ALU(1)
+    S_FMUL_R            R27, R27, R35, CTRL_ALU(1)
+    S_FFMA_R            R24, R84, R16, R24, CTRL_ALU(1)
+    S_FFMA_R            R25, R84, R17, R25, CTRL_ALU(1)
+    S_FFMA_R            R26, R84, R18, R26, CTRL_ALU(1)
+    S_FFMA_R            R27, R84, R19, R27, CTRL_ALU(1)
+    S_FADD_R            R31, R31, R85, CTRL_ALU(1)
+    S_FFMA_R            R24, R85, R20, R24, CTRL_ALU(1)
+    S_FFMA_R            R25, R85, R21, R25, CTRL_ALU(1)
+    S_FFMA_R            R26, R85, R22, R26, CTRL_ALU(1)
+    S_FFMA_R            R27, R85, R23, R27, CTRL_ALU(1)
+    S_FADD_R            R31, R31, R86, CTRL_ALU(1)
+    S_FFMA_R            R24, R86, R76, R24, CTRL_ALU(1)
+    S_FFMA_R            R25, R86, R77, R25, CTRL_ALU(1)
+    S_FFMA_R            R26, R86, R78, R26, CTRL_ALU(1)
+    S_FFMA_R            R27, R86, R79, R27, CTRL_ALU(1)
+    S_FADD_R            R31, R31, R87, CTRL_ALU(1)
+    S_FFMA_R            R24, R87, R80, R24, CTRL_ALU(1)
+    S_FFMA_R            R25, R87, R81, R25, CTRL_ALU(1)
+    S_FFMA_R            R26, R87, R82, R26, CTRL_ALU(1)
+    S_FFMA_R            R27, R87, R83, R27, CTRL_ALU(1)
+    S_BRA               .att_t4_lp, PRED_PT, CTRL_ALU(5)
+%endif
 
     ; Main strided loop over strictly PAST timesteps t = warp, warp+16, ... < pos!
 .att_t_lp:

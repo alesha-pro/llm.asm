@@ -2155,7 +2155,11 @@ gpu_model_init:
 .k_fused_qk_rope_gqa_selected:
     mov     rdx, [rbx + CTX_N_HEADS]
     mov     rcx, 512
+%ifdef SASS_SM120
+    mov     r8d, 96                     ; four-timestep FP16-cache loop uses R40..R91
+%else
     mov     r8d, 48
+%endif
     mov     r9d, 0x2800
     call    alloc_qmd_slot
     mov     rax, [rbp + GMOD_VA_ATT_OUT]
