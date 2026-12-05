@@ -35,7 +35,7 @@ $(BIN):
 	mkdir -p $(BIN)
 
 $(BIN)/asm-llm-gpu: FORCE | $(BIN)
-	$(MAKE) -C $(KERNELS)/dense
+	$(MAKE) -C $(KERNELS)/dense SASS_DEFINES="$(SASS_DEFINES)"
 	cp -f $(KERNELS)/dense/build/asm-llm-gpu $@
 
 $(BIN)/qwen35: FORCE | $(BIN)
@@ -66,7 +66,7 @@ iso:
 	$(MAKE) -C baremetal iso TARGET=$(TARGET) GGUF="$(MODEL)" $(if $(OUT),ISO_OUT="$(OUT)",)
 
 extra: engine
-	$(MAKE) -C $(KERNELS)/dense/q4k
+	$(MAKE) -C $(KERNELS)/dense/q4k SASS_DEFINES="$(SASS_DEFINES)"
 	$(MAKE) -C $(RUNTIME)/scheduler
 	$(MAKE) -C $(KERNELS)/quant-lab
 	$(MAKE) -C baremetal/boot-legacy/boot-studio
