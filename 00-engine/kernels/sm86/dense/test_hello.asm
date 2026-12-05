@@ -22,7 +22,9 @@ extern gpu_submit_compute
 extern gpu_wait_u64
 extern gpu_fill_qmd_base
 extern gpu_dma_copy
+%ifdef SASS_SM120
 extern gpu_qmd_to_v5
+%endif
 extern sys_write_str
 extern sys_print_u64
 extern sys_print_hex64
@@ -52,7 +54,6 @@ msg_out255:      db " out[255]=", 0
 msg_fail:        db "[FAIL] Mismatch at tid=", 0
 msg_got:         db " got=", 0
 msg_exp:         db " exp=", 0
-msg_isa:         db "[FAIL] SASS built for another GPU ISA (SM120: make TARGET=nvidia-gb20x / SASS_DEFINES=-DSASS_SM120)", 10, 0
 msg_dmaok:       db "[PASS] DMA Copy Engine VRAM<->Sysmem roundtrip verified!", 10, 0
 
 ; ============================================================================
@@ -155,20 +156,6 @@ _start:
     mov     rdi, r12
     lea     rsi, [rel sass_hello_kernel]
     mov     rcx, SASS_HELLO_SIZE
-    ; The macros encode one SASS ISA per build: SM120 needs -DSASS_SM120
-    lea     rax, [rel g_gpu]
-    cmp     dword [rax + GPU_SASS_VERSION], QMD_SASS_SM120
-%ifdef SASS_SM120
-    je      .copy_sass
-%else
-    jne     .copy_sass
-%endif
-    lea     rdi, [rel msg_isa]
-    call    sys_write_str
-    mov     edi, 1
-    mov     eax, SYS_exit_group
-    syscall
-.copy_sass:
     rep     movsb
     sfence
 
@@ -212,17 +199,15 @@ _start:
     mov     dword [r13 + 26*4], 0x12345678      ; PAYLOAD_LO
     mov     dword [r13 + 27*4], 0xcafebabe      ; PAYLOAD_HI
 
-    ; Blackwell: launch the v05_00 translation of the finished v03 QMD
     mov     r15, r13                            ; r15 = QMD VA to launch
-    lea     rax, [rel g_gpu]
-    cmp     dword [rax + GPU_SASS_VERSION], QMD_SASS_SM120
-    jne     .qmd_ready
+%ifdef SASS_SM120
+    ; Blackwell: launch the v05_00 translation of the finished v03 QMD
     mov     rdi, r13
     lea     rsi, [r13 + QMD5_OFF]
     xor     edx, edx
     call    gpu_qmd_to_v5
     lea     r15, [r13 + QMD5_OFF]
-.qmd_ready:
+%endif
 
     ; Build Compute Pushbuffer at r13 + 0x1000
     lea     r8, [r13 + 0x1000]

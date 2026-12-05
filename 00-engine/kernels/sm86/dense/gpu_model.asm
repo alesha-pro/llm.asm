@@ -79,7 +79,9 @@ extern gpu_alloc
 extern gpu_submit_compute
 extern gpu_wait_u64
 extern gpu_fill_qmd_base
+%ifdef SASS_SM120
 extern gpu_qmd_to_v5
+%endif
 extern gpu_dma_copy
 extern sys_print_hex64
 extern sys_write_str
@@ -606,26 +608,24 @@ bake_packed_chain:
 ; Internal helper: chain_v5_va(rsi = packed v03 chain VA) -> rsi = launch VA
 ; Blackwell (SASS 0xA4) only accepts QMD v05_00 (384 B), so each packed chain
 ; has a v05 shadow at twice the stride: CHAIN5 + 2 * (va - CHAIN_PREF).
-; Other GPUs launch the v03 chain itself. Clobbers nothing else.
+; Other builds launch the v03 chain itself. Clobbers nothing else.
 ; ----------------------------------------------------------------------------
 chain_v5_va:
-    cmp     byte [rel g_gpu + GPU_SASS_VERSION], QMD_SASS_SM120
-    jne     .ret
+%ifdef SASS_SM120
     sub     rsi, [rel g_gmod + GMOD_CHAIN_PREF_VA]
     add     rsi, rsi
     add     rsi, [rel g_gmod + GMOD_CHAIN5_VA]
-.ret:
+%endif
     ret
 
 ; ----------------------------------------------------------------------------
 ; Internal helper: chain_to_v5(rdi = packed v03 chain VA, edx = num_qmds)
-; Rewrites the chain's v05 shadow from its v03 QMDs (no-op off Blackwell).
+; Rewrites the chain's v05 shadow from its v03 QMDs (no-op in other builds).
 ; Each v03 QMD links to the next at +256; its shadow links to the next at +512.
 ; Preserves rbx, rbp, r12-r15.
 ; ----------------------------------------------------------------------------
 chain_to_v5:
-    cmp     byte [rel g_gpu + GPU_SASS_VERSION], QMD_SASS_SM120
-    jne     .ret
+%ifdef SASS_SM120
     push    r12
     push    r13
     push    r14
@@ -648,7 +648,7 @@ chain_to_v5:
     pop     r14
     pop     r13
     pop     r12
-.ret:
+%endif
     ret
 
 ; ----------------------------------------------------------------------------
@@ -1512,14 +1512,6 @@ gpu_model_init:
     call    gpu_init
     test    rax, rax
     js      .err_gpu
-    ; The kernel pack is encoded for one SASS ISA at build time: SM120 needs
-    ; TARGET=nvidia-gb20x (-DSASS_SM120), SM86/SM89 the default build.
-    cmp     byte [rel g_gpu + GPU_SASS_VERSION], QMD_SASS_SM120
-%ifdef SASS_SM120
-    jne     .err_isa
-%else
-    je      .err_isa
-%endif
 
     ; 4. Allocate 16 MiB write-combined sysmem staging buffer (fast burst DMA upload!)
     mov     rdi, STAGE_CHUNK_BYTES
@@ -3647,8 +3639,6 @@ gpu_model_init:
     jmp     .ret
 
 .err_type:  mov rax,-8
-            jmp .ret
-.err_isa:   mov rax, -9                 ; kernels built for another SASS ISA
             jmp .ret
 .err_open:  mov rax, -1
             jmp .ret
