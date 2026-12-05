@@ -3845,6 +3845,13 @@ gpu_prefill_batch:
     mov     r9d, 0x00800030
     cmp     qword [rsp + 56], 64
     jbe     .kq_tile
+%ifdef SASS_SM120
+    ; With the 2-register reserve (PORTING_SM120 3.3) the 64x64 tile fits three
+    ; CTAs per SM and the 64x128 tile one. On the 170-SM GB202, 64x64 is as
+    ; fast or faster for every Qwen3 GEMM shape measured except Qwen3-4B's Q+K
+    ; (640 tiles, 8% slower), and the faster choice overall.
+    jmp     .kq_tile
+%endif
     ; Keep enough independent row tiles to fill the 82-SM device.
     mov     eax, [r11 + bp_patch.m_dim]
     imul    eax, edx
