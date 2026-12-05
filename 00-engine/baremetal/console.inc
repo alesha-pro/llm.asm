@@ -1004,6 +1004,16 @@ shell:
     say prompt
     xor ebx,ebx
 .read:
+    ; a line sent with POST /cmd (http_openai.inc) is typed here too, so
+    ; the box can be rebooted over the network after a fatal error
+    mov eax,[con_inj_pos]
+    cmp eax,[con_inj_len]
+    jae .serial
+    lea rdx,[con_inj_buf]
+    movzx eax,byte [rdx+rax]
+    inc dword [con_inj_pos]
+    jmp .got
+.serial:
     mov dx,0x3fd
     in al,dx
     test al,1
@@ -1027,6 +1037,7 @@ shell:
 .ready:
     mov dx,0x3f8
     in al,dx
+.got:
     cmp al,13
     je .line
     cmp al,10

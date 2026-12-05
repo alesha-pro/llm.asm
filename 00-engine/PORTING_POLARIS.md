@@ -361,6 +361,7 @@ M2 RELEASE_MEM fence signaled rptr=...
   - How many cards: the NV variable `LlmGpus` (GUID `6c6c6d61-736d-4f53-8000-706f73740001`, one dword; bit 8 leaves card 0 out, for tests); unset, the fewest cards whose share of the weights fits.
   - Result, Qwen3.5-0.8B split over the two RX 580s (layers 0-11 on card 1, 510 MiB; layers 12-23 on card 2, 763 MiB): 8 rounds of 4 prompts with `/clear` give the same text as one card every time, at 201 / 205 / 190 tok/s (one card: 204 / 208 / 193).
   - Card 2 hangs compute at its top SCLK level (1411 MHz) under sustained load: the CP waits on L2 with no wave active, within minutes of chat, alone or in the split. At level 6 (1300 MHz) the same load runs clean, so that card's local capture limits it to 7 SCLK levels.
+  - After a fatal error the `m0>` shell also reads lines sent with `POST /cmd`, so `reboot` works over the network.
 - Still to do:
   - A loader that streams a model too big for host RAM from disk to the cards (Qwen3.5-9B Q8_0 next).
   - Size the context from every card's free VRAM, not card 0's.
