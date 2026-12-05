@@ -215,7 +215,7 @@ Pass via QEMU `-append "..."`, `make os-run CMDLINE='...'`, or `make os-iso CMDL
 
 ## Token log (`TLOG=1`)
 
-`make os TLOG=1` (output `build/asm-llm-os-tlog.elf`, its own object directory) keeps a log of every token the kernel prefills and generates, one ring per chat session, with `/tlog` to look at it. It is off by default; without it the kernel has none of its code or hooks. The log is in RAM: it survives `/clear` and context resets, not a reboot. It holds the prompt tokens as prefilled and the reply tokens as printed: the end-of-reply token and the `<|im_end|>` and newline that close a turn in the KV-cache are not recorded. A `/bench` run's prompt and reply go into the current session's log too. Size: `TLOG=1` adds 3,060 bytes to the kernel (53,536 against 50,476 at the time of writing; about 2.4 KB of it is `.text` and `.rodata`); the rings themselves come from the heap at boot (`tlog=KiB`).
+`make os TLOG=1` (output `build/asm-llm-os-tlog.elf`, its own object directory) keeps a log of every token the kernel prefills and generates, one ring per chat session, with `/tlog` to look at it. It is off by default; without it the kernel has none of its code or hooks. The log is in RAM: it survives `/clear` and context resets, not a reboot. It holds the prompt tokens as prefilled and the reply tokens as printed: the end-of-reply token and the `<|im_end|>` and newline that close a turn in the KV-cache are not recorded. A `/bench` run's prompt and reply go into the current session's log too. Size: `TLOG=1` adds 2,600 bytes to the kernel (65,824 against 63,224 at the time of writing; about 2.4 KB of it is `.text` and `.rodata`); the rings themselves come from the heap at boot (`tlog=KiB`).
 
 ## Architecture Overview
 
