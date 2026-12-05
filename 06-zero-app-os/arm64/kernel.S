@@ -1328,6 +1328,187 @@ full_resume:
     bl      write_cstr
 .du_done:
 
+
+    /* ===== milestone 4v - decode_attn_run Split-K merge golden =====
+     * Multi-thread attention: ST_DISPATCH=test_attn_dispatch (4 workers,
+     * nthreads=4), T=97 (pos=96) so the worker derives sub_n=2 and the
+     * Split-K merge runs.  q[h][d]=h / k[j][d]=j / v[j][d]=j+(d&7) (golden_
+     * merge.py); the merge must reproduce the full attention dst[h][d]=
+     * wm[h]+(d&7) with wm[0]=48 (uniform) and wm[h>=1]=96 (peaked at j=96),
+     * exercising the exp-correction alignment across the two chunk partials
+     * (different max m[s]).  Self-contained re-fill; k/v kvh=1 by llm_memcpy
+     * (stride ZAPP_MAX_SEQ<<8).  Spot-checks both kvh, tolerance 1e-2. */
+    msr     DAIFSet, #2
+    /* pre-touch t_mscratch + t_wout (retro #113) */
+    adrp    x8, t_mscratch
+    add     x8, x8, :lo12:t_mscratch
+    mov     w9, #0
+    mov     w10, #16640
+.Lmv_pt:
+    str     wzr, [x8, x9]
+    add     w9, w9, #64
+    cmp     w9, w10
+    b.lo    .Lmv_pt
+    adrp    x8, t_wout
+    add     x8, x8, :lo12:t_wout
+    mov     w9, #0
+.Lmv_pt2:
+    str     wzr, [x8, x9]
+    add     w9, w9, #64
+    cmp     w9, #8192
+    b.lo    .Lmv_pt2
+    /* fill q_group[i]=f32((i>>7)&7), i=0..2047 (2 kvh) */
+    adrp    x0, t_wq
+    add     x0, x0, :lo12:t_wq
+    mov     w1, #0
+.Lmv_qf:
+    lsr     w3, w1, #7
+    and     w3, w3, #7
+    scvtf   s0, w3
+    lsl     x4, x1, #2
+    str     s0, [x0, x4]
+    add     w1, w1, #1
+    cmp     w1, #2048
+    b.lo    .Lmv_qf
+    /* fill t_mk kvh=0: k[j][d]=f16(j), j=0..96, then memcpy to kvh=1 */
+    adrp    x0, t_mk
+    add     x0, x0, :lo12:t_mk
+    mov     w1, #0
+.Lmv_kfj:
+    scvtf   s0, w1
+    fcvt    h0, s0
+    lsl     x2, x1, #8
+    add     x2, x0, x2
+    mov     w3, #0
+.Lmv_kfd:
+    str     h0, [x2, x3]
+    add     w3, w3, #2
+    cmp     w3, #256
+    b.lo    .Lmv_kfd
+    add     w1, w1, #1
+    cmp     w1, #97
+    b.lo    .Lmv_kfj
+    mov     x1, x0
+    mov     x9, #ZAPP_MAX_SEQ
+    lsl     x9, x9, #8
+    add     x0, x1, x9
+    mov     x2, #24832
+    bl      llm_memcpy
+    /* fill t_mv kvh=0: v[j][d]=f16(j+(d&7)), j=0..96, then memcpy to kvh=1 */
+    adrp    x0, t_mv
+    add     x0, x0, :lo12:t_mv
+    mov     w1, #0
+.Lmv_vfj:
+    lsl     x2, x1, #8
+    add     x2, x0, x2
+    mov     w3, #0
+.Lmv_vfd:
+    lsr     w5, w3, #1
+    and     w6, w5, #7
+    add     w4, w1, w6
+    scvtf   s0, w4
+    fcvt    h0, s0
+    str     h0, [x2, x3]
+    add     w3, w3, #2
+    cmp     w3, #256
+    b.lo    .Lmv_vfd
+    add     w1, w1, #1
+    cmp     w1, #97
+    b.lo    .Lmv_vfj
+    mov     x1, x0
+    mov     x9, #ZAPP_MAX_SEQ
+    lsl     x9, x9, #8
+    add     x0, x1, x9
+    mov     x2, #24832
+    bl      llm_memcpy
+    /* header: n_kv_heads=2, head_dim=128 */
+    adrp    x8, t_dhdr
+    add     x8, x8, :lo12:t_dhdr
+    mov     w9, #2
+    str     w9, [x8, #HDR_N_KV_HEADS]
+    mov     w9, #128
+    str     w9, [x8, #HDR_HEAD_DIM]
+    /* state: ST_DISPATCH=test_attn_dispatch, route to the merge buffers */
+    adrp    x8, t_dstate
+    add     x8, x8, :lo12:t_dstate
+    adrp    x9, t_dhdr
+    add     x9, x9, :lo12:t_dhdr
+    str     x9, [x8, #ST_HDR]
+    adrp    x9, t_mk
+    add     x9, x9, :lo12:t_mk
+    str     x9, [x8, #ST_K_CACHE]
+    adrp    x9, t_mv
+    add     x9, x9, :lo12:t_mv
+    str     x9, [x8, #ST_V_CACHE]
+    adrp    x9, t_wout
+    add     x9, x9, :lo12:t_wout
+    str     x9, [x8, #ST_XB]
+    adrp    x9, t_mscratch
+    add     x9, x9, :lo12:t_mscratch
+    str     x9, [x8, #ST_ATTN_SCRATCH]
+    adrp    x9, t_wq
+    add     x9, x9, :lo12:t_wq
+    str     x9, [x8, #ST_Q]
+    adrp    x9, test_attn_dispatch
+    add     x9, x9, :lo12:test_attn_dispatch
+    str     x9, [x8, #ST_DISPATCH]
+    /* decode_attn_run(t_dstate, layer=0, pos=96, inv_sqrt=0x3DB504F3) */
+    adrp    x0, t_dstate
+    add     x0, x0, :lo12:t_dstate
+    mov     w1, #0
+    mov     w2, #96
+    ldr     s0, =0x3DB504F3
+    bl      decode_attn_run
+    /* spot-check merged xb (both kvh), tol 1e-2 */
+    ldr     s4, =0x3C23D70A
+    adrp    x3, t_wout
+    add     x3, x3, :lo12:t_wout
+    ldr     s1, [x3]
+    ldr     s2, =0x42400000
+    fsub    s3, s1, s2
+    fabs    s3, s3
+    fcmp    s3, s4
+    b.gt    .mrg_fail
+    ldr     s1, [x3, #512]
+    ldr     s2, =0x42C00000
+    fsub    s3, s1, s2
+    fabs    s3, s3
+    fcmp    s3, s4
+    b.gt    .mrg_fail
+    ldr     s1, [x3, #3596]
+    ldr     s2, =0x42C60000
+    fsub    s3, s1, s2
+    fabs    s3, s3
+    fcmp    s3, s4
+    b.gt    .mrg_fail
+    ldr     s1, [x3, #4096]
+    ldr     s2, =0x42400000
+    fsub    s3, s1, s2
+    fabs    s3, s3
+    fcmp    s3, s4
+    b.gt    .mrg_fail
+    ldr     s1, [x3, #4608]
+    ldr     s2, =0x42C00000
+    fsub    s3, s1, s2
+    fabs    s3, s3
+    fcmp    s3, s4
+    b.gt    .mrg_fail
+    ldr     s1, [x3, #7692]
+    ldr     s2, =0x42C60000
+    fsub    s3, s1, s2
+    fabs    s3, s3
+    fcmp    s3, s4
+    b.gt    .mrg_fail
+    adrp    x0, msg_mrg_ok
+    add     x0, x0, :lo12:msg_mrg_ok
+    bl      write_cstr
+    b       .mrg_done
+.mrg_fail:
+    adrp    x0, msg_mrg_fail
+    add     x0, x0, :lo12:msg_mrg_fail
+    bl      write_cstr
+.mrg_done:
+
     /* ===== milestone 4h — NEON inference-kernel numerical golden =====
      * 06's zapp_llm port will build on shared/arm64 math.o + matmul.o
      * (NEON ports of shared/math.asm + matmul.asm; ARMv8.0 baseline /
@@ -1449,6 +1630,37 @@ full_resume:
     bl      write_cstr
 .neon_end:
     b       .                              /* halt */
+
+    /* ---- test_attn_dispatch: 4-way dispatch for the merge golden (m4v) ----
+     * dispatch(worker_fn x0, job x1): calls decode_attn_splitk_worker for
+     * tid=0..3 with nthreads=4.  With T=97 the worker derives sub_n=2, so
+     * threads 0,1 cover kvh=0 chunks 0,1 and threads 2,3 cover kvh=1, each
+     * filling a partial AttnPartialSlot for decode_attn_run to merge.  x19/x20
+     * (callee-saved) hold the worker fn + job across the four calls. */
+test_attn_dispatch:
+    stp     x19, x20, [sp, #-32]!
+    str     x30, [sp, #16]
+    mov     x19, x0
+    mov     x20, x1
+    mov     w0, #0
+    mov     w1, #4
+    mov     x2, x20
+    blr     x19
+    mov     w0, #1
+    mov     w1, #4
+    mov     x2, x20
+    blr     x19
+    mov     w0, #2
+    mov     w1, #4
+    mov     x2, x20
+    blr     x19
+    mov     w0, #3
+    mov     w1, #4
+    mov     x2, x20
+    blr     x19
+    ldr     x30, [sp, #16]
+    ldp     x19, x20, [sp], #32
+    ret
 
 /* irq_handler (02 :162) — EL1 IRQ vector (boot.S @0x280).  Save EVERY
  * caller-saved GPR, ack the GIC, count the timer PPI, re-arm with the ENABLE
@@ -1859,6 +2071,18 @@ t_dstate:
 t_dhdr:
     .space 32                            /* model header (n_kv_heads/head_dim) - m4u */
 
+    .align 4
+t_mk:
+    .space 942336                         /* k cache [2kvh][seq][128] f16, T=97 - m4v */
+
+    .align 4
+t_mv:
+    .space 942336                         /* v cache [2kvh][seq][128] f16, T=97 - m4v */
+
+    .align 4
+t_mscratch:
+    .space 16640                          /* 4 partial AttnPartialSlot - m4v */
+
 .section .rodata
 msg_km3:   .asciz "ZERO-APP-OS ARM64 kernel_main (milestone 3: GIC timer PPI 27 - first interrupts)\n"
 msg_irq:   .asciz "timer IRQ count = "
@@ -2056,3 +2280,7 @@ msg_da_fail:       .asciz "decode_attn_splitk_worker FAIL (attn out)\n"
 /* ---- milestone 4u: decode_attn_run driver golden messages ---- */
 msg_du_ok:          .asciz "decode_attn_run golden OK (single-thread driver -> split-K attention)\n"
 msg_du_fail:        .asciz "decode_attn_run FAIL (driver xb)\n"
+
+/* ---- milestone 4v: decode_attn_run Split-K merge golden messages ---- */
+msg_mrg_ok:           .asciz "decode_attn_run merge golden OK (Split-K 2-chunk attention, T=97)\n"
+msg_mrg_fail:         .asciz "decode_attn_run merge FAIL (merged xb)\n"
