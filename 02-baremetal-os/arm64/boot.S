@@ -8,6 +8,7 @@
 
 /* ----- exception vector table (16 slots x 128 bytes = 2 KiB) ----- */
 .align 11
+.globl vector_table
 vector_table:
     /* AArch64 vectors: 16 slots x 128B (VBAR-aligned). Only the
        current-EL-with-SPx IRQ slot (offset 0x280) has a real handler;

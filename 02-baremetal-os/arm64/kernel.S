@@ -352,6 +352,14 @@ kernel_main:
     adrp    x0, msg_nl
     add     x0, x0, :lo12:msg_nl
     bl      write_cstr_raw
+    /* one secondary released (CPU_ON target 1) -> 2 online cores; the
+     * worker loop and tp_matmul_q8_0 read this.  Set BEFORE sec_go so the
+     * AP sees N=2 when it wakes.  (Extend when more cores are released.) */
+    adrp    x0, smp_n_threads
+    add     x0, x0, :lo12:smp_n_threads
+    mov     w1, #2
+    str     w1, [x0]
+    dmb     ish
     /* secondary released: let it print its banner before we continue, so
      * the shared PL011 does not interleave the two streams. */
     adrp    x0, sec_go
@@ -774,7 +782,7 @@ kernel_main:
     ldr     w3, [x4, #16]                 /* 32-bit — see note above */
     mov     x4, xzr
     mov     x5, #16
-    bl      matmul_q8_0_range
+    bl      tp_matmul_q8_0            /* round-92: SMP pool, drop-in for matmul_q8_0_range */
     /* rotsum k_buf3 (64 bytes) */
     adrp    x0, k_buf3
     add     x0, x0, :lo12:k_buf3
@@ -920,7 +928,7 @@ kernel_main:
     ldr     w3, [x4, #16]
     mov     x4, xzr
     mov     x5, #2048
-    bl      matmul_q8_0_range
+    bl      tp_matmul_q8_0
     adrp    x0, k_buf4
     add     x0, x0, :lo12:k_buf4
     mov     x1, #8192
@@ -944,7 +952,7 @@ kernel_main:
     ldr     w3, [x4, #16]
     mov     x4, xzr
     mov     x5, #1024
-    bl      matmul_q8_0_range
+    bl      tp_matmul_q8_0
     adrp    x0, k_buf5
     add     x0, x0, :lo12:k_buf5
     mov     x1, #4096
@@ -968,7 +976,7 @@ kernel_main:
     ldr     w3, [x4, #16]
     mov     x4, xzr
     mov     x5, #1024
-    bl      matmul_q8_0_range
+    bl      tp_matmul_q8_0
     adrp    x0, k_buf6
     add     x0, x0, :lo12:k_buf6
     mov     x1, #4096
@@ -1098,7 +1106,7 @@ kernel_main:
     ldr     w3, [x4, #16]
     mov     x4, xzr
     mov     x5, #3072
-    bl      matmul_q8_0_range
+    bl      tp_matmul_q8_0
     adrp    x0, k_buf7
     add     x0, x0, :lo12:k_buf7
     mov     x1, #12288
@@ -1120,7 +1128,7 @@ kernel_main:
     ldr     w3, [x4, #16]
     mov     x4, xzr
     mov     x5, #3072
-    bl      matmul_q8_0_range
+    bl      tp_matmul_q8_0
     adrp    x0, k_buf8
     add     x0, x0, :lo12:k_buf8
     mov     x1, #12288
@@ -1209,7 +1217,7 @@ kernel_main:
     mov     x3, #2048
     mov     x4, xzr
     mov     x5, #1024
-    bl      matmul_q8_0_range
+    bl      tp_matmul_q8_0
     adrp    x0, k_buf9
     add     x0, x0, :lo12:k_buf9
     mov     x1, #4096
@@ -1319,7 +1327,7 @@ kernel_main:
     ldr     w3, [x4, #16]
     mov     x4, xzr
     mov     x5, #3072
-    bl      matmul_q8_0_range
+    bl      tp_matmul_q8_0
     adrp    x4, g_dbg1
     add     x4, x4, :lo12:g_dbg1
     ldr     x0, [x4, #32]
@@ -1334,7 +1342,7 @@ kernel_main:
     ldr     w3, [x4, #16]
     mov     x4, xzr
     mov     x5, #3072
-    bl      matmul_q8_0_range
+    bl      tp_matmul_q8_0
     /* silu_mul(gate=k_buf7, up=k_buf8, 3072) — in place over k_buf7 */
     adrp    x0, k_buf7
     add     x0, x0, :lo12:k_buf7
@@ -1368,7 +1376,7 @@ kernel_main:
     mov     x3, #3072
     mov     x4, xzr
     mov     x5, #1024
-    bl      matmul_q8_0_range
+    bl      tp_matmul_q8_0
     adrp    x0, k_buf9
     add     x0, x0, :lo12:k_buf9
     mov     x1, #4096
@@ -1514,7 +1522,7 @@ kernel_main:
     ldr     w3, [x4, #16]
     mov     x4, xzr
     mov     x5, #2048
-    bl      matmul_q8_0_range
+    bl      tp_matmul_q8_0
     mov     x0, x25
     ldr     x6, =2237440
     add     x0, x0, x6
@@ -1525,7 +1533,7 @@ kernel_main:
     ldr     w3, [x4, #16]
     mov     x4, xzr
     mov     x5, #1024
-    bl      matmul_q8_0_range
+    bl      tp_matmul_q8_0
     mov     x0, x25
     ldr     x6, =3351552
     add     x0, x0, x6
@@ -1536,7 +1544,7 @@ kernel_main:
     ldr     w3, [x4, #16]
     mov     x4, xzr
     mov     x5, #1024
-    bl      matmul_q8_0_range
+    bl      tp_matmul_q8_0
     /* 4. per-head QK RMSNorm: 16 q-heads over k_buf4 (w=+4096), 8 k-heads over
        k_buf5 (w=+4608); in place, n=128. rope at pos 0 is the identity (proven
        by stage 4's bit-exact check), so it is skipped here. */
@@ -1720,7 +1728,7 @@ kernel_main:
     mov     x3, #2048
     mov     x4, xzr
     mov     x5, #1024
-    bl      matmul_q8_0_range
+    bl      tp_matmul_q8_0
     adrp    x0, k_buf1
     add     x0, x0, :lo12:k_buf1
     adrp    x1, k_buf9
@@ -1759,7 +1767,7 @@ kernel_main:
     ldr     w3, [x4, #16]
     mov     x4, xzr
     mov     x5, #3072
-    bl      matmul_q8_0_range
+    bl      tp_matmul_q8_0
     mov     x0, x25
     ldr     x6, =10036224
     add     x0, x0, x6
@@ -1770,7 +1778,7 @@ kernel_main:
     ldr     w3, [x4, #16]
     mov     x4, xzr
     mov     x5, #3072
-    bl      matmul_q8_0_range
+    bl      tp_matmul_q8_0
     /* 9. silu_mul in place over k_buf7, quantize at K=3072, down, residual 2 */
     adrp    x0, k_buf7
     add     x0, x0, :lo12:k_buf7
@@ -1790,7 +1798,7 @@ kernel_main:
     mov     x3, #3072
     mov     x4, xzr
     mov     x5, #1024
-    bl      matmul_q8_0_range
+    bl      tp_matmul_q8_0
     adrp    x0, k_buf1
     add     x0, x0, :lo12:k_buf1
     adrp    x1, k_buf9
@@ -1909,7 +1917,7 @@ kernel_main:
     ldr     w3, [x4, #16]
     mov     x4, xzr
     ldr     x5, =151936
-    bl      matmul_q8_0_range
+    bl      tp_matmul_q8_0
     adrp    x0, k_logits
     add     x0, x0, :lo12:k_logits
     ldr     x1, =607744
@@ -2079,8 +2087,8 @@ kernel_main:
  * calling exception level (virtualization=off boots EL1, so the secondary
  * matches the primary's EL1 context, which the matmul pool needs).
  * write_cstr_raw / print_u64_raw both push to [sp,#-16], so a stack MUST
- * exist before the first call.  Report the EL it landed on, then park;
- * the lock-free spin-barrier matmul pool joins in a later increment. ----- */
+ * exist before the first call.  Report the EL it landed on, then join the
+ * generation spin-barrier matmul worker loop (round-92). ----- */
 secondary_entry:
     adrp    x0, sec_stack             /* 4 KiB secondary stack (.bss) */
     add     x0, x0, #4096
@@ -2107,12 +2115,198 @@ secondary_entry:
     mov     w1, #1
     str     w1, [x0]
     dmb     ish
-    b       .                         /* park */
+
+    /* per-CPU EL1 system regs the firmware reset left at defaults — the
+     * BSP's boot.S set these for CPU0 only.  CPACR_EL1.FPEN reset traps
+     * FP/NEON (EC=0x07) and VBAR_EL1=0; the worker's matmul is NEON, so
+     * enable FP/NEON + point VBAR at the shared vector table BEFORE the
+     * first matmul, else a trap vectors to garbage at 0 and hangs. */
+    mov     x0, #(3 << 20)
+    msr     CPACR_EL1, x0
+    isb
+    adrp    x0, vector_table
+    add     x0, x0, :lo12:vector_table
+    msr     VBAR_EL1, x0
+    isb
+
+    /* --- SMP matmul worker loop (round-92).  Mirrors the x86 smp.asm
+     * lock-free spin-barrier pool: the BSP broadcasts a job by bumping
+     * smp_gen; this AP latches the new generation, runs its balanced row
+     * slice of [smp_r0, smp_r1), stamps smp_done[tid], and waits for the
+     * next generation.  Single-writer flags (BSP writes smp_gen/job; this
+     * AP writes only smp_done[tid]) so dmb barriers suffice — no atomics.
+     * tid = MPIDR Aff0 (secondary = 1).  matmul_q8_0_range preserves
+     * x19-x30, so tid/my_gen survive the call. --- */
+    mrs     x19, MPIDR_EL1
+    uxtb    w19, w19                  /* x19 = tid (MPIDR Aff0, zero-extended) */
+    mov     x20, #0                   /* x20 = my_gen */
+.worker_wait:
+    adrp    x0, smp_gen
+    add     x0, x0, :lo12:smp_gen
+.worker_spin:
+    ldr     x1, [x0]
+    cmp     x1, x20
+    b.eq    .worker_spin              /* wait for the next generation */
+    dmb     ish
+    mov     x20, x1                   /* latch my_gen = smp_gen */
+    adrp    x0, smp_stop
+    add     x0, x0, :lo12:smp_stop
+    ldr     x1, [x0]
+    cbnz    x1, .worker_halt
+    adrp    x0, smp_n_threads         /* participate only if tid < N */
+    add     x0, x0, :lo12:smp_n_threads
+    ldr     x1, [x0]
+    cmp     x19, x1
+    b.ge    .worker_done
+    adrp    x0, smp_r0                /* span = smp_r1 - smp_r0 */
+    add     x0, x0, :lo12:smp_r0
+    ldr     x2, [x0]
+    adrp    x0, smp_r1
+    add     x0, x0, :lo12:smp_r1
+    ldr     x3, [x0]
+    sub     x4, x3, x2
+    mul     x5, x4, x19               /* r_lo = r0 + (span*tid + N-1)/N */
+    add     x5, x5, x1
+    sub     x5, x5, #1
+    udiv    x5, x5, x1
+    add     x6, x2, x5
+    add     x7, x19, #1               /* r_hi = r0 + (span*(tid+1) + N-1)/N */
+    mul     x7, x4, x7
+    add     x7, x7, x1
+    sub     x7, x7, #1
+    udiv    x7, x7, x1
+    add     x7, x2, x7
+    cmp     x7, x6
+    b.le    .worker_done              /* empty slice */
+    adrp    x0, smp_W
+    add     x0, x0, :lo12:smp_W
+    ldr     x0, [x0]
+    adrp    x1, smp_x
+    add     x1, x1, :lo12:smp_x
+    ldr     x1, [x1]
+    adrp    x2, smp_out
+    add     x2, x2, :lo12:smp_out
+    ldr     x2, [x2]
+    adrp    x3, smp_K
+    add     x3, x3, :lo12:smp_K
+    ldr     x3, [x3]
+    mov     x4, x6
+    mov     x5, x7
+    bl      matmul_q8_0_range
+.worker_done:
+    adrp    x0, smp_done
+    add     x0, x0, :lo12:smp_done
+    lsl     x1, x19, #3
+    add     x0, x0, x1
+    str     x20, [x0]                 /* smp_done[tid] = my_gen */
+    dmb     ishst
+    b       .worker_wait
+.worker_halt:
+    b       .worker_halt
+
+/* tp_matmul_q8_0(W, x, out, K, r0, r1) — DROP-IN for matmul_q8_0_range
+ * (identical ABI): out[r0..r1) = W[r0..r1) . x (quantized x in the
+ * q8_xq/q8_xs globals), splitting [r0, r1) across smp_n_threads cores via
+ * the generation spin-barrier.  Single core: direct tail-call.  The x
+ * argument is ignored (globals hold x), matching matmul_q8_0_range.  The
+ * x86 tp_matmul_q8_0 uses (W,x,out,M,K); this arm64 version keeps the
+ * matmul_q8_0_range (K,r0,r1) ABI so every call site is a one-word retarget. */
+.globl tp_matmul_q8_0
+tp_matmul_q8_0:
+    adrp    x6, smp_n_threads
+    add     x6, x6, :lo12:smp_n_threads
+    ldr     x6, [x6]
+    cmp     x6, #1
+    b.le    matmul_q8_0_range         /* single core: x0-x5 already match */
+    stp     x19, x20, [sp, #-48]!
+    stp     x21, x30, [sp, #16]
+    stp     x22, x23, [sp, #32]
+    mov     x19, x0                   /* W */
+    mov     x20, x2                   /* out */
+    mov     x21, x3                   /* K */
+    mov     x22, x6                   /* N */
+    adrp    x6, smp_W
+    add     x6, x6, :lo12:smp_W
+    str     x19, [x6]
+    adrp    x6, smp_x
+    add     x6, x6, :lo12:smp_x
+    str     x1, [x6]
+    adrp    x6, smp_out
+    add     x6, x6, :lo12:smp_out
+    str     x20, [x6]
+    adrp    x6, smp_K
+    add     x6, x6, :lo12:smp_K
+    str     x21, [x6]
+    adrp    x6, smp_r0
+    add     x6, x6, :lo12:smp_r0
+    str     x4, [x6]
+    adrp    x6, smp_r1
+    add     x6, x6, :lo12:smp_r1
+    str     x5, [x6]
+    dmb     ishst
+    adrp    x6, smp_gen               /* broadcast: smp_gen++ ; x23 = new_gen */
+    add     x6, x6, :lo12:smp_gen
+    ldr     x23, [x6]
+    add     x23, x23, #1
+    str     x23, [x6]
+    dmb     ish
+    sub     x6, x5, x4                /* BSP slice (tid 0): r_mid = r0+(span+N-1)/N */
+    add     x6, x6, x22
+    sub     x6, x6, #1
+    udiv    x6, x6, x22
+    add     x6, x4, x6
+    cmp     x6, x4
+    b.le    .Ltp_wait
+    mov     x0, x19
+    adrp    x1, smp_x
+    add     x1, x1, :lo12:smp_x
+    ldr     x1, [x1]
+    mov     x2, x20
+    mov     x3, x21
+    mov     x5, x6
+    bl      matmul_q8_0_range         /* x4 = r0 (live) */
+.Ltp_wait:
+    mov     x8, #1
+.Ltp_wait_tid:
+    cmp     x8, x22
+    b.ge    .Ltp_all_done
+    adrp    x6, smp_done
+    add     x6, x6, :lo12:smp_done
+    lsl     x9, x8, #3
+    add     x6, x6, x9
+.Ltp_spin:
+    ldr     x10, [x6]
+    cmp     x10, x23
+    b.ne    .Ltp_spin
+    dmb     ish
+    add     x8, x8, #1
+    b       .Ltp_wait_tid
+.Ltp_all_done:
+    dmb     ish
+    ldp     x22, x23, [sp, #32]
+    ldp     x21, x30, [sp, #16]
+    ldp     x19, x20, [sp], #48
+    ret
 
 .section .data
     .align 4
 sec_go:     .quad 0                   /* primary->secondary: CPU_ON done, print now */
 sec_done:   .quad 0                   /* secondary->primary: banner printed */
+    .align 4
+/* SMP matmul pool (round-92): generation-broadcast spin-barrier.  The BSP
+ * (tp_matmul_q8_0) writes smp_gen + the job; each AP writes ONLY its own
+ * smp_done[tid] slot — single-writer flags, so dmb barriers suffice and no
+ * atomics are needed.  smp_done holds 8 slots (Pi 4 = 4 cores). */
+smp_gen:      .quad 0                 /* generation counter (BSP increments) */
+smp_n_threads:.quad 1                 /* online cores incl. BSP (BSP sets after CPU_ON) */
+smp_stop:     .quad 0                 /* halt flag */
+smp_W:        .quad 0                 /* job: weight base */
+smp_x:        .quad 0                 /* job: x (ignored; quantized x lives in q8_xq/q8_xs) */
+smp_out:      .quad 0                 /* job: output */
+smp_K:        .quad 0                 /* job: K (cols) */
+smp_r0:       .quad 0                 /* job: full row range [smp_r0, smp_r1) */
+smp_r1:       .quad 0
+smp_done:     .space 64               /* 8 x per-tid done-generation slots */
 .align 6
 .align 2
 k_inv_sqrt_hd: .word 0x3DB504F3           /* f32(1/sqrt(128)) — phase-1 parity */
