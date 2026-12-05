@@ -34,12 +34,60 @@ def parse(path, prefix):
     return fields
 
 
+def arith(expr, i):
+    """Evaluate a header bit expression like ((1344+(i)*64)).
+
+    Only integers, the index i, + - * and parentheses are accepted; anything
+    else raises ValueError.
+    """
+    toks = re.findall(r"\d+|\w+|\S", expr)
+    pos = 0
+
+    def take():
+        nonlocal pos
+        if pos == len(toks):
+            raise ValueError(f"unexpected end of expression {expr!r}")
+        pos += 1
+        return toks[pos - 1]
+
+    def atom():
+        t = take()
+        if t == "(":
+            v = add()
+            if take() != ")":
+                raise ValueError(f"expected ')' in {expr!r}")
+            return v
+        if t == "i":
+            return i
+        if t.isdigit():
+            return int(t)
+        raise ValueError(f"unexpected {t!r} in header expression {expr!r}")
+
+    def mul():
+        v = atom()
+        while pos < len(toks) and toks[pos] == "*":
+            take()
+            v *= atom()
+        return v
+
+    def add():
+        v = mul()
+        while pos < len(toks) and toks[pos] in ("+", "-"):
+            v = v + mul() if take() == "+" else v - mul()
+        return v
+
+    v = add()
+    if pos != len(toks):
+        raise ValueError(f"unexpected {toks[pos]!r} in header expression {expr!r}")
+    return v
+
+
 def at(fields, name, i=None):
     f = fields[name]
     if f[0] != "indexed":
         return f
-    lo = eval(f[2].replace("(i)", str(i)))  # header expressions like ((1344+(i)*64))
-    hi = eval(f[1].replace("(i)", str(i)))
+    lo = arith(f[2], i)
+    hi = arith(f[1], i)
     return lo, hi - lo + 1
 
 
