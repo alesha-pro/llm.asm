@@ -195,7 +195,7 @@ python3 audit_sass.py q4k/build/kernels_q4k_sm86.o q4k/build/test_q4k_bench --sm
 - **`test_hello`:** 256/256 threads and the DMA roundtrip pass.
 - **`q4k/test_q4k_bench --test-only`:** 33/33 pass against the FP64 CPU reference (25 synthetic, 8 real `Qwen3-4B-Q4_K_M` tensors). Decode GEMV errors match the RTX 3090 table in `q4k/README.md` (for example `k_matvec_q4_k` `max_abs` `0.000019` / `0.000031`).
 - **`verify_gguf.py` on `Qwen3-0.6B-Q8_0`** (llama.cpp `45b8962` CPU build as reference): token parity with `llama-tokenize` (7 prompts); `"The capital of France is **Paris**."` token-identical to `llama-cli` in all four modes (`--kv-fp16`/`--kv-fp32`, batched/`--pp-serial`); incremental chat 3/3; needle at 4,115 and 8,210 tokens; seeded sampling; warp greedy prefix 32/32. 0 Xid.
-- **`verify_gguf.py` on Q4_K_M:** `Qwen3-0.6B-Q4_K_M` passes parity, incremental, both needles and sampling. Its warp check stops at a greedy prefix below 32. `Qwen3-4B-Q4_K_M` passes sampling, and its batched parity check fails at token 5 (`Paris.` vs `**Paris**.`; `--pp-serial` matches). Across the five Q4_K splits from `llama-cli` (parity and warp prompts, batched and serial), the engine's token is llama.cpp's top-1 or top-2, with the top two 0.10 to 0.69 nats apart. In 4 of the 5 the engine picks `llama-server`'s top-1, which there disagrees with `llama-cli`: llama.cpp's batched and token-by-token paths split at the same token.
+- **`verify_gguf.py` on Q4_K_M:** `Qwen3-0.6B-Q4_K_M` passes parity, incremental, both needles and sampling. Its warp check stops at a greedy prefix below 32, and so does `Qwen3-4B-Q4_K_M`'s. `Qwen3-4B-Q4_K_M` passes sampling, and its batched parity check fails at token 5 (`Paris.` vs `**Paris**.`; `--pp-serial` matches). Across the five Q4_K splits from `llama-cli` (parity and warp prompts, batched and serial), the engine's token is llama.cpp's top-1 or top-2, with the top two 0.10 to 0.69 nats apart. In 4 of the 5 the engine picks `llama-server`'s top-1, which there disagrees with `llama-cli`: llama.cpp's batched and token-by-token paths split at the same token.
 - **Determinism:** greedy token IDs over 64 tokens, `--kv-fp16`, on four prompts: the short and primes prompts from `kernels/sm86/dense/README.md`, a 41-token CPU-pipeline prompt, and a 779-token prompt (55 sentences; prefill chunks of 512 + 267). 10/10 batched + 2/2 `--pp-serial` runs identical on `Qwen3-0.6B-Q8_0`, `Qwen3-0.6B-Q4_K_M` and `Qwen3-4B-Q4_K_M`. These four prompts never caught the 3.4/3.6 failure; the 25-sentence prompt does. With 3.4 to 3.6 in place, `Qwen3-4B-Q4_K_M` on the 19-, 25- and 55-sentence prompts gives one token stream in 160/160 runs each, 0 Xid.
 - **Batched vs `--pp-serial`:** on 3 of those 4 prompts the greedy streams split at token 21, 0 and 26. At each split, llama.cpp's own top two candidates are 0.13, 0.03 and 0.02 nats apart, and batched picks llama's top-1 in 2 of 3. At the token-21 split, llama.cpp's CPU backend picks the batched token and its CUDA backend picks the serial one. These are near-ties between Q8 activations and FP32, not an SM120 fault. Not checked on an RTX 3090.
 - **Against llama.cpp CUDA:** the `verify_gguf.py` parity and warp checks also pass with the `build-cuda` llama.cpp tools.
@@ -204,13 +204,28 @@ python3 audit_sass.py q4k/build/kernels_q4k_sm86.o q4k/build/test_q4k_bench --sm
 
 `asm-llm-gpu --kv-fp16 --bench-pp 512 --bench-tg 128`, median of three runs (they agree within 0.7%). Reference: llama.cpp `45b8962` CUDA build (`-DCMAKE_CUDA_ARCHITECTURES=120`), `llama-bench -ngl 99 -p 512 -n 128 -r 3`, same GPU.
 
-| Model | `asm-llm-gpu` pp512 | llama.cpp pp512 | `asm-llm-gpu` tg128 | llama.cpp tg128 |
+| Model | `asm-llm-gpu` pp512 | llama.cpp pp512 | `asm-llm-gpu` tg128 | llama.cpp tg128 (depth 0 / 512) |
 |---|---|---|---|---|
-| `Qwen3-0.6B-Q8_0` | 63,206 | 68,518 ± 5,263 | 593.6 | 947.0 ± 2.2 |
-| `Qwen3-0.6B-Q4_K_M` | 54,099 | 66,159 ± 5,882 | 487.0 | 1,024.0 ± 2.7 |
-| `Qwen3-4B-Q4_K_M` | 17,109 | 22,785 ± 673 | 259.0 | 391.5 ± 0.5 |
+| `Qwen3-0.6B-Q8_0` | 63,206 | 68,518 ± 5,263 | 713.7 | 947.0 ± 2.2 / 910.2 ± 4.1 |
+| `Qwen3-0.6B-Q4_K_M` | 54,099 | 66,159 ± 5,882 | 607.0 | 1,024.0 ± 2.7 / 987.0 ± 3.5 |
+| `Qwen3-4B-Q4_K_M` | 17,109 | 22,785 ± 673 | 303.1 | 391.5 ± 0.5 / 379.2 ± 0.6 |
 
-On the RTX 3090 this engine beats llama.cpp CUDA. On the 5090 it reaches 75-92% of llama.cpp on pp512 and 47-66% on tg128. The pp512 gain over the first port (21k on 0.6B Q8_0) is host-side: v05 shadows built in cached memory (`773f55f`) and copied with 32-byte moves. The kernels are not tuned. Tile selectors and grid sizes still target 82 SMs (GB202 has 170), and the schedules are SM86 schedules with only the pads they need to be correct. The perf banner still reads "RTX 3090, pure SM86 SASS".
+On the RTX 3090 this engine beats llama.cpp CUDA. On the 5090 it reaches 75-92% of llama.cpp on pp512. `--bench-tg` decodes after the 512-token prefill, so its fair reference is llama.cpp's tg128 at depth 512 (`llama-bench -fa 1 -ctk f16 -ctv f16 -d 512`): 78%, 62% and 80%. The tg128 column was 593.6, 487.0 and 259.0 before the decode attention changes below. The pp512 gain over the first port (21k on 0.6B Q8_0) is host-side: v05 shadows built in cached memory (`773f55f`) and copied with 32-byte moves. Apart from decode attention (below), the kernels are not tuned. Tile selectors and grid sizes still target 82 SMs (GB202 has 170), and the schedules are SM86 schedules with only the pads they need to be correct. The perf banner still reads "RTX 3090, pure SM86 SASS".
+
+### Decode attention
+
+Three SM120-only changes to `k_fused_qk_rope_gqa*_f16` (FP16 cache). SM86 bytes do not change. tg128, median of three interleaved rounds per step:
+
+| Step | `Qwen3-0.6B-Q8_0` | `Qwen3-0.6B-Q4_K_M` | `Qwen3-4B-Q4_K_M` |
+|---|---|---|---|
+| Before | 590.7 | 483.5 | 258.2 |
+| Four timesteps in flight | 709.9 | 567.1 | 286.3 |
+| Constants before the `sin` load | 711.8 | 568.4 | 286.7 |
+| Q8_1 output for a K-quant O-proj | 712.3 | 604.8 | 302.4 |
+
+- Each warp handles timesteps t, t+16, t+32 and t+48 per iteration, with the four dot reductions and the `EX2`s interleaved; the old loop finishes the rest. Registers go from 48 to 96. The summation order changes, so some Q4_K_M greedy continuations change after tens of tokens. Against llama.cpp on the four determinism prompts the matched prefixes are unchanged except one `Qwen3-0.6B-Q4_K_M` batched prompt (36 to 28 tokens).
+- On SM120 `S_MOV_C0` is an `LDC` plus a `NOP` waiting on scoreboard 5, which the `sin` table `LDG` also sets. The QK-norm constants now load before the table loads, so the norm no longer waits for a global load it does not need.
+- With a K-quant O-projection, warp 0 of each head quantizes its 128 outputs to Q8_1 with `k_quant_q8_1_vec`'s layout, summation order and rounding, and the graph drops that node (72 to 36 `k_quant_q8_1_vec` launches per token on `Qwen3-4B-Q4_K_M`). Output is bit-identical.
 
 ---
 
@@ -219,5 +234,5 @@ On the RTX 3090 this engine beats llama.cpp CUDA. On the 5090 it reaches 75-92% 
 1. Two untested ways to drop the `CCTL.IVALL` in 3.6: a latch pair (`ARRIVE_AT_LATCH_*` on the parent, `WAIT_ON_LATCH_*` + `LATCH_ACQUIRE_INVALIDATE_*` on the child, as CUDA programmatic dependent launch sets them), or ending the chain before the affected GEMMs and sending `INVALIDATE_SHADER_CACHES` from the pushbuffer, as NVK and tinygrad do.
 1. `sass.py`: SM120 forms (URZ width, `BRA`, `VIMNMX`, `LDC`) and an SM120 latency model in `hazards.py`, so `make verify-sass TARGET=nvidia-gb20x` works.
 2. `qwen35-moe` and `multi-arch` packs: same `SASS_DEFINES` route plus a latency audit.
-3. Performance: retune tile selection and grids for 170 SMs, then profile decode against llama.cpp.
+3. Performance: retune tile selection and grids for 170 SMs. Decode attention runs one block per query head (16 or 32 blocks on 170 SMs), so split the KV range across blocks. Fold the remaining `k_quant_q8_1_vec` nodes (the FFN down-projection input) into their producers, as the O-projection input now is.
 4. Bare-metal `baremetal/drivers/nvidia_gb20x/`: GSP-FMC boot, `0xCEC0`/`0xCAB5`, QMD v05_00.
