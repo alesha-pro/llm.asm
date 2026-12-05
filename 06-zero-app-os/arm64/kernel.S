@@ -1960,7 +1960,147 @@ full_resume:
     adrp    x0, msg_neon_ok
     add     x0, x0, :lo12:msg_neon_ok
     bl      write_cstr
+
+    /* ===== milestone 6 — forward-pass runtime e2e (transformer_forward) =====
+     * The m5 orchestrator + every forward dep (m4l-m4z) run FOR REAL on a
+     * synthetic MiniCPM5-shaped model: dim=2048, 1 layer, ffn=256, 16 q /
+     * 2 kv heads, head_dim=128, vocab=64 — geometry forced by the attention
+     * core (flash_attn_8heads_range: 8 heads x 128 dims per kvh group;
+     * splitk worker single-thread path: kvh 0,1).  Header+tdescs are
+     * .incbin'd from tests/golden_forward.py (forward_model_hdr.bin); the
+     * weights are runtime-filled (fw_fill_q8/fw_fill_norm — the same
+     * formula the golden op-model reproduces).  zapp_llm_init ->
+     * transformer_forward(token=7, pos=0, compute_logits=1) ->
+     * ST_BEST_TOKEN must equal the golden best_token (62; margin top1-top2
+     * 0.386).  Dispatch = null -> every worker runs single-threaded.
+     * x19 = t_model, x20 = t_state2 across the fills/forward (callee-saved,
+     * every bl preserves them). */
+    msr     DAIFSet, #2
+
+    /* model: copy header+tdescs (0x158 B) rodata -> bss t_model */
+    adrp    x19, t_model
+    add     x19, x19, :lo12:t_model
+    mov     x0, x19
+    adrp    x1, t_model_init
+    add     x1, x1, :lo12:t_model_init
+    mov     w2, #0x158
+    bl      llm_memcpy
+    /* emb: 4096 Q8_0 blocks @ +0x158 */
+    mov     x0, x19
+    add     x0, x0, #0x158
+    mov     w1, #4096
+    bl      fw_fill_q8
+    /* final_norm: 2048 f32 (shift 1) @ +0x22158 */
+    mov     x0, x19
+    add     x0, x0, #0x158
+    add     x0, x0, #0x22, lsl #12
+    mov     w1, #2048
+    mov     w2, #1
+    bl      fw_fill_norm
+    /* lm_head: 4096 blocks @ +0x24158 */
+    mov     x0, x19
+    add     x0, x0, #0x158
+    add     x0, x0, #0x24, lsl #12
+    mov     w1, #4096
+    bl      fw_fill_q8
+    /* attn_norm: 2048 f32 (shift 0) @ +0x46158 */
+    mov     x0, x19
+    add     x0, x0, #0x158
+    add     x0, x0, #0x46, lsl #12
+    mov     w1, #2048
+    mov     w2, wzr
+    bl      fw_fill_norm
+    /* WQ: 131072 blocks @ +0x48158 */
+    mov     x0, x19
+    add     x0, x0, #0x158
+    add     x0, x0, #0x48, lsl #12
+    mov     w1, #512
+    lsl     w1, w1, #8
+    bl      fw_fill_q8
+    /* WK: 16384 blocks @ +0x488158 */
+    mov     x0, x19
+    add     x0, x0, #0x158
+    add     x0, x0, #0x488, lsl #12
+    mov     w1, #16384
+    bl      fw_fill_q8
+    /* WV: 16384 blocks @ +0x510158 */
+    mov     x0, x19
+    add     x0, x0, #0x158
+    add     x0, x0, #0x510, lsl #12
+    mov     w1, #16384
+    bl      fw_fill_q8
+    /* WO: 131072 blocks @ +0x598158 */
+    mov     x0, x19
+    add     x0, x0, #0x158
+    add     x0, x0, #0x598, lsl #12
+    mov     w1, #512
+    lsl     w1, w1, #8
+    bl      fw_fill_q8
+    /* ffn_norm: 2048 f32 (shift 2) @ +0x9D8158 */
+    mov     x0, x19
+    add     x0, x0, #0x158
+    add     x0, x0, #0x9D8, lsl #12
+    mov     w1, #2048
+    mov     w2, #2
+    bl      fw_fill_norm
+    /* gate: 16384 blocks @ +0x9DA158 */
+    mov     x0, x19
+    add     x0, x0, #0x158
+    add     x0, x0, #0x9DA, lsl #12
+    mov     w1, #16384
+    bl      fw_fill_q8
+    /* up: 16384 blocks @ +0xA62158 */
+    mov     x0, x19
+    add     x0, x0, #0x158
+    add     x0, x0, #0xA62, lsl #12
+    mov     w1, #16384
+    bl      fw_fill_q8
+    /* down: 16384 blocks @ +0xAEA158 */
+    mov     x0, x19
+    add     x0, x0, #0x158
+    add     x0, x0, #0xAEA, lsl #12
+    mov     w1, #16384
+    bl      fw_fill_q8
+
+    /* zapp_llm_init(t_state2, t_model, t_arena_fwd, dispatch=null) -> 1 */
+    adrp    x20, t_state2
+    add     x20, x20, :lo12:t_state2
+    mov     x0, x20
+    mov     x1, x19
+    adrp    x2, t_arena_fwd
+    add     x2, x2, :lo12:t_arena_fwd
+    mov     x3, xzr
+    bl      zapp_llm_init
+    cmp     w0, #1
+    b.ne    .fw_init_fail
+
+    /* transformer_forward(st, token=7, pos=0, compute_logits=1) */
+    mov     x0, x20
+    mov     w1, #7
+    mov     w2, wzr
+    mov     w3, #1
+    bl      transformer_forward
+
+    /* ST_BEST_TOKEN (state+0x110) == 62 (golden_forward.py) */
+    ldr     w4, [x20, #0x110]
+    cmp     w4, #62
+    b.ne    .fw_best_fail
+
+    adrp    x0, msg_fw_ok
+    add     x0, x0, :lo12:msg_fw_ok
+    bl      write_cstr
     b       .neon_end
+.fw_init_fail:
+    adrp    x0, msg_fw_init_fail
+    add     x0, x0, :lo12:msg_fw_init_fail
+    bl      write_cstr
+    b       .neon_end
+.fw_best_fail:
+    adrp    x0, msg_fw_best_fail
+    add     x0, x0, :lo12:msg_fw_best_fail
+    bl      write_cstr
+.neon_end:
+    b       .                              /* halt */
 .neon_dot_fail:
     adrp    x0, msg_neon_dot_fail
     add     x0, x0, :lo12:msg_neon_dot_fail
@@ -1979,8 +2119,7 @@ full_resume:
     adrp    x0, msg_neon_mm_fail
     add     x0, x0, :lo12:msg_neon_mm_fail
     bl      write_cstr
-.neon_end:
-    b       .                              /* halt */
+    b       .neon_end                      /* backward: m6 skipped on NEON fail */
 
     /* ---- test_attn_dispatch: 4-way dispatch for the merge golden (m4v) ----
      * dispatch(worker_fn x0, job x1): calls decode_attn_splitk_worker for
@@ -2011,6 +2150,70 @@ test_attn_dispatch:
     blr     x19
     ldr     x30, [sp, #16]
     ldp     x19, x20, [sp], #32
+    ret
+
+/* ---- milestone 6 weight-fill helpers (golden_forward.py mirrors) ----
+ * fw_fill_q8(x0=ptr, w1=nblocks): BlockQ8_0 tensors.  Per block b (tensor-
+ * local): scale = t_q8_scale_tab[(b>>8)&15] (f16, h2f-exact; breaks the
+ * 256-block q-periodicity that would tie lm_head rows 4 apart), then 32
+ * int8 q = (b*131 + j*17 + 7) & 0xFF (strb low byte == signed int8).
+ * Clobbers x0-x11 only (no bl, no frame). */
+fw_fill_q8:
+    cbz     w1, .Lffq_ret
+    adrp    x11, t_q8_scale_tab
+    add     x11, x11, :lo12:t_q8_scale_tab
+    mov     x8, x0                         /* ptr */
+    mov     x9, x1                         /* nblocks */
+    mov     x10, xzr                       /* b */
+.Lffq_lp:
+    cmp     x10, x9
+    b.ge    .Lffq_ret
+    lsr     w2, w10, #8                    /* (b>>8)&15 -> scale table idx */
+    and     w2, w2, #15
+    lsl     x2, x2, #1
+    ldrh    w3, [x11, x2]
+    strh    w3, [x8]                       /* f16 scale */
+    mov     w2, w10
+    lsl     w3, w2, #7                     /* b*131 = (b<<7)+(b<<1)+b */
+    lsl     w4, w2, #1
+    add     w3, w3, w4
+    add     w3, w3, w2
+    add     w3, w3, #7
+    and     w3, w3, #255                   /* v0 */
+    add     x2, x8, #2
+    mov     w4, wzr                        /* j */
+.Lffq_j:
+    strb    w3, [x2], #1
+    add     w3, w3, #17
+    and     w3, w3, #255
+    add     w4, w4, #1
+    cmp     w4, #32
+    b.lt    .Lffq_j
+    add     x8, x8, #34
+    add     x10, x10, #1
+    b       .Lffq_lp
+.Lffq_ret:
+    ret
+
+/* fw_fill_norm(x0=ptr, w1=n, w2=shift): F32 norm weights
+ * w[j] = t_norm_tab[(j>>shift)&3].  Clobbers x0-x3, x8-x11. */
+fw_fill_norm:
+    mov     x8, x0
+    mov     w9, w1
+    adrp    x11, t_norm_tab
+    add     x11, x11, :lo12:t_norm_tab
+    mov     w10, wzr
+.Lffn_lp:
+    cmp     w10, w9
+    b.ge    .Lffn_ret
+    lsr     w3, w10, w2                    /* j>>shift (LSRV) */
+    and     w3, w3, #3
+    lsl     x3, x3, #2
+    ldr     s0, [x11, x3]
+    str     s0, [x8], #4
+    add     w10, w10, #1
+    b       .Lffn_lp
+.Lffn_ret:
     ret
 
 /* irq_handler (02 :162) — EL1 IRQ vector (boot.S @0x280).  Save EVERY
@@ -2313,6 +2516,20 @@ t_state:
     .align 12
 t_arena:
     .space 4194304                        /* 4 MiB arena, loader bump alloc (m4j) */
+
+    .align 6
+t_model:
+    .space 12001624                       /* m6 model: 0x158 hdr+tdescs + 12001280
+                                             weights (runtime-filled, m6) */
+
+    .align 12
+t_arena_fwd:
+    .space 16777216                       /* 16 MiB arena, m6 forward test
+                                             (zapp_llm_init usage ~10.45 MiB) */
+
+    .align 4
+t_state2:
+    .space 304                            /* ZappLlmState for m6 (ST_SIZE) */
 
     .align 4
 t_brms_out:
@@ -2683,4 +2900,28 @@ msg_my_ok:            .asciz "forward-pass helpers golden OK (compute_b_pad / st
 msg_my_fail:          .asciz "forward-pass helpers FAIL\n"
 msg_mz_ok:            .asciz "quantize_row_q8_0 golden OK (ActQ8_0 scale+q)\n"
 msg_mz_fail:          .asciz "quantize_row_q8_0 FAIL (ActQ8_0)\n"
+
+/* ---- milestone 6: forward-pass runtime e2e test (m5 transformer_forward) ---- */
+msg_fw_ok:            .asciz "forward-pass e2e OK (transformer_forward best_token=62 golden)\n"
+msg_fw_init_fail:     .asciz "forward-pass e2e FAIL (zapp_llm_init)\n"
+msg_fw_best_fail:     .asciz "forward-pass e2e FAIL (best_token != 62)\n"
+
+    .align 4
+/* f16 block scales 2^-6*(1+k/16), k=0..15 — h2f-exact (normal f16, <=4-bit
+ * fraction); index (b>>8)&15 breaks the 256-block q-pattern row tie. */
+t_q8_scale_tab:
+    .short  0x2400, 0x2440, 0x2480, 0x24C0
+    .short  0x2500, 0x2540, 0x2580, 0x25C0
+    .short  0x2600, 0x2640, 0x2680, 0x26C0
+    .short  0x2700, 0x2740, 0x2780, 0x27C0
+
+t_norm_tab:                               /* F32 norm weight pattern (exact) */
+    .float  1.0, 1.25, 1.5, 1.75
+
+    .align 4
+/* synthetic model header + tdescs (344 B), generated by tests/golden_forward.py
+ * (dim=2048, 1 layer, ffn=256, 16/2 heads, hd=128, vocab=64).  Weights are
+ * runtime-filled at t_model+0x158 by fw_fill_q8/fw_fill_norm. */
+t_model_init:
+    .incbin "tests/forward_model_hdr.bin"
 

@@ -1380,6 +1380,15 @@ compute_lmhead_best:
     add     x1, x1, :lo12:decode_lmhead_worker
     mov     x2, x8
     bl      dispatch_run
+    add     x8, sp, #32                    /* RELOAD job base: x8 is
+                                            * caller-saved and the worker
+                                            * leaves job+0x40 (its store addr)
+                                            * in it; without this the
+                                            * reduction's [x9, #DLM_SLOTS]
+                                            * double-adds 0x40 and reads slot
+                                            * t+1, never slot 0 (x86 used rbp-
+                                            * relative slots — no clobber).
+                                            * m6 e2e: best_token stuck at 0. */
     ldr     s16, =0xF149F2CA
     mov     w17, wzr
     mov     w18, wzr
@@ -1431,6 +1440,13 @@ transformer_forward:
     str     w4, [sp, #108]
     ldr     w5, [x20, #HDR_N_KV_HEADS]
     str     w5, [sp, #112]
+    ldr     w4, [sp, #104]                 /* reload hd: the N_HEADS load above
+                                            * clobbered w4 (x86 keeps hd in eax
+                                            * across the n_heads ecx load — the
+                                            * port reused w4 for both; m6 e2e
+                                            * caught kv_dim=2*n_heads=32 vs the
+                                            * correct 2*hd=256, zeroing K/V rows
+                                            * 32..255 in the QKV worker) */
     mul     w6, w5, w4
     str     w6, [sp, #60]
     ldr     w4, [sp, #104]
