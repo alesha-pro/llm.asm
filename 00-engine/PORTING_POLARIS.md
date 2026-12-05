@@ -349,8 +349,16 @@ M2 RELEASE_MEM fence signaled rptr=...
     | Forced top clocks | 1288 / 2000 MHz | 1411 / 2000 MHz |
     | SMC power at top | 75 W | 91 W |
 
-    The engine still runs on card 0 (204 tok/s).
+- **One model over several cards** (`kernels/gfx803/host_multi_gfx803.asm`):
+  - Each card's VRAM gets its own MC address: card n is moved to `0xF4_00000000 + n * 8 GiB` (`pol_fb_relocate`: `MC_VM_FB_LOCATION` and `HDP_NONSURFACE_BASE` only; the rest stays as the VBIOS left it, as on card 0). One pointer then names one card, both as the GPU address and as the CPU address of its BAR window, which the driver maps for every card.
+  - The driver gives the engine every card that passed bring-up (`ENV_GPU_COUNT`) and switches alloc, DMA and submit to one of them (`ENV_GPU_SELECT`). The BAR-window allocator (`m2_vram_*`, in `state.inc`) moves with the card's state.
+  - `g8_plan` splits the layers into contiguous runs of about equal weight bytes, one per card; card 0 also runs the embedding, the last card the final norm and the LM head. Each card gets only the byte range of the GGUF data its tensors use (`[weights]` is biased, so `tensor.offset + [weights]` still works), its own graph pools, kernel code, staging buffer, activations, logits and RoPE table (swapped by `g8_dev_switch`), and the KV / DeltaNet state of its layers. `ctrl` (token ids, positions, the argmax result) is sysmem, shared.
+  - At a card boundary the dynamic graph runs and the hidden state moves (card A SDMA -> sysmem bounce buffer -> card B SDMA); the decode graph is baked as one segment per card and `run_decode_pool` hops between them.
+  - How many cards: the NV variable `LlmGpus` (GUID `6c6c6d61-736d-4f53-8000-706f73740001`, one dword; bit 8 leaves card 0 out, for tests); unset, the fewest cards whose share of the weights fits.
+  - Result, Qwen3.5-0.8B split over the two RX 580s (layers 0-11 on card 1, 510 MiB; layers 12-23 on card 2, 763 MiB): 8 rounds of 4 prompts with `/clear` give the same text as one card every time, at 201 / 205 / 190 tok/s (one card: 204 / 208 / 193).
+  - Card 2 hangs compute at its top SCLK level (1411 MHz) under sustained load: the CP waits on L2 with no wave active, within minutes of chat, alone or in the split. At level 6 (1300 MHz) the same load runs clean, so `pol_dpm_sclk_caps` in `polaris_dpm_board.inc` caps that board.
 - Still to do:
-  - Engine across cards: per-card weights, KV and DeltaNet state; layers split across cards, with the hidden state passed through the shared sysmem pool. A loader that streams a model too big for host RAM from disk.
+  - A loader that streams a model too big for host RAM from disk to the cards (Qwen3.5-9B Q8_0 next).
+  - Size the context from every card's free VRAM, not card 0's.
   - Prefill: a chunked DeltaNet recurrence and flash attention for long prompts.
   - Speed: fewer barriers between independent dispatches, DPP reductions, wider loads.
