@@ -90,7 +90,7 @@ ptxas 13.1 emits `bar.sync 0` as `BAR.SYNC.DEFER_BLOCKING 0x0` for both `sm_86` 
 On SM120 the K-quant `HMMA` tiles set read barrier 3, and the first operand reload of each group waits on it. This came from reading NVIDIA's SM100 register tables, as shipped in Mesa NAK (`src/nouveau/compiler/latencies/sm100/reg_war.csv`), as requiring it. That reading was wrong. Rows are writers and columns are readers (the `imad_wide_read_*` rows are all `none`), and the `hmma` reader column is `1` for every writer. The `1 & sb` cells sit under the `branch`, `dmma`, `decoupled` and `decoupled_agu` reader columns, which is the rule in 3.8. The waits stay. They did not change the failure rate in 3.4.
 
 Checked and not a problem, all against ptxas sm_120 output:
-- `ISETP` -> `@P BRA` at 13 cycles (ptxas uses as few as 8).
+- `ISETP` -> `@P BRA` at 13 cycles, the ptxas minimum (3.9).
 - `F2FP` -> `HMMA` operand at 7 or more cycles, and `LOP3` -> `IMMA` at 7 (the pad in 3.2 covers the one site below 7).
 - No fixed-latency write lands on an `HMMA` operand within 36 cycles of the read.
 
@@ -155,20 +155,23 @@ Each site now sets a read barrier on the reader and waits on it at the first wri
 
 None of these sites is tied to a fault seen here. With the changes, `Qwen3-4B-Q4_K_M` gives 0 faults in 4,000 prefills of the 429-token prompt and 4,000 of the 779-token prompt, one token throughout, and the section 5 suite gives the same output hashes as before on every determinism and repeat prompt. pp512 and tg128 do not change (three interleaved rounds, all within 0.2%).
 
-### 3.9 Guarded `MOV`s right after their `ISETP`s gave layout-dependent results
+### 3.9 A guarded instruction needs 13 cycles after the `ISETP` that sets its predicate
 
-A first version of the split-KV decode attention (section 5, "Decode attention") picked `65536 / splits` in the kernel: `ISETP` on `splits - 1` into `P4`, `P5`, `P6`, then `@P4`, `@P5` and `@P6 IMAD.MOV.U32 R94` eight cycles later. Every register dependency there was 6 cycles or more, and `nvdisasm` decoded each instruction as written. Greedy tokens still changed from run to run, also with one split, where none of the guarded `MOV`s should execute. `Qwen3-4B-Q4_K_M`, 19-sentence prompt (275 tokens, one split), runs that give the previous commit's tokens:
+A guarded instruction does not wait for its predicate. If a warp issues `@P X` 11 or fewer cycles after the `ISETP` that writes `P` (12 or fewer for a guarded `LDG`), `X` runs under the old value of `P`. The `ISETP`'s write still lands: a later read of `P` as a `SEL` source sees the new value. ptxas sm_120 never issues a guard sooner than 13 cycles after an `ISETP` or `FSETP` (14 sites checked), and Mesa NAK's SM100 table (`latencies/sm100/pred_raw.csv`, `guard` row) gives 13 for every ALU and FMA writer. Keep 13.
 
-| Variant | Runs |
-|---|---|
-| As written | 8-16/20 |
-| One `NOP` before any of the six instructions ahead of the guarded `MOV`s | 20/20 |
-| One `NOP` directly before, between or directly after the guarded `MOV`s | 0-1/20 |
-| One `NOP` further on | 11-19/20 |
-| The chunk code one slot shorter (`LDC` replaced by a `MOV`) | 0/20 |
-| The chunk code replaced by `NOP`s and plain moves, same size, one slot longer or shorter | 20/20 |
+The stall count sets only the minimum distance. Four warps per SMSP leave a `BAR.SYNC` together, and the scheduler holds each one for a different number of cycles. Below 13, whether a warp reads the old value depends on that warp, on the yield bit and pipe of the instruction ahead of the guard, and on the code address. That looks like layout-dependent nondeterminism. Within one build it is nearly fixed per warp: in one layout warps 4, 5, 12 and 13 misread every time and warps 0, 1, 8 and 9 never did.
 
-`REGISTER_COUNT` 96 to 104 did not help (15/20). The cause is not known. A guard predicate read before issue would fit most rows, but a `NOP` just before or just after the `IADD3` ahead of the guarded `MOV`s gives them the same issue cycles, and the first gives 20/20, the second 0/20. The kernel now takes `chunk` from `gpu_forward` (state `+28`), and its split code has no guarded instruction within 13 cycles of the `ISETP` that sets the predicate. With that, one, two, four and eight splits each give one hash, and so do eleven `NOP` placements through the new code.
+The first split-KV decode attention (section 5, "Decode attention") picked `65536 / splits` in the kernel: `ISETP` on `splits - 1` into `P4`, `P5`, `P6`, then `@P4`, `@P5` and `@P6 IMAD.MOV.U32 R94` eight cycles later. The previous `P4` (this head stores K/V) is true for one head in four on `Qwen3-4B-Q4_K_M`. At one split some of those warps took half the chunk, left timesteps out, and greedy tokens changed from run to run. `Qwen3-4B-Q4_K_M`, 19-sentence prompt (275 tokens, one split), each warp storing its `R94`:
+
+| Variant | Runs that give the previous commit's tokens | Warps with a wrong `R94` |
+|---|---|---|
+| As written | 8-17/20 | rate changes with layout, up to 180,000 per run |
+| `P4`-`P6` cleared just before the `ISETP`s, 5 layouts | 20/20 each | 0 |
+| `P4`-`P6` set just before the `ISETP`s | 0/20 | every head |
+| Guards 12 or more cycles after their `ISETP` (stall change only), 3 layouts | 50/50 | 0 |
+| Guards 13 or more cycles after, `NOP` at each of 10 positions or the kernel moved by 16-128 B | 20/20 each | 0 |
+
+Clock reads (`CS2R.32 SR_CLOCKLO`) just before the `ISETP` and just before the guarded `MOV` give each warp's real distance. With `P4`-`P6` set beforehand, every warp at 9-11 cycles read the old value (5,373,708 of 5,373,708) and none at 12 or more did (0 of 22,495,476). A masked tail for the four-timestep loop (`@P4`-`@P6 LDG` of K at 10, 11 and 12 cycles) was dropped earlier for breaking parity. It failed the same way: in a warp's first iteration the old predicates skipped real K loads. With the guards at 13, or with `P4`-`P6` set true beforehand, it gives one hash and passes parity. At 12 it still fails. The kernel now takes `chunk` from `gpu_forward` (state `+28`), and every guard in the split code is 13 or more cycles after its `ISETP`.
 
 ---
 
