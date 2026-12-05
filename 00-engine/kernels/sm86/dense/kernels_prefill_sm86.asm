@@ -2231,7 +2231,7 @@ k_causal_gqa_batch:
     S_FMUL_R            R4, R4, R42, CTRL_ALU(1)
     S_FMUL_R            R5, R5, R42, CTRL_ALU(1)
     S_FMUL_R            R6, R6, R42, CTRL_ALU(1)
-    S_FMUL_R            R7, R7, R42, CTRL_ALU(3)
+    S_FMUL_R            R7, R7, R42, CTRL_ALU(PAD120(3, 1))
 
     S_FMAX_R            R52, R4, R5, CTRL_ALU(1)
     S_FMAX_R            R53, R6, R7, CTRL_ALU(5)
@@ -2374,7 +2374,7 @@ k_causal_gqa_batch:
     S_FMUL_R            R20, R20, R25, CTRL_WAIT(1, 1)
     S_FMUL_R            R21, R21, R25, CTRL_ALU(1)
     S_FMUL_R            R22, R22, R25, CTRL_ALU(1)
-    S_FMUL_R            R23, R23, R25, CTRL_ALU(3)
+    S_FMUL_R            R23, R23, R25, CTRL_ALU(PAD120(3, 1))
 
 %if OUT_HALF
     ; The O projection consumes half pairs in HMMA operand order.
@@ -3516,7 +3516,7 @@ k_rmsnorm_batch_outf16:
     S_ISETP_U32_R       CMP_LT, P1, R19, R14, CTRL_YLD(13)
     S_BRA               .rnf_done, PRED_NP1, CTRL_ALU(5)
     S_IMAD_WIDE_U32_I   R20, R19, 4, R8,  CTRL_WAIT(32, 1)  ; wait prev STG rd_bar 5
-    S_IMAD_WIDE_U32_I   R22, R19, 4, R10, CTRL_ALU(1)
+    S_IMAD_WIDE_U32_I   R22, R19, 4, R10, CTRL_ALU(PAD120(1, 3))
     S_LDG_E_128         R24, R20, 0, CTRL_WR(0, 1)          ; x[0..3]
     S_LDG_E_128         R28, R22, 0, CTRL_WR(1, 2)          ; w[0..3]
     S_FMUL_R            R24, R24, R18, CTRL_WAIT(1, 1)
