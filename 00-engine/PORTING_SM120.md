@@ -210,7 +210,7 @@ python3 audit_sass.py q4k/build/kernels_q4k_sm86.o q4k/build/test_q4k_bench --sm
 ### Live RTX 5090 Results
 
 - **Static binaries:** `asm-llm-gpu`, `asm-llm-server`, `llm-asm`, `multi-arch`, `qwen35`, `asm-llm-gpu-os`: no `INTERP`, `GNU_STACK` `RW`.
-- **`nvdisasm -b SM120`:** 0 errors over the dense pack (16,864 slots). `audit_sass.py --sm120`: 62 dense and 15 q4k kernels, zero illegal stall/yield slots, zero XU write-barrier reuses, zero late register reads. `tools/sass-toolchain/sass.py` does not know SM120 yet, so `make verify-sass TARGET=nvidia-gb20x` is not available.
+- **`nvdisasm -b SM120`:** 0 errors over the dense pack (18,080 slots). `audit_sass.py --sm120`: 62 dense and 15 q4k kernels, zero illegal stall/yield slots, zero XU write-barrier reuses, zero late register reads. `tools/sass-toolchain/sass.py` does not know SM120 yet, so `make verify-sass TARGET=nvidia-gb20x` is not available.
 - **`test_hello`:** 256/256 threads and the DMA roundtrip pass.
 - **`test_fusion`:** 109/109 pass. It runs the fused decode kernels below on synthetic data and compares each intermediate with the unfused path. `k_matvec_swiglu_q4_k_q8_1` with its Q8_1 output against the same matvec followed by `k_quant_q8_1_vec`, in `gpu_model.asm`'s buffer layout, at D x H = 1024 x 512, 8192 x 4096 and 2560 x 1280 (H < D: the loader accepts it, no shipped model has it) and 1024 x 3072 and 2560 x 9728: the post-norm input bytes are unchanged, and the gate output, Q8_1 bytes and block counters match exactly. Split-KV attention (`k_fused_qk_rope_gqa_f16` with QK norm and `_bias_f16` with Qwen2's QKV bias, no norm) at 2, 4 and 8 splits against one split, on the heads of `Qwen3-0.6B` (16 / 8 KV), `Qwen3-4B` (32 / 8) and `Qwen2-0.5B` (14 / 2), at 13 positions from 1 to 4,001 that give empty, short and odd-length last splits: `att_out` within 4.8e-7 of one split (limit 1e-4), the Q8_1 output of every run identical to `k_quant_q8_1_vec` on its own `att_out`, the FP16 K/V rows stored at `pos` identical, and the head counters back at zero. With the SwiGLU output put back at `+H` (a test-only variant), the three H < D shapes fail: 604, 4,873 and 1,517 input bytes overwritten.
 - **`q4k/test_q4k_bench --test-only`:** 33/33 pass against the FP64 CPU reference (25 synthetic, 8 real `Qwen3-4B-Q4_K_M` tensors). Decode GEMV errors match the RTX 3090 table in `q4k/README.md` (for example `k_matvec_q4_k` `max_abs` `0.000019` / `0.000031`).
@@ -222,15 +222,15 @@ python3 audit_sass.py q4k/build/kernels_q4k_sm86.o q4k/build/test_q4k_bench --sm
 
 ### Benchmarks
 
-`asm-llm-gpu --kv-fp16 --bench-pp 512 --bench-tg 128`, median of three runs (they agree within 0.7%). Reference: llama.cpp `45b8962` CUDA build (`-DCMAKE_CUDA_ARCHITECTURES=120`), `llama-bench -ngl 99 -p 512 -n 128 -r 3`, same GPU.
+`asm-llm-gpu --kv-fp16 --max-seq 8192 --bench-pp 512 --bench-tg 128`, median of three interleaved rounds (they agree within 0.3%). Reference: llama.cpp `45b8962` CUDA build (`-DCMAKE_CUDA_ARCHITECTURES=120`), `llama-bench -ngl 99 -p 512 -n 128 -r 3`, same GPU.
 
 | Model | `asm-llm-gpu` pp512 | llama.cpp pp512 | `asm-llm-gpu` tg128 | llama.cpp tg128 (depth 0 / 512) |
 |---|---|---|---|---|
-| `Qwen3-0.6B-Q8_0` | 63,206 | 68,518 ± 5,263 | 717.8 | 947.0 ± 2.2 / 910.2 ± 4.1 |
-| `Qwen3-0.6B-Q4_K_M` | 54,099 | 66,159 ± 5,882 | 648.3 | 1,024.0 ± 2.7 / 987.0 ± 3.5 |
-| `Qwen3-4B-Q4_K_M` | 17,109 | 22,785 ± 673 | 331.0 | 391.5 ± 0.5 / 379.2 ± 0.6 |
+| `Qwen3-0.6B-Q8_0` | 107,207 | 68,518 ± 5,263 | 1,259.0 | 947.0 ± 2.2 / 910.2 ± 4.1 |
+| `Qwen3-0.6B-Q4_K_M` | 92,988 | 66,159 ± 5,882 | 1,154.5 | 1,024.0 ± 2.7 / 987.0 ± 3.5 |
+| `Qwen3-4B-Q4_K_M` | 22,067 | 22,785 ± 673 | 401.7 | 391.5 ± 0.5 / 379.2 ± 0.6 |
 
-On the RTX 3090 this engine beats llama.cpp CUDA. On the 5090 it reaches 75-92% of llama.cpp on pp512. `--bench-tg` decodes after the 512-token prefill, so its fair reference is llama.cpp's tg128 at depth 512 (`llama-bench -fa 1 -ctk f16 -ctv f16 -d 512`): 79%, 66% and 87%. The tg128 column was 593.6, 487.0 and 259.0 before the decode changes below. The pp512 gain over the first port (21k on 0.6B Q8_0) is host-side: v05 shadows built in cached memory (`773f55f`) and copied with 32-byte moves. Apart from decode attention (below), the kernels are not tuned. Tile selectors and grid sizes still target 82 SMs (GB202 has 170), and the schedules are SM86 schedules with only the pads they need to be correct. The perf banner still reads "RTX 3090, pure SM86 SASS".
+On the RTX 3090 this engine beats llama.cpp CUDA. On the 5090 it reaches 156%, 141% and 97% of llama.cpp on pp512. `--bench-tg` decodes after the 512-token prefill, so its fair reference is llama.cpp's tg128 at depth 512 (`llama-bench -fa 1 -ctk f16 -ctv f16 -d 512`): 138%, 117% and 106%. Before the prefill changes below, pp512 was 63,107, 53,713 and 16,984 and tg128 718.4, 649.3 and 331.3 (same session); before the decode changes, tg128 was 593.6, 487.0 and 259.0. The pp512 gain from the first port (21k on 0.6B Q8_0) to 63k was host-side: v05 shadows built in cached memory (`773f55f`) and copied with 32-byte moves. Apart from decode attention, prefill attention and the two Q8_0 quantizing kernels (below), the schedules are SM86 schedules with only the pads they need to be correct, and only the K-quant tile selector was retuned for 170 SMs. The perf banner still reads "RTX 3090, pure SM86 SASS".
 
 ### Decode attention
 
@@ -260,6 +260,31 @@ The last three rows come from one session, in which the previous row measured 71
 - Warp 1 issues its two `V` loads with its `K` loads, before the K-norm and RoPE, instead of after them. Output is bit-identical.
 - `gpu_forward` picks a power-of-two split count per token: at most 8, with heads x splits <= 128 and heads x splits x 8 <= pos. It writes the count and the per-split chunk of past timesteps to the state block, and rewrites the attention grids when the count changes. Each CTA takes one chunk, and the last CTA of each head (an `ATOMG.INC` counter) merges the partial softmax states in split order, so the result does not depend on which CTA finishes last. Splits start at depth 256 on `Qwen3-0.6B` and 512 on `Qwen3-4B`. Past that depth the summation order changes, so some greedy continuations change (of the four determinism prompts, the 779-token one on the Q4_K_M models). 3.9 explains why the chunk comes from the host.
 
+### Prefill
+
+Six SM120-only changes, found with per-kernel `PROFILE_QMD` profiles at pp512 and pp2048. SM86 bytes do not change. pp512 / tg128 after it, median of three interleaved rounds, all seven builds in one session:
+
+| Step | `Qwen3-0.6B-Q8_0` | `Qwen3-0.6B-Q4_K_M` | `Qwen3-4B-Q4_K_M` |
+|---|---|---|---|
+| Before (`4fe0574`) | 63,107 / 718.4 | 53,713 / 649.3 | 16,984 / 331.3 |
+| Attention K/V tile in one round trip | 69,776 / 718.7 | 58,402 / 649.1 | 17,545 / 331.5 |
+| K-quant GEMMs on the 64x64 tile | 69,800 / 718.7 | 59,883 / 648.9 | 18,992 / 331.3 |
+| Packed chains out of uncached memory | 76,597 / 718.0 | 65,042 / 649.4 | 19,628 / 331.5 |
+| State block in VRAM | 88,913 / 741.6 | 78,299 / 664.5 | 20,807 / 334.1 |
+| Constant bank 0 from VRAM | 105,480 / 1,259.2 | 93,040 / 1,156.4 | 22,052 / 401.8 |
+| Q8_0 quantizing kernels, four loads in flight | 107,207 / 1,259.0 | 92,988 / 1,154.5 | 22,067 / 401.7 |
+
+pp2048, mean of two interleaved rounds, before and after: 41,463 -> 84,310, 37,289 -> 75,219 and 13,749 -> 20,621 (tg128 after it 671.8 -> 1,127.2, 613.7 -> 1,053.4 and 314.6 -> 383.6).
+
+- `k_causal_gqa_hmma_batch*` with the FP16 cache staged each 16-key K and V tile through eight `LDG.E.128` -> `STS.128` steps, each load waiting for the previous store to read its registers. The four K loads and four V loads now issue together, then the eight stores. Attention on 0.6B Q8_0 goes from 68 to 41 us per layer at pp512 and from 224 to 86 us at pp2048.
+- The 2-register reserve (3.3) leaves the 64x128 HMMA tile (256 threads, 128 + 2 registers) one CTA per SM, so SM120 always takes the 64x64 K-quant tile above 64 tokens. SM86 keeps its selector.
+- SM120 launches the v05 shadows, so the packed v03 chains are host-side staging that each chunk patches and `chain_to_v5` converts. They now sit in cached sysmem and the shadows in write-combined sysmem. CPU caching follows `NVOS32_ATTR_COHERENCY` at allocation (`NVOS33_FLAGS_WC` on the map left them uncached), so `gpu_alloc` has an SM120-only `GPU_ALLOC_SYS_WC`. Patching plus `chain_to_v5` per chunk drops from 0.72 to 0.09 ms on 0.6B Q8_0. Mapping all of SYS_CTRL cached was as fast for prefill but cost 1% of tg128.
+- The state block (token, pos, batch_B, ...) moves to a 4 KiB VRAM page with a write-combined BAR1 map. Kernels read it with `LDG`, and from uncached sysmem each read crossed PCIe: `k_rmsnorm_quant_q8_batch` cut short right after its batch_B load already took 12.1 of its 13.3 us.
+- Each chain QMD's `CONSTANT_BUFFER_0` points at a VRAM copy of its slot's constant bank, written once at the end of the bake; the sysmem slots stay the host-side source. `k_rmsnorm_quant_q8_batch` cut short after one `c[0x0]` read took 6.4 us per call, against 1.0 us when it exits at entry. Decode runs the same chains, which is why tg128 gains 70%, 74% and 20%.
+- `k_rmsnorm_quant_q8_batch` and `k_swiglu_quant_q8_batch` take four elements per thread per loop trip, all loads issued first, then fall back to the one-element loop. Output is bit-identical.
+
+Each step gives the same greedy hashes on the four determinism prompts as the step before, on every model whose kernels it changes. Where pp512 time goes now (`PROFILE_QMD`, one chunk, first to last completion): 0.6B Q8_0 4.63 ms, 68% IMMA GEMMs and 19% attention; 0.6B Q4_K_M 5.36 ms, 73% HMMA GEMMs and 16% attention; 4B Q4_K_M 22.78 ms, 88% HMMA GEMMs.
+
 ---
 
 ## 6. Remaining Work
@@ -267,5 +292,5 @@ The last three rows come from one session, in which the previous row measured 71
 1. Two untested ways to drop the `CCTL.IVALL` in 3.6: a latch pair (`ARRIVE_AT_LATCH_*` on the parent, `WAIT_ON_LATCH_*` + `LATCH_ACQUIRE_INVALIDATE_*` on the child, as CUDA programmatic dependent launch sets them), or ending the chain before the affected GEMMs and sending `INVALIDATE_SHADER_CACHES` from the pushbuffer, as NVK and tinygrad do.
 1. `sass.py`: SM120 forms (URZ width, `BRA`, `VIMNMX`, `LDC`) and an SM120 latency model in `hazards.py`, so `make verify-sass TARGET=nvidia-gb20x` works.
 2. `qwen35-moe` and `multi-arch` packs: same `SASS_DEFINES` route plus a latency audit.
-3. Performance: retune tile selection and grids for 170 SMs.
+3. Prefill: on `Qwen3-0.6B-Q8_0` the O and down GEMMs (M = 1024) launch 64 CTAs of the 64x128 IMMA tile on 170 SMs and take 33% of the pp512 chain; the 64x64 and 16x16 split-K tiles were slower there, and a wider split-K needs a deterministic reduction. Prefill attention still waits a global round trip per 16-key tile (no prefetch of the next tile). `Qwen3-4B-Q4_K_M` spends 88% of its chain in the FP16 HMMA K-quant GEMMs and needs an int8 path to go further. Why one uncached sysmem read cost a kernel 5 to 11 us is not measured.
 4. Bare-metal `baremetal/drivers/nvidia_gb20x/`: GSP-FMC boot, `0xCEC0`/`0xCAB5`, QMD v05_00.
