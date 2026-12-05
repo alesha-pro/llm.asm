@@ -208,6 +208,7 @@ att_splits: resd 1          ; most KV splits per head for k_fused_qk_rope_gqa*_f
 att_grid_splits: resd 1     ; splits the attention QMD grids hold now
 att_pb_pref_dw: resd 1      ; dwords in the SKED-invalidating twin of pb_prefill (at +64)
 att_pb_dec_dw: resd 1       ; dwords in the SKED-invalidating twin of pb_decode (at +64)
+slot_mirror: resq 1         ; VRAM copy of the QMD slots that chain QMDs take cbuf0 from
 %endif
 gqa_group: resd 1
 gqa_pair: resd 1
@@ -552,6 +553,22 @@ bake_packed_chain:
 %endif
     mov     ecx, 32
     rep     movsq                       ; copy 256B QMD; rdi now points at next packed child
+%ifdef SASS_SM120
+    ; cbuf0 (dw32, dw33[16:0]) -> the same offset in the VRAM slot mirror
+    mov     eax, [rdi - QMD_SIZE + 33*4]
+    and     eax, 0x1ffff
+    shl     rax, 32
+    mov     ecx, [rdi - QMD_SIZE + 32*4]
+    or      rax, rcx
+    sub     rax, [rel g_gmod + GMOD_QMDS_VA]
+    add     rax, [rel slot_mirror]
+    mov     [rdi - QMD_SIZE + 32*4], eax
+    shr     rax, 32
+    mov     ecx, [rdi - QMD_SIZE + 33*4]
+    and     ecx, ~0x1ffff
+    or      ecx, eax
+    mov     [rdi - QMD_SIZE + 33*4], ecx
+%endif
     add     rsi, QMD_SLOT_BYTES - QMD_SIZE
     dec     edx
     jz      .tail
@@ -1942,6 +1959,17 @@ gpu_model_init:
     mov     ecx, 4096 / 8
     rep     stosq
     sfence
+    ; Constant bank 0 sits in each QMD slot, also uncached sysmem: one c[0x0]
+    ; read cost k_rmsnorm_quant_q8_batch 5.4 us per call. The chain QMDs take
+    ; cbuf0 from a VRAM copy of the slots instead (bake_packed_chain), filled
+    ; once the bake has written every cbuf.
+    lea     rdi, [r12 + r13]
+    shl     rdi, 2                      ; (r12 + r13) slots of 1024 B
+    mov     esi, GPU_ALLOC_CPU | GPU_ALLOC_WC
+    call    gpu_alloc
+    test    rax, rax
+    jz      .err_alloc
+    mov     [rel slot_mirror], rax
 %endif
 
     ; ========================================================================
@@ -3477,6 +3505,23 @@ gpu_model_init:
     call    build_pushbuf_sked
     mov     [rbp + GMOD_PB_BPL_DW], eax
 
+%ifdef SASS_SM120
+    ; Every cbuf is final: copy the slots into the VRAM mirror the chains use.
+    mov     rsi, [rbp + GMOD_QMDS_VA]
+    mov     rdi, [rel slot_mirror]
+    imul    ecx, [rbx + CTX_N_LAYERS], 32
+    add     ecx, 16                     ; slots, as allocated in gpu_model_init
+    shl     ecx, 5                      ; 32-byte moves per 1024 B slot
+.slot_mirror_lp:
+    vmovdqu ymm0, [rsi]
+    vmovdqu [rdi], ymm0
+    add     rsi, 32
+    add     rdi, 32
+    dec     ecx
+    jnz     .slot_mirror_lp
+    vzeroupper
+    sfence
+%endif
     ; Flush GPU instruction, constant, and global caches ONCE after uploading code + cbufs
     mov     r8, [rbp + GMOD_STAGE_VA]
     mov     r9, [rbp + GMOD_SEM_VA]
