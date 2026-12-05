@@ -697,6 +697,79 @@ full_resume:
     bl      write_cstr
 .lm_done:
 
+    /* ===== milestone 4q - decode_gate_up_worker golden =====
+     * MLP gate/up + SwiGLU.  FFN_DIM=8 (1 tile), tid=0/nt=1 -> rows [0,8).
+     * w_gate = w_up = t_gu_w (8 rows = t_mv_w repeated, dots
+     * [206,332,128,143] x2), qx0 = t_dot_x.  HB[r] = silu(d_r)*d_r; for
+     * d_r>104 exp(-d) underflows f32 -> silu(d)=d -> HB=d^2 (exact f32):
+     * [42436, 110224, 16384, 20449] x2.  Offsets are zapp_llm.S .equ
+     * (DGU_ / literal here).  golden: tests/golden_gate_up.py. */
+    msr     DAIFSet, #2
+    adrp    x2, t_gu_job
+    add     x2, x2, :lo12:t_gu_job
+    adrp    x3, t_gu_w
+    add     x3, x3, :lo12:t_gu_w
+    str     x3, [x2, #0x00]                /* DGU_WGATE */
+    str     x3, [x2, #0x08]                /* DGU_WUP */
+    adrp    x3, t_dot_x
+    add     x3, x3, :lo12:t_dot_x
+    str     x3, [x2, #0x10]                /* DGU_QX0 */
+    adrp    x3, t_gu_hb
+    add     x3, x3, :lo12:t_gu_hb
+    str     x3, [x2, #0x18]                /* DGU_HB */
+    mov     w3, #8
+    str     w3, [x2, #0x20]                /* DGU_FFN_DIM */
+    mov     w3, #2
+    str     w3, [x2, #0x24]                /* DGU_NB32 */
+    mov     w3, #0
+    str     w3, [x2, #0x28]                /* DGU_NTA */
+    mov     w0, wzr
+    mov     w1, #1
+    bl      decode_gate_up_worker
+    adrp    x3, t_gu_hb
+    add     x3, x3, :lo12:t_gu_hb
+    ldr     w4, [x3, #0]
+    ldr     w5, =0x4725C400
+    cmp     w4, w5
+    b.ne    .gu_fail
+    ldr     w4, [x3, #4]
+    ldr     w5, =0x47D74800
+    cmp     w4, w5
+    b.ne    .gu_fail
+    ldr     w4, [x3, #8]
+    ldr     w5, =0x46800000
+    cmp     w4, w5
+    b.ne    .gu_fail
+    ldr     w4, [x3, #12]
+    ldr     w5, =0x469FC200
+    cmp     w4, w5
+    b.ne    .gu_fail
+    ldr     w4, [x3, #16]
+    ldr     w5, =0x4725C400
+    cmp     w4, w5
+    b.ne    .gu_fail
+    ldr     w4, [x3, #20]
+    ldr     w5, =0x47D74800
+    cmp     w4, w5
+    b.ne    .gu_fail
+    ldr     w4, [x3, #24]
+    ldr     w5, =0x46800000
+    cmp     w4, w5
+    b.ne    .gu_fail
+    ldr     w4, [x3, #28]
+    ldr     w5, =0x469FC200
+    cmp     w4, w5
+    b.ne    .gu_fail
+    adrp    x0, msg_gu_ok
+    add     x0, x0, :lo12:msg_gu_ok
+    bl      write_cstr
+    b       .gu_done
+.gu_fail:
+    adrp    x0, msg_gu_fail
+    add     x0, x0, :lo12:msg_gu_fail
+    bl      write_cstr
+.gu_done:
+
     /* ===== milestone 4h — NEON inference-kernel numerical golden =====
      * 06's zapp_llm port will build on shared/arm64 math.o + matmul.o
      * (NEON ports of shared/math.asm + matmul.asm; ARMv8.0 baseline /
@@ -1160,6 +1233,14 @@ t_qkv_job:
 t_lm_job:
     .space 128                             /* DecodeLmHeadJob fields + slot[0] (DLM_SLOTS+64) - m4p */
 
+    .align 3
+t_gu_job:
+    .space 48                              /* DecodeGateUpJob (DGU_SIZE) - m4q */
+
+    .align 4
+t_gu_hb:
+    .space 32                              /* gate_up HB out (8 f32) - m4q */
+
 .section .rodata
 msg_km3:   .asciz "ZERO-APP-OS ARM64 kernel_main (milestone 3: GIC timer PPI 27 - first interrupts)\n"
 msg_irq:   .asciz "timer IRQ count = "
@@ -1300,3 +1381,44 @@ msg_dw_fail:        .asciz "decode worker FAIL (matvec/qkv)\n"
 /* ---- milestone 4p: decode_lmhead_worker golden message ---- */
 msg_lm_ok:          .asciz "decode_lmhead_worker golden OK (LM-head argmax 332@1 / 206@0 tail)\n"
 msg_lm_fail:        .asciz "decode_lmhead FAIL (argmax)\n"
+
+/* ---- milestone 4q: t_gu_w (8 BlockQ8_0 rows, dots [206,332,128,143] x2) ---- */
+    .align 4
+t_gu_w:
+    .byte 0,60,1,2,3,4,1,2,3,4,1,2,3,4,1,2
+    .byte 3,4,1,2,3,4,1,2,3,4,1,2,3,4,1,2
+    .byte 3,4,0,56,1,2,3,1,2,3,1,2,3,1,2,3
+    .byte 1,2,3,1,2,3,1,2,3,1,2,3,1,2,3,1
+    .byte 2,3,1,2,0,60,1,2,3,4,1,2,3,4,1,2
+    .byte 3,4,1,2,3,4,1,2,3,4,1,2,3,4,1,2
+    .byte 3,4,1,2,3,4,0,60,1,2,3,1,2,3,1,2
+    .byte 3,1,2,3,1,2,3,1,2,3,1,2,3,1,2,3
+    .byte 1,2,3,1,2,3,1,2,0,64,1,1,1,1,1,1
+    .byte 1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1
+    .byte 1,1,1,1,1,1,1,1,1,1,0,56,1,1,1,1
+    .byte 1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1
+    .byte 1,1,1,1,1,1,1,1,1,1,1,1,0,60,1,2
+    .byte 3,4,1,2,3,4,1,2,3,4,1,2,3,4,1,2
+    .byte 3,4,1,2,3,4,1,2,3,4,1,2,3,4,0,52
+    .byte 1,2,3,1,2,3,1,2,3,1,2,3,1,2,3,1
+    .byte 2,3,1,2,3,1,2,3,1,2,3,1,2,3,1,2
+    .byte 0,60,1,2,3,4,1,2,3,4,1,2,3,4,1,2
+    .byte 3,4,1,2,3,4,1,2,3,4,1,2,3,4,1,2
+    .byte 3,4,0,56,1,2,3,1,2,3,1,2,3,1,2,3
+    .byte 1,2,3,1,2,3,1,2,3,1,2,3,1,2,3,1
+    .byte 2,3,1,2,0,60,1,2,3,4,1,2,3,4,1,2
+    .byte 3,4,1,2,3,4,1,2,3,4,1,2,3,4,1,2
+    .byte 3,4,1,2,3,4,0,60,1,2,3,1,2,3,1,2
+    .byte 3,1,2,3,1,2,3,1,2,3,1,2,3,1,2,3
+    .byte 1,2,3,1,2,3,1,2,0,64,1,1,1,1,1,1
+    .byte 1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1
+    .byte 1,1,1,1,1,1,1,1,1,1,0,56,1,1,1,1
+    .byte 1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1
+    .byte 1,1,1,1,1,1,1,1,1,1,1,1,0,60,1,2
+    .byte 3,4,1,2,3,4,1,2,3,4,1,2,3,4,1,2
+    .byte 3,4,1,2,3,4,1,2,3,4,1,2,3,4,0,52
+    .byte 1,2,3,1,2,3,1,2,3,1,2,3,1,2,3,1
+    .byte 2,3,1,2,3,1,2,3,1,2,3,1,2,3,1,2
+/* ---- milestone 4q: decode_gate_up_worker golden messages ---- */
+msg_gu_ok:          .asciz "decode_gate_up_worker golden OK (SwiGLU MLP, HB=d^2 saturation)\n"
+msg_gu_fail:        .asciz "decode_gate_up FAIL (swiglu)\n"

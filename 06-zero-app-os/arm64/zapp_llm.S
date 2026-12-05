@@ -152,6 +152,16 @@
     .equ DLM_SLOTS,      0x40
     .equ DLM_SIZE,       0x840
 
+/* ---- DecodeGateUpJob (MLP gate/up + SwiGLU worker job, 48 bytes) - m4q ---- */
+    .equ DGU_WGATE,      0x00
+    .equ DGU_WUP,        0x08
+    .equ DGU_QX0,        0x10
+    .equ DGU_HB,         0x18
+    .equ DGU_FFN_DIM,    0x20
+    .equ DGU_NB32,       0x24
+    .equ DGU_NTA,        0x28
+    .equ DGU_SIZE,       0x30
+
 /* ARENA_ALLOC st, field, ptr, size — 64B-aligned bump (x86 463-468):
  *   ptr = (ptr + 63) & ~63 ; *st.field = ptr ; ptr += size.
  *   ARM64: add #63 ; bic #63  (== and #-64, but #63 is a clean bitmask). */
@@ -974,6 +984,93 @@ decode_lmhead_worker:
     ldp     x23, x24, [sp, #32]
     ldp     x21, x22, [sp, #16]
     ldp     x19, x20, [sp], #96
+    ret
+
+
+/* ---------------------------------------------------------------------------
+ * decode_gate_up_worker(tid w0, nthreads w1, job x2) - forward-pass worker (m4q).
+ * MLP gate/up projection + SwiGLU.  COMPUTE_RANGE partitions FFN_DIM/8 tiles
+ * (row range = [r0*8, r1*8)); per 8-row tile: matvec_q8_0_slice computes the 8
+ * gate dots -> g[8] and 8 up dots -> u[8] (stack, r0=0 so out[0..7]), then
+ * silu_mul_avx2(g,u,8) does the SwiGLU in place (g = silu(g)*u) and the 32B
+ * result is stored to HB.  Reuses m4n matvec + shared silu_mul_avx2 (lift, not
+ * derive).  best registers: x19=w_gate_ptr x20=w_up_ptr x21=HB_ptr x22=stride
+ * x23=nb32 x24=qx0 x25=gate_end (all callee-saved; matvec preserves x19-x27,
+ * silu_mul preserves x19-x21 + never touches x22-x28).  Frame 128: x19-x25+x30
+ * + g[8]/u[8] stack buffers (retro #102 internal bl LR save). */
+    .globl decode_gate_up_worker
+decode_gate_up_worker:
+    stp     x19, x20, [sp, #-128]!
+    stp     x21, x22, [sp, #16]
+    stp     x23, x24, [sp, #32]
+    stp     x25, x30, [sp, #48]
+    ldr     w8, [x2, #DGU_FFN_DIM]
+    lsr     w8, w8, #3                        /* n8 = FFN_DIM/8 tiles */
+    COMPUTE_RANGE x8, x0, x1, x9, x10, x11    /* r0_tile=x9, r1_tile=x10 */
+    ldr     w23, [x2, #DGU_NB32]
+    mov     w8, #BLOCK_Q8_0_SIZE
+    mul     x22, x23, x8                      /* row_stride */
+    ldr     x24, [x2, #DGU_QX0]               /* qx0 */
+    ldr     x21, [x2, #DGU_HB]                /* HB out */
+    lsl     x9, x9, #3                        /* row_start */
+    lsl     x10, x10, #3                      /* row_end */
+    ldr     x0, [x2, #DGU_WGATE]
+    mul     x11, x9, x22
+    add     x19, x0, x11                      /* w_gate_ptr */
+    ldr     x0, [x2, #DGU_WUP]
+    add     x20, x0, x11                      /* w_up_ptr */
+    ldr     x0, [x2, #DGU_WGATE]
+    mul     x11, x10, x22
+    add     x25, x0, x11                      /* gate_end */
+    b       .Lgu_cond
+.Lgu_lp:
+    /* g[8] = matvec(w_gate_ptr, qx0, g_stack, 0, 8, nb32, 0, 0) */
+    mov     x0, x19
+    mov     x1, x24
+    mov     x2, sp
+    add     x2, x2, #64
+    mov     w3, wzr
+    mov     w4, #8
+    mov     w5, w23
+    mov     w6, wzr
+    mov     w7, wzr
+    bl      matvec_q8_0_slice
+    /* u[8] = matvec(w_up_ptr, qx0, u_stack, 0, 8, nb32, 0, 0) */
+    mov     x0, x20
+    mov     x1, x24
+    mov     x2, sp
+    add     x2, x2, #96
+    mov     w3, wzr
+    mov     w4, #8
+    mov     w5, w23
+    mov     w6, wzr
+    mov     w7, wzr
+    bl      matvec_q8_0_slice
+    /* SwiGLU in place: g_stack = silu(g_stack) * u_stack (n=8) */
+    mov     x0, sp
+    add     x0, x0, #64
+    mov     x1, sp
+    add     x1, x1, #96
+    mov     x2, #8
+    bl      silu_mul_avx2
+    /* HB[0..7] = g_stack[0..7] (32B) */
+    ldr     q0, [sp, #64]
+    str     q0, [x21]
+    ldr     q0, [sp, #80]
+    str     q0, [x21, #16]
+    /* advance 8 rows */
+    mov     x8, x22
+    lsl     x8, x8, #3
+    add     x19, x19, x8
+    add     x20, x20, x8
+    add     x21, x21, #32
+.Lgu_cond:
+    cmp     x19, x25
+    b.lo    .Lgu_lp
+    ldp     x25, x30, [sp, #48]
+    ldp     x23, x24, [sp, #32]
+    ldp     x21, x22, [sp, #16]
+    ldp     x19, x20, [sp], #128
     ret
 
     .section .bss
