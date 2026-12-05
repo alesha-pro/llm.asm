@@ -176,6 +176,9 @@ alignb 8
 bp_slot_base: resq 1
 output_va: resq 1
 argmax_scratch: resq 1
+%ifdef SASS_SM120
+ffn_q8_ctr: resq 1          ; u32 per 32 hidden rows for k_matvec_swiglu_q4_k_q8_1's quantize
+%endif
 gqa_group: resd 1
 gqa_pair: resd 1
 global kv_fp16
@@ -214,6 +217,9 @@ li_qc_o: resd 1
 li_qc_gate: resd 1
 li_qc_up: resd 1
 li_qc_down: resd 1
+%ifdef SASS_SM120
+li_ffn_q8: resd 1           ; this layer's SwiGLU matvec writes the down-proj Q8_1 input
+%endif
 bp_patch_count: resd 1
 alignb 16
 packed_f16_va: resq 1
@@ -821,6 +827,7 @@ record_bp_patch:
 
 ; ----------------------------------------------------------------------------
 ; Internal helper: bake_decode_matvec(rdi=slot, rsi=y_va, rdx=w_va, rcx=x_va, r8d=M, r9d=K)
+; -> rdx = cbuf0_ptr of the baked QMD
 ; Uses globals: arg_stride, arg_add, arg_qc.
 ; Dispatches native Q8_0 / Q4_K / Q6_K decode GEMV with optimal 4w vs 1w heuristic.
 ; ----------------------------------------------------------------------------
@@ -1629,6 +1636,31 @@ gpu_model_init:
     mov     [sample_masks], rax
 .sample_buffer_ready:
 
+%ifdef SASS_SM120
+    ; Block counters for the SwiGLU matvec's Q8_1 output, one u32 per 32 rows.
+    ; Zero once here; each block's last CTA leaves its counter at zero.
+    mov     r12, [rbx + CTX_HIDDEN_DIM]
+    shr     r12, 3                      ; (H / 32) * 4 bytes
+    add     r12, 4095
+    and     r12, -4096
+    mov     rdi, r12
+    xor     esi, esi
+    call    gpu_alloc
+    test    rax, rax
+    jz      .err_alloc
+    mov     [rel ffn_q8_ctr], rax
+    mov     rdi, [rbp + GMOD_STAGE_VA]
+    mov     rcx, r12
+    shr     rcx, 3
+    xor     eax, eax
+    rep     stosq
+    sfence
+    mov     rdi, [rel ffn_q8_ctr]
+    mov     rsi, [rbp + GMOD_STAGE_VA]
+    mov     rdx, r12
+    call    gpu_dma_copy
+%endif
+
     ; KV-cache in GDDR6X VRAM
     mov     r12, [rbp + GMOD_LAYER_KV_BYTES]
     imul    r12, [rbx + CTX_N_LAYERS]   ; total K-cache bytes
@@ -2246,6 +2278,9 @@ gpu_model_init:
     inc     qword [rsp + 168]
 
     ; Post-norm + Gate/Up/SwiGLU
+%ifdef SASS_SM120
+    mov     dword [rel li_ffn_q8], 0
+%endif
     cmp     qword [rbx + CTX_DIM], 1024
     jne     .dec_ffn_general
     mov     eax, [rel li_qc_gate]
@@ -2327,6 +2362,27 @@ gpu_model_init:
     mov     [rdx + 0x188], rax
     mov     rax, [rbp + GMOD_VA_PX_SC]
     mov     [rdx + 0x190], rax
+%ifdef SASS_SM120
+    ; With a K-quant down projection the kernel also writes its Q8_1 input,
+    ; after the post-norm Q8_1 it reads (PX_Q8 + H, PX_SC + H/4).
+    xor     eax, eax
+    cmp     dword [rel li_qc_down], 0
+    je      .dec_ffn_q8_flag
+    test    r14d, 31
+    setz    al
+.dec_ffn_q8_flag:
+    mov     [rdx + 0x198], eax
+    mov     [rel li_ffn_q8], eax
+    mov     rax, [rbp + GMOD_VA_PX_Q8]
+    add     rax, r14
+    mov     [rdx + 0x1a0], rax
+    mov     rax, r14
+    shr     rax, 2
+    add     rax, [rbp + GMOD_VA_PX_SC]
+    mov     [rdx + 0x1a8], rax
+    mov     rax, [rel ffn_q8_ctr]
+    mov     [rdx + 0x1b0], rax
+%endif
     inc     qword [rsp + 168]
     jmp     .dec_ffn_done
 
@@ -2410,6 +2466,10 @@ gpu_model_init:
     ; Down-proj: buf_x += W_down @ buf_gate (M=dim, K=hidden_dim, add_res=1)
     cmp     dword [rel li_qc_down], 0
     je      .dec_down_matvec
+%ifdef SASS_SM120
+    cmp     dword [rel li_ffn_q8], 0
+    jne     .dec_down_matvec
+%endif
     BAKE_QUANT_Q8_1 [rbp + GMOD_VA_GATE], [rbx + CTX_HIDDEN_DIM]
 .dec_down_matvec:
     mov     eax, [rel li_str_down]
@@ -2424,6 +2484,18 @@ gpu_model_init:
     mov     r8d, [rbx + CTX_DIM]
     mov     r9d, [rbx + CTX_HIDDEN_DIM]
     call    bake_decode_matvec
+%ifdef SASS_SM120
+    cmp     dword [rel li_ffn_q8], 0
+    je      .dec_down_baked
+    mov     rcx, [rbx + CTX_HIDDEN_DIM]   ; rdx = the down matvec's cbuf0
+    mov     rax, [rbp + GMOD_VA_PX_Q8]
+    add     rax, rcx
+    mov     [rdx + 0x170], rax
+    shr     rcx, 2
+    add     rcx, [rbp + GMOD_VA_PX_SC]
+    mov     [rdx + 0x188], rcx
+.dec_down_baked:
+%endif
     inc     qword [rsp + 168]
 
     inc     qword [rsp + 160]
