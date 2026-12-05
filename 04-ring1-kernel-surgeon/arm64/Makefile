@@ -3,7 +3,8 @@
 # cortex-a72, the Pi 4 CPU).  Entry _start at 0x40080000 (linker.ld).
 include ../../shared/arm64/Makefile.defs
 
-.PHONY: all qemu-run run verify verify-m2 verify-m3 qemu-run-el2 clean
+.PHONY: all qemu-run run verify verify-m2 verify-m3 qemu-run-el2 \
+	qemu-run-smp verify-smp clean
 all: kernel.elf
 
 boot.o: boot.S linker.ld
@@ -33,6 +34,15 @@ verify-m2: kernel.elf
 # milestone 3: guest entry/exit (VMRUN/#VMEXIT pair) under EL2.
 verify-m3: kernel.elf
 	bash tests/verify_m3.sh
+
+# SMP bring-up probe (round-90): PSCI CPU_ON releases the secondary.
+qemu-run-smp: kernel.elf
+	timeout 15 qemu-system-aarch64 -M virt,virtualization=on -cpu $(QEMU_CPU) \
+	  -smp 2 -m 512M -nographic -kernel kernel.elf
+
+# milestone 4 (partial): PSCI conduit solved + SMP bring-up via CPU_ON.
+verify-smp: kernel.elf
+	bash tests/verify_smp.sh
 
 clean:
 	rm -f *.o kernel.elf

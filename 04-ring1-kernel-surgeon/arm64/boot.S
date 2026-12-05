@@ -131,7 +131,123 @@ hypervisor_post_guest:
     adrp    x0, m_ok3
     add     x0, x0, :lo12:m_ok3
     bl      write_cstr
+
+    /* --- 5. PSCI probe (round-90): PSCI_VERSION over SMC at EL2.
+     * F8's wave-3n probe reported NOT_SUPPORTED (-1) with an unverified
+     * FID encoding.  Candidates: 0xC0000000 and 0x84000000 (PSCI spec
+     * service-ID ambiguity).  The agent returns the status in x0 when it
+     * handles the SMC directly; a trap to el2_sync prints ESR-HIT and
+     * resumes after the SMC instead — the two cases are distinguishable
+     * from the output alone. --- */
+    adrp    x4, m_psci_s
+    add     x4, x4, :lo12:m_psci_s
+    mov     x0, x4
+    bl      write_cstr
+    /* FID sweep: svc<<24 for svc in {00,40,80,84,C0,C4} — the
+     * PSCI_VERSION candidate under each service ID.  Output order =
+     * table order; anything other than ffffffffffffffff is a PSCI
+     * version number (conduit + FID proven). */
+    mov     w0, #0x0000                 /* 0x00000000 */
+    smc     #0
+    bl      write_hex16
+    adrp    x0, m_psci_nl
+    add     x0, x0, :lo12:m_psci_nl
+    bl      write_cstr
+    mov     w0, #0x0000
+    movk    w0, #0x4000, lsl #16        /* 0x40000000 */
+    smc     #0
+    bl      write_hex16
+    adrp    x0, m_psci_nl
+    add     x0, x0, :lo12:m_psci_nl
+    bl      write_cstr
+    mov     w0, #0x0000
+    movk    w0, #0x8000, lsl #16        /* 0x80000000 */
+    smc     #0
+    bl      write_hex16
+    adrp    x0, m_psci_nl
+    add     x0, x0, :lo12:m_psci_nl
+    bl      write_cstr
+    mov     w0, #0x0000
+    movk    w0, #0x8400, lsl #16        /* 0x84000000 */
+    smc     #0
+    bl      write_hex16
+    adrp    x0, m_psci_nl
+    add     x0, x0, :lo12:m_psci_nl
+    bl      write_cstr
+    mov     w0, #0xc000
+    movk    w0, #0xc000, lsl #16        /* 0xC0000000 */
+    smc     #0
+    bl      write_hex16
+    adrp    x0, m_psci_nl
+    add     x0, x0, :lo12:m_psci_nl
+    bl      write_cstr
+    mov     w0, #0x0000
+    movk    w0, #0xc400, lsl #16        /* 0xC4000000 */
+    smc     #0
+    bl      write_hex16
+    adrp    x0, m_psci_nl
+    add     x0, x0, :lo12:m_psci_nl
+    bl      write_cstr
+
+    /* --- 6. SMP bring-up (round-90): PSCI CPU_ON (FID 0xC4000003)
+     * releases the secondary at secondary_entry.  Requires -smp 2;
+     * with -smp 1 the agent answers INVALID_PARAMS/NOT_SUPPORTED. --- */
+    adrp    x0, m_cpu_on
+    add     x0, x0, :lo12:m_cpu_on
+    bl      write_cstr
+    mrs     x0, MPIDR_EL1               /* primary's own MPIDR (sanity) */
+    bl      write_hex16
+    adrp    x0, m_prim_mpidr
+    add     x0, x0, :lo12:m_prim_mpidr
+    bl      write_cstr
+    /* QEMU matches CPU_ON on arm_cpu_mp_affinity — "MP ID without
+     * feature bits" (target/arm/cpu.c: arm_build_mp_affinity builds
+     * Aff1=idx/clustersz, Aff0=idx%clustersz; ARM_AFF1_SHIFT=8;
+     * default clustersz=8).  The MPIDR_EL1 readout ORs in the V7MP
+     * feature bit 31 (target/arm/helper.c), so the primary prints
+     * 0x80000000 while its affinity is 0 and the secondary's is
+     * 0x00000001. */
+    adrp    x19, m_cpu_on_res
+    add     x19, x19, :lo12:m_cpu_on_res
+    mov     w20, #0x0001                /* 0x00000001 = secondary affinity */
+    bl      .cpu_on_try
+    mov     w20, #0x0100                /* 0x00000100 (clustersz=1 variant) */
+    bl      .cpu_on_try
+    mov     w20, #0x0001
+    movk    w20, #0x8000, lsl #16       /* 0x80000001 (affinity + feature bit) */
+    bl      .cpu_on_try
+    mov     w20, #0x0101
+    movk    w20, #0x8000, lsl #16       /* 0x80000101 */
+    bl      .cpu_on_try
+    mov     w20, #0x0000
+    movk    w20, #0x8001, lsl #16       /* 0x80010000 */
+    bl      .cpu_on_try
+    /* sweep done: release the secondary to print (it polls probe_done),
+     * then park.  Under -smp 1 no secondary exists and the flag is
+     * simply never observed — no hang. */
+    adrp    x0, probe_done
+    mov     w1, #1
+    str     w1, [x0]
+    dmb     ish
     b       .idle
+
+/* .cpu_on_try: w20 = target MPIDR; CPU_ON -> status + newline. */
+.cpu_on_try:
+    stp     x29, x30, [sp, #-16]!
+    mov     x0, x20                     /* BEFORE marker: the target */
+    bl      write_hex16
+    mov     w0, #0x0003
+    movk    w0, #0xc400, lsl #16        /* 0xC4000003 CPU_ON (64-bit) */
+    mov     w1, w20                     /* target MPIDR */
+    adrp    x2, secondary_entry
+    add     x2, x2, :lo12:secondary_entry
+    mov     x3, xzr                     /* context_id */
+    smc     #0
+    bl      write_hex16
+    mov     x0, x19
+    bl      write_cstr
+    ldp     x29, x30, [sp], #16
+    ret
 .m1_marker:
 
     /* NOTE: PSCI_VERSION over SMC #0 is milestone 2 work — with the reset
@@ -146,6 +262,40 @@ hypervisor_post_guest:
 .idle:
     wfe
     b       .idle
+
+/* ----- secondary CPU (EL2, released by PSCI CPU_ON): own VBAR/SP,
+ * banner + MPIDR, then park.  QEMU's arm_set_cpu_on_async_work does
+ * cpu_reset + arm_emulate_firmware_reset(target_el=2) + cpu_set_pc, so
+ * the secondary enters at EL2/AArch64 with SP=0 and VBAR_EL2=0 — and
+ * write_cstr/write_hex16 both push to [sp,#-16].  Without a stack the
+ * first bl data-aborts at EL2, the vector fetch goes to VBAR=0
+ * (unmapped), and the abort re-enters itself forever.  SP and VBAR must
+ * therefore be established BEFORE the first call. ----- */
+secondary_entry:
+    adrp    x0, sec_stack             /* 16B-aligned .bss region */
+    add     x0, x0, #4096             /* top of the secondary stack */
+    mov     sp, x0
+    adrp    x0, el2_vectors           /* share the primary's vector table */
+    msr     VBAR_EL2, x0
+    isb
+    /* The PL011 is shared: concurrent writes interleave (observed with
+     * the first working CPU_ON).  Wait for the primary to finish its
+     * CPU_ON sweep (probe_done, .data) so the banner prints cleanly,
+     * then park. */
+    adrp    x0, probe_done
+.sec_wait:
+    ldr     w1, [x0]
+    cbz     w1, .sec_wait
+    dmb     ish
+    adrp    x0, m_sec_hello
+    add     x0, x0, :lo12:m_sec_hello
+    bl      write_cstr
+    mrs     x0, MPIDR_EL1
+    bl      write_hex16
+    adrp    x0, m_sec_mpidr
+    add     x0, x0, :lo12:m_sec_mpidr
+    bl      write_cstr
+    b       .
 
 .fail_not_el:
     adrp    x0, m_fail
@@ -361,6 +511,13 @@ m_hcr:        .asciz "HCR_EL2=0x"
 m_esr_hit:    .asciz " <- ESR, exception round-trip via EL vector\n"
 m_hcr_hit:    .asciz " <- HCR_EL2 (EL2 trap controls)\n"
 m_el2_ok:     .asciz "EL2-RT-OK\n"
+m_prim_mpidr: .asciz "  <- primary MPIDR\n"
+m_cpu_on:     .asciz "CPU-ON probe (FID 0xC4000003):\n"
+m_cpu_on_res: .asciz "  <- CPU_ON status (0 = SUCCESS)\n"
+m_sec_hello:  .asciz "SECONDARY-ALIVE (EL2, PSCI CPU_ON)\n"
+m_sec_mpidr:  .asciz "  <- secondary MPIDR\n"
+m_psci_s:     .asciz "PSCI-PROBE-START (FID sweep: 00/40/80/84/C0/C4 <<24)\n"
+m_psci_nl:    .asciz "\n"
 m_hvc_ok:     .asciz "TRAP-RT-OK\n"
 m_ok:         .asciz "RING1-M1-OK\n"
 m_ok2:        .asciz "RING1-M2-OK\n"
@@ -377,8 +534,16 @@ m_at_el1:     .asciz "AT-EL1 (qemu virt default: virtualization=off)\n"
 m_at_el0:     .asciz "AT-EL0\n"
 m_weird:      .asciz "AT-EL?\n"
 
+    .section .data
+    .align 4
+probe_done:   .quad 0                  /* primary->secondary handshake: set
+                                        * after the CPU_ON sweep so the
+                                        * secondary prints after the primary's
+                                        * statuses (no UART interleave) */
+
     .section .bss
     .align 4
+sec_stack:    .space 4096               /* secondary CPU EL2 stack */
 bss_start:
     .space  16384                     /* 16 KiB EL2 stack */
 stack_top:
