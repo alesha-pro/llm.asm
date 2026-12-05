@@ -109,6 +109,8 @@ extern k_lmhead_b8_hmma_q6k_rd32_sm70
 extern k_gemv_bn8_hmma_ffn_swiglu_q5k_rd32_sm70, k_gemv_bn8_hmma_ffn_swiglu_q6k_rd32_sm70, k_gemv_bn8_hmma_ffn_swiglu_iq4_rd32_sm70
 extern k_gemv_bn8_hmma_ffn_swiglu_q5k_q6k_rd32_sm70, k_gemv_bn8_hmma_ffn_swiglu_iq4_q5k_rd32_sm70
 extern k_repack_q8_0_rd32_sm70, k_gemv_bn8_hmma_q8_0_rd32_sm70, k_dq_q8_0_rd32_f16_sm70
+; Q23 (M6-Lite): 1-QMD Fused 24-V-Head Gated DeltaNet Decode Micro-Megakernel
+extern k_gdn_decode_fused_b8_sm70
 ; Q20 Part A: Native Volta HMMA.884.F16.F16 (h884) 256x128 8w HSK kernels (128 RMSNorm'd projections)
 extern k_gemm_mixed_soa16_256x128_8w_hsk_h884_sm70
 extern k_dual_gemm_f16_256x128_8w_hsk_h884_swiglu_sm70
@@ -245,6 +247,9 @@ global q38_print_profile
 %endif
 %ifndef Q20_DOWN_H884
 %define Q20_DOWN_H884       1                           ; Q20 Bonus: h884 on 64x ffn_down (K=8704)
+%endif
+%ifndef Q23_FUSED_GDN
+%define Q23_FUSED_GDN       1                           ; Q23 M6-Lite: 1-QMD fused 48L GDN decode (-144/-192 QMDs)
 %endif
 %define PROG_ARENA_BYTES    0x300000                    ; 3 MiB SASS program buffer (Q18+Q19+Q20 headroom)
 
@@ -440,6 +445,7 @@ global q38_print_profile
 %define ACT_DF2_RSIN_BLK_OFF  0x41E1900
 %define ACT_DF2_DUMMY_ST_OFF  0x41E4000
 %define ACT_SK_CTR_OFF        0x41F0000         ; [80] u32 = 320 B P1-4 self-resetting HSK counters
+%define ACT_Q23_GDN_SYNC_OFF  0x41F1000         ; 10 KiB Q23 monotonic L2 sync flags + ab/rms partials (+0 MiB VRAM)
 
 section .rodata
 align 8
@@ -3261,7 +3267,11 @@ q38_engine_init:
     mov     rdi, [r12 + G_ACT_VA]
     add     rdi, ACT_SK_CTR_OFF
     mov     rsi, [rel g_zero_stage]
+%if Q23_FUSED_GDN
+    mov     rdx, 16384                          ; zeroes ACT_SK_CTR_OFF (4 KiB) + ACT_Q23_GDN_SYNC_OFF (10 KiB) in 1 DMA!
+%else
     mov     rdx, 4096
+%endif
     call    gpu_dma_copy
     cmp     dword [rel df2_enabled], 0
     je      .zp_nodf2
@@ -4832,6 +4842,80 @@ q38_engine_init:
 .b8_p2:
 %endif
 
+%if Q23_FUSED_GDN
+    ; Q23 M6-Lite: 1-QMD Fused 24-V-Head Gated DeltaNet Micro-Megakernel (96 CTAs x 256 thr, 64 regs, 11 KiB SMEM)
+    EMIT_Q  k_gdn_decode_fused_b8_sm70, 96, 1, 256, 64, 0x2C00
+    mov     rcx, [r12 + G_ACT_VA]
+    lea     r8, [rcx + ACT_BUFY_OFF]            ; 0x160 out_f16_va (disjoint from ACT_XF16_OFF!)
+    mov     [rdx + 0x160], r8
+    lea     r8, [rcx + ACT_XF16_OFF]            ; 0x168 x_f16_va
+    mov     [rdx + 0x168], r8
+    lea     r8, [rcx + ACT_BUFA_OFF]            ; 0x170 qkv_in_va
+    mov     [rdx + 0x170], r8
+    lea     r8, [rcx + ACT_BUFC_OFF]            ; 0x178 z_f32_va
+    mov     [rdx + 0x178], r8
+    mov     r9, [rsp + 8]
+    mov     r8, [r9 + SL_GDN_ALPHA*GSLOT_SIZE + GSLOT_VA]
+    mov     [rdx + 0x180], r8
+    mov     r8, [r9 + SL_GDN_BETA*GSLOT_SIZE + GSLOT_VA]
+    mov     [rdx + 0x188], r8
+    mov     r8, [r9 + SL_GDN_CONV*GSLOT_SIZE + GSLOT_VA]
+    mov     [rdx + 0x190], r8
+    mov     r8, [r9 + SL_GDN_A*GSLOT_SIZE + GSLOT_VA]
+    mov     [rdx + 0x198], r8
+    mov     r8, [r9 + SL_GDN_DT*GSLOT_SIZE + GSLOT_VA]
+    mov     [rdx + 0x1a0], r8
+    mov     r8, [r9 + SL_GDN_NORM*GSLOT_SIZE + GSLOT_VA]
+    mov     [rdx + 0x1a8], r8
+    mov     r8, r15
+    imul    r8, ST_CONV_LAYER
+    add     r8, [r12 + G_ST_VA]
+    mov     [rdx + 0x1b0], r8                   ; conv_st0_va
+    mov     r9, r8
+    add     r9, ST_CONV1_OFF                    ; normal: conv_st1_va
+    xor     r10d, r10d                          ; normal: kv_post_va = 0
+    xor     r11d, r11d                          ; normal: gb_log_va  = 0
+    cmp     dword [rel g_building_b8], 2
+    jne     .b8_q23gdn_norm
+    mov     r9, r15
+    imul    r9, MECHD_LAYER_STRIDE
+    add     r9, [r12 + G_DF2_AUX_VA]
+    add     r9, DF2_MECHD_OFF
+    lea     r10, [r9 + MECHD_KVPOST_OFF]        ; Mech-D: kv_post_va
+    lea     r11, [r9 + MECHD_GBLOG_OFF]         ; Mech-D: gb_log_va
+    add     r9, MECHD_CONVH_OFF                 ; Mech-D: conv_hist_va
+.b8_q23gdn_norm:
+    mov     [rdx + 0x1b8], r9
+    mov     r8, r15
+    imul    r8, ST_SSM_LAYER
+    add     r8, [r12 + G_ST_VA]
+    add     r8, ST_SSM_OFF
+    mov     [rdx + 0x1c0], r8                   ; ssm_state_va
+    lea     r8, [rcx + ACT_BUFB_OFF]
+    mov     [rdx + 0x1c8], r8                   ; qk_buf_va (64 KiB L2 scratch)
+    lea     r8, [rcx + ACT_Q23_GDN_SYNC_OFF]
+    mov     [rdx + 0x1d0], r8                   ; sync_va (10 KiB L2 sync scratch)
+    mov     r8, [rel g_cur_state_va]
+    mov     [rdx + 0x1d8], r8                   ; state_va
+    mov     [rdx + 0x1e0], r10
+    mov     [rdx + 0x1e8], r11
+    mov     [rdx + 0x1f0], r15d                 ; gdn_layer_id (0..47)
+%ifdef PROFILE_QMD
+    test    r14d, r14d
+    jnz     .b8_q23p6
+    ; Idempotently bind marks 6..9 to the single fused GDN QMD (ensure_prof_ts reuses same slot!):
+    ; -> msg_pb8_ab (6-5) reports full 48x fused GDN time; 7-6, 8-7, 9-8 cleanly report 0 us (no underflow!)
+    mov     edi, 6
+    call    mark_prof
+    mov     edi, 7
+    call    mark_prof
+    mov     edi, 8
+    call    mark_prof
+    mov     edi, 9
+    call    mark_prof
+.b8_q23p6:
+%endif
+%else
 %if B8_AB_HMMA
     ; NOTE: B8_AB_HMMA=1 is NOT compatible with --dflash2 (no gb_log_va support).
     EMIT_Q  k_alpha_beta_hmma_sm70, 1, 1, 128, 64, 0x2400
@@ -5042,13 +5126,18 @@ q38_engine_init:
     call    mark_prof
 .b8_p6:
 %endif
+%endif
 
     mov     rdi, [rsp + 8]
     add     rdi, SL_GDN_OUT * GSLOT_SIZE
     mov     rsi, [r12 + G_PEER_VA]
     add     rsi, PEER_PART0_OFF
     mov     rdx, [r12 + G_ACT_VA]
+%if Q23_FUSED_GDN
+    add     rdx, ACT_BUFY_OFF                   ; read disjoint fused GDN output!
+%else
     add     rdx, ACT_XF16_OFF
+%endif
     mov     ecx, 5120
     mov     r8d, 3072
     mov     r9d, 2
