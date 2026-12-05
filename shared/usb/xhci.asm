@@ -1121,8 +1121,19 @@ xhci_start:
     mov     edi, r15d
     call    ctrl_bringup
     test    eax, eax
-    jz      .notx
+    jz      .unused
     inc     dword [rel g_nctrl]
+    jmp     .notx
+.unused:                                ; the next controller reuses this block: stop this one
+    mov     rdi, [rbx + S_OP]           ; first, or it goes on writing events into it
+    test    rdi, rdi                    ; (0: it failed before its registers were mapped)
+    jz      .notx
+    and     dword [rdi], ~1             ; Run/Stop
+    add     rdi, 4
+    mov     esi, 1                      ; wait for HCHalted
+    mov     edx, 1
+    mov     ecx, 200
+    call    mmio_wait
 .notx:
     test    r14d, r14d
     jnz     .nextfn
