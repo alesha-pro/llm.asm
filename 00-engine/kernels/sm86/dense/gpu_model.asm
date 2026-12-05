@@ -18,6 +18,9 @@ extern k_matvec_q4_k, k_matvec_q4_k_4w, k_matvec_swiglu_q4_k
 extern k_matvec_q6_k, k_matvec_q6_k_4w
 extern k_gemm_q4_k_hmma_sm86, k_gemm_q6_k_hmma_sm86
 extern k_gemm_q4_k_hmma_64x128, k_gemm_q6_k_hmma_64x128
+%ifdef SASS_SM120
+extern k_gemm_q4_k_hmma_sk, k_gemm_q6_k_hmma_sk
+%endif
 extern k_swiglu_batch_outf16
 extern k_quant_q8_1_vec, k_rmsnorm_q8_1
 extern k_matvec_q4_k_q8_1, k_matvec_q4_k_q8_1_4w, k_matvec_swiglu_q4_k_q8_1
@@ -55,6 +58,7 @@ extern k_matvec_q6_k_q8_1, k_matvec_q6_k_q8_1_4w
 %define SPLITK_SMS          170
 %define SPLITK_MAX          2
 %define SPLITK_MIN_ITERS    4       ; Q8_0: BK=64 steps per split at least
+%define SPLITK_KQ_MIN_SB    2       ; Q4_K/Q6_K: super-blocks per split at least
 %define SK_CTR_BYTES        0x4000
 %endif
 
@@ -1126,9 +1130,44 @@ bake_bp_gemm:
     mov     [rdx + 0x190], eax          ; ldY (0 -> M)
     mov     dword [rdx + 0x194], 1
 
+%ifdef SASS_SM120
+    ; Split-K (k_gemm_q{4,6}_k_hmma_sk, two splits) for an output no wider
+    ; than dim whose 64x64 tiles at a full chunk, doubled, still run in one
+    ; wave (three CTAs per SM), with an even number of super-blocks and >=
+    ; SPLITK_KQ_MIN_SB per split. Three splits on Qwen3-0.6B's down projection
+    ; measured slower than two. The splits go in the patch flags' high byte.
+    xor     r10d, r10d                  ; splits (0 = never split)
+    mov     rax, [rel g_ctx + CTX_DIM]
+    cmp     r15, rax
+    ja      .kq_sk_done
+    mov     eax, r15d
+    shr     eax, 6
+    imul    eax, 2 * MAX_PREFILL_CHUNK / 64     ; 64x64 tiles at a full chunk, x 2
+    cmp     eax, SPLITK_SMS * 3
+    ja      .kq_sk_done
+    mov     eax, [rsp]
+    shr     eax, 8                      ; super-blocks
+    test    eax, 1
+    jnz     .kq_sk_done
+    cmp     eax, 2 * SPLITK_KQ_MIN_SB
+    jb      .kq_sk_done
+    mov     r10d, 2
+    shr     eax, 1
+    mov     [rdx + 0x198], eax          ; super-blocks per split
+    mov     dword [rdx + 0x19c], 1      ; splits - 1
+    mov     rax, [rel sk_part_va]
+    mov     [rdx + 0x1a0], rax
+    mov     rax, [rel sk_ctr_va]
+    mov     [rdx + 0x1a8], rax
+.kq_sk_done:
+%endif
     mov     edi, [rsp + 8]
     mov     esi, BP_PATCH_GEMM_KQUANT
     mov     edx, [rel arg_qc]
+%ifdef SASS_SM120
+    shl     r10d, 8
+    or      edx, r10d
+%endif
     mov     ecx, r15d
     mov     r8d, [rsp]
     call    record_bp_patch
@@ -4018,6 +4057,20 @@ gpu_prefill_batch:
     mov     r8d, 0x34448000
     mov     r9d, 0x01000030
 .kq_tile:
+%ifdef SASS_SM120
+    ; Splits chosen at bake (patch flags high byte); a smaller chunk has no
+    ; more tiles than a full one.
+    movzx   eax, byte [r11 + bp_patch.flags + 1]
+    mov     word [rdi + 14*4], 1
+    cmp     eax, 1
+    jbe     .kq_go
+    mov     [rdi + 14*4], ax            ; grid depth = splits
+    lea     rsi, [rel k_gemm_q4_k_hmma_sk]
+    lea     rax, [rel k_gemm_q6_k_hmma_sk]
+    cmp     byte [r11 + bp_patch.flags], QCLASS_Q6K
+    cmove   rsi, rax
+.kq_go:
+%endif
     lea     rax, [rel sass_kernels_start]
     sub     rsi, rax
     add     rsi, [rbx + GMOD_VRAM_CODE]
