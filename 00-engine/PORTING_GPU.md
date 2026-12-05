@@ -78,6 +78,23 @@ make iso MODEL=/path/to/Qwen3.5-0.8B-Q8_0.gguf TARGET=<your-target>
 - **Boot & GSP:** Uses **GSP-FMC** (direct RISC-V boot on GSP without SEC2 `BooterLoad`), Blackwell compute class (`0xCD97` / `0xC7C0` successor), and QMD v05_00.
 - **ISA (`SM120`):** New Blackwell SASS encodings + `tcgen05` / FP4/FP8 Tensor Core instructions.
 
+### AMD Polaris (`gfx803`: RX 470/480/570/580/590): Qwen3.5-0.8B runs bare-metal
+- **Build:** `make TARGET=amd-polaris10` builds `BOOTX64.EFI` with [`baremetal/drivers/amd_polaris10/`](baremetal/drivers/amd_polaris10/).
+- **Bring-up:**
+  - SMC firmware start and SMU `LoadUcodes`.
+  - One MEC HQD with a BAR2 doorbell and PM4 `DISPATCH_DIRECT`.
+  - SDMA0 for sysmem↔VRAM copies.
+  - The 8 `hal/gpu_ops.inc` entry points.
+  - SMU7 DPM from a Linux capture of the board's tables ([`tools/polaris_dpm_capture.py`](tools/polaris_dpm_capture.py)): SCLK 1411 MHz and MCLK 2000 MHz.
+- **Engine:**
+  - The qwen35 engine runs on hand-written GCN3 kernels: [`kernels/gfx803/`](kernels/gfx803/), with [`host_device_gfx803.asm`](kernels/gfx803/host_device_gfx803.asm) in place of the CUDA host layer.
+  - An M3b test pack checks every kernel against a Python reference before the engine starts.
+- **Measured on a real RX 580 8 GB (Qwen3.5-0.8B Q8_0):**
+  - Decode: 204 tok/s.
+  - Prefill: ~2400 tok/s on a 377-token prompt (Q8 GEMM from 64 tokens, up to 512 tokens per graph).
+  - Attention past 1024 tokens: striped kernels.
+- **Details:** [`PORTING_POLARIS.md`](PORTING_POLARIS.md).
+
 ### AMD RDNA 3 / CDNA (`gfx1100` / `gfx942`)
 - **Boot:** Load AMD firmware blobs (`psp`, `me`, `mec`, `sdma`, `rlc`) from ESP, initialize GART/GPUVM page tables, and dispatch AQL/PM4 compute packets directly to MEC ring + SDMA for weight uploads.
 - **Telemetry:** Direct MMIO reads from SMU/THM registers for die temperature and GRBM_STATUS for the live `nvtop` HUD sparkline.

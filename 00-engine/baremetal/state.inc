@@ -284,7 +284,7 @@ bm_sys_cur:     resq 1
 bm_sys_end:     resq 1
 bm_vram_va_cur: resq 1
 bm_vram_va_mapped: resq 1
-q35_env:        resq 32
+q35_env:        resq 48             ; ENV_* slots (bm_qwen35_main.asm)
 ; --- llm.asm Split-Pane TUI & Live nvtop GPU HUD State ---
 vp_x0:          resd 1
 vp_x1:          resd 1
@@ -297,6 +297,7 @@ hud_pcie_gen:   resd 1
 hud_pcie_width: resd 1
 hud_pstate_num: resd 1
 hud_temp_c:     resd 1
+hud_pkg_w:      resd 1
 hud_pm_last:    resd 1
 hud_idle_pm:    resd 1
 hud_uptime_ticks: resq 1

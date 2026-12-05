@@ -100,8 +100,13 @@ K_ERR_NOENG_LEN  equ ($ - k_err_noeng)
 k_hlth_0:        db `{"status":"ok","engine":"llm.asm","model":"`,0
 k_hlth_m35:      db `Qwen3.5-35B-A3B-Q4_K_M`,0
 k_hlth_m08:      db `Qwen3.5-0.8B-Q8_0`,0
+%ifdef GPU_TARGET_POLARIS
+k_hlth_gpu:      db `","gpu":"RX 580 Polaris10","temp_c":`,0
+%else
 k_hlth_gpu:      db `","gpu":"RTX 3090 GA102","temp_c":`,0
+%endif
 k_hlth_ps:       db `,"pstate":`,0
+k_hlth_pkg:      db `,"pkg_w":`,0
 k_hlth_vu:       db `,"vram_used_mib":`,0
 k_hlth_vt:       db `,"vram_total_mib":`,0
 k_hlth_cu:       db `,"ctx_used":`,0
