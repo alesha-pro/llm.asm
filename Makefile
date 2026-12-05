@@ -170,10 +170,10 @@ test-math: $(TEST)
 # REQUIRE flag is scoped to the standalone test binary, not the whole build.
 test-avx-vnni:
 	@set -e; for k in 256 288 320 352; do \
-		echo "===== A5 AVX2/VNNI exact differential: K=$k ====="; \
-		$(MAKE) --no-print-directory BUILD=$(BUILD)/avx2-k$k AVX_VNNI=0 TEST_K=$k REQUIRE_AVX_VNNI=0 test-math; \
-		$(MAKE) --no-print-directory BUILD=$(BUILD)/vnni-k$k AVX_VNNI=1 TEST_K=$k REQUIRE_AVX_VNNI=1 test-math; \
-		python3 scripts/test_math.py $(BUILD)/vnni-k$k/test_math $(BUILD)/avx2-k$k/test_math $k; \
+		echo "===== A5 AVX2/VNNI exact differential: K=$$k ====="; \
+		$(MAKE) --no-print-directory BUILD=$(BUILD)/avx2-k$$k AVX_VNNI=0 TEST_K=$$k REQUIRE_AVX_VNNI=0 test-math; \
+		$(MAKE) --no-print-directory BUILD=$(BUILD)/vnni-k$$k AVX_VNNI=1 TEST_K=$$k REQUIRE_AVX_VNNI=1 test-math; \
+		python3 scripts/test_math.py $(BUILD)/vnni-k$$k/test_math $(BUILD)/avx2-k$$k/test_math $$k; \
 	done
 
 $(BUILD):
