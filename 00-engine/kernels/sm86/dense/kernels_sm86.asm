@@ -1003,6 +1003,15 @@ k_fused_qk_rope_gqa:
     S_LDG_E_64          R18, R4, 256, CTRL_WR(1, 1) ; b0, b1 (bar 1)
     S_LDG_E_64          R20, R6, 0,   CTRL_WR(3, 1) ; nw_a0, nw_a1 (bar 3)
     S_LDG_E_64          R22, R6, 256, CTRL_WR(4, 4) ; nw_b0, nw_b1 (bar 4)
+%ifdef SASS_SM120
+    ; Warp 1 loads V_cur here, beside K, instead of after K-norm and RoPE
+    ; (bar 1, already waited before the norm). .fqk_w1_kv moves it to R20..R23.
+    S_MOV_C0            R48, 0x178, CTRL_ALU(1)     ; v_va lo
+    S_MOV_C0            R49, 0x17c, CTRL_ALU(4)     ; v_va hi
+    S_IMAD_WIDE_U32_I   R48, R12, 1, R48, CTRL_ALU(6) ; R12 = kv_h*512 + lane*8
+    S_LDG_E_64          R50, R48, 0,   CTRL_WR(1, 1), PRED_NP0
+    S_LDG_E_64          R52, R48, 256, CTRL_WR(1, 4), PRED_NP0
+%endif
 
 %if MODEL_BIAS
     S_MOV_C0 R40,0x1d8,CTRL_ALU(1)
@@ -1113,11 +1122,18 @@ k_fused_qk_rope_gqa:
     S_STS               R14, 0x2380, R30, CTRL_RD(RB120(4), 1)
     S_STS               R14, 0x2384, R31, CTRL_RD(RB120(4), 1)
 
+%ifdef SASS_SM120
+    S_MOV_R             R20, R50, CTRL_ALU(1)
+    S_MOV_R             R21, R51, CTRL_ALU(1)
+    S_MOV_R             R22, R52, CTRL_ALU(1)
+    S_MOV_R             R23, R53, CTRL_ALU(4)
+%else
     S_MOV_C0            R10, 0x178, CTRL_ALU(1)     ; v_va lo
     S_MOV_C0            R11, 0x17c, CTRL_ALU(4)     ; v_va hi
     S_IMAD_WIDE_U32_I   R10, R12, 1, R10, CTRL_ALU(6) ; R12 = kv_h*512 + lane*8
     S_LDG_E_64          R20, R10, 0,   CTRL_WR(0, 1)
     S_LDG_E_64          R22, R10, 256, CTRL_WR(1, 4)
+%endif
 
 %if MODEL_BIAS
     S_MOV_C0 R40,0x1e8,CTRL_ALU(1)
