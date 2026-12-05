@@ -85,10 +85,20 @@ default rel
 %define GPFIFO_COPY_USERD   0x180000
 
 section .rodata
+%ifdef SASS_SM120
 %include "qmd_v5_table.inc"
+%endif
 str_dev_ctl:    db "/dev/nvidiactl", 0
 str_dev_uvm:    db "/dev/nvidia-uvm", 0
 str_dev_pfx:    db "/dev/nvidia", 0
+; The kernels and QMD layout are fixed at build time, so gpu_init attaches only
+; the compute class they run on and fails before any submission otherwise.
+%ifdef SASS_SM120
+msg_no_class:   db "[FAIL] gpu_init: compute class not supported by this build: it is built for SM120 (TARGET=nvidia-gb20x) and RM rejected 0xCEC0 (GB20x). For SM86/SM89 build without TARGET=nvidia-gb20x.", 10
+%else
+msg_no_class:   db "[FAIL] gpu_init: compute class not supported by this build: it is built for SM86/SM89 and RM rejected 0xC9C0 and 0xC7C0. For GB20x (RTX 50xx, SM120) build asm-llm-gpu or q4k/test_q4k_bench with make TARGET=nvidia-gb20x; other binaries are not ported.", 10
+%endif
+msg_no_class_len equ $ - msg_no_class
 
 section .bss
 alignb 64
@@ -103,8 +113,10 @@ g_uvm_mapext:   resb UVM_MAPEXT_SIZE            ; 9264 bytes
 alignb 64
 g_tmp_params:   resb 512                        ; generic params scratch
 g_dev_path:     resb 32                         ; "/dev/nvidiaX\0"
+%ifdef SASS_SM120
 alignb 64
 g_qmd5_stage:   resb QMD_SIZE + QMD5_SIZE + 8   ; cached v03 copy + v05 build (gpu_qmd_to_v5)
+%endif
 
 section .text
 global gpu_init
@@ -113,7 +125,9 @@ global gpu_submit_compute
 global gpu_submit_copy
 global gpu_wait_u64
 global gpu_fill_qmd_base
+%ifdef SASS_SM120
 global gpu_qmd_to_v5
+%endif
 global gpu_dma_copy
 global sys_write_str
 global sys_print_u64
@@ -860,6 +874,7 @@ gpu_fill_qmd_base:
     pop     rbx
     ret
 
+%ifdef SASS_SM120
 ; ============================================================================
 ; gpu_qmd_to_v5(rdi = v03_qmd, rsi = v05_dst, rdx = dependent-pointer delta in bytes)
 ; Blackwell (0xCEC0) only accepts QMD v05_00 (384 B). Callers keep authoring
@@ -952,6 +967,7 @@ gpu_qmd_to_v5:
     pop     r12
     pop     rbx
     ret
+%endif
 
 ; alloc_gpfifo_channel(edi = hObjError, rsi = gpfifo_off, rdx = userd_off) -> eax = hChannel (0 on fail)
 ; Tries R610+ 376-byte NV_CHANNEL_ALLOC_PARAMS first; if RM rejects with
@@ -1424,8 +1440,9 @@ gpu_init:
     jz      .err23
     mov     [rbx + GPU_HCH_COMP], eax
 
-    ; Attach compute class: try BLACKWELL_COMPUTE_B (0xCEC0, SM120), then ADA_COMPUTE_A (0xC9C0, SM89),
-    ; then AMPERE_COMPUTE_B (0xC7C0, SM86). RM only lists the class native to the chip.
+%ifdef SASS_SM120
+    ; Attach compute class: an SM120 build's kernels only run on BLACKWELL_COMPUTE_B
+    ; (0xCEC0, GB20x), which takes QMD v05_00. RM only lists the class native to the chip.
     mov     edi, [rbx + GPU_HCH_COMP]
     mov     esi, BLACKWELL_COMPUTE_B
     xor     edx, edx
@@ -1433,11 +1450,11 @@ gpu_init:
     mov     r8d, [rbx + GPU_HROOT]
     call    rm_alloc
     test    eax, eax
-    jz      .try_sm89_comp
+    jz      .err_class
     mov     dword [rbx + GPU_COMPUTE_CLASS], BLACKWELL_COMPUTE_B
     mov     dword [rbx + GPU_SASS_VERSION], QMD_SASS_SM120
-    jmp     .comp_ok
-.try_sm89_comp:
+%else
+    ; Attach compute class: try ADA_COMPUTE_A (0xC9C0, SM89) then fallback to AMPERE_COMPUTE_B (0xC7C0, SM86)
     mov     edi, [rbx + GPU_HCH_COMP]
     mov     esi, ADA_COMPUTE_A
     xor     edx, edx
@@ -1457,9 +1474,10 @@ gpu_init:
     mov     r8d, [rbx + GPU_HROOT]
     call    rm_alloc
     test    eax, eax
-    jz      .err24
+    jz      .err_class
     mov     dword [rbx + GPU_COMPUTE_CLASS], AMPERE_COMPUTE_B
     mov     dword [rbx + GPU_SASS_VERSION], QMD_SASS_SM86
+%endif
 .comp_ok:
     mov     [rbx + GPU_HOBJ_COMP], eax
 
@@ -1525,26 +1543,19 @@ gpu_init:
     jz      .err28
     mov     [rbx + GPU_HCH_COPY], eax
 
-    ; Copy class: BLACKWELL_DMA_COPY_B (0xCAB5) on GB20x, else AMPERE_DMA_COPY_B (0xC7B5)
     mov     edi, eax
-    mov     esi, BLACKWELL_DMA_COPY_B
-    xor     edx, edx
-    xor     ecx, ecx
-    mov     r8d, [rbx + GPU_HROOT]
-    call    rm_alloc
-    mov     dword [rbx + GPU_COPY_CLASS], BLACKWELL_DMA_COPY_B
-    test    eax, eax
-    jnz     .copy_ok
-    mov     edi, [rbx + GPU_HCH_COPY]
+%ifdef SASS_SM120
+    mov     esi, BLACKWELL_DMA_COPY_B   ; GB20x copy engine
+%else
     mov     esi, AMPERE_DMA_COPY_B
+%endif
+    mov     [rbx + GPU_COPY_CLASS], esi
     xor     edx, edx
     xor     ecx, ecx
     mov     r8d, [rbx + GPU_HROOT]
     call    rm_alloc
-    mov     dword [rbx + GPU_COPY_CLASS], AMPERE_DMA_COPY_B
     test    eax, eax
     jz      .err29
-.copy_ok:
     mov     [rbx + GPU_HOBJ_COPY], eax
 
     lea     rdx, [rel g_tmp_params]
@@ -1749,6 +1760,14 @@ gpu_init:
 
     xor     eax, eax                    ; SUCCESS!
     jmp     .ret
+
+.err_class:                             ; no compute class for this build: nothing submitted yet
+    mov     edi, 2
+    lea     rsi, [rel msg_no_class]
+    mov     edx, msg_no_class_len
+    mov     eax, SYS_write
+    syscall
+    jmp     .err24
 
 %macro ERR_RET 1
 .err%1:
