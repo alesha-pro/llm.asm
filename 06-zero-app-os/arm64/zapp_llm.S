@@ -111,6 +111,15 @@
     .equ ST_ARENA_USED,     0x128
     .equ ST_SIZE,           304
 
+/* ---- BatchRmsnormJob (forward-pass worker job, 40 bytes) — m4l ---- */
+    .equ BRMS_IN,         0x00
+    .equ BRMS_W,          0x08
+    .equ BRMS_OUT,        0x10
+    .equ BRMS_B,          0x18
+    .equ BRMS_DIM,        0x1C
+    .equ BRMS_EPS,        0x20
+    .equ BRMS_SIZE,       0x28
+
 /* ARENA_ALLOC st, field, ptr, size — 64B-aligned bump (x86 463-468):
  *   ptr = (ptr + 63) & ~63 ; *st.field = ptr ; ptr += size.
  *   ARM64: add #63 ; bic #63  (== and #-64, but #63 is a clean bitmask). */
@@ -119,6 +128,17 @@
     bic     \ptr, \ptr, #63
     str     \ptr, [\st, #\field]
     add     \ptr, \ptr, \size
+    .endm
+
+/* COMPUTE_RANGE cnt, tid, nthreads, r0, r1, tmp — thread-range split (x86 2125):
+ *   r0 = (cnt*tid)/nthreads ; r1 = (cnt*(tid+1))/nthreads.  Every forward-pass
+ *   worker uses this to partition [0,cnt) across threads. */
+    .macro COMPUTE_RANGE cnt, tid, nthreads, r0, r1, tmp
+    mul     \r0, \cnt, \tid
+    udiv    \r0, \r0, \nthreads
+    add     \tmp, \tid, #1
+    mul     \r1, \cnt, \tmp
+    udiv    \r1, \r1, \nthreads
     .endm
 
     .text
@@ -425,6 +445,46 @@ llm_strncmp:
     ret
 .Lsn_diff:
     sub     w0, w3, w4
+    ret
+
+/* ---------------------------------------------------------------------------
+ * batch_rmsnorm_worker(tid w0, nthreads w1, job x2) — forward-pass worker (m4l).
+ * Normalizes batch rows [r0,r1) (COMPUTE_RANGE over BRMS_B) via the shared
+ * rmsnorm_avx2 kernel (out[i]=(x[i]*inv)*w[i], inv=1/sqrt(mean(x^2)+eps)).
+ * FIRST forward-pass worker: establishes the worker(tid,nthreads,job) + job-
+ * struct + COMPUTE_RANGE convention the remaining workers follow.  Keeps
+ * x19-x22 (job/b0/b1/dim) across the rmsnorm_avx2 bl — rmsnorm_avx2 preserves
+ * x19-x21 (save/restore) and never touches x22-x28, so they survive (retro #102). */
+    .globl batch_rmsnorm_worker
+batch_rmsnorm_worker:
+    stp     x19, x20, [sp, #-48]!
+    stp     x21, x22, [sp, #16]
+    str     x30, [sp, #32]
+    mov     x19, x2                        /* job */
+    ldr     w8, [x19, #BRMS_B]
+    COMPUTE_RANGE x8, x0, x1, x9, x11, x10
+    mov     x20, x9                        /* b0 */
+    mov     x21, x11                       /* b1 */
+    ldr     w22, [x19, #BRMS_DIM]
+.brm_lp:
+    cmp     x20, x21
+    b.ge    .brm_done
+    lsl     x8, x22, #2                    /* row stride = dim*4 */
+    mul     x9, x20, x8
+    ldr     x0, [x19, #BRMS_OUT]
+    add     x0, x0, x9
+    ldr     x1, [x19, #BRMS_IN]
+    add     x1, x1, x9
+    ldr     x2, [x19, #BRMS_W]
+    mov     x3, x22
+    ldr     s0, [x19, #BRMS_EPS]
+    bl      rmsnorm_avx2
+    add     x20, x20, #1
+    b       .brm_lp
+.brm_done:
+    ldr     x30, [sp, #32]
+    ldp     x21, x22, [sp, #16]
+    ldp     x19, x20, [sp], #48
     ret
 
     .section .bss

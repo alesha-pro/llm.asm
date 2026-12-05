@@ -315,6 +315,75 @@ full_resume:
     bl      write_cstr
 .ld_done:
 
+    /* ===== milestone 4l — batch_rmsnorm_worker golden =====
+     * batch_rmsnorm_worker(tid=0, nthreads=1, job) normalizes 4 batch rows
+     * (dim=16) via shared rmsnorm_avx2.  in[r][j]=(j%4)+1+r (exact int sum of
+     * squares -> exact mean -> IEEE sqrt/div/mul), W[j]=1+0.1j, eps=0.5.
+     * Verifies out[r][0] r=0..3 (distinct inv per row catches offset errors)
+     * + out[0][15], out[3][15].  golden: numpy f32.  Job-field offsets are
+     * zapp_llm.S .equ (BRMS_IN=0/W=8/OUT=0x10/B=0x18/DIM=0x1C/EPS=0x20). */
+    msr     DAIFSet, #2
+
+    adrp    x2, t_brms_job
+    add     x2, x2, :lo12:t_brms_job
+    adrp    x3, t_brms_in
+    add     x3, x3, :lo12:t_brms_in
+    str     x3, [x2, #0x00]                /* BRMS_IN */
+    adrp    x3, t_brms_w
+    add     x3, x3, :lo12:t_brms_w
+    str     x3, [x2, #0x08]                /* BRMS_W */
+    adrp    x3, t_brms_out
+    add     x3, x3, :lo12:t_brms_out
+    str     x3, [x2, #0x10]                /* BRMS_OUT */
+    mov     w3, #4
+    str     w3, [x2, #0x18]                /* BRMS_B */
+    mov     w3, #16
+    str     w3, [x2, #0x1C]                /* BRMS_DIM */
+    adrp    x3, t_brms_eps
+    ldr     s2, [x3, :lo12:t_brms_eps]
+    str     s2, [x2, #0x20]                /* BRMS_EPS */
+
+    mov     w0, #0                          /* tid */
+    mov     w1, #1                          /* nthreads */
+    bl      batch_rmsnorm_worker
+
+    adrp    x3, t_brms_out
+    add     x3, x3, :lo12:t_brms_out
+    ldr     w4, [x3]                        /* out[0][0] */
+    ldr     w5, =0x3EB504F3
+    cmp     w4, w5
+    b.ne    .br_fail
+    ldr     w4, [x3, #64]                   /* out[1][0] */
+    ldr     w5, =0x3F08D677
+    cmp     w4, w5
+    b.ne    .br_fail
+    ldr     w4, [x3, #128]                  /* out[2][0] */
+    ldr     w5, =0x3F23BCF8
+    cmp     w4, w5
+    b.ne    .br_fail
+    ldr     w4, [x3, #192]                  /* out[3][0] */
+    ldr     w5, =0x3F3504F3
+    cmp     w4, w5
+    b.ne    .br_fail
+    ldr     w4, [x3, #60]                   /* out[0][15] */
+    ldr     w5, =0x40624630
+    cmp     w4, w5
+    b.ne    .br_fail
+    ldr     w4, [x3, #252]                  /* out[3][15] */
+    ldr     w5, =0x4045FD6A
+    cmp     w4, w5
+    b.ne    .br_fail
+
+    adrp    x0, msg_brms_ok
+    add     x0, x0, :lo12:msg_brms_ok
+    bl      write_cstr
+    b       .br_done
+.br_fail:
+    adrp    x0, msg_brms_fail
+    add     x0, x0, :lo12:msg_brms_fail
+    bl      write_cstr
+.br_done:
+
     /* ===== milestone 4h — NEON inference-kernel numerical golden =====
      * 06's zapp_llm port will build on shared/arm64 math.o + matmul.o
      * (NEON ports of shared/math.asm + matmul.asm; ARMv8.0 baseline /
@@ -738,6 +807,14 @@ t_state:
 t_arena:
     .space 4194304                        /* 4 MiB arena, loader bump alloc (m4j) */
 
+    .align 4
+t_brms_out:
+    .space 256                              /* batch rmsnorm out (4x16 f32) — m4l */
+
+    .align 3
+t_brms_job:
+    .space 40                               /* BatchRmsnormJob (BRMS_SIZE) — m4l */
+
 .section .rodata
 msg_km3:   .asciz "ZERO-APP-OS ARM64 kernel_main (milestone 3: GIC timer PPI 27 - first interrupts)\n"
 msg_irq:   .asciz "timer IRQ count = "
@@ -811,3 +888,17 @@ t_hdr:                                     /* synthetic ZappMHeader (148B) */
 t_hdr_bad:
     .quad   0                              /* bad magic -> init returns 0 */
     .zero   8
+
+/* ---- milestone 4l: batch_rmsnorm_worker golden test data ---- */
+msg_brms_ok:         .asciz "batch_rmsnorm_worker golden OK (4x16 batch rmsnorm)\n"
+msg_brms_fail:       .asciz "batch_rmsnorm_worker FAIL\n"
+
+    .align 4
+t_brms_in:                                  /* in[r][j] = (j%4)+1+r, r=0..3 */
+    .float 1,2,3,4, 1,2,3,4, 1,2,3,4, 1,2,3,4
+    .float 2,3,4,5, 2,3,4,5, 2,3,4,5, 2,3,4,5
+    .float 3,4,5,6, 3,4,5,6, 3,4,5,6, 3,4,5,6
+    .float 4,5,6,7, 4,5,6,7, 4,5,6,7, 4,5,6,7
+t_brms_w:                                   /* W[j] = 1+0.1j, j=0..15 */
+    .float 1.0,1.1,1.2,1.3,1.4,1.5,1.6,1.7,1.8,1.9,2.0,2.1,2.2,2.3,2.4,2.5
+t_brms_eps: .float 0.5
