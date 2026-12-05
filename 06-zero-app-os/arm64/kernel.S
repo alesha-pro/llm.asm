@@ -318,8 +318,8 @@ print_u64:
 /* sandbox_init (m4c) — Zero-App-OS stage-1 page table for the user regions.
  * m4a's pagetab_l1 is already TTBR0.  We rewrite L1[0] (the 1 GiB block) into
  * a table descriptor -> L2, so the LIVE TTBR0 now walks into the user VA space:
- *   L2[64]  = GIC  0x08000000  2 MiB block (NormalWB)  — keep kernel MMIO live
- *   L2[72]  = UART 0x09000000  2 MiB block (NormalWB)
+ *   L2[64]  = GIC  0x08000000  2 MiB block (Device-nGnRnE)  — keep kernel MMIO live
+ *   L2[72]  = UART 0x09000000  2 MiB block (Device-nGnRnE)
  *   L2[128] = -> pt_user_main (table) for VA 0x10000000..0x101FFFFF
  * pt_user_main (L3 pages): [0]=g_abi_page (EL0 RO+NX), [16..31]=g_user_code_buf
  * (EL0 RX).  All NormalWB (AttrIndx=0) so no MAIR field is needed; a TLB
@@ -331,9 +331,9 @@ sandbox_init:
     ldr   x6, =(1<<54)                  /* UXN bit (bit 54) */
     ldr   x7, =0x3                      /* table descriptor bits (-> next level) */
     ldr   x0, =pagetab_l2
-    ldr   x1, =0x08000401               /* L2[64]: GIC 2 MiB block, NormalWB */
+    ldr   x1, =0x0800040D               /* L2[64]: GIC 2 MiB block, Device-nGnRnE (AttrIndx=3, MAIR[3]=0x04) */
     str   x1, [x0, #512]                /* STR X imm = BYTE offset = entry*8 */
-    ldr   x1, =0x09000401               /* L2[72]: UART 2 MiB block, NormalWB */
+    ldr   x1, =0x0900040D               /* L2[72]: UART 2 MiB block, Device-nGnRnE (AttrIndx=3) */
     str   x1, [x0, #576]                /* 72*8 */
     ldr   x1, =pt_user_main
     orr   x1, x1, x7                    /* L2[128]: table descriptor -> L3 */
