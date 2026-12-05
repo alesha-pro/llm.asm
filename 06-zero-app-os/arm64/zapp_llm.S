@@ -1324,6 +1324,84 @@ store_f32_as_f16:
     ret
 
 
+/* ---------------------------------------------------------------------------
+ * compute_lmhead_best(st x0, x_final x1) - m4z.  Final rmsnorm + quantize +
+ * lm_head GEMV (decode_lmhead_worker) + argmax over 32 thread slots ->
+ * st->ST_BEST_TOKEN (x86 compute_lmhead_best L4570).  Job = DecodeLmHeadJob +
+ * 32 inline 64B slots (DLM_SIZE 2112) on a 2144 frame; slot best_v init -1e30
+ * (0xF149F2CA, the decode_lmhead_worker sentinel). */
+    .globl compute_lmhead_best
+compute_lmhead_best:
+    sub     sp, sp, #2144
+    stp     x19, x30, [sp, #0]
+    stp     x20, x21, [sp, #16]
+    mov     x19, x0
+    ldr     x20, [x19, #ST_HDR]
+    mov     x21, x1
+    ldr     x8, [x19, #ST_TDESCS]
+    ldr     x9, [x19, #ST_MODEL_BASE]
+    ldr     x10, [x8, #16]
+    add     x9, x9, x10
+    ldr     x0, [x19, #ST_XB]
+    mov     x1, x21
+    mov     x2, x9
+    ldr     w3, [x20, #HDR_DIM]
+    ldr     s0, [x20, #HDR_RMS_EPS]
+    bl      rmsnorm_avx2
+    ldr     x0, [x19, #ST_XB]
+    ldr     x1, [x19, #ST_Q8_0_BUF]
+    ldr     w2, [x20, #HDR_DIM]
+    bl      quantize_row_q8_0
+    add     x8, sp, #32
+    ldr     x9, [x19, #ST_TDESCS]
+    ldr     x10, [x19, #ST_MODEL_BASE]
+    ldr     x11, [x9, #32]
+    add     x10, x10, x11
+    str     x10, [x8, #DLM_W]
+    ldr     x10, [x19, #ST_Q8_0_BUF]
+    str     x10, [x8, #DLM_QX0]
+    ldr     w10, [x20, #HDR_VOCAB_SIZE]
+    str     w10, [x8, #DLM_VOCAB]
+    ldr     w10, [x20, #HDR_DIM]
+    lsr     w10, w10, #5
+    str     w10, [x8, #DLM_NB32]
+    ldr     s16, =0xF149F2CA
+    mov     w17, wzr
+.Lclb_init:
+    lsl     x18, x17, #6
+    add     x18, x8, x18
+    str     s16, [x18, #DLM_SLOTS]
+    str     wzr, [x18, #DLM_SLOTS + 4]
+    add     w17, w17, #1
+    cmp     w17, #32
+    b.lt    .Lclb_init
+    mov     x0, x19
+    adrp    x1, decode_lmhead_worker
+    add     x1, x1, :lo12:decode_lmhead_worker
+    mov     x2, x8
+    bl      dispatch_run
+    ldr     s16, =0xF149F2CA
+    mov     w17, wzr
+    mov     w18, wzr
+.Lclb_red:
+    lsl     x9, x18, #6
+    add     x9, x8, x9
+    ldr     s17, [x9, #DLM_SLOTS]
+    fcmp    s17, s16
+    b.le    .Lclb_next
+    fmov    s16, s17
+    ldr     w17, [x9, #DLM_SLOTS + 4]
+.Lclb_next:
+    add     w18, w18, #1
+    cmp     w18, #32
+    b.lt    .Lclb_red
+    str     w17, [x19, #ST_BEST_TOKEN]
+    ldp     x20, x21, [sp, #16]
+    ldp     x19, x30, [sp, #0]
+    add     sp, sp, #2144
+    ret
+
+
 
 /* ---------------------------------------------------------------------------
  * void dequant_8blocks_q8_0_avx2(src x0, dst x1) - m4r.

@@ -141,6 +141,80 @@ quantize_x_q8_0:
     ldp     x19, x20, [sp], #64
     ret
 
+
+/* --------------------------------------------------------------------
+ * void quantize_row_q8_0(const float *x x0, ActQ8_0 *y x1, int cols w2)
+ * - m4z.  ActQ8_0 producer for the forward-pass GEMV (x86 zapp_llm.asm
+ * L897).  Per 32-elem block: amax=max|x|, scale=amax/127 at y[32],
+ * q=clamp(round(x*127/amax),-127,127) int8 at y[0..32]; block stride 64B
+ * (dot_q8_0_q8_0 reads q@[0], scale@[32]).  Lifts quantize_x_q8_0 logic
+ * (mm_c constants); output = ActQ8_0 64B blocks, not the globals. */
+    .globl quantize_row_q8_0
+quantize_row_q8_0:
+    stp     x19, x20, [sp, #-64]!
+    stp     x21, x22, [sp, #16]
+    stp     x29, x30, [sp, #32]
+    mov     x19, x0
+    mov     x20, x1
+    lsr     x21, x2, #5
+    adrp    x6, mm_c
+    add     x6, x6, :lo12:mm_c
+    mov     x22, xzr
+.Lqr_blk:
+    cmp     x22, x21
+    b.hs    .Lqr_done
+    movi    v16.2d, #0
+    mov     x4, xzr
+    mov     x5, x19
+.Lqr_mx:
+    ldr     q0, [x5], #16
+    fabs    v0.4s, v0.4s
+    fmax    v16.4s, v16.4s, v0.4s
+    add     x4, x4, #1
+    cmp     x4, #8
+    b.lt    .Lqr_mx
+    fmaxv   s4, v16.4s
+    ldr     s1, [x6, #C_1PN127]
+    fmul    s5, s4, s1
+    str     s5, [x20, #32]
+    ldr     s2, [x6, #C_127]
+    fmov    s3, wzr
+    fcmp    s4, s3
+    b.ls    .Lqr_inv0
+    fdiv    s2, s2, s4
+    b       .Lqr_invok
+.Lqr_inv0:
+    fmov    s2, s3
+.Lqr_invok:
+    mov     x4, xzr
+.Lqr_st:
+    ldr     s0, [x19, x4, lsl #2]
+    fmul    s0, s0, s2
+    frintn  s0, s0
+    fcvtzs  w0, s0
+    cmp     w0, #127
+    b.gt    .Lqr_cpos
+    cmp     w0, #-127
+    b.ge    .Lqr_cok
+    mov     w0, #-127
+    b       .Lqr_cok
+.Lqr_cpos:
+    mov     w0, #127
+.Lqr_cok:
+    strb    w0, [x20, x4]
+    add     x4, x4, #1
+    cmp     x4, #32
+    b.lt    .Lqr_st
+    add     x19, x19, #128
+    add     x20, x20, #64
+    add     x22, x22, #1
+    b       .Lqr_blk
+.Lqr_done:
+    ldp     x29, x30, [sp, #32]
+    ldp     x21, x22, [sp, #16]
+    ldp     x19, x20, [sp], #64
+    ret
+
 /* --------------------------------------------------------------------
  * void dequant_row_q8_0(row x0, out x1, K x2)
  * -------------------------------------------------------------------- */

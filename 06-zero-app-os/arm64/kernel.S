@@ -1805,6 +1805,61 @@ full_resume:
     bl      write_cstr
 .my_done:
 
+    /* ===== milestone 4z - quantize_row_q8_0 (ActQ8_0 producer) =====
+     * x=[-16..15] (32 f32) -> ActQ8_0: scale=amax/127 @ y[32],
+     * q=clamp(RNE(x*127/amax),-127,127) int8 @ y[0..32].  golden:
+     * tests/golden_quantize.py (amax=16, scale 0x3E010204, q[-16]=-127,
+     * q[-1]=-8, q[0]=0, q[1]=8, q[15]=119).  Forward-pass GEMV dep. */
+    msr     DAIFSet, #2
+    adrp    x0, t_qx_z
+    add     x0, x0, :lo12:t_qx_z
+    mov     w1, wzr
+.mz_fill:
+    sub     w3, w1, #16
+    scvtf   s0, w3
+    lsl     x4, x1, #2
+    str     s0, [x0, x4]
+    add     w1, w1, #1
+    cmp     w1, #32
+    b.lo    .mz_fill
+    adrp    x0, t_qx_z
+    add     x0, x0, :lo12:t_qx_z
+    adrp    x1, t_qy_z
+    add     x1, x1, :lo12:t_qy_z
+    mov     w2, #32
+    bl      quantize_row_q8_0
+    adrp    x1, t_qy_z
+    add     x1, x1, :lo12:t_qy_z
+    ldr     w4, [x1, #32]
+    ldr     w5, =0x3E010204
+    cmp     w4, w5
+    b.ne    .mz_fail
+    ldrsb   w4, [x1]
+    ldr     w5, =-127
+    cmp     w4, w5
+    b.ne    .mz_fail
+    ldrsb   w4, [x1, #15]
+    ldr     w5, =-8
+    cmp     w4, w5
+    b.ne    .mz_fail
+    ldrsb   w4, [x1, #16]
+    cbnz    w4, .mz_fail
+    ldrsb   w4, [x1, #17]
+    cmp     w4, #8
+    b.ne    .mz_fail
+    ldrsb   w4, [x1, #31]
+    cmp     w4, #119
+    b.ne    .mz_fail
+    adrp    x0, msg_mz_ok
+    add     x0, x0, :lo12:msg_mz_ok
+    bl      write_cstr
+    b       .mz_done
+.mz_fail:
+    adrp    x0, msg_mz_fail
+    add     x0, x0, :lo12:msg_mz_fail
+    bl      write_cstr
+.mz_done:
+
     /* ===== milestone 4h — NEON inference-kernel numerical golden =====
      * 06's zapp_llm port will build on shared/arm64 math.o + matmul.o
      * (NEON ports of shared/math.asm + matmul.asm; ARMv8.0 baseline /
@@ -2407,6 +2462,14 @@ t_dst_y:
 t_state_y:
     .space 288                           /* minimal state (ST_X_PACK/ST_DISPATCH) - m4y */
 
+    .align 4
+t_qx_z:
+    .space 128                           /* f32 x[-16..15] src - m4z */
+
+    .align 4
+t_qy_z:
+    .space 64                            /* ActQ8_0 dst (64B block) - m4z */
+
 .section .rodata
 msg_km3:   .asciz "ZERO-APP-OS ARM64 kernel_main (milestone 3: GIC timer PPI 27 - first interrupts)\n"
 msg_irq:   .asciz "timer IRQ count = "
@@ -2618,4 +2681,6 @@ msg_mx_ok:            .asciz "pack_x_worker golden OK (NEON 8x8-transpose X pack
 msg_mx_fail:          .asciz "pack_x_worker FAIL (packed X_pack)\n"
 msg_my_ok:            .asciz "forward-pass helpers golden OK (compute_b_pad / store_f32_as_f16 / pack_x_run)\n"
 msg_my_fail:          .asciz "forward-pass helpers FAIL\n"
+msg_mz_ok:            .asciz "quantize_row_q8_0 golden OK (ActQ8_0 scale+q)\n"
+msg_mz_fail:          .asciz "quantize_row_q8_0 FAIL (ActQ8_0)\n"
 
