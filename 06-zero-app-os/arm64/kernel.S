@@ -261,6 +261,33 @@ full_resume:
     ldr     x4, [x19, #0x128]
     cbz     x4, .ld_init_fail
 
+    /* RoPE tables (filled by zapp_llm_init; theta=10000, hd=16, half=8).
+     * Interleaved: pos=0 -> cos=1.0(0x3f800000), +sin(0)=0; pos=1,i=0 ->
+     * cos(1.0)=0x3f0a5140 @f32[16], -sin(1.0)=0xbf576aa4 @[16],
+     * +sin(1.0)=0x3f576aa4 @[17].  golden: numpy float64->f32. */
+    ldr     x4, [x19, #0x50]                          /* ST_ROPE_COS */
+    ldr     w5, [x4]                                   /* rope_cos[0] = 1.0 */
+    ldr     w6, =0x3f800000
+    cmp     w5, w6
+    b.ne    .ld_init_fail
+    ldr     x4, [x19, #0x58]                          /* ST_ROPE_SIN */
+    ldr     w5, [x4, #4]                              /* rope_sin[1] = +sin(0) = 0 */
+    cbnz    w5, .ld_init_fail
+    ldr     x4, [x19, #0x50]
+    ldr     w5, [x4, #64]                             /* rope_cos[16] = cos(1.0) */
+    ldr     w6, =0x3f0a5140
+    cmp     w5, w6
+    b.ne    .ld_init_fail
+    ldr     x4, [x19, #0x58]
+    ldr     w5, [x4, #64]                             /* rope_sin[16] = -sin(1.0) */
+    ldr     w6, =0xbf576aa4
+    cmp     w5, w6
+    b.ne    .ld_init_fail
+    ldr     w5, [x4, #68]                             /* rope_sin[17] = +sin(1.0) */
+    ldr     w6, =0x3f576aa4
+    cmp     w5, w6
+    b.ne    .ld_init_fail
+
     /* bad magic -> zapp_llm_init returns 0 */
     adrp    x0, t_state
     add     x0, x0, :lo12:t_state
@@ -770,7 +797,7 @@ t_hdr:                                     /* synthetic ZappMHeader (148B) */
     .long   256, 4                         /* HDR_FFN_DIM, HDR_N_HEADS */
     .long   1, 16                          /* HDR_N_KV_HEADS, HDR_HEAD_DIM */
     .zero   8                              /* HDR_VOCAB_SIZE, HDR_N_TENSORS */
-    .zero   8                              /* HDR_RMS_EPS, HDR_ROPE_THETA */
+    .float  0.00001, 10000.0               /* HDR_RMS_EPS, HDR_ROPE_THETA (m4k RoPE) */
     .zero   32                             /* HDR_BOS_ID .. HDR_MERGE_HT_CAP */
     .quad   0x98                           /* HDR_TDESC_OFF */
     .quad   0x98                           /* HDR_B2T_OFF */

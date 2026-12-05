@@ -128,10 +128,12 @@
  * Loader core (RoPE table fill deferred to 4k). */
     .globl zapp_llm_init
 zapp_llm_init:
-    stp     x19, x20, [sp, #-64]!
+    stp     x19, x20, [sp, #-96]!
     stp     x21, x22, [sp, #16]
     stp     x23, x24, [sp, #32]
     str     x30, [sp, #48]
+    stp     x25, x26, [sp, #64]
+    stp     x27, x28, [sp, #80]
     mov     x19, x0                       /* st               */
     mov     x20, x1                       /* model_base       */
     mov     x21, x2                       /* arena base       */
@@ -296,7 +298,57 @@ zapp_llm_init:
     sub     x8, x23, x21
     str     x8, [x19, #ST_ARENA_USED]
 
-    /* RoPE cos/sin table fill (x86 627-720) — DEFERRED to milestone 4k. */
+    /* RoPE cos/sin table fill (x86 627-720).  inv_freq via shared
+     * init_rope_freqs(out, head_dim, theta) = theta^(-2i/hd) (matches the x86
+     * hv_pow_d convention); per-position sincos via shared fast_sincos_f64
+     * (d0=sin, d1=cos).  Written in MiniCPM5's INTERLEAVED layout — cos at
+     * f32[2i],[2i+1]; sin at f32[2i]=-s, f32[2i+1]=+s — NOT shared
+     * compute_rope_cs's half-split (i, i+half), which rope_apply does not use.
+     * x21=pos x22=i x23=half x24=head_dim x25/x26=cos/sin base x27/x28=cd/sd
+     * (all callee-saved, survive the inner bl; x30 already saved per retro). */
+    ldr     w24, [x20, #HDR_HEAD_DIM]
+    adrp    x0, g_rope_inv_freq
+    add     x0, x0, :lo12:g_rope_inv_freq
+    mov     x1, x24
+    ldr     s0, [x20, #HDR_ROPE_THETA]
+    bl      init_rope_freqs
+    lsr     x23, x24, #1
+    ldr     x25, [x19, #ST_ROPE_COS]
+    ldr     x26, [x19, #ST_ROPE_SIN]
+    mov     x21, xzr
+.rope_pos:
+    cmp     x21, #ZAPP_MAX_SEQ
+    b.ge    .rope_done
+    mul     x5, x21, x24
+    lsl     x5, x5, #2
+    add     x27, x25, x5
+    add     x28, x26, x5
+    mov     x22, xzr
+.rope_i:
+    cmp     x22, x23
+    b.ge    .rope_pos_next
+    adrp    x2, g_rope_inv_freq
+    add     x2, x2, :lo12:g_rope_inv_freq
+    ldr     d1, [x2, x22, lsl #3]
+    scvtf   d0, x21
+    fmul    d0, d0, d1
+    bl      fast_sincos_f64
+    fcvt    s0, d0
+    fcvt    s1, d1
+    fneg    s2, s0
+    lsl     x3, x22, #3
+    add     x4, x27, x3
+    str     s1, [x4]
+    str     s1, [x4, #4]
+    add     x4, x28, x3
+    str     s2, [x4]
+    str     s0, [x4, #4]
+    add     x22, x22, #1
+    b       .rope_i
+.rope_pos_next:
+    add     x21, x21, #1
+    b       .rope_pos
+.rope_done:
 
     mov     w8, #1
     strb    w8, [x19, #ST_READY]
@@ -306,9 +358,11 @@ zapp_llm_init:
     mov     w0, wzr
 .init_ret:
     ldr     x30, [sp, #48]
+    ldp     x27, x28, [sp, #80]
+    ldp     x25, x26, [sp, #64]
     ldp     x23, x24, [sp, #32]
     ldp     x21, x22, [sp, #16]
-    ldp     x19, x20, [sp], #64
+    ldp     x19, x20, [sp], #96
     ret
 
 /* ---------------------------------------------------------------------------
@@ -379,3 +433,7 @@ g_cached_len:
     .space 4                              /* prefix KV-cache hit length (x86 resd) */
 g_last_kv_hits:
     .space 4                              /* last call's KV hits */
+
+    .align 3
+g_rope_inv_freq:
+    .space 2048                           /* inv_freq[head_dim/2] f64; head_dim<=512 (m4k) */
