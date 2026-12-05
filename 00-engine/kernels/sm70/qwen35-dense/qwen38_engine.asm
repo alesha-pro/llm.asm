@@ -250,6 +250,8 @@ global q38_print_profile
 %endif
 %ifndef Q23_FUSED_GDN
 %define Q23_FUSED_GDN       1                           ; Q23 M6-Lite: 1-QMD fused 48L GDN decode (-144/-192 QMDs)
+%elifempty Q23_FUSED_GDN
+%define Q23_FUSED_GDN       1                           ; allow bare -DQ23_FUSED_GDN as well as -DQ23_FUSED_GDN=1/0
 %endif
 %define PROG_ARENA_BYTES    0x300000                    ; 3 MiB SASS program buffer (Q18+Q19+Q20 headroom)
 
