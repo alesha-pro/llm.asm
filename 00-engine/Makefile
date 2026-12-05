@@ -10,7 +10,7 @@ SASS_ARCH      ?= $(shell echo $(GPU_ISA) | tr a-z A-Z)
 KERNELS := kernels/$(GPU_KERNEL_DIR)
 RUNTIME := runtime
 
-LINUX_BINS := \
+LINUX_BINS ?= \
 	$(BIN)/asm-llm-gpu \
 	$(BIN)/qwen35 \
 	$(BIN)/multi-arch \
@@ -79,10 +79,12 @@ verify-static: linux
 		echo "$$headers" | grep -Eq 'GNU_STACK.* RW '; \
 	done
 
-verify-sass: $(BIN)/asm-llm-gpu $(BIN)/qwen35
+SASS_VERIFY_DEPS ?= $(BIN)/asm-llm-gpu $(BIN)/qwen35
+SASS_VERIFY_OBJS ?= $(KERNELS)/dense/build/kernels_sm86.o $(KERNELS)/qwen35-moe/build/kernels.o
+
+verify-sass: $(SASS_VERIFY_DEPS)
 	python3 tools/sass-toolchain/sass.py verify --arch $(SASS_ARCH) $(if $(NVDISASM),--nvdisasm "$(NVDISASM)",) \
-		$(KERNELS)/dense/build/kernels_sm86.o \
-		$(KERNELS)/qwen35-moe/build/kernels.o
+		$(SASS_VERIFY_OBJS)
 
 test-cpu: engine
 	$(MAKE) -C $(RUNTIME)/http-server test
