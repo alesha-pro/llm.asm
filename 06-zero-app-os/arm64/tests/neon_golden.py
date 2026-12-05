@@ -56,3 +56,21 @@ qs = [q(v) for v in xq]
 packed = (qs[0] & 0xFF) | ((qs[1] & 0xFF) << 8) | ((qs[2] & 0xFF) << 16) | ((qs[3] & 0xFF) << 24)
 print("T3 quant scale     = %s  (%s)  <- 0x3D810204" % (float(scale), bits(scale)))
 print("T3 quant q[0..3]   = %s  packed LE 0x%08X  <- 0x1020C07F" % (qs[:4], packed))
+
+# --- T4: matmul_q8_0_range(W, x-ignored, out, 32, 0, 2) ------------------
+# The int8 linear-layer GEMV (completes the m4h kernel-layer verification).
+# x max=127 -> quantize gives xs=f32(127*1/127)=1.0 exactly, xq=x.  W rows
+# [1]*32 / [2]*32 with f32 scale 1.0.  Per block the kernel does f=ws*xs,
+# scvtf(dot), acc+=dot_f*f; K=32 is one block so out[r]=f32(dot)*(ws*xs).
+x4 = [127, 64, 32, 16, 8, 4, 2, 1] + [0] * 24
+W4 = [[1] * 32, [2] * 32]
+ws4 = [f32(1.0), f32(1.0)]
+mx4 = max(abs(v) for v in x4)                       # 127
+xs4 = f32(f32(mx4) * C1PN127)                       # f32(127 * 1/127) = 1.0
+inv4 = f32(C127 / f32(mx4))                         # 127/127 = 1.0
+xq4 = [max(-127, min(127, int(np.rint(float(f32(f32(v) * inv4)))))) for v in x4]
+assert xq4 == x4, "max=127 -> xq must equal x"
+for r in range(2):
+    int_dot = sum(xq4[i] * W4[r][i] for i in range(32))
+    out = f32(f32(int_dot) * f32(ws4[r] * xs4))
+    print("T4 matmul out[%d]   = %s  (%s)   <- kernel.S" % (r, float(out), bits(out)))

@@ -242,6 +242,35 @@ full_resume:
     cmp     w5, w6
     b.ne    .neon_quant_fail
 
+    /* T4 matmul_q8_0_range(W, x-ignored, out, 32, 0, 2) — the int8 linear-
+     * layer GEMV every zapp_llm matmul is built on (m4h verified quantize;
+     * this completes the kernel layer).  x max=127 -> xs=1.0, xq=x; W rows
+     * [1]*32 / [2]*32 with f32 scale 1.0 -> out[r] = dot * (ws*xs):
+     * out[0]=254.0 (0x437E0000), out[1]=508.0 (0x43FE0000). */
+    adrp    x0, t_mm_x
+    add     x0, x0, :lo12:t_mm_x
+    mov     x1, #32
+    bl      quantize_x_q8_0
+    adrp    x0, t_mm_w
+    add     x0, x0, :lo12:t_mm_w
+    mov     x1, xzr                    /* x ignored: matmul reads q8_xq/q8_xs */
+    adrp    x2, t_mm_out
+    add     x2, x2, :lo12:t_mm_out
+    mov     x3, #32                    /* K */
+    mov     x4, xzr                    /* r0 */
+    mov     x5, #2                     /* r1 */
+    bl      matmul_q8_0_range
+    adrp    x2, t_mm_out
+    add     x2, x2, :lo12:t_mm_out
+    ldr     w5, [x2]
+    ldr     w6, =0x437E0000
+    cmp     w5, w6
+    b.ne    .neon_mm_fail
+    ldr     w5, [x2, #4]
+    ldr     w6, =0x43FE0000
+    cmp     w5, w6
+    b.ne    .neon_mm_fail
+
     adrp    x0, msg_neon_ok
     add     x0, x0, :lo12:msg_neon_ok
     bl      write_cstr
@@ -259,6 +288,10 @@ full_resume:
 .neon_quant_fail:
     adrp    x0, msg_neon_quant_fail
     add     x0, x0, :lo12:msg_neon_quant_fail
+    bl      write_cstr
+.neon_mm_fail:
+    adrp    x0, msg_neon_mm_fail
+    add     x0, x0, :lo12:msg_neon_mm_fail
     bl      write_cstr
 .neon_end:
     b       .                              /* halt */
@@ -544,6 +577,10 @@ pt_user_stack:
 t_rms_out:
     .space 64                             /* rmsnorm out buf (16 f32) — m4h NEON golden */
 
+.align 4
+t_mm_out:
+    .space 8                              /* matmul out buf (2 f32) — m4i q8_0 matmul golden */
+
 .section .rodata
 msg_km3:   .asciz "ZERO-APP-OS ARM64 kernel_main (milestone 3: GIC timer PPI 27 - first interrupts)\n"
 msg_irq:   .asciz "timer IRQ count = "
@@ -561,10 +598,11 @@ msg_full_ok:   .asciz "full-user-mode OK (user ran with stack, write verified)\n
 msg_full_fail: .asciz "full-user-mode FAIL (stack write mismatch)\n"
 
 /* ---- milestone 4h: NEON kernel golden test data (goldens: tests/neon_golden.py) ---- */
-msg_neon_ok:         .asciz "NEON kernel golden OK (dot=474, rmsnorm+eps, q8_0 quant)\n"
+msg_neon_ok:         .asciz "NEON kernel golden OK (dot=474, rmsnorm+eps, q8_0 quant+matmul)\n"
 msg_neon_dot_fail:   .asciz "NEON FAIL: dot_f32_avx2\n"
 msg_neon_rms_fail:   .asciz "NEON FAIL: rmsnorm_avx2 (eps)\n"
 msg_neon_quant_fail: .asciz "NEON FAIL: quantize_x_q8_0\n"
+msg_neon_mm_fail:    .asciz "NEON FAIL: matmul_q8_0_range\n"
 
     .align 2
 f_eps3:  .float 3.0
@@ -575,3 +613,13 @@ t_dot_b: .float 2,3,5,7,11,13,17,19
 t_rms_x: .float 1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1
 t_rms_w: .float 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16
 t_q_x:   .float 8,-4,2,1,3,-5,6,-7,4,-3,2,-1,5,-6,7,-8,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1
+
+/* ---- milestone 4i: q8_0 matmul golden (matmul_q8_0_range, completes m4h) ---- */
+    .align 4
+t_mm_x:  .float 127,64,32,16,8,4,2,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+/* q8_0 W: 2 rows x (32 int8 + f32 scale 1.0); row_stride=36 */
+t_mm_w:
+    .byte 1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1
+    .byte 0,0,128,63                  /* row0 scale = f32 1.0 (0x3F800000 LE) */
+    .byte 2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2
+    .byte 0,0,128,63                  /* row1 scale = f32 1.0 */
