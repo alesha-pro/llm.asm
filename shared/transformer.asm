@@ -99,6 +99,7 @@ extern tp_deltanet
 extern quantize_x_q8_0_to
 extern q8b_xq
 extern q8b_xs
+extern q8b_xc
 extern q8b_n
 extern q8b_out_stride
 %endif
@@ -2536,6 +2537,8 @@ bb_matmul:
     lea     rax, [rel q8b_xq]
     add     rdx, rax
     imul    rcx, rbx, Q8B_XS_STRIDE
+    lea     rax, [rel q8b_xc]
+    lea     r8, [rcx + rax]             ; its block code sums (VNNI kernel)
     lea     rax, [rel q8b_xs]
     add     rcx, rax
     call    quantize_x_q8_0_to
