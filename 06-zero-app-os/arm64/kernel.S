@@ -979,6 +979,181 @@ full_resume:
     bl      write_cstr
 .fa_done:
 
+/* ---- m4t worker-test constants: DecodeAttnJob offsets + KV stride ----
+ * (mirror the zapp_llm.S .equ; kernel.S is a separate translation unit) */
+    .equ ZAPP_MAX_SEQ,    3584
+    .equ DATT_Q,          0x00
+    .equ DATT_K_LAYER,    0x08
+    .equ DATT_V_LAYER,    0x10
+    .equ DATT_OUT,        0x18
+    .equ DATT_SCRATCH,    0x20
+    .equ DATT_T,          0x28
+    .equ DATT_INV_SQRT,   0x2C
+    /* ===== milestone 4t - decode_attn_splitk_worker golden =====
+     * Single-thread split-K attention (nthreads=1): the worker runs
+     * flash_attn over the full [0,T) range for kvh=0,1 then normalize into
+     * out[kvh].  Same q/k/v pattern as the flash_attn golden (q[h][d]=h,
+     * k[j][d]=j, v[j][d]=j+(d&7)) synthesized here for 2 kv heads, so
+     * out[kvh=0]==out[kvh=1]==the flash_attn result (tests/golden_attn.py).
+     * k/v per-kvh stride = ZAPP_MAX_SEQ<<8 = 917504; kvh=1 filled by
+     * llm_memcpy from kvh=0.  Spot-checks both kvh, tolerance 1e-3. */
+    msr     DAIFSet, #2
+    /* pre-touch t_wout + t_wjob (retro #113: trailing .bss pages) */
+    adrp    x8, t_wout
+    add     x8, x8, :lo12:t_wout
+    mov     w9, #0
+.Lda_pt:
+    str     wzr, [x8, x9]
+    add     w9, w9, #64
+    cmp     w9, #8192
+    b.lo    .Lda_pt
+    adrp    x8, t_wjob
+    add     x8, x8, :lo12:t_wjob
+    mov     w9, #0
+.Lda_pt2:
+    str     wzr, [x8, x9]
+    add     w9, w9, #8
+    cmp     w9, #56
+    b.lo    .Lda_pt2
+    /* fill q_group[i]=f32((i>>7)&7), i=0..2047 (2 kvh) */
+    adrp    x0, t_wq
+    add     x0, x0, :lo12:t_wq
+    mov     w1, #0
+.Lda_qf:
+    lsr     w3, w1, #7
+    and     w3, w3, #7
+    scvtf   s0, w3
+    lsl     x4, x1, #2
+    str     s0, [x0, x4]
+    add     w1, w1, #1
+    cmp     w1, #2048
+    b.lo    .Lda_qf
+    /* fill t_wk kvh=0: k[j][d]=f16(j), then memcpy to kvh=1 */
+    adrp    x0, t_wk
+    add     x0, x0, :lo12:t_wk
+    mov     w1, #0
+.Lda_kfj:
+    scvtf   s0, w1
+    fcvt    h0, s0
+    lsl     x2, x1, #8
+    add     x2, x0, x2
+    mov     w3, #0
+.Lda_kfd:
+    str     h0, [x2, x3]
+    add     w3, w3, #2
+    cmp     w3, #256
+    b.lo    .Lda_kfd
+    add     w1, w1, #1
+    cmp     w1, #4
+    b.lo    .Lda_kfj
+    mov     x1, x0
+    mov     x9, #ZAPP_MAX_SEQ
+    lsl     x9, x9, #8
+    add     x0, x1, x9
+    mov     x2, #1024
+    bl      llm_memcpy
+    /* fill t_wv kvh=0: v[j][d]=f16(j+(d&7)), then memcpy to kvh=1 */
+    adrp    x0, t_wv
+    add     x0, x0, :lo12:t_wv
+    mov     w1, #0
+.Lda_vfj:
+    lsl     x2, x1, #8
+    add     x2, x0, x2
+    mov     w3, #0
+.Lda_vfd:
+    lsr     w5, w3, #1
+    and     w6, w5, #7
+    add     w4, w1, w6
+    scvtf   s0, w4
+    fcvt    h0, s0
+    str     h0, [x2, x3]
+    add     w3, w3, #2
+    cmp     w3, #256
+    b.lo    .Lda_vfd
+    add     w1, w1, #1
+    cmp     w1, #4
+    b.lo    .Lda_vfj
+    mov     x1, x0
+    mov     x9, #ZAPP_MAX_SEQ
+    lsl     x9, x9, #8
+    add     x0, x1, x9
+    mov     x2, #1024
+    bl      llm_memcpy
+    /* job: Q/K_LAYER/V_LAYER/OUT/SCRATCH/T/INV_SQRT */
+    adrp    x8, t_wjob
+    add     x8, x8, :lo12:t_wjob
+    adrp    x9, t_wq
+    add     x9, x9, :lo12:t_wq
+    str     x9, [x8, #DATT_Q]
+    adrp    x9, t_wk
+    add     x9, x9, :lo12:t_wk
+    str     x9, [x8, #DATT_K_LAYER]
+    adrp    x9, t_wv
+    add     x9, x9, :lo12:t_wv
+    str     x9, [x8, #DATT_V_LAYER]
+    adrp    x9, t_wout
+    add     x9, x9, :lo12:t_wout
+    str     x9, [x8, #DATT_OUT]
+    str     x9, [x8, #DATT_SCRATCH]
+    mov     w9, #4
+    str     w9, [x8, #DATT_T]
+    ldr     w9, =0x3DB504F3
+    str     w9, [x8, #DATT_INV_SQRT]
+    /* decode_attn_splitk_worker(tid=0, nthreads=1, job) */
+    mov     w0, #0
+    mov     w1, #1
+    mov     x2, x8
+    bl      decode_attn_splitk_worker
+    /* spot-checks |out-exp| < 1e-3, both kvh */
+    ldr     s4, =0x3A83126F
+    adrp    x3, t_wout
+    add     x3, x3, :lo12:t_wout
+    ldr     s1, [x3]
+    ldr     s2, =0x3FC00000
+    fsub    s3, s1, s2
+    fabs    s3, s3
+    fcmp    s3, s4
+    b.gt    .da_fail
+    ldr     s1, [x3, #512]
+    ldr     s2, =0x403FFFCD
+    fsub    s3, s1, s2
+    fabs    s3, s3
+    fcmp    s3, s4
+    b.gt    .da_fail
+    ldr     s1, [x3, #1564]
+    ldr     s2, =0x41200000
+    fsub    s3, s1, s2
+    fabs    s3, s3
+    fcmp    s3, s4
+    b.gt    .da_fail
+    ldr     s1, [x3, #4096]
+    ldr     s2, =0x3FC00000
+    fsub    s3, s1, s2
+    fabs    s3, s3
+    fcmp    s3, s4
+    b.gt    .da_fail
+    ldr     s1, [x3, #5660]
+    ldr     s2, =0x41200000
+    fsub    s3, s1, s2
+    fabs    s3, s3
+    fcmp    s3, s4
+    b.gt    .da_fail
+    ldr     s1, [x3, #7692]
+    ldr     s2, =0x40C00000
+    fsub    s3, s1, s2
+    fabs    s3, s3
+    fcmp    s3, s4
+    b.gt    .da_fail
+    adrp    x0, msg_da_ok
+    add     x0, x0, :lo12:msg_da_ok
+    bl      write_cstr
+    b       .da_done
+.da_fail:
+    adrp    x0, msg_da_fail
+    add     x0, x0, :lo12:msg_da_fail
+    bl      write_cstr
+.da_done:
+
     /* ===== milestone 4h — NEON inference-kernel numerical golden =====
      * 06's zapp_llm port will build on shared/arm64 math.o + matmul.o
      * (NEON ports of shared/math.asm + matmul.asm; ARMv8.0 baseline /
@@ -1482,6 +1657,26 @@ t_slot:
 t_dst:
     .space 4096                            /* normalized attn out[8][128] - m4s */
 
+    .align 4
+t_wq:
+    .space 8192                            /* q_group[2kvh][8][128] f32 - m4t */
+
+    .align 4
+t_wk:
+    .space 918528                          /* k cache [2kvh][seq][128] f16 - m4t */
+
+    .align 4
+t_wv:
+    .space 918528                          /* v cache [2kvh][seq][128] f16 - m4t */
+
+    .align 3
+t_wjob:
+    .space 56                              /* DecodeAttnJob - m4t */
+
+    .align 4
+t_wout:
+    .space 8192                            /* attn out [2kvh][8][128] f32 - m4t */
+
 .section .rodata
 msg_km3:   .asciz "ZERO-APP-OS ARM64 kernel_main (milestone 3: GIC timer PPI 27 - first interrupts)\n"
 msg_irq:   .asciz "timer IRQ count = "
@@ -1671,3 +1866,7 @@ msg_deq_fail:        .asciz "dequant FAIL (emb row)\n"
 /* ---- milestone 4s: flash attention golden messages ---- */
 msg_fa_ok:         .asciz "flash_attn_8heads_range + normalize golden OK (8-head GQA head_dim=128)\n"
 msg_fa_fail:       .asciz "flash_attn FAIL (attn out)\n"
+
+/* ---- milestone 4t: split-K attention worker golden messages ---- */
+msg_da_ok:         .asciz "decode_attn_splitk_worker golden OK (single-thread 2-kvh GQA attention)\n"
+msg_da_fail:       .asciz "decode_attn_splitk_worker FAIL (attn out)\n"

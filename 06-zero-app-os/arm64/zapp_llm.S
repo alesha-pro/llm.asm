@@ -1441,6 +1441,153 @@ normalize_slot_to_out:
     b.lo    .Lnso_h
     ret
 
+
+/* ---- DecodeAttnJob (x86 zapp_llm.asm 2095-2104) ---- */
+    .equ DATT_Q,          0x00
+    .equ DATT_K_LAYER,    0x08
+    .equ DATT_V_LAYER,    0x10
+    .equ DATT_OUT,        0x18
+    .equ DATT_SCRATCH,    0x20
+    .equ DATT_T,          0x28
+    .equ DATT_INV_SQRT,   0x2C
+    .equ DATT_N_SUB,      0x30
+    .equ DATT_ACTUAL_NT,  0x34
+    .equ DATT_SIZE,       0x38
+
+/* ---------------------------------------------------------------------------
+ * void decode_attn_splitk_worker(tid w0, nthreads w1, job x2) - m4t.
+ * Split-K decode attention worker: each thread computes flash_attn over one
+ * KV chunk for one kv head (kvh = tid<sub_n ? 0 : 1), writing a partial
+ * AttnPartialSlot.  sub_n (the per-kvh split count) is derived from T:
+ * 1/2/4 for T<=96/256/512, else nthreads>>1, capped at nthreads>>1.  With
+ * nthreads==1 (or sub_n==1) the worker writes directly: flash_attn over the
+ * whole [0,T) range into a local slot then normalize_slot_to_out into
+ * out[kvh].  Otherwise it fills scratch[kvh*sub_n+sub_id] for decode_attn_run
+ * to merge.  q_group is f32 (kvh*4096 stride); k/v are f16 with per-kvh
+ * stride ZAPP_MAX_SEQ*128*2 = ZAPP_MAX_SEQ<<8.  Frame 4224: local slot
+ * [sp+0..4160), t0 [sp+4160], t1 [sp+4164]. */
+    .globl decode_attn_splitk_worker
+decode_attn_splitk_worker:
+    stp     x19, x20, [sp, #-96]!
+    stp     x21, x22, [sp, #16]
+    stp     x23, x24, [sp, #32]
+    stp     x25, x26, [sp, #48]
+    stp     x27, x28, [sp, #64]
+    stp     x29, x30, [sp, #80]
+    sub     sp, sp, #8192
+    mov     x19, x2                     /* job */
+    mov     w20, w0                     /* tid */
+    mov     w21, w1                     /* nthreads */
+    cbnz    x20, .Lda_nt_done
+    str     w21, [x19, #DATT_ACTUAL_NT]
+.Lda_nt_done:
+    cmp     x21, #1
+    b.ne    .Lda_multi
+    /* ---- single-thread: kvh = 0,1, full range, direct out ---- */
+    mov     x22, #0
+.Lda_st_kvh:
+    mov     x9, #ZAPP_MAX_SEQ
+    lsl     x9, x9, #8                  /* kvh stride = ZAPP_MAX_SEQ*256 */
+    ldr     x0, [x19, #DATT_Q]
+    lsl     x10, x22, #12
+    add     x0, x0, x10                 /* q_group + kvh*4096 */
+    ldr     x1, [x19, #DATT_K_LAYER]
+    madd    x1, x22, x9, x1
+    ldr     x2, [x19, #DATT_V_LAYER]
+    madd    x2, x22, x9, x2
+    mov     w3, #0                      /* t0 = 0 */
+    ldr     w4, [x19, #DATT_T]          /* t1 = T */
+    mov     x5, sp                      /* local slot */
+    ldr     s0, [x19, #DATT_INV_SQRT]
+    bl      flash_attn_8heads_range
+    mov     x0, sp
+    ldr     x1, [x19, #DATT_OUT]
+    lsl     x10, x22, #12
+    add     x1, x1, x10
+    bl      normalize_slot_to_out
+    add     x22, x22, #1
+    cmp     x22, #2
+    b.lo    .Lda_st_kvh
+    b       .Lda_ret
+    /* ---- multi-thread: split-K into scratch slots ---- */
+.Lda_multi:
+    lsr     x22, x21, #1                /* max_sub = nthreads>>1 */
+    ldr     w0, [x19, #DATT_T]
+    mov     w1, #1
+    cmp     w0, #96
+    b.le    .Lda_sub_cmp
+    mov     w1, #2
+    cmp     w0, #256
+    b.le    .Lda_sub_cmp
+    mov     w1, #4
+    cmp     w0, #512
+    b.le    .Lda_sub_cmp
+    mov     w1, w22
+.Lda_sub_cmp:
+    cmp     w1, w22
+    b.le    .Lda_sub_ok
+    mov     w1, w22
+.Lda_sub_ok:
+    mov     x23, x1                     /* sub_n */
+    cbnz    x20, .Lda_nsub_done
+    str     w23, [x19, #DATT_N_SUB]
+.Lda_nsub_done:
+    lsl     x0, x23, #1                 /* 2*sub_n */
+    cmp     x20, x0
+    b.ge    .Lda_ret                    /* tid >= 2*sub_n: idle */
+    mov     x24, #0                     /* kvh = 0 */
+    mov     x25, x20                    /* sub_id = tid */
+    cmp     x20, x23
+    b.lt    .Lda_kvh_ready
+    mov     x24, #1
+    sub     x25, x20, x23               /* sub_id = tid - sub_n */
+.Lda_kvh_ready:
+    ldr     w0, [x19, #DATT_T]
+    mul     x1, x25, x0
+    udiv    x1, x1, x23                 /* t0 = T*sub_id/sub_n */
+    str     w1, [sp, #4160]
+    add     x25, x25, #1
+    ldr     w0, [x19, #DATT_T]
+    mul     x2, x25, x0
+    udiv    x2, x2, x23                 /* t1 = T*(sub_id+1)/sub_n */
+    str     w2, [sp, #4164]
+    mov     x9, #ZAPP_MAX_SEQ
+    lsl     x9, x9, #8
+    ldr     x0, [x19, #DATT_Q]
+    lsl     x10, x24, #12
+    add     x0, x0, x10
+    ldr     x1, [x19, #DATT_K_LAYER]
+    madd    x1, x24, x9, x1
+    ldr     x2, [x19, #DATT_V_LAYER]
+    madd    x2, x24, x9, x2
+    ldr     w3, [sp, #4160]
+    ldr     w4, [sp, #4164]
+    ldr     s0, [x19, #DATT_INV_SQRT]
+    cmp     x23, #1
+    b.ne    .Lda_splitk_slot
+    mov     x5, sp                      /* sub_n==1: direct local slot */
+    bl      flash_attn_8heads_range
+    mov     x0, sp
+    ldr     x1, [x19, #DATT_OUT]
+    lsl     x10, x24, #12
+    add     x1, x1, x10
+    bl      normalize_slot_to_out
+    b       .Lda_ret
+.Lda_splitk_slot:
+    ldr     x5, [x19, #DATT_SCRATCH]
+    mov     x11, #ATTN_SLOT_SIZE
+    madd    x5, x20, x11, x5            /* scratch + tid*ATTN_SLOT_SIZE */
+    bl      flash_attn_8heads_range
+.Lda_ret:
+    add     sp, sp, #8192
+    ldp     x29, x30, [sp, #80]
+    ldp     x27, x28, [sp, #64]
+    ldp     x25, x26, [sp, #48]
+    ldp     x23, x24, [sp, #32]
+    ldp     x21, x22, [sp, #16]
+    ldp     x19, x20, [sp], #96
+    ret
+
     .section .bss
     .align 2
 g_cached_len:
