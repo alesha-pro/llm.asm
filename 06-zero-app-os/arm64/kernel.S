@@ -97,6 +97,23 @@ el0_resume:
     adrp  x0, msg_el0_ok
     add   x0, x0, :lo12:msg_el0_ok
     bl    write_cstr
+
+    /* EL0 fault recovery (m4e): second EL0 entry; user code = `ldr x0,[x0]`
+     * faulting on unmapped VA 0x10001000 -> data abort -> el0_exit forensics. */
+    ldr   x0, =g_user_code_buf
+    ldr   x1, =0xF9400000               /* ldr x0, [x0] */
+    str   x1, [x0]
+    ldr   x2, =0x10001000               /* unmapped VA (L3[1] hole) */
+    ldr   x3, =0x10010000               /* user entry */
+    msr   ELR_EL1, x3
+    ldr   x3, =0x3C0                    /* SPSR: EL0t */
+    msr   SPSR_EL1, x3
+    mov   x0, x2                        /* user x0 = the faulting VA */
+    eret
+fault_resume:
+    adrp  x0, msg_recovery
+    add   x0, x0, :lo12:msg_recovery
+    bl    write_cstr
     mrs     x19, CNTPCT_EL0                /* baseline.  x19/x21 are callee-saved
                                             * and irq_handler saves only x0-x18
                                             * +x30, so they survive an IRQ. */
@@ -315,7 +332,27 @@ sandbox_init:
  * minimal EL0 entry/exit proof. */
 .globl el0_exit
 el0_exit:
+    mrs   x0, ESR_EL1
+    lsr   x0, x0, #26                   /* EC: exception class */
+    cmp   x0, #0x15                     /* SVC from EL0? */
+    b.eq  .el0_svc
+    /* data abort / other EL0 sync fault -> forensics (FAR) -> fault_resume */
+    mrs   x1, FAR_EL1
+    str   x1, [sp, #-16]!               /* save FAR across the calls */
+    adrp  x0, msg_fault
+    add   x0, x0, :lo12:msg_fault
+    bl    write_cstr
+    ldr   x1, [sp], #16
+    mov   x0, x1
+    bl    print_u64
+    adrp  x0, msg_fault_nl
+    add   x0, x0, :lo12:msg_fault_nl
+    bl    write_cstr
+    ldr   x0, =fault_resume
+    b     .el0_unwind
+.el0_svc:
     ldr   x0, =el0_resume
+.el0_unwind:
     msr   ELR_EL1, x0
     ldr   x0, =0x345                    /* SPSR: EL1h, DAIF.I clear (bit7=0) so timer IRQ stays unmasked after EL0 */
     msr   SPSR_EL1, x0
@@ -356,3 +393,6 @@ msg_fb_fail: .asciz "FB FAIL (pixel mismatch)\n"
 msg_walk_ok:   .asciz "sandbox PT walk OK (user VA 0x10010000 -> g_user_code_buf)\n"
 msg_walk_fail: .asciz "sandbox PT walk FAIL (VA->PA mismatch)\n"
 msg_el0_ok:   .asciz "EL0 sandbox run OK (user svc #0 -> el0_exit -> resume)\n"
+msg_fault:    .asciz "user data abort, FAR="
+msg_fault_nl: .asciz "\n"
+msg_recovery: .asciz "trap-recovery OK (user fault unwound to kernel)\n"
