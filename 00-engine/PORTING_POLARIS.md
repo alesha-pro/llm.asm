@@ -248,7 +248,7 @@ M2 RELEASE_MEM fence signaled rptr=...
   - The GEMVs read ~30 GB/s because the card runs at its VBIOS boot clocks: **sclk 300 MHz, mclk 300 MHz** (~38 GB/s peak). Linux scales to 1411 and 2000 MHz.
 - **M4**: SMU DPM, so the card runs at its rated clocks. Building the DPM tables needs the VBIOS powerplay table and AtomBIOS command tables, so this uses state captured from Linux instead.
   - `tools/polaris_dpm_capture.py` runs on Linux with amdgpu loaded. It reads the SMC SRAM tables the driver uploaded (VFT, MC arb timings, DPM table from `SystemFlags`, fan table, driver soft registers, PM fuses) and the power registers, and writes `polaris_dpm_board.inc`.
-  - The tables hold per-chip fused voltages. The two RX 580s in the test box differ, so M4 checks the PCI address, the SMC image digest and the table addresses before it uses the capture.
+  - The tables hold per-chip fused voltages. The two RX 580s in the test box differ, so each card has its own capture: M4 picks the one for the card's PCI address and checks the SMC image digest and the table addresses before it uses it.
   - `polaris_dpm.inc` (`pol_run_m4`, between M2c and M3) replays `smu7_enable_dpm_tasks` without ULV, deep sleep, DIDT, CAC and power containment. Then it raises SCLK **one level at a time**. Jumping straight from the boot clock to the top level hung the card; stepping lets VDDC follow.
   - Result with SCLK only: 1409 MHz, VDDC 1150 mV, 42 °C. M3a/M3b pass at that clock. The small kernels got 2-4x faster; the GEMVs did not, since the memory is still at its boot clock. Total: 37.5 tok/s.
   - With MCLK (`POL_M4_MCLK=1`, the default): arb F0 -> F1, `MCLKDPM_Enable`, then MCLK raised one level at a time (300 -> 1000 -> 2000 MHz). The GOP scanout survives the switches.
@@ -327,6 +327,30 @@ M2 RELEASE_MEM fence signaled rptr=...
   - No `PerformBtc`: Linux leaves `avfs_btc_param` at 0 on Polaris, so it never sends it.
   - Result: M4 reads `FEATURE_STATUS.AVS_ON` = 1 (printed as `avfs=`). Levels 3–6 run 100–175 mV lower (level 4: 1006 against 1181 mV), and level 7 runs at 1162 mV (1150 without; Linux 1193). M3a/M3b pass, decode stays at 203.8 tok/s, and `/prof` is unchanged (4.6 ms per token).
   - AVFS's power saving is not measured yet (`pkg_w` with and without it, under load).
+- **Several RX 580s** (first step towards models larger than one card):
+  - The board firmware runs the AMD GOP on the boot VGA card only. On the second card the GOP's `DriverBinding.Supported` succeeds but `Start` returns `EFI_UNSUPPORTED`, with or without a monitor, so its memory stays untrained (`CONFIG_MEMSIZE` = 0; Linux logs "GPU posting now...").
+  - `polaris_post.inc` runs before `ExitBootServices`. For every 1002:67DF card with `CONFIG_MEMSIZE` = 0, it runs the card's own VBIOS `ASIC_Init` table through an AtomBIOS interpreter, as amdgpu does. It reads the ROM from `PciIo.RomImage`.
+  - The interpreter (`polaris_atom.inc`, ~1200 lines) is a port of Linux's `atom.c`, kept line for line with its Python twin `tools/atombios.py`.
+    - Dry mode fakes the register reads and hashes every write. A Linux harness that includes the `.inc` as is gives the same op, read and write counts and hash as the Python port on `ASIC_Init` and on all 81 command tables of the ROM. The bare-metal dry run prints that hash too.
+    - On the card: 52674 ops, 1499 register writes, 182 table calls. `CONFIG_MEMSIZE` goes 0 -> 8192 MiB.
+    - Each step also goes to the non-volatile variable `LlmPost`, readable from Linux after a hang.
+  - Driver state per card: the block from `pol_dev_begin` to `pol_dev_end` (MMIO and BARs, CP/SDMA rings, SMU, VRAM allocator, PM4 buffers) is swapped with the card's slot by `pol_dev_select` (`POL_MAX_DEV` = 4). The code that uses it is unchanged.
+    - The sysmem pool (every card's AGP aperture maps the same pages) and the HAL vtable are shared.
+    - The SMC image choice and the DPM check use the card's own PCI record and config space.
+  - `gpu_probe` runs M2, M2b, M2c, M4, M3a and M3b on every card, then starts the engine on card 0.
+  - DPM captures are one descriptor per card, `polaris_dpm_b<bus><devfn>.inc`, listed in `polaris_dpm_board.inc`. M4 picks the descriptor whose PCI address matches the card it brings up. To add a card, capture it once from Linux and add one line to that list.
+  - Result, two RX 580s:
+
+    | | Card 1 (bus 1) | Card 2 (bus 2) |
+    |---|---|---|
+    | POSTed by | firmware GOP | AtomBIOS interpreter |
+    | M2, M2b, M2c, M3a, M3b | PASS | PASS |
+    | DPM levels 0-7 (MHz) | 195 ... 900 | 356 ... 946 |
+    | Forced top clocks | 1288 / 2000 MHz | 1411 / 2000 MHz |
+    | SMC power at top | 75 W | 91 W |
+
+    The engine still runs on card 0 (204 tok/s).
 - Still to do:
+  - Engine across cards: per-card weights, KV and DeltaNet state; layers split across cards, with the hidden state passed through the shared sysmem pool. A loader that streams a model too big for host RAM from disk.
   - Prefill: a chunked DeltaNet recurrence and flash attention for long prompts.
   - Speed: fewer barriers between independent dispatches, DPP reductions, wider loads.
