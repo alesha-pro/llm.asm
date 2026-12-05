@@ -119,6 +119,7 @@ class CodecTests(unittest.TestCase):
             "ERRBAR | stall=6",
             "CCTL.IVALL | stall=6",
             "F2F.F16.F32 R28, R28 | wr=0 stall=1",
+            "F2I.TRUNC.NTZ R19, R30 | wr=0 stall=1",
         ])
         code = assemble(src, arch="SM70")
         text = "\n".join(i.text("SM70") for i in instructions(code, arch="SM70"))

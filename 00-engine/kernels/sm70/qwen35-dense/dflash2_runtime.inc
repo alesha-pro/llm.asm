@@ -209,6 +209,20 @@ fill_df2_rope:
     cmp     ebp, ebx
     jge     .done
     lea     eax, [r14d + ebp]
+    cmp     dword [rel g_vis_active], 0
+    je      .t_pos_ok
+    cmp     eax, [rel g_vis_prompt_len]
+    jae     .t_pos_dec
+    mov     rcx, rax
+    imul    rcx, 12
+    mov     rdx, [rel g_vis_thw_host]
+    mov     eax, [rdx + rcx]
+    jmp     .t_pos_ok
+.t_pos_dec:
+    add     eax, [rel g_vis_rope_delta]
+    jns     .t_pos_ok
+    xor     eax, eax
+.t_pos_ok:
     cvtsi2sd xmm1, eax
     movsd   [rsp + 8], xmm1
     xor     ecx, ecx

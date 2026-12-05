@@ -162,7 +162,7 @@ for cmp, cond in enumerate(("LT", "EQ", "LE", "GT", "NE", "GE"), 1):
     form(f"FSETP.{cond}.AND", 0x020b, 0x3f00000 | cmp << 12, "{P}, PT, {A}, {B}, PT")
 
 form("I2FP.F32.S32", 0x245, 0x201400, "{D}, {B}", arches=SM8X)
-for name, opcode, hi in [("F2I.NTZ",0x305,0x203100), ("POPC",0x309,0)]:
+for name, opcode, hi in [("F2I.NTZ",0x305,0x203100), ("F2I.TRUNC.NTZ",0x305,0x20f100), ("POPC",0x309,0)]:
     form(name, opcode, hi, "{D}, {B}")
 for code, name in enumerate(("COS", "SIN", "EX2", "LG2", "RCP", "RSQ")):
     form("MUFU." + name, 0x308, code << 10, "{D}, {B}")

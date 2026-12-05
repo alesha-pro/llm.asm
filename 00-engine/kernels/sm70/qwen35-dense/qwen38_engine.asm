@@ -23,7 +23,7 @@ default rel
 
 extern gpu_init, gpu_init_peer, gpu_set_active, gpu_alloc
 extern gpu_submit_compute, gpu_wait_u64, gpu_fill_qmd_base, gpu_dma_copy
-extern sys_write_str, sys_print_u64, sys_print_hex64, sys_clock_ns
+extern sys_write_str, sys_print_u64, sys_print_hex64, sys_clock_ns, sys_mmap_anon, sys_openat_wr, sys_write_all, sys_close
 extern log_f64, exp_f64
 extern df2_enabled, df2_mask_tok, df2_upload_weights
 extern df2_gpu_enc_norm, df2_gpu_out_norm, df2_gpu_fc, df2_gpu_5l_kv, df2_gpu_knorm_5l
@@ -120,6 +120,10 @@ extern k_dual_gemm_mixed_soa16_256x128_8w_hsk_h884_swiglu_sm70
 ; Q20 Part B: Tier-2 P3-4 + P3-5 FP16 GDN Intermediate Kernels (48 GDN layers, prefill B >= 9)
 extern k_conv4_silu_l2_f16_q38, k_gdn_wy_prep_32_f16_sm70, k_gdn_wy_recur_32_v2_f16_sm70
 extern k_delta128_prefill_f16_sm70, k_rmsnorm_swiglu_heads_4w_f16in_q38
+; Pure-SASS Volta SM70 Vision Engine (9 kernels)
+extern k_vit_resize_patchify_sm70, k_vit_pos_interp_add_sm70, k_vit_layernorm_f16_sm70
+extern k_vit_rope2d_qkv_sm70, k_vit_fa2_d72_varlen_sm70, k_vit_bias_gelu_tanh_sm70
+extern k_vit_bias_res_add_sm70, k_vit_merger_gelu_erf_sm70, k_mrope_3d_interleaved_sm70
 
 global q38_engine_init
 global q38_engine_reset
@@ -140,7 +144,6 @@ global g_df2_steps, g_df2_acc_total, g_df2_draft_ns, g_df2_verify_ns
 global g_tap_dump_va
 %endif
 %ifdef DUMP_GDN_STATE
-extern sys_openat_wr, sys_write_all, sys_close
 global q38_dump_gdn_state
 %endif
 %ifdef PROFILE_QMD
@@ -308,6 +311,8 @@ global q38_print_profile
 %define G_DF2_DRF_LAST      192
 %define G_DF2_FLS_FIRST     200
 %define G_DF2_FLS_LAST      208
+%define G_L0_NORM_QMD       224     ; u64 ptr to Prefill L0 attn_norm QMD (post-embed splice entry)
+%define G_B8_L0_NORM_QMD    232     ; u64 ptr to B<=8 L0 attn_norm QMD (post-embed splice entry)
 %define G_STRIDE            256
 
 %define DF2_RING_K_OFF      0x0000000
@@ -428,6 +433,8 @@ global q38_print_profile
 %define CTRL_PB_DF2_ING_OFF   0x0180
 %define CTRL_PB_DF2_DRF_OFF   0x0200
 %define CTRL_PB_DF2_FLS_OFF   0x0280
+%define CTRL_PB_VIS_PF_OFF    0x0380
+%define CTRL_PB_VIS_B8_OFF    0x0400
 %define CTRL_SEM_OFF          0x1000
 %define CTRL_TOKS_OFF         0x2000
 %define CTRL_OUT_OFF          0x3000
@@ -2492,6 +2499,7 @@ q38_engine_reset:
     mov     qword [rel g_df2_acc_total], 0
     mov     qword [rel g_df2_draft_ns], 0
     mov     qword [rel g_df2_verify_ns], 0
+    call    q38_vision_restore_rope1d
 
     pop     r13
     pop     r12
@@ -3049,6 +3057,21 @@ q38_engine_init:
     ; Precompute exact RoPE tables once into [g_zero_stage]
     call    build_rope_tables
     sfence
+    ; Backup clean 1D base RoPE table (1 MiB host anon) only when --image is active
+    mov     qword [rel g_vis_rope1d_host], 0
+    cmp     dword [rel g_vis_n_images], 0
+    je      .no_vis_rope_bak
+    mov     rdi, (1 << 20)
+    call    sys_mmap_anon
+    test    rax, rax
+    js      .init_fail
+    mov     [rel g_vis_rope1d_host], rax
+    cld
+    mov     rdi, rax
+    mov     rsi, [rel g_zero_stage]
+    mov     rcx, (1 << 20) / 8
+    rep     movsq
+.no_vis_rope_bak:
 
     ; 4. Allocate per-GPU runtime buffers on GPU 0 and GPU 1
     xor     r13d, r13d                          ; rank = 0, 1
@@ -3156,6 +3179,7 @@ q38_engine_init:
       mov     rdi, (1 << 20)
       mov     eax, [rel g_decode_raw]
       or      eax, [rel g_decode_compact]
+      or      eax, [rel g_vis_n_images]
       jz      .wf16_sz_ok
       mov     rdi, (176 << 20)                  ; Q19b/Q21: 176 MiB scratch for prefill runtime DQ!
 .wf16_sz_ok:
@@ -3355,6 +3379,7 @@ q38_engine_init:
     test    r14d, r14d
     jnz     .skip_attn_norm
     EMIT_Q  k_rmsnorm_batch_f16_q38, 1, 1, 256, 48, 0x400
+    mov     [r12 + G_L0_NORM_QMD], rax
     mov     rcx, [r12 + G_ACT_VA]
     lea     r8, [rcx + ACT_XF16_OFF]
     mov     [rdx + 0x160], r8                   ; out_f16
@@ -4784,6 +4809,10 @@ q38_engine_init:
     test    r14d, r14d
     jnz     .b8_skip_l0norm
     EMIT_Q  k_rmsnorm_batch_f16_q38, 1, 1, 256, 48, 0x400
+    cmp     dword [rel g_building_b8], 1
+    jne     .b8_skip_save_l0
+    mov     [r12 + G_B8_L0_NORM_QMD], rax
+.b8_skip_save_l0:
     mov     rcx, [r12 + G_ACT_VA]
     lea     r8, [rcx + ACT_XF16_OFF]
     mov     [rdx + 0x160], r8
@@ -5804,6 +5833,9 @@ q38_engine_init:
     mov     dword [rel g_last_b8_patched_B], 0
     mov     dword [rel g_last_spec_patched_B], 0
     mov     dword [rel g_df2_call_seq], 0
+    call    q38_vision_init
+    test    rax, rax
+    js      .init_fail
 
 %ifdef PROFILE_QMD
     mov     eax, [rel g_prof_marks + 8*4]
@@ -5874,6 +5906,26 @@ q38_forward_batch:
 %ifdef PROFILE_QMD
     mov     dword [rel g_last_run_was_b8], 0
 %endif
+    ; Vision Layer-0 splice (0.00 ns when text-only!)
+    mov     dword [rel g_vis_chunk_spliced], 0
+    cmp     dword [rel g_vis_active], 0
+    je      .pf_no_vis
+    mov     edi, ebp
+    mov     esi, r15d
+    call    vis_chunk_has_imgs
+    test    eax, eax
+    jz      .pf_no_vis
+    mov     edi, r15d
+    mov     esi, ebp
+    mov     edx, [rel g_call_seq]
+    mov     ecx, [rel g_conv_parity]
+    mov     r8d, [rel g_ce_call_seq]
+    mov     r9,  r14
+    call    vis_splice_chunk_both
+    test    eax, eax
+    js      .fb_ret
+    mov     dword [rel g_vis_chunk_spliced], 1
+.pf_no_vis:
 
     ; Q10c: Only recompute grid params when B != g_last_patched_B!
     cmp     r15d, [rel g_last_patched_B]
@@ -6285,12 +6337,20 @@ q38_forward_batch:
     xor     edi, edi
     call    gpu_set_active
     mov     rdi, [rel g_dev + G_CTRL_VA]
+    cmp     dword [rel g_vis_chunk_spliced], 0
+    je      .pf_sub0_norm
+    add     rdi, CTRL_PB_VIS_PF_OFF
+.pf_sub0_norm:
     mov     esi, 8
     call    gpu_submit_compute
 
     mov     edi, 1
     call    gpu_set_active
     mov     rdi, [rel g_dev + G_STRIDE + G_CTRL_VA]
+    cmp     dword [rel g_vis_chunk_spliced], 0
+    je      .pf_sub1_norm
+    add     rdi, CTRL_PB_VIS_PF_OFF
+.pf_sub1_norm:
     mov     esi, 8
     call    gpu_submit_compute
 
@@ -6377,6 +6437,25 @@ q38_forward_batch:
 %ifdef PROFILE_QMD
     mov     dword [rel g_last_run_was_b8], 1
 %endif
+    mov     dword [rel g_vis_chunk_spliced], 0
+    cmp     dword [rel g_vis_active], 0
+    je      .b8_no_vis
+    mov     edi, ebp
+    mov     esi, r15d
+    call    vis_chunk_has_imgs
+    test    eax, eax
+    jz      .b8_no_vis
+    mov     edi, r15d
+    mov     esi, ebp
+    mov     edx, [rel g_call_seq]
+    mov     ecx, [rel g_conv_parity]
+    xor     r8d, r8d
+    mov     r9,  r14
+    call    vis_splice_chunk_both
+    test    eax, eax
+    js      .fb_ret
+    mov     dword [rel g_vis_chunk_spliced], 1
+.b8_no_vis:
     cmp     r15d, [rel g_last_b8_patched_B]
     je      .b8_skip_pre
     lea     r9d, [r15d + 3]
@@ -6462,14 +6541,24 @@ q38_forward_batch:
     xor     edi, edi
     call    gpu_set_active
     mov     rdi, [rel g_dev + G_CTRL_VA]
-    add     rdi, CTRL_PB_B8_OFF
+    mov     rax, CTRL_PB_B8_OFF
+    cmp     dword [rel g_vis_chunk_spliced], 0
+    je      .b8_sub0_ok
+    mov     rax, CTRL_PB_VIS_B8_OFF
+.b8_sub0_ok:
+    add     rdi, rax
     mov     esi, 8
     call    gpu_submit_compute
 
     mov     edi, 1
     call    gpu_set_active
     mov     rdi, [rel g_dev + G_STRIDE + G_CTRL_VA]
-    add     rdi, CTRL_PB_B8_OFF
+    mov     rax, CTRL_PB_B8_OFF
+    cmp     dword [rel g_vis_chunk_spliced], 0
+    je      .b8_sub1_ok
+    mov     rax, CTRL_PB_VIS_B8_OFF
+.b8_sub1_ok:
+    add     rdi, rax
     mov     esi, 8
     call    gpu_submit_compute
 
@@ -6525,17 +6614,23 @@ q38_forward_batch:
 ; Helper: get_ts(edi = mark_id) -> rax = u64 GPU nanosecond timestamp
 get_prof_ts:
     mov     edx, [rel g_last_run_was_b8]
+    cmp     edx, 2
+    je      .gpt_spec
+    test    edi, edi
+    jnz     .gpt_m_ok
+    cmp     dword [rel g_vis_chunk_spliced], 0
+    je      .gpt_m_ok
+    mov     edi, 1                              ; QMD 0 skipped on visual splice -> anchor at L0 norm
+.gpt_m_ok:
     cmp     edx, 0
     je      .gpt_pf
-    cmp     edx, 1
-    je      .gpt_b8
+    lea     rcx, [rel g_prof_b8_marks]
+    jmp     .gpt_rd
+.gpt_spec:
     lea     rcx, [rel g_prof_spec_marks]
     jmp     .gpt_rd
 .gpt_pf:
     lea     rcx, [rel g_prof_marks]
-    jmp     .gpt_rd
-.gpt_b8:
-    lea     rcx, [rel g_prof_b8_marks]
 .gpt_rd:
     mov     eax, [rcx + rdi*4]
     shl     rax, 4
@@ -6864,3 +6959,5 @@ q38_dump_gdn_state:
 %endif
 
 %include "dflash2_runtime.inc"
+%include "vision_runtime.inc"
+%include "vision_engine.inc"
