@@ -39,8 +39,8 @@ build/gfx803_kernels.bin build/gfx803_kernels.inc: $(GFX803_SRC) ../tools/build_
 build/gfx803_tests.bin: build/gfx803_kernels.inc ../tools/gfx803_testpack.py
 	python3 ../tools/gfx803_testpack.py build/gfx803_kernels.inc $@
 
-build/BOOTX64.EFI: loader.asm $(wildcard *.inc ui/*.inc $(DRV_DIR)/* drivers/nvidia_ga10x/*.asm tests/*.inc) $(NET_DEPS) $(POLARIS_FW) build/gfx803_kernels.bin build/gfx803_kernels.inc build/gfx803_tests.bin
-	nasm -Wall -Werror $(BAREMETAL_DEFINES) $(NASMFLAGS) -f bin $< -o $@
+build/BOOTX64.EFI: loader.asm $(wildcard *.inc ui/*.inc $(DRV_DIR)/* drivers/nvidia_ga10x/*.asm tests/*.inc) $(NET_DEPS) $(POLARIS_FW) build/gfx803_kernels.bin build/gfx803_kernels.inc build/gfx803_tests.bin build/nasm.flags
+	nasm -Wall -Werror -w-reloc-abs-dword -w-reloc-abs-qword $(BAREMETAL_DEFINES) $(NASMFLAGS) -f bin $< -o $@
 else
 all: build/BOOTX64.EFI build/libgpu.so
 endif
@@ -54,12 +54,11 @@ build/manifest.inc: tests/fixtures.py $(MODEL) $(FIRMWARE) | build
 build/ga102_blobs.inc: tests/extract_ga102_blobs.py | build
 	python3 $< "$(NVIDIA)" $@
 
-NET_DEPS := $(wildcard hal/*.inc drivers/net_e1000/*.inc net/*.inc)
 OS_DEPS := $(wildcard os/*.inc)
 
 .PHONY: build/nasm.flags.force
 build/nasm.flags: build/nasm.flags.force | build
-	@printf '%s\n' '$(NASMFLAGS)' > $@.tmp
+	@printf '%s\n' '$(TARGET) $(BAREMETAL_DEFINES) $(NASMFLAGS)' > $@.tmp
 	@cmp -s $@ $@.tmp 2>/dev/null && rm -f $@.tmp || mv -f $@.tmp $@
 
 ifneq ($(GPU_DRIVER),amd_polaris10)

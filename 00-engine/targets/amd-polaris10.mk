@@ -1,6 +1,7 @@
 # Target profile: AMD Polaris 10/20/30 (Ellesmere, GCN4, gfx803)
 # Target SKUs: RX 470/480/570/580/590 (67DF), RX 580 2048SP (6FDF), Pro WX 7100 (67C4), WX 5100 (67C7)
-# Status: BARE-METAL M2 BRING-UP (UEFI). No Linux-static userland and no LLM kernel pack yet.
+# Status: BARE-METAL BRING-UP (UEFI): one card at its boot clocks, HAL and the gfx803 kernel test pack.
+#   No Linux-static userland and no engine yet.
 # Notes:
 #   - The UEFI GOP option ROM posts the ASIC; the driver direct-loads RLC + MEC microcode,
 #     programs one MEC HQD (no KIQ/HWS, VMID 0) and runs a hand-encoded gfx803 smoke kernel.
@@ -14,3 +15,4 @@ GPU_DRIVER        := amd_polaris10
 GSP_FIRMWARE      ?=
 AMD_FW_DIR        ?= /lib/firmware/amdgpu
 BAREMETAL_DEFINES := -DGPU_TARGET_POLARIS
+UNPORTED_BINS     := asm-llm-gpu qwen35 multi-arch asm-llm-server llm-asm asm-llm-gpu-os
