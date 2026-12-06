@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
-# Repeat test on the prompts that exposed the SM120 batched-prefill races in
+# Smoke test: repeats the prompts that exposed the SM120 batched-prefill races in
 # PORTING_SM120.md 3.4, 3.6 and 3.7. They showed only on Qwen3-4B-Q4_K_M, as a changed
 # token stream or an Xid 13 in 1 of 5 to 1 of 780 prefills, so one run proves nothing.
+# A PASS means these RUNS + TURNS prefills did not reproduce them, not that the races
+# are gone: other prompts, models and chunk shapes are not covered.
 #
 # usage: test_prefill_repeat.sh ENGINE MODEL [RUNS] [TURNS]
 #   1. RUNS greedy 64-token runs of the 25-sentence prompt (one prefill chunk):
@@ -68,5 +70,5 @@ else
     echo "Xid check skipped: '$DMESG' cannot read the kernel log (try DMESG=\"sudo -n dmesg\")"
 fi
 
-if [ "$fail" -eq 0 ]; then echo "[PASS] test_prefill_repeat"; else echo "[FAIL] test_prefill_repeat"; fi
+if [ "$fail" -eq 0 ]; then echo "[PASS] test_prefill_repeat (smoke test)"; else echo "[FAIL] test_prefill_repeat"; fi
 exit "$fail"

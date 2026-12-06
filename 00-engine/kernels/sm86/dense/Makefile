@@ -87,7 +87,7 @@ test-hello: $(BUILD)/nvrm.o | $(BUILD)
 	$(LD) $(LDFLAGS) -o $(BUILD)/test_hello $(BUILD)/nvrm.o $(BUILD)/test_hello.o
 	$(BUILD)/test_hello
 
-# GPU repeat test on the prompts behind PORTING_SM120.md 3.4-3.7, about 80 seconds:
+# GPU smoke test: repeats the prompts behind PORTING_SM120.md 3.4-3.7, about 80 seconds:
 #   make test-prefill-repeat SASS_DEFINES=-DSASS_SM120 MODEL=Qwen3-4B-Q4_K_M.gguf [RUNS=40 TURNS=1000]
 test-prefill-repeat: RUNS ?= 40
 test-prefill-repeat: TURNS ?= 1000
