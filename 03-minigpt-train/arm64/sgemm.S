@@ -305,8 +305,8 @@ tp_sgemm_nt:
     add     x6, x5, #4
     add     x7, x6, #4                  /* x23 keeps M*4 (ASTEP) */
 .Lk_ptrs:
-    stp     x4, x5, [sp, #112]
-    stp     x6, x7, [sp, #128]
+    /* x4-x7 (A row pointers) stay live in registers across .Lk_loop —
+       wave-12: the per-iteration ldp/stp round-trip was redundant */
     /* B start = B + c0*4 */
     ldr     x10, [sp, #104]
     lsl     x10, x10, #2
@@ -343,8 +343,6 @@ tp_sgemm_nt:
     cbz     x20, .Lk_store
     ld1     {v16.4s, v17.4s}, [x21]
     add     x21, x21, x22
-    ldp     x4, x5, [sp, #112]
-    ldp     x6, x7, [sp, #128]
     ldr     s18, [x4]
     ldr     s19, [x5]
     ldr     s20, [x6]
@@ -367,8 +365,6 @@ tp_sgemm_nt:
     add     x5, x5, x23
     add     x6, x6, x23
     add     x7, x7, x23
-    stp     x4, x5, [sp, #112]
-    stp     x6, x7, [sp, #128]
     sub     x20, x20, #1
     b       .Lk_loop
 .Lk_store:
