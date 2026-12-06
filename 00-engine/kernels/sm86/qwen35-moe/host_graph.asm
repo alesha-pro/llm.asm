@@ -1196,7 +1196,7 @@ emit_fast_gemv:
     jmp .done
 
 .try_q5k:
-    cmp qword [batch],16
+    cmp qword [batch],PF_BATCH_MIN
     jb .try_q5k_gemv
     mov eax,[rbx+tensor.n]
     test eax,63
@@ -1271,7 +1271,7 @@ emit_fast_gemv:
     jmp .done
 
 .try_q6k:
-    cmp qword [batch],16
+    cmp qword [batch],PF_BATCH_MIN
     jb .try_q6k_dec
     mov eax,[rbx+tensor.n]
     test eax,63
@@ -1425,6 +1425,9 @@ emit_fast_gemv:
     jmp .done
 
 .try_bf16:
+%ifdef GPU_GFX803
+    jmp .fallback                   ; no HMMA: the generic GEMV, grid y = batch
+%endif
     cmp qword [batch],2
     jb .fallback
     mov eax,[rbx+tensor.n]
@@ -2998,7 +3001,7 @@ forward:
     mov eax,[g8_max_batch]
     cmp byte [is_qwen4],0
     je .g8_lim
-    mov eax,1
+    mov eax,[g8_q4_batch]
 .g8_lim:
     cmp edx,eax
     jbe .g8_one
