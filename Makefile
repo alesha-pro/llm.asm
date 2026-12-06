@@ -3,6 +3,7 @@
 # macOS  : Apple ld/objcopy only targets Mach-O; use LLVM (ld.lld, llvm-objcopy) or mold.
 UNAME_S := $(shell uname -s)
 UNAME_M := $(shell uname -m)
+CPUCOUNT := $(shell sysctl -n hw.physicalcpu)
 
 #Default to using kvm if we are running on Linux and the architecture is x86_64.
 QEMU_ACCEL := "-enable-kvm -cpu host"
@@ -85,7 +86,7 @@ endif
 endif
 MODEL   ?= models/qwen3-0.6b-q8_0.asmbin
 DATA    ?= data/tinyshakespeare.txt
-SMP     ?= 16
+SMP     ?= $(shell sysctl -n hw.physicalcpu)
 RAM     ?= 2G
 CMDLINE ?=
 CHAT_SESSIONS ?= 1
