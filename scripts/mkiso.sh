@@ -16,6 +16,7 @@ CMDLINE="${4:-}"
 # Optional second GRUB entry (e.g. KERNEL2=build/asm-llm-os-qwen35.elf MODEL2=models/qwen35-2b-q8_0-v3.asmbin): shows a 5 s menu.
 KERNEL2="${KERNEL2:-}"
 MODEL2="${MODEL2:-}"
+UNAME_S="$(uname -s)"
 
 if [[ ! -f "$KERNEL_ELF" ]]; then
     echo "error: kernel not found: $KERNEL_ELF" >&2
@@ -97,11 +98,20 @@ set prefix=($root)/boot/grub
 configfile ($root)/boot/grub/grub.cfg
 EOF
 
+
+if [ "$UNAME_S" = "Darwin" ]; then
+x86_64-elf-grub-mkstandalone \
+    -O x86_64-efi \
+    -o "$WORK_DIR/efi_tree/EFI/BOOT/BOOTX64.EFI" \
+    --modules="part_gpt part_msdos iso9660 fat multiboot normal serial terminal search search_fs_file configfile efi_gop" \
+    "boot/grub/grub.cfg=$WORK_DIR/embed.cfg"
+else
 grub-mkstandalone \
     -O x86_64-efi \
     -o "$WORK_DIR/efi_tree/EFI/BOOT/BOOTX64.EFI" \
     --modules="part_gpt part_msdos iso9660 fat multiboot normal serial terminal search search_fs_file configfile efi_gop" \
     "boot/grub/grub.cfg=$WORK_DIR/embed.cfg"
+fi
 
 # Create minimal FAT16 EFI System Partition image (zero root, zero mtools needed)
 EFI_IMG="$ISO_ROOT/boot/efiboot.img"
