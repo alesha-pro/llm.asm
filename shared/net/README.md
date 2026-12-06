@@ -41,6 +41,7 @@ The rules a driver follows:
 |---|---|---|
 | `r8169.asm` | Realtek RTL8168g / 8111g (XID 0x4c0), RTL8168gu (0x509), RTL8168h / 8111h / 8168M (0x541, 0x6c0) | 8168g on real hardware: gigabit link, ping. gu and h use the Linux sequences, never run on a chip |
 | `e1000.asm` | Intel 8254x family (QEMU's `-device e1000`), 82574L IDs | QEMU only |
+| `rtl8139.asm` | RTL8139 and register-compatible clones (10/100, port I/O only) | QEMU only |
 
 ## What a consumer provides
 

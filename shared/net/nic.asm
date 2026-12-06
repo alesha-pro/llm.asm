@@ -113,6 +113,7 @@ align 8
 nic_drivers:
 NIC r8169, 1
 NIC e1000, 1
+NIC rtl8139, 1
 nic_drivers_end:
 
 section .bss
