@@ -112,6 +112,7 @@ section .rodata
 align 8
 nic_drivers:
 NIC r8169, 1
+NIC e1000, 1
 nic_drivers_end:
 
 section .bss
