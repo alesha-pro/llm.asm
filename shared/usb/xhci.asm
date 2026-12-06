@@ -10,7 +10,8 @@
 ;
 ; Public API:
 ;   int  xhci_start(uint32 tsc_mhz /*edi, 0 = unknown*/)
-;                        bring up all controllers and enumerate; eax = devices claimed
+;                        bring up all controllers and enumerate; eax = devices claimed.
+;                        Only the first call does the work (every driver's init may call it).
 ;   void xhci_poll(void) drain xHCI events and call the drivers' callbacks;
 ;                        safe from a timer ISR (re-entrancy guard inside)
 ;   plus the driver calls listed in xhci.inc
@@ -74,6 +75,7 @@ global xhci_poll
 global xhci_ctrl
 global xhci_configure
 global xhci_submit
+global xhci_kick
 global xhci_cfgdesc
 extern pml4_table
 extern xhci_drivers
@@ -1074,7 +1076,10 @@ port_addr:                              ; eax = port (1-based) -> rax = PORTSC a
 ; xhci_start: scan PCI for xHCI (class 0C/03/30), bring up each
 ; ---------------------------------------------------------------------------
 xhci_start:
+    cmp     byte [rel g_started], 0
+    jne     .have                       ; already running: keep the rate the first call gave
     mov     [rel g_tscmhz], edi         ; TSC cycles per us (0 = unknown: port 0x80 delays)
+.have:
     push    rbx
     push    rbp
     push    r12
@@ -1082,6 +1087,8 @@ xhci_start:
     push    r14
     push    r15
     cld
+    cmp     byte [rel g_started], 0     ; a second call (another class driver's init): nothing to redo
+    jne     .done
     mov     dword [rel g_nctrl], 0
     xor     r12d, r12d                  ; bus
 .bus:
@@ -1154,6 +1161,7 @@ xhci_start:
     cmp     r12d, 256
     jb      .bus
 .done:
+    mov     byte [rel g_started], 1
     xor     r12d, r12d
     xor     eax, eax
 .cnt:
@@ -1371,6 +1379,18 @@ xhci_ctrl:                              ; rdi = dev, rsi = setup, rdx = buf, ecx
     pop     rbx
     ret
 
+; xhci_kick: rdi = dev, esi = ep index. Ring the endpoint's doorbell again without queuing
+; anything. A real controller keeps polling an endpoint whose transfer the device NAKed;
+; QEMU's xHCI model parks it until the next doorbell.
+xhci_kick:
+    imul    eax, esi, EPSZ
+    mov     ecx, [rdi + D_EP + rax + EP_DCI]
+    mov     rax, [rdi + D_CTRL]
+    mov     rax, [rax + S_DB]
+    mov     edx, [rdi + D_SLOT]
+    mov     [rax + rdx*4], ecx
+    ret
+
 xhci_submit:                            ; rdi = dev, esi = ep index, rdx = buf, ecx = len
     push    rbx
     push    r14
@@ -1586,6 +1606,7 @@ g_cb:           resb CB_SIZE * MAXCTRL
 alignb 8
 g_nctrl:        resd 1
 g_busy:         resb 1
+g_started:      resb 1
 alignb 4096
 usbmmio_pdpt:   resb 4096
 usbmmio_pd:     resb 4096

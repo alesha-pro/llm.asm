@@ -19,6 +19,8 @@
 ;                            Endpoint command and SET_CONFIGURATION; 0 = ok
 ;   void xhci_submit(dev, ep /*esi, index into the eps table*/, buf /*rdx*/, len /*ecx*/)
 ;                            queue one transfer (IN or OUT by the endpoint's direction)
+;   void xhci_kick(dev, ep /*esi*/)
+;                            ring the endpoint's doorbell again (nothing new queued)
 ; and set `[dev + D_CB]` to a callback
 ;   void cb(dev /*rdi*/, ep /*esi*/, cc /*edx: xHCI completion code, 1 / 13 = ok*/,
 ;           bytes /*ecx: bytes transferred*/)
