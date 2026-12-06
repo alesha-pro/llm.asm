@@ -3,7 +3,7 @@
 ; Row: dw src_bit, dw dst_bit, db width, db shift (dst = src >> shift)
 %define QMD5_SIZE               384
 %define QMD5_ROWS               90
-%define QMD5_DEP0_PTR_BIT       384
+%define QMD5_DEP0_PTR_BIT       384   ; width 32
 %define QMD5_MAJOR_BIT          468   ; width 4, value 5
 %define QMD5_TYPE_BIT           151   ; width 3, GRID_CTA = 2
 %define QMD5_REGS_BIT           1128  ; width 9

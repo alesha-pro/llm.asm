@@ -171,7 +171,8 @@ def main():
     for _, _, w, _, c in rows:
         assert w <= 56, c  # nvrm.asm moves each field through one unaligned qword
 
-    dep = at(v5, "DEPENDENT_QMD0_POINTER")
+    dep, depw = at(v5, "DEPENDENT_QMD0_POINTER")
+    assert dep % 8 == 0 and depw == 32, "nvrm.asm adds the chain delta through one dword"
     regs, rw = at(v5, "REGISTER_COUNT")
     assert regs % 8 == 0 and rw <= 16, "nvrm.asm patches REGISTER_COUNT through one aligned word"
     major, mw = at(v5, "QMD_MAJOR_VERSION")
@@ -181,7 +182,7 @@ def main():
     print("; Row: dw src_bit, dw dst_bit, db width, db shift (dst = src >> shift)")
     print(f"%define QMD5_SIZE               384")
     print(f"%define QMD5_ROWS               {len(rows)}")
-    print(f"%define QMD5_DEP0_PTR_BIT       {dep[0]}")
+    print(f"%define QMD5_DEP0_PTR_BIT       {dep}   ; width {depw}")
     print(f"%define QMD5_MAJOR_BIT          {major}   ; width {mw}, value 5")
     print(f"%define QMD5_TYPE_BIT           {qtype}   ; width {tw}, GRID_CTA = 2")
     print(f"%define QMD5_REGS_BIT           {regs}  ; width {rw}")
