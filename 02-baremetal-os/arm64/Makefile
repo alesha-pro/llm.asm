@@ -17,7 +17,13 @@ math.o: $(ARM64_SHARED)math.S
 matmul.o: $(ARM64_SHARED)matmul.S
 	$(AS) $(ASFLAGS) $< -o $@
 
-kernel.elf: boot.o kernel.o math.o matmul.o
+transformer.o: $(ARM64_SHARED)transformer.S
+	$(AS) $(ASFLAGS) $< -o $@
+
+tokenizer.o: $(ARM64_SHARED)tokenizer.S
+	$(AS) $(ASFLAGS) $< -o $@
+
+kernel.elf: boot.o kernel.o math.o matmul.o transformer.o tokenizer.o
 	$(LD) -T linker.ld -o $@ $^
 
 qemu-run: kernel.elf

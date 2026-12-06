@@ -29,6 +29,8 @@
  *     computes real Q/K/V for token 0; lesson baked into rotchk: AArch64
  *     integer eor/adrp never touch flags — comparisons need cmp/cmn/tst.
  * ========================================================================= */
+.include "constants.inc"
+
 .section .text
 .globl kernel_main
 
@@ -353,7 +355,7 @@ kernel_main:
     add     x0, x0, :lo12:msg_nl
     bl      write_cstr_raw
     /* one secondary released (CPU_ON target 1) -> 2 online cores; the
-     * worker loop and tp_matmul_q8_0 read this.  Set BEFORE sec_go so the
+     * worker loop and tp_matmul_q8_0_range read this.  Set BEFORE sec_go so the
      * AP sees N=2 when it wakes.  (Extend when more cores are released.) */
     adrp    x0, smp_n_threads
     add     x0, x0, :lo12:smp_n_threads
@@ -782,7 +784,7 @@ kernel_main:
     ldr     w3, [x4, #16]                 /* 32-bit — see note above */
     mov     x4, xzr
     mov     x5, #16
-    bl      tp_matmul_q8_0            /* round-92: SMP pool, drop-in for matmul_q8_0_range */
+    bl      tp_matmul_q8_0_range            /* round-92: SMP pool, drop-in for matmul_q8_0_range */
     /* rotsum k_buf3 (64 bytes) */
     adrp    x0, k_buf3
     add     x0, x0, :lo12:k_buf3
@@ -928,7 +930,7 @@ kernel_main:
     ldr     w3, [x4, #16]
     mov     x4, xzr
     mov     x5, #2048
-    bl      tp_matmul_q8_0
+    bl      tp_matmul_q8_0_range
     adrp    x0, k_buf4
     add     x0, x0, :lo12:k_buf4
     mov     x1, #8192
@@ -952,7 +954,7 @@ kernel_main:
     ldr     w3, [x4, #16]
     mov     x4, xzr
     mov     x5, #1024
-    bl      tp_matmul_q8_0
+    bl      tp_matmul_q8_0_range
     adrp    x0, k_buf5
     add     x0, x0, :lo12:k_buf5
     mov     x1, #4096
@@ -976,7 +978,7 @@ kernel_main:
     ldr     w3, [x4, #16]
     mov     x4, xzr
     mov     x5, #1024
-    bl      tp_matmul_q8_0
+    bl      tp_matmul_q8_0_range
     adrp    x0, k_buf6
     add     x0, x0, :lo12:k_buf6
     mov     x1, #4096
@@ -1106,7 +1108,7 @@ kernel_main:
     ldr     w3, [x4, #16]
     mov     x4, xzr
     mov     x5, #3072
-    bl      tp_matmul_q8_0
+    bl      tp_matmul_q8_0_range
     adrp    x0, k_buf7
     add     x0, x0, :lo12:k_buf7
     mov     x1, #12288
@@ -1128,7 +1130,7 @@ kernel_main:
     ldr     w3, [x4, #16]
     mov     x4, xzr
     mov     x5, #3072
-    bl      tp_matmul_q8_0
+    bl      tp_matmul_q8_0_range
     adrp    x0, k_buf8
     add     x0, x0, :lo12:k_buf8
     mov     x1, #12288
@@ -1217,7 +1219,7 @@ kernel_main:
     mov     x3, #2048
     mov     x4, xzr
     mov     x5, #1024
-    bl      tp_matmul_q8_0
+    bl      tp_matmul_q8_0_range
     adrp    x0, k_buf9
     add     x0, x0, :lo12:k_buf9
     mov     x1, #4096
@@ -1327,7 +1329,7 @@ kernel_main:
     ldr     w3, [x4, #16]
     mov     x4, xzr
     mov     x5, #3072
-    bl      tp_matmul_q8_0
+    bl      tp_matmul_q8_0_range
     adrp    x4, g_dbg1
     add     x4, x4, :lo12:g_dbg1
     ldr     x0, [x4, #32]
@@ -1342,7 +1344,7 @@ kernel_main:
     ldr     w3, [x4, #16]
     mov     x4, xzr
     mov     x5, #3072
-    bl      tp_matmul_q8_0
+    bl      tp_matmul_q8_0_range
     /* silu_mul(gate=k_buf7, up=k_buf8, 3072) — in place over k_buf7 */
     adrp    x0, k_buf7
     add     x0, x0, :lo12:k_buf7
@@ -1376,7 +1378,7 @@ kernel_main:
     mov     x3, #3072
     mov     x4, xzr
     mov     x5, #1024
-    bl      tp_matmul_q8_0
+    bl      tp_matmul_q8_0_range
     adrp    x0, k_buf9
     add     x0, x0, :lo12:k_buf9
     mov     x1, #4096
@@ -1522,7 +1524,7 @@ kernel_main:
     ldr     w3, [x4, #16]
     mov     x4, xzr
     mov     x5, #2048
-    bl      tp_matmul_q8_0
+    bl      tp_matmul_q8_0_range
     mov     x0, x25
     ldr     x6, =2237440
     add     x0, x0, x6
@@ -1533,7 +1535,7 @@ kernel_main:
     ldr     w3, [x4, #16]
     mov     x4, xzr
     mov     x5, #1024
-    bl      tp_matmul_q8_0
+    bl      tp_matmul_q8_0_range
     mov     x0, x25
     ldr     x6, =3351552
     add     x0, x0, x6
@@ -1544,7 +1546,7 @@ kernel_main:
     ldr     w3, [x4, #16]
     mov     x4, xzr
     mov     x5, #1024
-    bl      tp_matmul_q8_0
+    bl      tp_matmul_q8_0_range
     /* 4. per-head QK RMSNorm: 16 q-heads over k_buf4 (w=+4096), 8 k-heads over
        k_buf5 (w=+4608); in place, n=128. rope at pos 0 is the identity (proven
        by stage 4's bit-exact check), so it is skipped here. */
@@ -1728,7 +1730,7 @@ kernel_main:
     mov     x3, #2048
     mov     x4, xzr
     mov     x5, #1024
-    bl      tp_matmul_q8_0
+    bl      tp_matmul_q8_0_range
     adrp    x0, k_buf1
     add     x0, x0, :lo12:k_buf1
     adrp    x1, k_buf9
@@ -1767,7 +1769,7 @@ kernel_main:
     ldr     w3, [x4, #16]
     mov     x4, xzr
     mov     x5, #3072
-    bl      tp_matmul_q8_0
+    bl      tp_matmul_q8_0_range
     mov     x0, x25
     ldr     x6, =10036224
     add     x0, x0, x6
@@ -1778,7 +1780,7 @@ kernel_main:
     ldr     w3, [x4, #16]
     mov     x4, xzr
     mov     x5, #3072
-    bl      tp_matmul_q8_0
+    bl      tp_matmul_q8_0_range
     /* 9. silu_mul in place over k_buf7, quantize at K=3072, down, residual 2 */
     adrp    x0, k_buf7
     add     x0, x0, :lo12:k_buf7
@@ -1798,7 +1800,7 @@ kernel_main:
     mov     x3, #3072
     mov     x4, xzr
     mov     x5, #1024
-    bl      tp_matmul_q8_0
+    bl      tp_matmul_q8_0_range
     adrp    x0, k_buf1
     add     x0, x0, :lo12:k_buf1
     adrp    x1, k_buf9
@@ -1917,7 +1919,7 @@ kernel_main:
     ldr     w3, [x4, #16]
     mov     x4, xzr
     ldr     x5, =151936
-    bl      tp_matmul_q8_0
+    bl      tp_matmul_q8_0_range
     adrp    x0, k_logits
     add     x0, x0, :lo12:k_logits
     ldr     x1, =607744
@@ -1955,16 +1957,57 @@ kernel_main:
     adrp    x0, msg_nl
     add     x0, x0, :lo12:msg_nl
     bl      write_cstr_raw
-    b       .repl_prompt
+    b       .engine_smoke
 .s8_tok1_done:
     adrp    x0, msg_t1ok
     add     x0, x0, :lo12:msg_t1ok
     bl      write_cstr_raw
-    b       .repl_prompt
+    b       .engine_smoke
 
 .s7_final_err:
     adrp    x0, msg_stg7_err
     add     x0, x0, :lo12:msg_stg7_err
+    bl      write_cstr_raw
+    adrp    x0, msg_nl
+    add     x0, x0, :lo12:msg_nl
+    bl      write_cstr_raw
+    b       .repl_prompt
+
+    /* round-94: engine smoke test — reached only from the stage-7 success
+     * path.  Bind g_ctx to the resident .asmbin (engine_init_bare), run ONE
+     * transformer_forward (token 0, pos 0, compute logits) through the
+     * SHARED transformer.S path, then argmax the logits.  Printing the same
+     * token the inline stage-7 just produced (12478) proves the g_ctx
+     * binding + the tp_matmul/tp_gqa glue + transformer_forward +
+     * gqa_attn_range all work bare-metal.  Falls through into the REPL. */
+.engine_smoke:
+    bl      engine_init_bare
+    cbnz    x0, .smoke_init_err
+    adrp    x0, msg_engine_ok
+    add     x0, x0, :lo12:msg_engine_ok
+    bl      write_cstr_raw
+    mov     x0, xzr                       /* token_id = 0 */
+    mov     x1, xzr                       /* pos = 0 */
+    mov     x2, #1                        /* compute_logits */
+    bl      transformer_forward
+    adrp    x19, g_ctx
+    add     x19, x19, :lo12:g_ctx
+    ldr     x0, [x19, #CTX_BUF_LOGITS]
+    ldr     x1, [x19, #CTX_VOCAB_SIZE]
+    bl      argmax_f32
+    mov     x20, x0                       /* predicted token */
+    adrp    x0, msg_tok
+    add     x0, x0, :lo12:msg_tok
+    bl      write_cstr_raw
+    mov     x0, x20
+    bl      print_u64_raw
+    adrp    x0, msg_nl
+    add     x0, x0, :lo12:msg_nl
+    bl      write_cstr_raw
+    b       .repl_prompt
+.smoke_init_err:
+    adrp    x0, msg_engine_err
+    add     x0, x0, :lo12:msg_engine_err
     bl      write_cstr_raw
     adrp    x0, msg_nl
     add     x0, x0, :lo12:msg_nl
@@ -2204,15 +2247,15 @@ secondary_entry:
 .worker_halt:
     b       .worker_halt
 
-/* tp_matmul_q8_0(W, x, out, K, r0, r1) — DROP-IN for matmul_q8_0_range
+/* tp_matmul_q8_0_range(W, x, out, K, r0, r1) — DROP-IN for matmul_q8_0_range
  * (identical ABI): out[r0..r1) = W[r0..r1) . x (quantized x in the
  * q8_xq/q8_xs globals), splitting [r0, r1) across smp_n_threads cores via
  * the generation spin-barrier.  Single core: direct tail-call.  The x
  * argument is ignored (globals hold x), matching matmul_q8_0_range.  The
  * x86 tp_matmul_q8_0 uses (W,x,out,M,K); this arm64 version keeps the
  * matmul_q8_0_range (K,r0,r1) ABI so every call site is a one-word retarget. */
-.globl tp_matmul_q8_0
-tp_matmul_q8_0:
+.globl tp_matmul_q8_0_range
+tp_matmul_q8_0_range:
     adrp    x6, smp_n_threads
     add     x6, x6, :lo12:smp_n_threads
     ldr     x6, [x6]
@@ -2288,13 +2331,322 @@ tp_matmul_q8_0:
     ldp     x19, x20, [sp], #48
     ret
 
+/* =====================================================================
+ * round-94: 02 chat foundation — bare-metal glue letting this kernel link
+ * the SHARED transformer.S + tokenizer.S (the objects 01-qwen3 links for
+ * its Linux chat).  02 already proves a full token-0 prefill inline
+ * (stage 7 above); the missing piece was the interactive chat — an
+ * arbitrary-prompt prefill + streaming decode + multi-turn KV — which
+ * transformer_forward provides once g_ctx is bound to the model.
+ *
+ * transformer.S calls symbols a Linux build resolves from syscalls.S /
+ * threads.S, neither of which 02 links:
+ *   tp_matmul_q8_0(W,x,out,M,K)  5-arg threads.S ABI.  02's own SMP matmul
+ *       keeps the (W,x,out,K,r0,r1) matmul_q8_0_range ABI and was renamed
+ *       tp_matmul_q8_0_range; the 5-arg entry below quantizes x into
+ *       q8_xq/q8_xs, then runs the full [0,M) range through it.
+ *   tp_gqa_attn(base,pos,packed,n_heads)  single-core: gqa_attn_range takes
+ *       (base,pos,packed,h0,h1), so run the whole head range [0,n_heads).
+ *   str_len(s)                   tokenizer.S needs it; syscalls.S absent.
+ *   sys_*                        model_init's open/fstat/mmap/close/munmap/
+ *       mmap_anon/write_all.  02 binds the .asmbin already in RAM and never
+ *       calls model_init, so these only have to resolve at link time.
+ * ===================================================================== */
+
+/* void tp_matmul_q8_0(W x0, x x1, out x2, M x3, K x4) — 5-arg ABI */
+    .globl tp_matmul_q8_0
+tp_matmul_q8_0:
+    stp     x19, x20, [sp, #-48]!
+    stp     x21, x22, [sp, #16]
+    stp     x23, x30, [sp, #32]
+    mov     x19, x0                   /* W */
+    mov     x20, x2                   /* out */
+    mov     x21, x3                   /* M */
+    mov     x22, x4                   /* K */
+    mov     x0, x1                    /* x */
+    mov     x1, x22                   /* K */
+    bl      quantize_x_q8_0           /* -> q8_xq / q8_xs globals */
+    mov     x0, x19                   /* W */
+    mov     x2, x20                   /* out */
+    mov     x3, x22                   /* K */
+    mov     x4, xzr                   /* r0 = 0 */
+    mov     x5, x21                   /* r1 = M */
+    bl      tp_matmul_q8_0_range      /* x argument ignored (globals hold x) */
+    ldp     x23, x30, [sp, #32]
+    ldp     x21, x22, [sp, #16]
+    ldp     x19, x20, [sp], #48
+    ret
+
+/* void tp_gqa_attn(base x0, pos x1, packed x2, n_heads x3) — single core */
+    .globl tp_gqa_attn
+tp_gqa_attn:
+    mov     x4, x3                    /* h1 = n_heads */
+    mov     x3, xzr                   /* h0 = 0 */
+    b       gqa_attn_range            /* whole head range in one call */
+
+/* uint64 str_len(const char *s x0) — tokenizer.S dependency */
+    .globl str_len
+str_len:
+    mov     x1, xzr
+.Lsl_lp:
+    ldrb    w2, [x0, x1]
+    cbz     w2, .Lsl_done
+    add     x1, x1, #1
+    b       .Lsl_lp
+.Lsl_done:
+    mov     x0, x1
+    ret
+
+/* model_init syscall stubs — never executed on the 02 path (the .asmbin is
+ * bound straight from RAM below); they only have to resolve at link time. */
+    .globl sys_openat_ro
+sys_openat_ro:
+    mov     x0, #-1
+    ret
+    .globl sys_fstat
+sys_fstat:
+    mov     x0, #-1
+    ret
+    .globl sys_mmap_file
+sys_mmap_file:
+    mov     x0, #-1
+    ret
+    .globl sys_mmap_anon
+sys_mmap_anon:
+    mov     x0, #-1
+    ret
+    .globl sys_munmap
+sys_munmap:
+    mov     x0, #0
+    ret
+    .globl sys_close
+sys_close:
+    mov     x0, #0
+    ret
+    .globl sys_write_all
+sys_write_all:
+    mov     x0, #0
+    ret
+
+/* abuf — arena buffer allocator, mirror of transformer.S:67.  x19 = g_ctx,
+ * x24 = running byte offset; stores the RELATIVE offset into the slot, the
+ * relocation pass in engine_init_bare adds the arena base. */
+    .macro abuf slot, sz
+    add     x24, x24, #63
+    bic     x24, x24, #63
+    str     x24, [x19, #\slot]
+    add     x24, x24, \sz
+    .endm
+
+/* ======================================================================
+ * int64 engine_init_bare(void)
+ * round-94: the 02 counterpart of transformer.S model_init minus the Linux
+ * file I/O.  The .asmbin is already resident at MODEL_RAM_BASE (qemu
+ * -device loader); this reads its header, fills every g_ctx CTX_* field,
+ * and carves the activation/KV arena from the free RAM directly above the
+ * model image (no mmap).  max_seq is clamped to CTX_MAX_SEQ_CAP so the KV
+ * cache fits the 1 GiB virt map.  Returns 0 on success, negative on error.
+ * ====================================================================== */
+    .equ CTX_MAX_SEQ_CAP, 512
+    .globl engine_init_bare
+engine_init_bare:
+    stp     x19, x20, [sp, #-64]!
+    stp     x21, x22, [sp, #16]
+    stp     x23, x24, [sp, #32]
+    stp     x29, x30, [sp, #48]
+    adrp    x19, g_ctx
+    add     x19, x19, :lo12:g_ctx
+    mov     x20, #MODEL_RAM_BASE
+    ldr     x21, [x20, #HDR_FILE_SIZE]        /* model size in RAM */
+
+    /* ---- scalar dimensions straight from the header ---- */
+    ldr     w8, [x20, #HDR_DIM]
+    str     x8, [x19, #CTX_DIM]
+    ldr     w8, [x20, #HDR_HIDDEN_DIM]
+    str     x8, [x19, #CTX_HIDDEN_DIM]
+    ldr     w8, [x20, #HDR_N_LAYERS]
+    str     x8, [x19, #CTX_N_LAYERS]
+    ldr     w8, [x20, #HDR_N_HEADS]
+    str     x8, [x19, #CTX_N_HEADS]
+    ldr     w8, [x20, #HDR_N_KV_HEADS]
+    str     x8, [x19, #CTX_N_KV_HEADS]
+    ldr     w8, [x20, #HDR_HEAD_DIM]
+    str     x8, [x19, #CTX_HEAD_DIM]
+    ldr     x8, [x19, #CTX_N_HEADS]
+    ldr     x9, [x19, #CTX_HEAD_DIM]
+    mul     x8, x8, x9
+    str     x8, [x19, #CTX_Q_DIM]
+    ldr     x8, [x19, #CTX_N_KV_HEADS]
+    mul     x8, x8, x9
+    str     x8, [x19, #CTX_KV_DIM]
+    ldr     w8, [x20, #HDR_VOCAB_SIZE]
+    str     x8, [x19, #CTX_VOCAB_SIZE]
+    ldr     w8, [x20, #HDR_MAX_SEQ_LEN]       /* clamp to the cap */
+    mov     x9, #CTX_MAX_SEQ_CAP
+    cmp     x8, x9
+    b.ls    .eib_ms_ok
+    mov     x8, x9
+.eib_ms_ok:
+    str     x8, [x19, #CTX_MAX_SEQ]
+    ldr     x8, [x20, #HDR_LAYER_STRIDE]
+    str     x8, [x19, #CTX_LAYER_STRIDE]
+    ldr     w8, [x20, #HDR_HT_MASK]
+    str     x8, [x19, #CTX_HT_MASK]
+    ldr     w8, [x20, #HDR_EOS_1]
+    str     x8, [x19, #CTX_EOS_1]
+    ldr     w8, [x20, #HDR_EOS_2]
+    str     x8, [x19, #CTX_EOS_2]
+    ldr     w8, [x20, #HDR_RMS_EPS]
+    str     w8, [x19, #CTX_RMS_EPS]
+    ldr     w8, [x20, #HDR_ROPE_THETA]
+    str     w8, [x19, #CTX_ROPE_THETA]
+    stp     x20, x21, [x19, #CTX_MMAP_BASE]   /* model base + size */
+
+    /* ---- fp16 scales (v2 checkpoint) ---- */
+    ldr     w10, [x20, #HDR_FLAGS]
+    tst     w10, #HDR_FLAG_FP16_SCALES
+    cset    w11, ne
+    ldr     w9, [x20, #HDR_VERSION]
+    cmp     w9, #ASMBIN_VERSION_V2
+    b.lo    .eib_fp16_done
+    mov     w11, #1                           /* v2 is always fp16 scales */
+.eib_fp16_done:
+    str     w11, [x19, #CTX_FP16_SCALES]
+    add     w12, w11, #3                      /* scale shift: 3 fp32 / 4 fp16 */
+    str     w12, [x19, #CTX_SCALE_SHIFT]
+    mov     x0, x11
+    bl      matmul_set_fp16
+
+    /* ---- tokenizer pointers (relative to the tokenizer section) ---- */
+    ldr     x10, [x20, #HDR_OFF_TOKENIZER]
+    add     x10, x10, x20                     /* tok_base */
+    ldr     x8, [x10, #TOKH_OFF_B2T]
+    add     x8, x8, x10
+    str     x8, [x19, #CTX_B2T_PTR]
+    ldr     x8, [x10, #TOKH_OFF_OFFSETS]
+    add     x8, x8, x10
+    str     x8, [x19, #CTX_TOK_OFFS_PTR]
+    ldr     x8, [x10, #TOKH_OFF_BYTES]
+    add     x8, x8, x10
+    str     x8, [x19, #CTX_TOK_BYTES_PTR]
+    ldr     x8, [x10, #TOKH_OFF_HT]
+    add     x8, x8, x10
+    str     x8, [x19, #CTX_HT_PTR]
+
+    /* ---- model tensor pointers ---- */
+    ldr     x8, [x20, #HDR_OFF_EMBED]
+    add     x8, x8, x20
+    str     x8, [x19, #CTX_EMB_PTR]
+    ldr     x8, [x20, #HDR_OFF_LAYERS]
+    add     x8, x8, x20
+    str     x8, [x19, #CTX_LAYERS_PTR]
+    ldr     x8, [x20, #HDR_OFF_FINAL_NORM]
+    add     x8, x8, x20
+    str     x8, [x19, #CTX_FINAL_NORM_PTR]
+
+    /* ---- arena layout: same buffer sequence/sizes as model_init ---- */
+    mov     x24, xzr
+    ldr     x8, [x19, #CTX_DIM]
+    lsl     x8, x8, #2
+    abuf    CTX_BUF_X, x8
+    abuf    CTX_BUF_XB, x8
+    ldr     x8, [x19, #CTX_Q_DIM]
+    lsl     x8, x8, #2
+    abuf    CTX_BUF_Q, x8
+    ldr     x8, [x19, #CTX_KV_DIM]
+    lsl     x8, x8, #2
+    abuf    CTX_BUF_K, x8
+    abuf    CTX_BUF_V, x8
+    ldr     x8, [x19, #CTX_Q_DIM]
+    lsl     x8, x8, #2
+    abuf    CTX_BUF_ATT_OUT, x8
+    ldr     x8, [x19, #CTX_N_HEADS]
+    ldr     x9, [x19, #CTX_MAX_SEQ]
+    mul     x8, x8, x9
+    lsl     x8, x8, #2
+    abuf    CTX_BUF_ATT_SCR, x8
+    ldr     x8, [x19, #CTX_HIDDEN_DIM]
+    lsl     x8, x8, #2
+    abuf    CTX_BUF_GATE, x8
+    abuf    CTX_BUF_UP, x8
+    ldr     x8, [x19, #CTX_VOCAB_SIZE]
+    lsl     x8, x8, #2
+    abuf    CTX_BUF_LOGITS, x8
+    abuf    CTX_BUF_PROBS, x8
+    ldr     x9, [x19, #CTX_HIDDEN_DIM]
+    ldr     x8, [x19, #CTX_Q_DIM]
+    cmp     x8, x9
+    csel    x8, x8, x9, hs
+    abuf    CTX_BUF_XQ, x8
+    lsr     x9, x8, #3
+    abuf    CTX_BUF_XS, x9
+    ldr     x8, [x19, #CTX_HEAD_DIM]
+    lsl     x8, x8, #2
+    abuf    CTX_BUF_INV_FREQ, x8
+    lsr     x8, x8, #1
+    abuf    CTX_BUF_COS, x8
+    abuf    CTX_BUF_SIN, x8
+    ldr     x8, =MAX_PROMPT_TOKENS * 4
+    abuf    CTX_BUF_PROMPT, x8
+    ldr     x8, =MAX_GEN_TOKENS * 4
+    abuf    CTX_BUF_GEN, x8
+    ldr     x8, [x19, #CTX_N_LAYERS]
+    ldr     x9, [x19, #CTX_MAX_SEQ]
+    mul     x8, x8, x9
+    ldr     x9, [x19, #CTX_KV_DIM]
+    mul     x8, x8, x9
+    lsl     x8, x8, #2
+    abuf    CTX_BUF_K_CACHE, x8
+    abuf    CTX_BUF_V_CACHE, x8
+    add     x24, x24, #63
+    bic     x24, x24, #63
+    str     x24, [x19, #CTX_ARENA_SIZE]
+
+    /* ---- arena base = page-aligned free RAM directly above the model ---- */
+    add     x22, x20, x21
+    add     x22, x22, #4095
+    bic     x22, x22, #4095
+    ldr     x9, =0x80000000                   /* virt 1 GiB RAM top */
+    add     x23, x22, x24
+    cmp     x23, x9
+    b.hi    .eib_oom
+    str     x22, [x19, #CTX_ARENA_BASE]
+
+    /* ---- relocate the 20 CTX_BUF_* slots (relative -> absolute) ---- */
+    add     x9, x19, #CTX_BUF_X
+    add     x10, x19, #CTX_BUF_PROBS + 8
+.eib_reloc:
+    ldr     x11, [x9]
+    add     x11, x11, x22
+    str     x11, [x9]
+    add     x9, x9, #8
+    cmp     x9, x10
+    b.ne    .eib_reloc
+
+    /* ---- precompute RoPE inverse frequencies (forward needs them) ---- */
+    ldr     s0, [x19, #CTX_ROPE_THETA]
+    ldr     x0, [x19, #CTX_BUF_INV_FREQ]
+    ldr     x1, [x19, #CTX_HEAD_DIM]
+    bl      init_rope_freqs
+
+    mov     x0, xzr
+    b       .eib_ret
+.eib_oom:
+    mov     x0, #-4
+.eib_ret:
+    ldp     x29, x30, [sp, #48]
+    ldp     x23, x24, [sp, #32]
+    ldp     x21, x22, [sp, #16]
+    ldp     x19, x20, [sp], #64
+    ret
+
 .section .data
     .align 4
 sec_go:     .quad 0                   /* primary->secondary: CPU_ON done, print now */
 sec_done:   .quad 0                   /* secondary->primary: banner printed */
     .align 4
 /* SMP matmul pool (round-92): generation-broadcast spin-barrier.  The BSP
- * (tp_matmul_q8_0) writes smp_gen + the job; each AP writes ONLY its own
+ * (tp_matmul_q8_0_range) writes smp_gen + the job; each AP writes ONLY its own
  * smp_done[tid] slot — single-writer flags, so dmb barriers suffice and no
  * atomics are needed.  smp_done holds 8 slots (Pi 4 = 4 cores). */
 smp_gen:      .quad 0                 /* generation counter (BSP increments) */
@@ -2467,6 +2819,8 @@ msg_dot:       .asciz "."
 msg_stg7_lerr: .asciz "[ERR] stage7 layer "
 msg_hfok:      .asciz " hf"
 msg_tok:       .asciz " argmax="
+msg_engine_ok: .asciz "ENGINE-OK"
+msg_engine_err:.asciz "ENGINE-INIT-ERR"
 msg_stg7_err:  .asciz "[ERR] stage7 final/hf/logits"
 .align 2
 k_layer_gold2:                        /* position-1 per-layer h rotsums (prefill2.py tok1) */
