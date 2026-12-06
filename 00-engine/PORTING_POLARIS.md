@@ -368,6 +368,21 @@ M2 RELEASE_MEM fence signaled rptr=...
   - With `QWEN35.MAP` on the ESP the loader reads only that file before ExitBootServices (it takes precedence over `QWEN35.GGUF`); the engine parses the header copy as the GGUF. After ExitBootServices the driver takes the AHCI controller over (stops each port, gives it a command list of its own), finds the SATA disk with the map's GPT GUID, and re-checks every extent's first sector: a file that moved or changed stops the engine with a message to run the tool again.
   - The engine reads each card's tensors with `ENV_DISK_READ` (READ DMA EXT, 16 MiB per command, polled) into `ENV_DISK_BUF` and uploads them through the staging buffer as before.
   - Result, Qwen3.5-9B Q8_0 (9.1 GiB, 32 layers) from the box's SATA SSD over the two RX 580s (4537 MiB each, 64K context): 23.1-23.5 tok/s, coherent answers of 600 tokens in a row; every token reads all 9.5 GB of weights, about 87% of the two cards' memory bandwidth used in series.
+- **Qwen4-35B-A3B (UD-IQ2_S, two shards) over the two RX 580s**:
+  - The model shard (13.4 GiB, 41 blocks) loads from the SATA disk as above. The second shard holds only `per_layer_token_embd` (IQ4_NL, 10.7 GiB), the PLE table: `tools/model_disk_map.py` maps it to `\EFI\llmasm\PLE.MAP` (same GPT disk, checked at boot like the model map) and the engine reads the 16 PLE rows of each token from the disk (`ENV_PLE_READ`, `g8_ple_row`) instead of keeping the table in RAM.
+  - New gfx803 kernels (`kernels/gfx803/decode_qwen4.s`, IQ tables in `iq_grids.s` from `tools/iq_grids.py`), all with M3b cases against pure-Python ggml dequantisers:
+    - routed experts: `k_moe_router_topk_256`, gate + up + SwiGLU for IQ2_S / IQ3_XXS, down with the router weights for IQ3_XXS / IQ3_S;
+    - K-quant and BF16 GEMVs (`k_gemv_q4k/q5k/q6k_1w`, the generic `k_gemv_q4k/q5k/q6k/bf16`), `k_swiglu`, `k_shared_gate`;
+    - Hyper-Connections (`k_hc_broadcast`, `k_hc_norm4`, `k_hc_down_silu`, `k_hc_gate_mean`, `k_hc_write`), the PLE block (`k_ple_gate_bcast`, `k_ple_conv_add`), `k_embed_iq4nl`, `k_rmsnorm_sigmoid_heads`, `k_vram_copy_128`.
+  - Several cards: the HC streams `sR` (4 x dim) and the HC / PLE scratch are per card (`g8_dev_switch` swaps them), a card boundary moves `sR` instead of `sx`, the PLE buffers live on layer 1's card, and `g8_plan` places `output_hc_*` on the last card and the PLE tensors on layer 1's card (without them the head read zeros: every token was id 0).
+  - MTP (blk.40) is off on gfx803 for now, and Qwen4 prefills one token per graph.
+  - Speed, decode (card 0 layers 0-20, card 1 layers 21-40 + head):
+    - first answer: 25.5 tok/s;
+    - the K-quant 1w GEMVs take 4 rows per 32-lane half, reusing each lane's x registers (x was read from L2 once per row: 8 KB per row against 1.1 KB of weights): card 1's q4k/q5k/q6k time 10.9 -> 7.2 ms;
+    - the expert kernels load the token's ids and router weights once, copy the grid tables to LDS, and take 4 rows per wave (same x reuse) with 4 waves per workgroup: 5.4 -> 2.4 ms per card;
+    - result: **36.7 tok/s**, the same answer; the decode graph takes 11.8 + 12.9 ms per token.
+  - Debug builds: `-DG8_TRACE` (progress marks per forward, PLE read and submit), `-DG8_PROBE` (NaN count and max per layer and in the head), `-DG8_PROF_AUTO` (per-card decode profile at the 10th token), `-DG8_STUB_SCAN` (logs unported kernels and skips them).
 - Still to do:
   - Prefill: a chunked DeltaNet recurrence and flash attention for long prompts.
   - Speed: fewer barriers between independent dispatches, DPP reductions, wider loads.
+  - Qwen4: batched prefill, MTP, parallel PLE disk reads, more loads in flight in the K-quant GEMVs (the Q5_K head reads 333 MB per token at ~125 GB/s).
