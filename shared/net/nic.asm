@@ -6,8 +6,8 @@
 ; on any card. A driver is one file in drivers/ exporting NAME_init, NAME_link, NAME_send,
 ; NAME_recv and a 6-byte NAME_mac, plus one NIC line in the table.
 ;
-;   int nic_init(uint32 tsc_mhz /*edi*/)  eax = the driver's number (1 = first in the
-;                                         table), -1 none. 0 from a driver's init = found.
+;   int nic_init(uint32 tsc_mhz /*edi*/)  eax = the driver's id (the third
+;                                         column of its table row), -1 none. 0 from a driver's init = found.
 ;   int nic_link(void)                    1 = link up
 ;   int nic_send(void *frame, uint32 len) 0 = sent, -1 = not (see the driver)
 ;   int nic_recv(void *buf, uint32 max)   frame length, 0 = none
@@ -25,18 +25,20 @@ global nic_type
 global nic_skip_pci
 extern nic_tscmhz
 
-; one table row: driver prefix, 1 if it is a PCI card
-%macro NIC 2
+; one table row: driver prefix, 1 if it is a PCI card, the driver's id. The id is what
+; nic_type reports; it does not depend on which drivers are linked in.
+%macro NIC 3
 extern %1_init, %1_link, %1_send, %1_recv, %1_mac
-    dq      %1_init, %1_link, %1_send, %1_recv, %1_mac, %2
+    dq      %1_init, %1_link, %1_send, %1_recv, %1_mac, %2, %3
 %endmacro
-%define NIC_ROW 48
+%define NIC_ROW 56
 %define NIC_INIT 0
 %define NIC_LINK 8
 %define NIC_SEND 16
 %define NIC_RECV 24
 %define NIC_MAC  32
 %define NIC_PCI  40
+%define NIC_ID   48
 %define NIC_COUNT ((nic_drivers_end - nic_drivers) / NIC_ROW)
 
 section .text
@@ -49,8 +51,7 @@ nic_init:
 .l: mov     eax, [rel nic_try]
     cmp     eax, NIC_COUNT
     jae     .none
-    lea     edx, [rax + rax*2]
-    shl     edx, 4                      ; * NIC_ROW
+    imul    edx, eax, NIC_ROW
     lea     r8, [rel nic_drivers]
     add     r8, rdx
     cmp     qword [r8 + NIC_PCI], 0
@@ -67,12 +68,11 @@ nic_init:
     jmp     .l
 .found:
     mov     eax, [rel nic_try]
-    inc     eax
-    mov     [rel nic_type], eax
-    dec     eax
-    lea     edx, [rax + rax*2]
-    shl     edx, 4
+    mov     [rel nic_row], eax
+    imul    edx, eax, NIC_ROW
     lea     r8, [rel nic_drivers]
+    mov     eax, [r8 + rdx + NIC_ID]
+    mov     [rel nic_type], eax
     mov     rsi, [r8 + rdx + NIC_MAC]
     lea     rdi, [rel nic_mac]
     mov     ecx, 6
@@ -96,12 +96,9 @@ nic_recv:
     mov     ecx, NIC_RECV
     xor     eax, eax
 nic_dispatch:                           ; ecx = column, eax = result if there is no card
-    mov     edx, [rel nic_type]
-    dec     edx
-    cmp     edx, NIC_COUNT              ; unsigned: -1 (no card) is out of range too
-    jae     .no
-    lea     edx, [rdx + rdx*2]
-    shl     edx, 4                      ; * NIC_ROW
+    cmp     dword [rel nic_type], -1
+    je      .no
+    imul    edx, [rel nic_row], NIC_ROW
     lea     r8, [rel nic_drivers]
     add     r8, rdx
     jmp     [r8 + rcx]
@@ -111,11 +108,7 @@ nic_dispatch:                           ; ecx = column, eax = result if there is
 section .rodata
 align 8
 nic_drivers:
-NIC r8169, 1
-NIC e1000, 1
-NIC rtl8139, 1
-NIC vnet, 1
-NIC usbnic, 0
+NIC vnet, 1, 4
 nic_drivers_end:
 
 section .bss
@@ -123,3 +116,4 @@ nic_mac:        resb 8
 nic_type:       resd 1
 nic_skip_pci:   resd 1
 nic_try:        resd 1
+nic_row:        resd 1

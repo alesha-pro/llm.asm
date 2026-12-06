@@ -14,7 +14,7 @@ first that finds a card. `nic_skip_pci` set non-zero skips the ones marked PCI. 
 `nic_send` / `nic_recv` / `nic_link` / `nic_mac`, so it does not know which card it is on.
 
 A new card is one file in `drivers/` that exports `NAME_init`, `NAME_link`, `NAME_send`, `NAME_recv` and a
-6-byte `NAME_mac`, plus one `NIC NAME, 1` line (1 = PCI) in the table.
+6-byte `NAME_mac`, plus one `NIC NAME, 1, ID` line (1 = PCI; ID is the number `nic_type` reports and the consumer names the card by) in the table.
 
 ### Writing or porting a driver
 
@@ -39,6 +39,7 @@ The rules a driver follows:
 
 | File | Cards | Verified |
 |---|---|---|
+| `virtio_net.asm` | virtio-net, legacy (1af4:1000) and modern (1af4:1041) interfaces | QEMU only (both interfaces) |
 
 ## What a consumer provides
 
@@ -62,7 +63,7 @@ descriptor handling was only read, not fuzzed.
 
 ## Testing without hardware
 
-QEMU models the PCI cards (`-device e1000`, `e1000e`, `rtl8139`, `virtio-net-pci`, with
+QEMU models virtio-net (`virtio-net-pci`, and other PCI cards, with
 `disable-legacy=on` for the modern interface). A UDP socket netdev
 (`-netdev socket,udp=127.0.0.1:7001,localaddr=127.0.0.1:7002`) lets a script send raw Ethernet frames
 and check the replies, which is how ARP, ICMP and bulk transfers were checked. There is no QEMU model of
