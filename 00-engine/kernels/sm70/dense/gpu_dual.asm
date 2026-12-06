@@ -126,7 +126,7 @@ extern gg_emb, gg_fn, gg_out, gg_tied_embeddings
 extern sys_openat_ro, sys_fstat, sys_mmap_file, sys_close, sys_mmap_anon, sys_munmap
 extern init_rope_freqs, compute_rope_cs
 extern gpu_init, gpu_init_peer, gpu_set_active, gpu_alloc, gpu_dma_copy
-extern gpu_submit_compute, gpu_wait_u64, gpu_fill_qmd_base
+extern gpu_submit_compute, gpu_wait_u64, gpu_fill_qmd_base, g_gpu_poisoned
 extern sass_kernels_start, sass_kernels_end
 
 ; SM70 SASS Kernels
@@ -3454,6 +3454,8 @@ dg_pick_winner:
 ; Launches BOTH V100 GPUs simultaneously (1 BAR0 doorbell each, 0 CPU sync!)
 ; ============================================================================
 gpu_dual_forward:
+    cmp     dword [rel g_gpu_poisoned], 0
+    jne     .poisoned
     cmp     rsi, [rel g_ctx + CTX_MAX_SEQ]
     jae     .invalid
     cmp     rdi, [rel g_ctx + CTX_VOCAB_SIZE]
@@ -3530,10 +3532,15 @@ gpu_dual_forward:
     pop     rbx
     ret
 .wait_fail:
-    mov     rax, -1
+    ; Latch sticky poison across both ranks (peer GPU may still write over NVLink).
+    lock or dword [rel g_gpu_poisoned], 1
+    mov     rax, GPU_ERR_TIMEOUT
     pop     r13
     pop     r12
     pop     rbx
+    ret
+.poisoned:
+    mov     rax, GPU_ERR_TIMEOUT
     ret
 .invalid:
     mov     rax, -1
@@ -3661,6 +3668,8 @@ dg_patch_gpu_bp:
 ; Dual-V100 Volta HMMA.884 Batched Prefill over NVLink 2.0 (PP=2 and TP=2)!
 ; ============================================================================
 gpu_dual_prefill_batch:
+    cmp     dword [rel g_gpu_poisoned], 0
+    jne     .poisoned
     mov     rax, [rel g_ctx + CTX_MAX_SEQ]
     sub     rax, rdx
     jc      .invalid
@@ -3836,7 +3845,9 @@ gpu_dual_prefill_batch:
     pop     rbx
     ret
 .wait_fail:
-    mov     rax, -1
+    ; Latch sticky poison across both ranks (peer GPU may still write over NVLink).
+    lock or dword [rel g_gpu_poisoned], 1
+    mov     rax, GPU_ERR_TIMEOUT
     add     rsp, 72
     pop     r15
     pop     r14
@@ -3844,6 +3855,9 @@ gpu_dual_prefill_batch:
     pop     r12
     pop     rbp
     pop     rbx
+    ret
+.poisoned:
+    mov     rax, GPU_ERR_TIMEOUT
     ret
 .invalid:
     mov     rax, -1
