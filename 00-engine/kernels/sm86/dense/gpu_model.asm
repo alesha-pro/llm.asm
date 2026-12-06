@@ -1686,16 +1686,32 @@ gpu_model_init:
     mov     dword [rel att_n_qmds], 0
     mov     dword [rel att_n_patch], 0
     mov     dword [rel att_grid_splits], 1
-    mov     rdi, [rbp + GMOD_STAGE_VA]
+    ; An .asmbin header's H is not bounded, so clear at most one staging
+    ; chunk and copy it as often as the buffer needs.
     mov     rcx, r12
+    cmp     rcx, STAGE_CHUNK_BYTES
+    jbe     .ctr_fill
+    mov     ecx, STAGE_CHUNK_BYTES
+.ctr_fill:
+    mov     rdi, [rbp + GMOD_STAGE_VA]
     shr     rcx, 3
     xor     eax, eax
     rep     stosq
     sfence
-    mov     rdi, [rel ffn_q8_ctr]
-    mov     rsi, [rbp + GMOD_STAGE_VA]
+    mov     r13, [rel ffn_q8_ctr]
+.ctr_copy:
     mov     rdx, r12
+    cmp     rdx, STAGE_CHUNK_BYTES
+    jbe     .ctr_chunk
+    mov     edx, STAGE_CHUNK_BYTES
+.ctr_chunk:
+    sub     r12, rdx
+    mov     rdi, r13
+    add     r13, rdx
+    mov     rsi, [rbp + GMOD_STAGE_VA]
     call    gpu_dma_copy
+    test    r12, r12
+    jnz     .ctr_copy
 %endif
 
     ; KV-cache in GDDR6X VRAM
