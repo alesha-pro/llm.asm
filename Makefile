@@ -205,6 +205,9 @@ OS_OBJS := \
 	$(OS_BUILD)/xhci_drivers_hid.o
 ifeq ($(TLOG),1)
 OS_OBJS += $(OS_BUILD)/tlog.o $(OS_BUILD)/tlogcmd.o
+ifeq ($(NET),1)
+OS_OBJS += $(OS_BUILD)/tlognet.o $(OS_BUILD)/tokxfer.o   # /tlog send, load, host=
+endif
 endif
 
 # NET=1 adds the network drivers (shared/net/) and /net (02-baremetal-os/net/)
@@ -339,7 +342,13 @@ $(OS_BUILD)/tlog.o: $(SHARED_DIR)/tlog/tlog.asm | $(OS_BUILD)
 $(OS_BUILD)/tlogcmd.o: $(P2_DIR)/tlog/tlogcmd.asm $(P2_DIR)/os_constants.inc | $(OS_BUILD)
 	$(NASM) $(OS_AFLAGS) $< -o $@
 
+$(OS_BUILD)/tlognet.o: $(P2_DIR)/tlog/tlognet.asm | $(OS_BUILD)
+	$(NASM) $(OS_AFLAGS) $< -o $@
+
 $(OS_BUILD)/netcmd.o: $(P2_DIR)/net/netcmd.asm | $(OS_BUILD)
+	$(NASM) $(OS_AFLAGS) $< -o $@
+
+$(OS_BUILD)/tokxfer.o: $(SHARED_DIR)/net/tokxfer.asm | $(OS_BUILD)
 	$(NASM) $(OS_AFLAGS) $< -o $@
 
 $(foreach m,$(NET_CORE),$(OS_BUILD)/$(m).o): $(OS_BUILD)/%.o: $(SHARED_DIR)/net/%.asm | $(OS_BUILD)

@@ -6,6 +6,7 @@ datagrams. Written so any kernel in this tree can use it; 02 is the first (`NET=
 
 ```
 dhcp.asm        DHCPv4 client: acquire, renew when the owner next asks (dhcp_refresh)
+tokxfer.asm     blob GET / PUT over UDP (stop-and-wait, 1 KiB chunks); host side is tools/tokhost.py
 netstack.asm    ARP (answers, announces, a 16-entry cache), ICMP echo replies, UDP send and receive
 nic.asm         picks the first card that answers and gives the stack one interface
 drivers/        one file per chip family (below)
@@ -60,6 +61,9 @@ ICMP checksums are checked); no multicast. The address is set by the caller: `ne
 ## Security
 
 For a trusted LAN only. The stack authenticates nothing, and ARP is unauthenticated, as everywhere.
+Token logs (the conversation) cross the network readable. `tokxfer` takes replies only from the
+configured host and port, which a forged source address defeats; `tools/tokhost.py` listens on 127.0.0.1
+unless given `--bind ADDR`, and refuses to listen on every interface without `--allow ADDR`.
 With DHCP, whoever answers first chooses the address and the gateway; replies are taken only from the
 server that was asked, which a forged source address defeats.
 Malformed frames and DHCP messages are fuzzed in CI (`make fuzz-net`, `make fuzz-net-run`; see
