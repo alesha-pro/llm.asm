@@ -240,6 +240,9 @@ jobs:
       - name: Build the OS kernel
         run: make os
 
+      - name: Build the OS kernel with networking (NET=1)
+        run: make os NET=1
+
       - name: Enable KVM
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
