@@ -88,7 +88,7 @@ msg_vis_need_mmproj:    db "[ERR] --image requires --mmproj <mmproj-F16.gguf>", 
 msg_vis_alloc_fail:     db "[ERR] Vision pinned host arena allocation failed", 10, 0
 msg_vis_load_fail:      db "[ERR] Failed to load vision weights (rc=", 0
 msg_vis_incomplete:     db "[ERR] Vision projector incomplete or missing visual tensors (loaded=", 0
-msg_vis_incomplete2:    db ", need >=333 across 27 blocks)", 10, 0
+msg_vis_incomplete2:    db ", missing mandatory visual tensor slot(s))", 10, 0
 msg_vis_dump_fail:      db "[ERR] Failed to write --dump-vision-emb output file", 10, 0
 msg_vis_load_ok1:       db "[Vision] Loaded ", 0
 msg_vis_load_ok2:       db " visual tensors into Socket-0 pinned DDR4 (0.00 MiB VRAM)", 10, 0
@@ -266,11 +266,18 @@ vis_gpu_dma_h2d_chunked:
     mov     rsi, [rel g_vis_xfer_va]
     mov     rdx, rbp
     call    gpu_dma_copy
+    test    rax, rax
+    jnz     .h2d_err
     add     r13, rbp
     add     r14, rbp
     sub     rbx, rbp
     jmp     .h2d_lp
 .h2d_done:
+    xor     eax, eax
+    jmp     .h2d_ret
+.h2d_err:
+    mov     rax, -1
+.h2d_ret:
     pop     r14
     pop     r13
     pop     r12
@@ -281,6 +288,7 @@ vis_gpu_dma_h2d_chunked:
 ; ----------------------------------------------------------------------------
 ; Internal helper: vis_gpu_dma_d2h_chunked(edi = rank, rsi = host_dst, rdx = gpu_src_va, rcx = n_bytes)
 ;   Copies gpu_src_va -> host_dst in <= 4 MiB chunks via g_vis_xfer_va.
+;   Returns rax = 0 on full success, -1 immediately if any chunk's gpu_dma_copy fails.
 ; ----------------------------------------------------------------------------
 vis_gpu_dma_d2h_chunked:
     push    rbx
@@ -306,6 +314,8 @@ vis_gpu_dma_d2h_chunked:
     mov     rsi, r14
     mov     rdx, rbp
     call    gpu_dma_copy
+    test    rax, rax
+    jnz     .d2h_err
     lfence
     mov     rdi, r13
     mov     rsi, [rel g_vis_xfer_va]
@@ -316,6 +326,11 @@ vis_gpu_dma_d2h_chunked:
     sub     rbx, rbp
     jmp     .d2h_lp
 .d2h_done:
+    xor     eax, eax
+    jmp     .d2h_ret
+.d2h_err:
+    mov     rax, -1
+.d2h_ret:
     pop     r14
     pop     r13
     pop     r12
@@ -757,9 +772,11 @@ q38_vision_init:
     mov     rax, -1
     jmp     .vi_ret
 .vi_load_ok:
-    cmp     dword [rbx + VW_TENSORS_LOADED], 333
-    jb      .vi_incomplete
-    cmp     dword [rbx + VW_BLOCKS_MASK], 0x07ffffff
+    ; Enforce per-slot completeness bitmask (all mandatory global/merger slots,
+    ; temporal fold, and all 12 tensor kinds in each of the 27 blocks) instead of raw count.
+    mov     rdi, rbx
+    call    vis_weights_is_complete
+    cmp     eax, 1
     je      .vi_complete
 .vi_incomplete:
     lea     rdi, [rel msg_vis_incomplete]
@@ -1142,6 +1159,8 @@ vis_run_single_image_gpu0:
     lea     rdx, [rel g_vis_state_tmp]
     mov     ecx, 256
     call    vis_gpu_dma_h2d_chunked
+    test    rax, rax
+    jnz     .vr_fail
 
     mov     eax, [rsp + 52]
     mov     [rel g_vis_state_tmp + 16], eax
@@ -1151,6 +1170,8 @@ vis_run_single_image_gpu0:
     lea     rdx, [rel g_vis_state_tmp]
     mov     ecx, 256
     call    vis_gpu_dma_h2d_chunked
+    test    rax, rax
+    jnz     .vr_fail
 
     ; Upload COS1D (72 KiB), SIN1D (72 KiB), POSHW (N_p * 8 B), and raw RGB24 -> BUF2
     xor     edi, edi
@@ -1159,6 +1180,8 @@ vis_run_single_image_gpu0:
     lea     rdx, [rel g_vis_cos1d_host]
     mov     ecx, (VIS_ROPE2D_MAX_POS * 18 * 4)
     call    vis_gpu_dma_h2d_chunked
+    test    rax, rax
+    jnz     .vr_fail
 
     xor     edi, edi
     mov     rsi, [rsp + 0]
@@ -1166,6 +1189,8 @@ vis_run_single_image_gpu0:
     lea     rdx, [rel g_vis_sin1d_host]
     mov     ecx, (VIS_ROPE2D_MAX_POS * 18 * 4)
     call    vis_gpu_dma_h2d_chunked
+    test    rax, rax
+    jnz     .vr_fail
 
     xor     edi, edi
     mov     rsi, [rsp + 0]
@@ -1174,6 +1199,8 @@ vis_run_single_image_gpu0:
     mov     ecx, [rsp + 48]
     shl     ecx, 3                                      ; N_p * 8 B
     call    vis_gpu_dma_h2d_chunked
+    test    rax, rax
+    jnz     .vr_fail
 
     xor     edi, edi
     mov     rsi, [rsp + 0]
@@ -1181,6 +1208,8 @@ vis_run_single_image_gpu0:
     mov     rdx, [rbx + VI_RGB_PTR]
     mov     rcx, [rbx + VI_RGB_LEN]
     call    vis_gpu_dma_h2d_chunked
+    test    rax, rax
+    jnz     .vr_fail
 
     ; ========================================================================
     ; STAGE -1: Global Slice (Desc 0: patch_embed + pos_embed -> Slot 0)
@@ -1876,8 +1905,10 @@ q38_vision_encode_all:
     add     rdx, VIS_BUF1_OFF
     mov     rcx, r14
     call    vis_gpu_dma_d2h_chunked
+    test    rax, rax
+    jnz     .vea_fail
 
-    ; Store in DDR4 SHA-256 ring cache
+    ; Store in DDR4 SHA-256 ring cache (only after verified D2H read-back!)
     lea     rdi, [rel g_vis_cache]
     lea     rsi, [rbx + VI_SHA256]
     mov     edx, [rbx + VI_W_OUT]
@@ -1947,6 +1978,8 @@ q38_vision_encode_all:
     add     rdx, VIS_BUF1_OFF
     mov     rcx, r14
     call    vis_gpu_dma_d2h_chunked
+    test    rax, rax
+    jnz     .vea_fail
     lea     rdi, [rel g_vis_cache]
     lea     rsi, [rbx + VI_SHA256]
     mov     edx, [rbx + VI_W_OUT]
@@ -2149,6 +2182,8 @@ q38_vision_setup_mrope:
     mov     rdx, [rel g_vis_thw_host]
     mov     rcx, (MAX_SEQ * 12)
     call    vis_gpu_dma_h2d_chunked
+    test    rax, rax
+    jnz     .vsm_fail
 
     ; Upload cached FP64-exact 1D base table (1 MiB) -> VIS_BUF1_OFF
     mov     edi, r13d
@@ -2156,6 +2191,8 @@ q38_vision_setup_mrope:
     mov     rdx, [rel g_vis_rope1d_host]
     mov     rcx, (1 << 20)
     call    vis_gpu_dma_h2d_chunked
+    test    rax, rax
+    jnz     .vsm_fail
 
     mov     edi, VIS_QMD_BASE_IDX
     lea     rsi, [rel k_mrope_3d_interleaved_sm70]
@@ -2221,6 +2258,7 @@ q38_vision_setup_mrope:
 q38_vision_restore_rope1d:
     cmp     dword [rel g_vis_rope_dirty], 0
     jne     .vrr_do
+    xor     eax, eax
     ret
 .vrr_do:
     push    r12
@@ -2236,12 +2274,19 @@ q38_vision_restore_rope1d:
     mov     rdx, [rel g_vis_rope1d_host]
     mov     rcx, (1 << 20)
     call    vis_gpu_dma_h2d_chunked
+    test    rax, rax
+    jnz     .vrr_fail
     inc     r13d
     cmp     r13d, 2
     jl      .vrr_lp
     mov     dword [rel g_vis_rope_dirty], 0
     mov     dword [rel g_vis_active], 0
     mov     dword [rel g_vis_rope_delta], 0
+    xor     eax, eax
+    jmp     .vrr_ret
+.vrr_fail:
+    mov     rax, -1
+.vrr_ret:
     pop     r13
     pop     r12
     ret
@@ -2436,6 +2481,8 @@ vis_splice_chunk_both:
     mov     rsi, [rel g_vis_xfer_va]
     mov     rdx, r13
     call    gpu_dma_copy
+    test    rax, rax
+    jnz     .vsb_fail
 
     mov     edi, 1
     call    gpu_set_active
@@ -2444,6 +2491,8 @@ vis_splice_chunk_both:
     mov     rsi, [rel g_vis_xfer_va]
     mov     rdx, r13
     call    gpu_dma_copy
+    test    rax, rax
+    jnz     .vsb_fail
 
     lea     r14d, [r15d + ebp]                          ; advance row past span
     jmp     .vsb_row_lp
