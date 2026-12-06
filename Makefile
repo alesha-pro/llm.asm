@@ -2,6 +2,22 @@
 # Linux  : GNU binutils (ld, objcopy) supports all ELF and linker-script flags natively.
 # macOS  : Apple ld/objcopy only targets Mach-O; use LLVM (ld.lld, llvm-objcopy) or mold.
 UNAME_S := $(shell uname -s)
+UNAME_M := $(shell uname -m)
+
+#Default to using kvm if we are running on Linux and the architecture is x86_64.
+QEMU_ACCEL := "-enable-kvm -cpu host"
+
+#For macOS, we use TCG or HVF depending on the architecture.
+ifeq ($(UNAME_S),Darwin)
+ifeq ($(UNAME_M),arm64)
+  QEMU_ACCEL := --accel tcg,thread=multi -cpu max
+endif
+endif
+ifeq ($(UNAME_S),Darwin)
+ifeq ($(UNAME_M),x86_64)
+  QEMU_ACCEL := --accel hvf -cpu host
+endif
+endif
 
 ifeq ($(UNAME_S),Darwin)
   LLVM_BIN := $(firstword \
@@ -16,6 +32,8 @@ ifeq ($(UNAME_S),Darwin)
   )
   LLD_BIN := $(firstword \
     $(wildcard /opt/homebrew/opt/lld/bin) \
+	$(wildcard /usr/local/opt/lld/bin) \
+	$(wildcard $(LLVM_BIN)/ld.lld) \
     $(patsubst %/,%,$(dir $(shell command -v ld.lld 2>/dev/null))) \
   )
   OS_LD   := $(if $(LLD_BIN),$(LLD_BIN)/ld.lld,ld.lld)
@@ -291,17 +309,13 @@ os-iso-dual:
 	$(MAKE) os-qwen35
 	KERNEL2=$(BUILD)/asm-llm-os-qwen35.elf MODEL2="$(MODEL2)" bash scripts/mkiso.sh $(BUILD)/asm-llm-os.elf "$(MODEL)" $(BUILD)/asm-llm-os-dual.iso '$(CMDLINE)'
 
-ifeq ($(UNAME_S),Darwin)
+# Run the bare-metal OS in QEMU with the selected kernel and model binary. 
+#  kernel is a Multiboot 1 ELF64 file, and the model is an initrd (asmbin) file. 
+#  kernel command line is passed via -append.
 os-run: $(OS_ELF)
-	qemu-system-x86_64 --accel tcg -cpu max -m $(RAM) -smp $(SMP) \
+	qemu-system-x86_64 $(QEMU_ACCEL) -m $(RAM) -smp $(SMP) \
 		-kernel $(OS_ELF) -initrd "$(MODEL)" \
 		-append '$(CMDLINE)' -nographic
-else
-os-run: $(OS_ELF)
-	qemu-system-x86_64 -enable-kvm -cpu host -m $(RAM) -smp $(SMP) \
-		-kernel $(OS_ELF) -initrd "$(MODEL)" \ 
-		-append '$(CMDLINE)' -nographic
-endif
 
 # --- Phase 3 Targets ---
 $(TRAIN_BUILD):
