@@ -17,6 +17,7 @@ LINUX_BINS := \
 	$(BIN)/asm-llm-server \
 	$(BIN)/llm-asm \
 	$(BIN)/asm-llm-gpu-os
+LINUX_BINS := $(filter-out $(addprefix $(BIN)/,$(UNPORTED_BINS)),$(LINUX_BINS))
 
 HAS_BAREMETAL := $(wildcard baremetal/drivers/$(GPU_DRIVER))
 CORE_BINS := $(LINUX_BINS) $(if $(HAS_BAREMETAL),$(BIN)/BOOTX64.EFI)

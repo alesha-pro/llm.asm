@@ -15,3 +15,5 @@ SASS_DEFINES      := -DSASS_SM120
 GPU_DRIVER        := nvidia_gb20x
 GSP_FIRMWARE      ?=
 BAREMETAL_DEFINES := -DQWEN35_ENGINE -DGPU_TARGET_GB20X
+# Built only for SM86/SM89 and refused by gpu_init on GB20x; left out of LINUX_BINS.
+UNPORTED_BINS     := qwen35 multi-arch

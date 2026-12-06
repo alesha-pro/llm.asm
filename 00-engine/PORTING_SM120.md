@@ -10,7 +10,7 @@ Unlike Ada, Blackwell is not binary compatible with the SM86 pack. The pack keep
 make TARGET=nvidia-gb20x          # passes SASS_DEFINES=-DSASS_SM120 to kernels/sm86/dense
 ```
 
-A build for one ISA refuses to run on the other. `nvrm.asm` is shared by every Linux binary, so `gpu_init` attaches only the compute and copy classes its build runs on: `0xCEC0`/`0xCAB5` with `-DSASS_SM120`, `0xC9C0` or `0xC7C0` with `0xC7B5` without it. Any other GPU fails at that step, before anything is submitted, with a message naming the `make` line to use. `qwen35` and `multi-arch` never get `-DSASS_SM120`, so they fail the same way on a 5090.
+A build for one ISA refuses to run on the other. `nvrm.asm` is shared by every Linux binary, so `gpu_init` attaches only the compute and copy classes its build runs on: `0xCEC0`/`0xCAB5` with `-DSASS_SM120`, `0xC9C0` or `0xC7C0` with `0xC7B5` without it. Any other GPU fails at that step, before anything is submitted, with a message naming the `make` line to use. `qwen35` and `multi-arch` never get `-DSASS_SM120`, so they fail the same way on a 5090, and `make TARGET=nvidia-gb20x` does not build them.
 
 ---
 
