@@ -172,6 +172,7 @@ greater than one. In single-session builds `/new` is an alias for `/clear`.
 | `/think` | Enable Qwen3 `<think>...</think>` reasoning mode |
 | `/nothink` | Disable reasoning mode (direct answers, default) |
 | `/tokens <text>` | Count the proposed prompt with the loaded tokenizer and current raw/think settings. Includes chat-template tokens in chat mode, before context-length clipping. Preserves history and pending `/more` continuation. |
+| `/net`, `/net ip=a.b.c.d gw=a.b.c.d`, `/net ip=dhcp`, `/net start`, `/net stop` | `NET=1` builds only: a bare `/net` shows the usage and the network state (started or stopped, address, gateway, and once up the card and its link); options change this machine's address (fixed, or `ip=dhcp`) or the gateway (ignored with DHCP); nothing is saved across a reboot, the boot options of the same names are only the defaults. `/net start` brings the card and the stack up and says what is wrong if it cannot; `/net stop` stops using it. Changing an address stops the network until `/net start` applies it (the card is not reset). `start` and `stop` can share a line with options |
 | `/status` | Print one versioned JSON readiness record with the active core count and live chat context usage |
 | `/bench` | Reset KV-cache and run built-in latency/throughput benchmark prompt |
 | `/tlog`, `/tlog dump`, `/tlog wrap`, `/tlog nowrap`, `/tlog clear` | `TLOG=1` builds only. A bare `/tlog` shows the usage and the state; any other unrecognised `/tlog ...` line shows the usage. Token log of the current session: how many tokens it holds (of its capacity), how many were recorded and how many were not, and whether it overwrites when full; or print the kept token ids, oldest first, as one comma separated line; or switch overwriting on or off (all sessions); or `/tlog clear`, which shows what the log holds and asks for `/tlog clear yes`, which empties the current session's log (its counts and full-ring notices start again; other sessions are not touched). See `tlog=` |
@@ -202,6 +203,7 @@ Pass via QEMU `-append "..."`, `make os-run CMDLINE='...'`, or `make os-iso CMDL
 | `temp=F` | `0.0` | Sampling temperature (`0.0` = greedy) |
 | `topp=F` | `0.95` | Top-p threshold |
 | `seed=N` | `42` | PRNG seed |
+| `ip=a.b.c.d\|dhcp` `gw=a.b.c.d` | none | `NET=1` builds only. The defaults for `/net`: this machine's address (mask 255.255.255.0) or `dhcp`, and the gateway. Nothing starts at boot; `/net start` does |
 | `print_tokens=0\|1` | `0` | Print `PROMPT_TOKENS:` and `GEN_TOKENS:` markers |
 | `shutdown=0\|1` | `0` | Power off via ACPI after batch prompt completes |
 | `selftest=0\|1` | `0` | UEFI boots: also run the RAM read/write and heap allocation tests above 4 GiB (skips the loaded model) |
@@ -216,6 +218,14 @@ Pass via QEMU `-append "..."`, `make os-run CMDLINE='...'`, or `make os-iso CMDL
 ## Token log (`TLOG=1`)
 
 `make os TLOG=1` (output `build/asm-llm-os-tlog.elf`, its own object directory) keeps a log of every token the kernel prefills and generates, one ring per chat session, with `/tlog` to look at it. It is off by default; without it the kernel has none of its code or hooks. The log is in RAM: it survives `/clear` and context resets, not a reboot. It holds the prompt tokens as prefilled and the reply tokens as printed: the end-of-reply token and the `<|im_end|>` and newline that close a turn in the KV-cache are not recorded. A `/bench` run's prompt and reply go into the current session's log too. Size: `TLOG=1` adds 2,600 bytes to the kernel (65,824 against 63,224 at the time of writing; about 2.4 KB of it is `.text` and `.rodata`); the rings themselves come from the heap at boot (`tlog=KiB`).
+
+## Network (`NET=1`)
+
+`make os NET=1` (output `build/asm-llm-os-net.elf`, its own object directory) adds polled network drivers from `shared/net/` and the `/net` command. It is off by default; without it the kernel has none of its code or hooks, and the default kernel is unchanged (63,416 bytes). With `NET=1` the kernel file is 78,148 bytes (`.text` and `.rodata` about 14 KB more, plus 368 KiB of `.bss`, mostly the cards' DMA rings and buffers). Nothing starts at boot, so boot is not slower: `/net start` brings the card and the stack up.
+
+Supported PCI cards: Realtek RTL8168g / 8111g (checked on real hardware: DHCP and the token log over UDP), RTL8168gu and RTL8168h / 8111h / 8168M (the same sequences as Linux's r8169, not run on a chip), RTL8139 and register-compatible clones, Intel e1000 (QEMU's `-device e1000`) and the 82574L, and virtio-net (legacy and modern, QEMU). The first card found is used; other cards and chip revisions are refused with a message. The address is fixed or from DHCP. Fixed: boot with `ip=192.168.1.200 gw=192.168.1.1`, or type `/net ip=192.168.1.200 gw=192.168.1.1` and then `/net start`. DHCP: boot with `ip=dhcp` or type `/net ip=dhcp`; address, mask and gateway then come from the server. The lease is renewed when something next uses the network, not in the background, and 02 does not answer ARP or ping while it is busy with something else.
+
+**Trusted LAN only:** nothing is authenticated or encrypted, and with DHCP whoever answers first chooses the gateway.
 
 ## Architecture Overview
 
