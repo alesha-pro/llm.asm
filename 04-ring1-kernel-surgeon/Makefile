@@ -37,7 +37,7 @@ HV_OBJS := \
 	$(HV_BLD)/surgeon.o \
 	$(HV_BLD)/main.o
 
-.PHONY: all hv crash-mod initramfs iso clean
+.PHONY: all hv crash-mod initramfs iso clean win
 
 all: iso
 
@@ -77,3 +77,12 @@ iso: $(ISO)
 clean:
 	rm -rf $(BUILD)/hv $(HV_ELF) $(INITRD) $(ISO)
 	$(MAKE) -C guest/crash_mod clean || true
+
+# Native Windows console build of the host LLM harness (MinGW-w64 gcc; run from Git Bash / MSYS2)
+WIN_EXE := $(BUILD)/surgeon_host.exe
+
+$(WIN_EXE): scripts/test_r1_llm.c $(HV_DIR)/llm_engine.c $(HV_DIR)/*.h
+	mkdir -p $(BUILD)
+	$(CC) -O3 -mavx2 -mfma -mf16c -std=gnu11 -Wall -Wextra -I$(HV_DIR) $< $(HV_DIR)/llm_engine.c -o $@ -static -lpthread
+
+win: $(WIN_EXE)

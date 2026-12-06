@@ -3,11 +3,16 @@
 #include <string.h>
 #include <stdint.h>
 #include <stdatomic.h>
+#include <pthread.h>
+#ifdef _WIN32
+#include <windows.h>
+#include <malloc.h>
+#else
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#include <pthread.h>
+#endif
 #include <time.h>
 
 #include "../hv/llm_engine.h"
@@ -68,22 +73,32 @@ static void host_parallel_dispatch(R1ParallelFn fn, void *ctx) {
 
 static double now_s(void) {
     struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
+    timespec_get(&ts, TIME_UTC);  // C11: works on Linux and MinGW/UCRT
     return ts.tv_sec + ts.tv_nsec * 1e-9;
 }
 
 int main(int argc, char **argv) {
     const char *path = (argc > 1) ? argv[1] : getenv("MODEL_R1M");
     if (!path) path = "models/minicpm5-2b-surgeon.r1m";
+#ifdef _WIN32
+    HANDLE fh = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (fh == INVALID_HANDLE_VALUE) { fprintf(stderr, "open r1m: %s (err %lu)\n", path, GetLastError()); return 1; }
+    HANDLE mh = CreateFileMappingA(fh, NULL, PAGE_READONLY, 0, 0, NULL);
+    void *base = mh ? MapViewOfFile(mh, FILE_MAP_READ, 0, 0, 0) : NULL;
+    if (!base) { fprintf(stderr, "mmap: err %lu\n", GetLastError()); return 1; }
+    void *arena = _aligned_malloc(64 * 1024 * 1024, 64);
+#else
     int fd = open(path, O_RDONLY);
     if (fd < 0) { perror("open r1m"); return 1; }
     struct stat st;
     fstat(fd, &st);
     void *base = mmap(NULL, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
     if (base == MAP_FAILED) { perror("mmap"); return 1; }
+    void *arena = aligned_alloc(64, 64 * 1024 * 1024);
+#endif
+    if (!arena) { fprintf(stderr, "arena alloc failed\n"); return 1; }
 
     pool_init();
-    void *arena = aligned_alloc(64, 64 * 1024 * 1024);
     R1LlmState llm;
     if (!r1_llm_init(&llm, base, arena, host_parallel_dispatch)) {
         fprintf(stderr, "r1_llm_init FAILED\n");
