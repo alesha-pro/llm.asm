@@ -50,7 +50,7 @@ $(BUILD)/tokenizer_gguf.o: tokenizer_gguf.asm pretokenizer.inc unicode_categorie
 $(BUILD)/gpu_model.o: gpu_model.asm $(BUILD)/sass.flags gguf_consts.inc nvrm_consts.inc $(SHARED)/constants.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
-$(BUILD)/main.o: main.asm chat_io.inc $(SHARED)/constants.inc | $(BUILD)
+$(BUILD)/main.o: main.asm $(BUILD)/sass.flags chat_io.inc $(SHARED)/constants.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
 $(BUILD)/syscalls.o: $(SHARED)/syscalls.asm $(SHARED)/constants.inc | $(BUILD)
