@@ -233,7 +233,7 @@ endif
 
 # NET=1 adds the network drivers (shared/net/) and /net (02-baremetal-os/net/)
 NET_CORE    := nic nicutil netstack dhcp
-NET_DRIVERS := virtio_net i219
+NET_DRIVERS := e1000 virtio_net i219
 ifeq ($(NET),1)
 OS_OBJS += $(OS_BUILD)/netcmd.o $(foreach m,$(NET_CORE) $(NET_DRIVERS),$(OS_BUILD)/$(m).o)
 endif
