@@ -22,6 +22,7 @@
     .text
     .globl cpu_check_dotprod
     .globl cpu_check_i8mm
+    .globl cpu_check_sve
 cpu_check_dotprod:
     mov     x1, #(1 << 20)            /* HWCAP_ASIMDDP */
     mov     x2, #0                    /* test AT_HWCAP */
@@ -29,6 +30,10 @@ cpu_check_dotprod:
 cpu_check_i8mm:
     mov     x1, #(1 << 13)            /* HWCAP2_I8MM */
     mov     x2, #1                    /* test AT_HWCAP2 */
+    b       cpu_check_hwcap
+cpu_check_sve:
+    mov     x1, #(1 << 22)            /* HWCAP_SVE (asm/hwcap.h: 1<<22) */
+    mov     x2, #0                    /* test AT_HWCAP */
     b       cpu_check_hwcap
 
 cpu_check_hwcap:
@@ -67,3 +72,10 @@ msg_nodp:
 msg_nodp_len:
     .long . - msg_nodp - 1              /* length excl. NUL, as a data word
                                          * (cross-TU: consumers adrp+ldr it) */
+    .globl msg_nosve
+msg_nosve:
+    .asciz "error: CPU lacks FEAT_SVE — this build (ISA=v88) requires ARMv8.2 SVE; rebuild with ISA=v82 on this machine\n"
+    .globl msg_nosve_len
+    .balign 4
+msg_nosve_len:
+    .long . - msg_nosve - 1

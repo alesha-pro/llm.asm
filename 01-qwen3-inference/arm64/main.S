@@ -68,6 +68,27 @@ _start:
 1:
 .endif
 
+.if ISA_SVE
+    /* wave-10: runtime SVE gate — this v88 build compiles the SVE q8
+     * matmul path (matmul.S .if ISA_SVE); on a non-SVE CPU fail with the
+     * shared diagnostic + exit 4 instead of SIGILLing on the first SVE
+     * instruction.  HWCAP_SVE = AT_HWCAP bit 22. */
+    mov     x0, sp
+    bl      cpu_check_sve
+    cbnz    w0, 1f
+    mov     x0, #2                          /* fd = stderr */
+    adrp    x1, msg_nosve
+    add     x1, x1, :lo12:msg_nosve
+    adrp    x2, msg_nosve_len
+    ldr     w2, [x2, :lo12:msg_nosve_len]
+    mov     x8, #64
+    svc     #0
+    mov     x0, #4
+    mov     x8, #94
+    svc     #0
+1:
+.endif
+
     /* ---- default CLI options (.bss starts zeroed; set the non-zero ones) ---- */
     adrl    x8, opt_prompt
     adrl    x9, def_prompt

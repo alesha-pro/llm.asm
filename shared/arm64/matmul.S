@@ -492,6 +492,19 @@ matmul_q8_0_range:
     movi    v8.2d, #0
     mov     x2, xzr                       /* b */
     mov     x3, xzr                       /* byte off */
+.if ISA_SVE
+    /* wave-10: hoist the per-row SVE block-dot setup (loop-invariant across
+     * all blocks): p0 = all-true (masks scvtf/faddv), chunk x16 = min(VL,32),
+     * p1 = first `chunk` bytes.  x16/x17/p0/p1 survive the row loop — h2f only
+     * clobbers x0/x1/x14/x15/s0 and the row path never touches x16/x17. */
+    ptrue    p0.b
+    cntb     x16                          /* x16 = VL bytes */
+    mov      x17, #32
+    cmp      x16, #32
+    csel     x16, x16, x17, lt            /* x16 = min(VL,32) = chunk */
+    mov      x17, xzr
+    whilelo  p1.b, x17, x16               /* p1[i] = i < chunk */
+.endif
 .Lmm_blk:
     cmp     x2, x4
     b.ge    .Lmm_red
@@ -504,6 +517,27 @@ matmul_q8_0_range:
                                              neutral; scale-hoisting variant REGRESSED
                                              decode -32% (kills h2f-under-load-latency
                                              overlap) — see 05-perf-tuning §5. */
+.if ISA_SVE
+    /* wave-10: FEAT_SVE block dot — VL-agnostic chunk loop (chunk = min(VL,32)
+     * and predicate p1 hoisted at .Lmm_row).  SDOT accumulates the 4-way int8
+     * products into z0.s lanes; scvtf+faddv yields the EXACT float sum (block
+     * dot <= 32*127*127 < 2^24 so every partial is an exact integer), fcvtas
+     * returns the int32 w0 the portable scale/fmla path below consumes —
+     * bit-identical to the SDOT/sshll paths.  Verified vs a scalar reference
+     * across qemu VL=256/128/512 (neoverse-v1/n2/max). */
+    mov      z0.d, #0
+    mov      x14, xzr
+.Lsve_blk:
+    ld1b     { z1.b }, p1/z, [x10, x14]
+    ld1b     { z2.b }, p1/z, [x11, x14]
+    sdot     z0.s, z1.b, z2.b
+    add      x14, x14, x16
+    cmp      x14, #32
+    b.lt     .Lsve_blk
+    scvtf    z3.s, p0/m, z0.s
+    faddv    s0, p0, z3.s
+    fcvtas   w0, s0                       /* exact int32 block dot */
+.else
     ld1     {v0.16b, v1.16b}, [x10]       /* xq 32B */
     ld1     {v2.16b, v3.16b}, [x11]       /* w  32B */
 .if ISA_DOTPROD
@@ -540,6 +574,7 @@ matmul_q8_0_range:
     smlal2  v14.4s, v11.8h, v13.8h
     addv    s15, v14.4s
     fmov    w0, s15                       /* exact int32 block dot */
+.endif
 .endif
     /* ---- combined scale f = s_w[b] * s_x[b] ---- */
     ldr     w1, [sp, #120]
