@@ -43,6 +43,7 @@ The rules a driver follows:
 | File | Cards | Verified |
 |---|---|---|
 | `e1000.asm` | Intel 8254x family (QEMU's `-device e1000`), 82574L IDs | QEMU only |
+| `rtl8139.asm` | Realtek RTL8139 (10/100, port I/O only) | QEMU only |
 | `virtio_net.asm` | virtio-net, legacy (1af4:1000) and modern (1af4:1041) interfaces | QEMU only (both interfaces) |
 | `i219.asm` | Intel I217, I218 (8 ids) and I219 (55 ids, 8086:156f on Sunrise Point up to 57ba) - the PCH LAN port of Intel chipsets since 2013 (`nic_type` 6) | One board on real hardware: an I219-LM (8086:15bb, ThinkCentre M920s, Q370): link up, DHCP lease, ARP and ping answered. No other id has run on hardware. QEMU has no I217/I218/I219 model, so only the shared receive and transmit paths run there (see below) |
 
@@ -100,7 +101,7 @@ QEMU models virtio-net (`virtio-net-pci`, and other PCI cards, with
 `disable-legacy=on` for the modern interface). A UDP socket netdev
 (`-netdev socket,udp=127.0.0.1:7001,localaddr=127.0.0.1:7002`) lets a script send raw Ethernet frames
 and check the replies, which is how ARP, ICMP and bulk transfers were checked. There is no QEMU model of
-the RTL8168 or of the Intel I2xx parts.
+the Intel I2xx parts.
 
 CI boots the `NET=1` kernel in QEMU on a virtio-net card with user-mode networking and checks the lease and the
 `/net` output over serial (`scripts/test_qemu_boot.py net`). The virtio queue-size checks (a device that offers
