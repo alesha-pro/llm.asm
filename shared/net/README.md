@@ -1,9 +1,11 @@
 # shared/net - network cards and a minimal IP stack
 
-Polled, no interrupts. A kernel calls `nic_init`, then `net_init`, then sends and receives UDP
+Polled, no interrupts, static or DHCP addressing. A kernel calls `nic_init`, then `net_init` (or
+`dhcp_acquire`), then sends and receives UDP
 datagrams. Written so any kernel in this tree can use it; 02 is the first (`NET=1`).
 
 ```
+dhcp.asm        DHCPv4 client: acquire, renew when the owner next asks (dhcp_refresh)
 netstack.asm    ARP (answers, announces, a 16-entry cache), ICMP echo replies, UDP send and receive
 nic.asm         picks the first card that answers and gives the stack one interface
 drivers/        one file per chip family (below)
@@ -53,14 +55,17 @@ The rules a driver follows:
 
 ## Limits
 
-Nothing runs in the background. No address conflict probe. One card; one bound UDP port; one received
+Nothing runs in the background, so a DHCP lease is renewed only when the owner calls `dhcp_refresh`,
+and an idle machine's lease can run out. No address conflict probe. One card; one bound UDP port; one received
 datagram queued; no IP fragmentation or options; UDP checksums not generated or checked (IPv4 header and
-ICMP checksums are checked); no multicast. The address is set by the caller: `net_init(ip, gateway, mask, tsc_mhz)`.
+ICMP checksums are checked); no multicast. The address is set by the caller: `net_init(ip, gateway, mask, tsc_mhz)`, or by `dhcp_acquire`.
 
 ## Security
 
 For a trusted LAN only. The stack authenticates nothing, and ARP is unauthenticated, as everywhere.
-Malformed frames were tested by fuzzing `netstack` in a user program (about 24 million mutated or random
+With DHCP, whoever answers first chooses the address and the gateway; replies are taken only from the
+server that was asked, which a forged source address defeats.
+Malformed frames were tested by fuzzing `netstack` and `dhcp` in a user program (about 24 million mutated or random
 frames, with inaccessible pages after the output buffers: no crash, overrun or hang); the drivers'
 descriptor handling was only read, not fuzzed.
 
