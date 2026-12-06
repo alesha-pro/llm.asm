@@ -1476,12 +1476,22 @@ gpt_sample:
     add     x22, x22, #1
 .gs_emit:
     add     x22, x22, #1
-    /* echo byte w24 (capture hook skipped: g_sample_capture weak = 0) */
+    /* echo byte w24: push into the TUI sample buffer when capturing, else to
+       stdout (mirrors x86 model.asm .p_emit capture hook) */
+    adrp    x8, g_sample_capture
+    add     x8, x8, :lo12:g_sample_capture
+    ldr     x8, [x8]
+    cbnz    x8, .gs_cap1
     sturb   w24, [sp, #152]
     mov     x0, #1
     add     x1, sp, #152
     mov     x2, #1
     bl      sys_write_all
+    b       .gs_map1
+.gs_cap1:
+    mov     w0, w24
+    bl      tui_sample_push_byte
+.gs_map1:
     /* map byte -> token: tid = byte_to_id[b]; if tid >= V, tid = 0 */
     adrp    x8, g_trn
     add     x8, x8, :lo12:g_trn
@@ -1615,11 +1625,22 @@ gpt_sample:
     add     x8, x8, :lo12:g_trn
     add     x8, x8, #TRN_ID_TO_BYTE
     ldrb    w24, [x8, x9]
+    /* echo byte w24: push into the TUI sample buffer when capturing, else to
+       stdout (mirrors x86 model.asm generation-loop capture hook) */
+    adrp    x8, g_sample_capture
+    add     x8, x8, :lo12:g_sample_capture
+    ldr     x8, [x8]
+    cbnz    x8, .gs_cap2
     sturb   w24, [sp, #152]
     mov     x0, #1
     add     x1, sp, #152
     mov     x2, #1
     bl      sys_write_all
+    b       .gs_next2
+.gs_cap2:
+    mov     w0, w24
+    bl      tui_sample_push_byte
+.gs_next2:
     add     x26, x26, #1
     b       .gs_glp
 .gs_done:

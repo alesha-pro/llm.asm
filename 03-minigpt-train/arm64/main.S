@@ -5,7 +5,7 @@
  * Cross-bl values only ever sit in x19-x28 (the wave-3a ip0/ip1 lesson):
  *   x19=&g_trn  x20=argv  x21=argc  x26=&opt block  x28=current arg ptr
  *   main loop: x22=step x23=step1 x24=do_eval x25=do_log
- * TUI is weak-stubbed (tui.asm port pending) -> plain log path.
+ * TUI entry points are in tui.o (tui.S — wave-11 port of tui.asm).
  * ============================================================================ */
 
     .include "trainer_constants.S"
@@ -659,8 +659,33 @@ _start:
     cmp     x1, x0
     b.ls    .Lerr_data_short
 .Llen_ok:
+    /* wave-11: TUI activation (mirrors x86 main.asm:375-397).  O_TUIACT is
+     * the resolved "TUI really active" flag (x86 tui_active); O_TUIMODE is
+     * the --tui/--plain flag (1/2; 0=auto-detect).  --dump-debug owns stdout
+     * so it forces plain; auto mode enables TUI only when stdout is a TTY. */
     str     xzr, [x26, #O_TUIACT]
+    ldr     x0, [x26, #O_DUMP]
+    cbnz    x0, .Ltui_decided
+    ldr     x0, [x26, #O_TUIMODE]
+    cmp     x0, #1
+    b.eq    .Ltui_on
+    cmp     x0, #2
+    b.eq    .Ltui_decided
+    bl      tui_isatty_stdout
+    cbz     x0, .Ltui_decided
+.Ltui_on:
+    mov     x0, #1
+    str     x0, [x26, #O_TUIACT]
+.Ltui_decided:
+    ldr     x0, [x26, #O_TUIACT]
+    cbz     x0, .Ltui_plain_banner
+    ldr     x0, [x26, #O_THREADS]
+    bl      tui_init
+    bl      tui_render
+    b       .Lpost_banner
+.Ltui_plain_banner:
     bl      print_banner
+.Lpost_banner:
     ldr     x0, [x26, #O_DUMP]
     cbnz    x0, .Lstart_loop
     ldr     x0, [x26, #O_EEVERY]
@@ -669,6 +694,9 @@ _start:
     bl      eval_val_loss
     fmov    w0, s0
     str     w0, [x26, #O_VALTMP]
+    /* wave-11: TUI vs plain init-val record (mirrors x86 main.asm:424-435) */
+    ldr     x0, [x26, #O_TUIACT]
+    cbnz    x0, .Ltui_init_val
     adrp    x1, msg_init_val
     add     x1, x1, :lo12:msg_init_val
     mov     w0, #1
@@ -683,6 +711,13 @@ _start:
     add     x1, x1, :lo12:msg_nl
     mov     x2, #1
     bl      sys_write_all
+    b       .Lpre_sample
+.Ltui_init_val:
+    mov     x0, xzr                      /* step 0 */
+    ldr     w1, [x26, #O_VALTMP]
+    fmov    s0, w1
+    bl      tui_record_val
+    bl      tui_render
 .Lpre_sample:
     ldr     x0, [x26, #O_SEVERY]
     cbz     x0, .Lstart_loop
@@ -796,6 +831,11 @@ _start:
     mov     x25, #1
 .Lmaybe_log:
     cbz     x25, .Lchk_sample
+    /* wave-11: TUI live-log branch (mirrors x86 main.asm:557-580).  When the
+     * TUI is active, feed this step's metrics to tui.S and re-render the frame
+     * instead of printing a plain log line. */
+    ldr     x0, [x26, #O_TUIACT]
+    cbnz    x0, .Ltui_log
     cbz     x24, .Lprint_step
     ldr     x0, [x26, #O_EBATCH]
     bl      eval_val_loss
@@ -805,6 +845,32 @@ _start:
     mov     x0, x23
     mov     x1, x24
     bl      print_step_line
+    b       .Lchk_sample
+.Ltui_log:
+    cbz     x24, .Ltui_rec_train         /* has_val? eval + record val first */
+    ldr     x0, [x26, #O_EBATCH]
+    bl      eval_val_loss
+    fmov    w0, s0
+    str     w0, [x26, #O_VALTMP]
+    mov     x0, x23                      /* step (1-based display) */
+    ldr     w1, [x26, #O_VALTMP]
+    fmov    s0, w1
+    bl      tui_record_val
+.Ltui_rec_train:
+    /* tui_record_train(step0, loss, gnorm, lr, step_ns, elapsed_ns)
+     * AAPCS: x0=step0, s0=loss, s1=gnorm, s2=lr, x1=step_ns, x2=elapsed_ns */
+    mov     x0, x22                      /* step0 (0-based loop counter) */
+    ldr     s0, [x19, #TRN_LAST_LOSS]
+    ldr     s1, [x19, #TRN_LAST_GNORM]
+    ldr     s2, [x19, #TRN_LAST_LR]
+    ldr     x1, [x26, #O_STEPEN]
+    ldr     x3, [x26, #O_STEPST]
+    sub     x1, x1, x3                   /* step_ns */
+    ldr     x2, [x26, #O_STEPEN]
+    ldr     x4, [x26, #O_TMSTART]
+    sub     x2, x2, x4                   /* elapsed_ns */
+    bl      tui_record_train
+    bl      tui_render
 .Lchk_sample:
     ldr     x0, [x26, #O_DUMP]
     cbnz    x0, .Lnext_step
@@ -828,6 +894,12 @@ _start:
 .Ltrain_done:
     bl      sys_clock_ns
     str     x0, [x26, #O_TMEND]
+    /* wave-11: TUI final frame + cursor restore below row 24 (mirrors x86
+     * main.asm:625-627 — runs before the dump-debug artifacts). */
+    ldr     x0, [x26, #O_TUIACT]
+    cbz     x0, .Ltui_no_finish
+    bl      tui_finish
+.Ltui_no_finish:
     /* --dump-debug final: losses.bin + lrs.bin — BEFORE the --save gate
      * (a dump run need not pass --save). */
     ldr     x0, [x26, #O_DUMP]
@@ -880,10 +952,14 @@ _start:
     add     x1, x1, :lo12:msg_done_3
     mov     w0, #1
     bl      write_cstr
-    ldr     d0, [x26, #O_TMTMP]
-    adrp    x1, md_1e6
-    ldr     d1, [x1, :lo12:md_1e6]
-    fdiv    d0, d0, d1
+    ldr     d0, [x26, #O_TMTMP]         /* dt_ns */
+    ldr     x1, [x19, #TRN_STEPS]       /* steps */
+    scvtf   d1, x1                      /* (double)steps */
+    adrp    x2, md_1e6
+    ldr     d2, [x2, :lo12:md_1e6]      /* 1e6 */
+    fmul    d1, d1, d2                  /* steps * 1e6 */
+    fdiv    d0, d0, d1                  /* avg step ms = dt_ns/(steps*1e6)
+                                           (mirrors x86 main.asm:682-686) */
     mov     w0, #1
     bl      write_f64_2dp
     adrp    x1, msg_done_4
@@ -1846,7 +1922,8 @@ print_step_line:
 print_sample_block:
     stp     x19, x20, [sp, #-64]!
     stp     x21, x29, [sp, #16]
-    stp     x30, xzr, [sp, #32]
+    stp     x30, x22, [sp, #32]         /* save x22 — main's loop counter; we
+                                           clobber it below as the opt_data base */
     sub     sp, sp, #16                 /* [sp] = sample rng */
     adrp    x22, opt_data
     add     x22, x22, :lo12:opt_data
@@ -1855,6 +1932,11 @@ print_sample_block:
     eor     x8, x8, x20
     orr     x8, x8, #1
     str     x8, [sp]
+    /* wave-11: TUI sample capture (mirrors x86 main.asm:1574-1587).  In TUI
+     * mode capture the sample into tui.S's Live Sample buffer + re-render the
+     * frame; plain mode writes the header/footer to stdout as before. */
+    ldr     x0, [x22, #O_TUIACT]
+    cbnz    x0, .Ltui_sample_begin
     mov     w0, #1
     adrp    x1, msg_samp_hdr
     add     x1, x1, :lo12:msg_samp_hdr
@@ -1866,6 +1948,11 @@ print_sample_block:
     adrp    x1, msg_samp_hdr2
     add     x1, x1, :lo12:msg_samp_hdr2
     bl      write_cstr
+    b       .Lpsb_generate
+.Ltui_sample_begin:
+    mov     x0, x20                      /* step */
+    bl      tui_sample_begin
+.Lpsb_generate:
     ldr     w9, [x22, #O_TEMP]
     fmov    s0, w9
     ldr     w10, [x22, #O_TOPP]
@@ -1874,12 +1961,19 @@ print_sample_block:
     ldr     x1, [x22, #O_STOK]
     mov     x2, sp
     bl      gpt_sample
+    ldr     x0, [x22, #O_TUIACT]
+    cbz     x0, .Lpsb_plain_end
+    bl      tui_sample_end
+    bl      tui_render
+    b       .Lpsb_restore
+.Lpsb_plain_end:
     mov     w0, #1
     adrp    x1, msg_samp_end
     add     x1, x1, :lo12:msg_samp_end
     bl      write_cstr
+.Lpsb_restore:
     add     sp, sp, #16
-    ldp     x30, xzr, [sp, #32]
+    ldp     x30, x22, [sp, #32]         /* restore x22 (main's loop counter) */
     ldp     x21, x29, [sp, #16]
     ldp     x19, x20, [sp], #64
     ret
@@ -1955,26 +2049,13 @@ write_f64_ndp:
     ldp     x19, x20, [sp], #96
     ret
 
-/* ---- TUI weak stubs (tui.asm port pending) --------------------------- */
-    .weak   tui_isatty_stdout
-tui_isatty_stdout:
-    mov     x0, xzr
-    ret
-    .weak   tui_init
-    .weak   tui_record_train
-    .weak   tui_record_val
-    .weak   tui_sample_begin
-    .weak   tui_sample_end
-    .weak   tui_render
-    .weak   tui_finish
-tui_init:
-tui_record_train:
-tui_record_val:
-tui_sample_begin:
-tui_sample_end:
-tui_render:
-tui_finish:
-    ret
+/* ---- TUI entry points provided by tui.o (tui.S, wave-11 port) ----------
+ * tui_isatty_stdout / tui_init / tui_record_train / tui_record_val /
+ * tui_sample_begin / tui_sample_end / tui_render / tui_finish, plus
+ * g_sample_capture + tui_sample_push_byte (the model.S gpt_sample hook),
+ * are all defined in tui.S and resolved at link.  The pre-port weak stubs
+ * that let main.S link plain-only are removed now that tui.o is always
+ * linked into asm-gpt-a64. */
 
     .section .rodata
     .align 2
