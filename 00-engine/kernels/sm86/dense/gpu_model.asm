@@ -42,6 +42,9 @@ extern k_matvec_q6_k_q8_1, k_matvec_q6_k_q8_1_4w
 %ifndef ATT_SPLIT_POS_PER_CTA
 %define ATT_SPLIT_POS_PER_CTA 8
 %endif
+%if ATT_SPLIT_CTAS < 1 || ATT_SPLIT_CTAS > 256
+%error "ATT_SPLIT_CTAS must be 1..256: ATT_SPLIT_BYTES holds 256 CTA slots"
+%endif
 %define ATT_SPLIT_MIN_ROWS  4
 %define ATT_SPLIT_BYTES     0x22000
 %define ATT_MAX_QMDS        256
