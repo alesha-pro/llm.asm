@@ -70,15 +70,19 @@ def test_same_pc_loop_carried_reuse():
 
 
 def test_unrecognised_syntax_fails():
-    rejects("FOO.BAR R1, {R2}", "unrecognised operand '{R2}'")
+    rejects("MOV R1, {R2}", "unrecognised operand '{R2}'")
+    rejects("FOO.BAR R1, R2", "FOO.BAR: unsupported opcode")
     rejects("LDG.E R2, desc[UR4][R4.64*2]", "unrecognised operand")
     rejects("IADD3 R2, R3, %r4, RZ", "unrecognised operand '%r4'")
     rejects("FMUL P0, R2, R3", "unrecognised leading predicate operand 'P0'")
-    rejects("LDGSTS.E [R2], desc[UR4][R4.64]", "destination position")
-    rejects("ATOMG.E.ADD.STRONG.GPU PT, UR4, [R2.64], R5", "unrecognised destination after")
+    rejects("LDGSTS.E [R2], desc[UR4][R4.64]", "unsupported opcode")
+    rejects("ATOMG.E.ADD.STRONG.GPU PT, UR4, [R2.64], R5", "unrecognised destination 'UR4'")
     rejects("BRA `(.L_x_1)", "unrecognised operand")
-    rejects("BRX R2 -0x10", "unrecognised operand")
-    rejects("RET.REL.NODEC R20 0x0", "unrecognised operand")
+    rejects("BRX R2 -0x10", "unsupported opcode")
+    rejects("RET.REL.NODEC R20 0x0", "unsupported opcode")
+    # Uniform registers are not tracked, so nothing may write one.
+    rejects("R2UR UR4, R2", "unsupported opcode")
+    rejects("LDCU.64 UR4, c[0x0][0x358]", "unsupported opcode")
     instructions, raw = stream(("MOV R1, RZ", NONE, NONE, 0), ("IADD3 R2, R3, %r4, RZ", NONE, NONE, 0),
                                ("EXIT", NONE, NONE, 0))
     try:
@@ -91,7 +95,7 @@ def test_unrecognised_syntax_fails():
 
 def test_known_syntax_passes():
     for text in ("LDC R1, c[0x0][0x37c]", "S2R R11, SR_TID.X", "LDC.64 R2, c[0x0][0x388]",
-                 "LDCU.64 UR4, c[0x0][0x358]", "IMAD.WIDE.U32 R4, R11.reuse, 0x4, R4",
+                 "IMAD.WIDE.U32 R4, R11.reuse, 0x4, R4",
                  "LDG.E.128.CONSTANT R8, desc[UR4][R2.64+0x100]", "STS.128 [R3+UR5+0x40], R8",
                  "HFMA2.MMA R2, -RZ, RZ, 0, 0", "FFMA R2, |R3|, -0.5, R4", "FMUL R2, R3, 1.4426950216293334961",
                  "FSEL R2, R3, +INF, !P0", "FMNMX R2, R3, -QNAN, PT", "MUFU.EX2 R2, R3",
@@ -99,11 +103,132 @@ def test_known_syntax_passes():
                  "LDSM.16.M88.4 R8, [R2+0x200]", "BAR.SYNC.DEFER_BLOCKING 0x0", "DEPBAR.LE SB0, 0x0",
                  "BSSY B0, 0x120", "BSYNC B0", "WARPSYNC 0xffffffff", "@!P1 BRA 0x80", "NOP", "EXIT",
                  "CCTL.IVALL", "MEMBAR.ALL.GPU", "ERRBAR", "PLOP3.LUT P0, PT, PT, PT, PT, 0x80, 0x0",
-                 "VOTE.ANY R2, PT, P0", "IADD3 R2, P0, PT, R3, R4, RZ", "R2UR UR4, R2", "CS2R R4, SRZ",
+                 "VOTE.ANY R2, PT, P0", "IADD3 R2, P0, PT, R3, R4, RZ", "CS2R R4, SRZ",
                  "P2R R2, PR, RZ, 0x7f", "FADD R2, R3, 1e-05", "IMAD.X R5, RZ, RZ, R7, P0"):
         decode(text)
     assert decode("IMAD.WIDE.U32 R4, R11.reuse, 0x4, R4")[1:3] == ([4, 5], [11, 4, 5])
     assert decode("STS.128 [R3+UR5+0x40], R8")[1:3] == ([], [3, 8, 9, 10, 11])
+
+
+def test_global_addresses_and_wide_data_are_pairs():
+    # .E is a 64-bit address: [R2] reads R2 and R3 (nvdisasm prints the 64-bit CAS this way).
+    assert decode("ATOMG.E.CAS.64.STRONG.GPU PT, R4, [R2], R4, R6")[1:] == ([4, 5], [2, 3, 4, 5, 6, 7], set())
+    assert decode("ATOMG.E.CAS.STRONG.GPU PT, R8, [R2], R4, R5")[1:3] == ([8], [2, 3, 4, 5])
+    assert decode("ATOM.E.ADD.64.STRONG.GPU PT, R4, desc[UR4][R2.64], R6")[1:3] == ([4, 5], [2, 3, 6, 7])
+    assert decode("ATOMG.E.EXCH.128.STRONG.GPU PT, R4, [R2.64], R8")[1:3] == ([4, 5, 6, 7], [2, 3, 8, 9, 10, 11])
+    assert decode("REDG.E.ADD.F64.RN.STRONG.GPU [R2], R4")[1:3] == ([], [2, 3, 4, 5])
+    assert decode("REDG.E.ADD.F32x2.RN [R6.64+URZ], R28")[1:3] == ([], [6, 7, 28, 29])
+    assert decode("REDG.E.ADD.F32x4.RN [R6.U32+URZ], R28")[1:3] == ([], [6, 28, 29, 30, 31])
+    assert decode("REDG.E.ADD.F16x2.RN.STRONG.GPU desc[UR4][R2.64], R5")[1:3] == ([], [2, 3, 5])
+    assert decode("LD.E.64 R12, desc[URZ][R14.64]")[1:3] == ([12, 13], [14, 15])
+    assert decode("ST.E.64 desc[URZ][R6.64], R28")[1:3] == ([], [6, 7, 28, 29])
+    assert decode("LDG.E.64 R4, [R2]")[1:3] == ([4, 5], [2, 3])
+    assert decode("LDG.E.128 R16, [R14.64+URZ]")[1:3] == ([16, 17, 18, 19], [14, 15])
+    assert decode("LDG.E R4, [R6.U32+UR4]")[1:3] == ([4], [6])
+    assert decode("LDG.E.128 P6, R16, desc[URZ][R14.64], P5")[1:] == ([16, 17, 18, 19], [14, 15], {"P6"})
+    assert decode("STG.E.64 [R2+0x8], R4")[1:3] == ([], [2, 3, 4, 5])
+    assert decode("STG.E.128 desc[UR4][R2.64], R8")[1:3] == ([], [2, 3, 8, 9, 10, 11])
+    # Shared and constant addresses are 32-bit.
+    assert decode("LDS.64 R4, [R2]")[1:3] == ([4, 5], [2])
+    assert decode("ATOMS.CAS.64 R2, [R3], R4, R6")[1:3] == ([2, 3], [3, 4, 5, 6, 7])
+    assert decode("LDC.64 R2, c[0x0][R5+0x10]")[1:3] == ([2, 3], [5])
+    # CS2R writes a pair unless .32.
+    assert decode("CS2R R4, SRZ")[1] == [4, 5]
+    assert decode("CS2R.32 R4, SR_CLOCKLO")[1] == [4]
+    rejects("LDG.128 R16, [R14.U32+URZ]", "without .E")
+    rejects("ATOMG.E.CAS.STRONG.GPU PT, R8, [R2.64], R4", "expected an address and 2 data operands")
+    rejects("ATOMG.E.ADD.STRONG.GPU PT, R4, [R2.64], R5, R6", "expected an address and 1 data operands")
+    rejects("STG.E [R2.64]", "expected an address and 1 data operands")
+    rejects("LDG.E R4, [R2.64], R5", "expected an address and 0 data operands")
+    rejects("LDS.U8 R4, [R2.X16+URZ]", "unrecognised operand")
+    rejects("MOV.64 R2, R4", "unsupported width modifier")
+    rejects("FADD.F32x2 R2, R4, R6", "unsupported width modifier")
+    rejects("ATOMG.CAS.64.STRONG.GPU PT, R4, [R2], R4, R6", "without .E")
+    rejects("ISETP.GE.U64.AND P0, PT, R2, R4, PT", "unsupported width modifier")
+    rejects("IMNMX.U64 PT, PT, R2, R2, R4, !PT, !PT", "unsupported opcode")
+
+
+def test_wide_operand_upper_halves_are_late_reads():
+    cas = ("ATOMG.E.CAS.64.STRONG.GPU PT, R4, [R2], R4, R6", 0, NONE, 0)
+    for reg in (3, 7):
+        hazard = late_reads(cas, (f"MOV R{reg}, RZ", NONE, NONE, 0), ("EXIT", NONE, NONE, 0))
+        assert hazard == [(0x0, 0x10, reg)], hazard
+        assert late_reads(cas, (f"MOV R{reg}, RZ", NONE, NONE, 1), ("EXIT", NONE, NONE, 0)) == []
+    store = ("STG.E.64 [R2], R4", NONE, 0, 0)
+    assert late_reads(store, ("MOV R5, RZ", NONE, NONE, 0), ("EXIT", NONE, NONE, 0)) == [(0x0, 0x10, 5)]
+
+
+def test_predicates_written_after_the_destination():
+    assert decode("IADD3 R5, P0, PT, R6, R7, RZ")[1:] == ([5], [6, 7], {"P0"})
+    assert decode("IADD3 R5, P0, P1, R6, R7, RZ")[3] == {"P0", "P1"}
+    assert decode("IADD3.X R5, PT, PT, R6, R7, RZ, P0, !PT")[3] == set()
+    assert decode("IMAD.WIDE.U32 R4, P0, R2, R3, R4")[1:] == ([4, 5], [2, 3, 4, 5], {"P0"})
+    assert decode("IMAD.X R5, RZ, RZ, R7, P0")[3] == set()
+    assert decode("LEA.HI R3, P6, R3, R4, RZ, 0x1c")[3] == {"P6"}
+    assert decode("LEA.HI.X R3, R3, R4, RZ, 0x1c, !P6")[3] == set()
+    assert decode("VOTE.ANY R3, P0, P1")[3] == {"P0"}
+    assert decode("VOTE.ANY R18, PT, P1")[3] == set()
+    assert decode("FMNMX.NAN.XORSIGN.IS_A R3, P2, R3, R4, !PT")[1:] == ([3], [3, 4], {"P2"})
+    assert decode("ISETP.GE.U32.AND P1, P0, R2, R3, PT")[3] == {"P0", "P1"}
+    assert decode("PLOP3.LUT P0, P1, P2, PT, PT, 0x80, 0x0")[3] == {"P0", "P1"}
+    rejects("FADD R2, P0, R3, R4", "unrecognised predicate 'P0' after the destination")
+    rejects("IADD3 R5, !P0, PT, R6, R7, RZ", "negated predicate destination")
+    rejects("ISETP.GE.AND P0, R2, R3, PT", "expected two predicate destinations")
+
+
+def test_carry_out_ends_guard_exclusivity():
+    # @P0 STS reads R9 late; IADD3 rewrites P0, so @!P0 no longer excludes it.
+    reader = ("@P0 STS [R2], R9", NONE, 0, 0)
+    write = ("@!P0 MOV R9, RZ", NONE, NONE, 0)
+    end = ("EXIT", NONE, NONE, 0)
+    for flip in ("IADD3 R5, P0, PT, R6, R7, RZ", "IADD3 R5, PT, P0, R6, R7, RZ",
+                 "IMAD.WIDE.U32 R4, P0, R6, R7, R4", "LEA.HI R3, P0, R3, R4, RZ, 0x1c",
+                 "VOTE.ANY R3, P0, P1", "ISETP.GE.U32.AND P1, P0, R2, R3, PT",
+                 "LOP3.LUT P0, R5, R2, 0x1, RZ, 0xc0, !PT"):
+        hazard = late_reads(reader, (flip, NONE, NONE, 0), write, end)
+        assert hazard == [(0x0, 0x20, 9)], (flip, hazard)
+    for keep in ("IADD3 R5, PT, PT, R6, R7, RZ", "IADD3.X R5, PT, PT, R6, R7, RZ, P0, !PT",
+                 "VOTE.ANY R3, PT, P0", "ISETP.GE.U32.AND P1, PT, R2, R3, P0"):
+        assert late_reads(reader, (keep, NONE, NONE, 0), write, end) == [], keep
+    # An instruction's own guard is read at issue, before it writes that predicate.
+    assert late_reads(reader, ("@!P0 IADD3 R9, P0, PT, R6, R7, RZ", NONE, NONE, 0), end) == []
+    assert late_reads(reader, ("@!P0 IADD3 R9, P0, PT, R6, R7, RZ", NONE, NONE, 0), write, end) \
+        == [(0x0, 0x20, 9)]
+
+
+def test_strict_operand_grammar():
+    for text, fragment in (
+            ("MOV R2, R3.unknown", "unrecognised operand 'R3.unknown'"),
+            ("MOV R2, R3.64", "unrecognised operand 'R3.64'"),
+            ("MOV R2, R3.reuse.reuse", "unrecognised operand"),
+            ("MOV R2, R3.H0_H0.reuse", "unrecognised operand"),
+            ("FADD R2, |R3, R4", "unrecognised operand '|R3'"),
+            ("FADD R2, R3|, R4", "unrecognised operand 'R3|'"),
+            ("FADD R2, ||R3||, R4", "unrecognised operand"),
+            ("MOV R2, !R3", "unrecognised operand '!R3'"),
+            ("SEL R2, R3, R4, -P0", "unrecognised operand '-P0'"),
+            ("SEL R2, R3, R4, P7", "unrecognised operand 'P7'"),
+            ("MOV R2, R3,", "unrecognised operand ''"),
+            ("MOV R2, , R3", "unrecognised operand ''"),
+            ("MOV R2, R3 R4", "unrecognised operand 'R3 R4'"),
+            ("LDG.E R2, desc[UR4][R4.64", "unclosed '['"),
+            ("LDG.E R2, desc[UR4]R4.64]", "unbalanced ']'"),
+            ("LDG.E R2, desc[R4][R6.64]", "unrecognised operand"),
+            ("LDG.E R2, [R4.64+R6.64+]", "unrecognised operand"),
+            ("LDC R2, c[0x0]", "unrecognised operand"),
+            ("LDC R2, c[R1][0x10]", "unrecognised operand"),
+            ("LDG.E.INVALID7 R2, [R4.64]", "unsupported opcode"),
+            ("FMUL..FTZ R2, R3, R4", "unsupported opcode"),
+            ("@!P7 MOV R2, R3", "unrecognised instruction"),
+            ("@UP0 MOV R2, R3", "unrecognised instruction"),
+            ("BRA 0x10, 0x20", "unrecognised branch target"),
+            ("HMMA.1684.F32 R4, R8, R12, R4", "unsupported shape")):
+        rejects(text, fragment)
+    for text in ("HADD2.F32 R1, -RZ, R1.reuse.H0_H0", "IMMA.16832.S8.S8 R20, R0.ROW, R8.reuse.COL, RZ",
+                 "FMNMX R50, RZ, |R24|.reuse, !PT", "FFMA R2, -|R3|, R4, -R5", "LOP3.LUT R2, R3, ~R4, RZ, 0xc0, !PT",
+                 "LDG.E R2, desc[URZ][R76.64+-0x400000]", "IADD3 R3, PT, PT, R3, 0x400, RZ.reuse",
+                 "S2R R0, SR_CTAID.Y", "@PT MOV R2, R3", "ERRBAR"):
+        decode(text)
 
 
 if __name__ == "__main__":
