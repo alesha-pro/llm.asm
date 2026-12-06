@@ -14,7 +14,11 @@ ifeq ($(UNAME_S),Darwin)
     $(wildcard /opt/local/libexec/llvm-17/bin) \
     $(patsubst %/,%,$(dir $(shell command -v ld.lld 2>/dev/null))) \
   )
-  OS_LD   := $(if $(LLVM_BIN),$(LLVM_BIN)/ld.lld,ld.lld)
+  LLD_BIN := $(firstword \
+    $(wildcard /opt/homebrew/opt/lld/bin) \
+    $(patsubst %/,%,$(dir $(shell command -v ld.lld 2>/dev/null))) \
+  )
+  OS_LD   := $(if $(LLD_BIN),$(LLD_BIN)/ld.lld,ld.lld)
   OBJCOPY := $(if $(LLVM_BIN),$(LLVM_BIN)/llvm-objcopy,llvm-objcopy)
   LD      := $(if $(shell command -v mold 2>/dev/null),mold,$(OS_LD))
 else
@@ -287,10 +291,17 @@ os-iso-dual:
 	$(MAKE) os-qwen35
 	KERNEL2=$(BUILD)/asm-llm-os-qwen35.elf MODEL2="$(MODEL2)" bash scripts/mkiso.sh $(BUILD)/asm-llm-os.elf "$(MODEL)" $(BUILD)/asm-llm-os-dual.iso '$(CMDLINE)'
 
+ifeq ($(UNAME_S),Darwin)
 os-run: $(OS_ELF)
-	qemu-system-x86_64 -enable-kvm -cpu host -m $(RAM) -smp $(SMP) \
+	qemu-system-x86_64 --accel tcg -cpu max -m $(RAM) -smp $(SMP) \
 		-kernel $(OS_ELF) -initrd "$(MODEL)" \
 		-append '$(CMDLINE)' -nographic
+else
+os-run: $(OS_ELF)
+	qemu-system-x86_64 -enable-kvm -cpu host -m $(RAM) -smp $(SMP) \
+		-kernel $(OS_ELF) -initrd "$(MODEL)" \ 
+		-append '$(CMDLINE)' -nographic
+endif
 
 # --- Phase 3 Targets ---
 $(TRAIN_BUILD):
