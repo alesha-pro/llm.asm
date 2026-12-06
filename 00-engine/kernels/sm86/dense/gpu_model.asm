@@ -2447,8 +2447,11 @@ gpu_model_init:
     mov     rax, [rbp + GMOD_VA_PX_SC]
     mov     [rdx + 0x190], rax
 %ifdef SASS_SM120
-    ; With a K-quant down projection the kernel also writes its Q8_1 input,
-    ; after the post-norm Q8_1 it reads (PX_Q8 + H, PX_SC + H/4).
+    ; With a K-quant down projection the kernel also writes its Q8_1 input
+    ; past the D-wide post-norm Q8_1 it reads (PX_Q8 + D, PX_SC + D/4): CTAs
+    ; still reading the input run beside the ones writing the output. With
+    ; m = max(H, D, q_dim), PX_Q8 holds 512 * m >= D + H bytes and PX_SC
+    ; 64 * m >= (D + H) / 4.
     xor     eax, eax
     cmp     dword [rel li_qc_down], 0
     je      .dec_ffn_q8_flag
@@ -2457,13 +2460,13 @@ gpu_model_init:
 .dec_ffn_q8_flag:
     mov     [rdx + 0x198], eax
     mov     [rel li_ffn_q8], eax
+    mov     rcx, [rbx + CTX_DIM]
     mov     rax, [rbp + GMOD_VA_PX_Q8]
-    add     rax, r14
+    add     rax, rcx
     mov     [rdx + 0x1a0], rax
-    mov     rax, r14
-    shr     rax, 2
-    add     rax, [rbp + GMOD_VA_PX_SC]
-    mov     [rdx + 0x1a8], rax
+    shr     rcx, 2
+    add     rcx, [rbp + GMOD_VA_PX_SC]
+    mov     [rdx + 0x1a8], rcx
     mov     rax, [rel ffn_q8_ctr]
     mov     [rdx + 0x1b0], rax
 %endif
@@ -2571,7 +2574,7 @@ gpu_model_init:
 %ifdef SASS_SM120
     cmp     dword [rel li_ffn_q8], 0
     je      .dec_down_baked
-    mov     rcx, [rbx + CTX_HIDDEN_DIM]   ; rdx = the down matvec's cbuf0
+    mov     rcx, [rbx + CTX_DIM]        ; rdx = the down matvec's cbuf0
     mov     rax, [rbp + GMOD_VA_PX_Q8]
     add     rax, rcx
     mov     [rdx + 0x170], rax
