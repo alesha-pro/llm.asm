@@ -35,35 +35,46 @@ POL_M2C_GROUPS       equ 4              ; 4 x 256 threads
 ; ----------------------------------------------------------------------------
 ; pol_hal_alloc(rdi = bytes, rsi = flags) -> rax = GPU VA (0 = out of memory)
 ; ----------------------------------------------------------------------------
+; Sizes are checked against what is left before they are rounded up, so a
+; huge request cannot wrap to a small one.
 pol_hal_alloc:
     test esi,2
     jnz .sys
-    lea rdx,[rdi+255]
+    mov rax,[m2_vram_cur]
+    test rax,rax
+    jz .oom
+    mov rcx,[m2_vram_limit]
+    sub rcx,rax                         ; bytes left
+    jb .oom
+    cmp rdi,rcx
+    ja .oom
+    lea rdx,[rdi+255]                   ; no wrap: rdi <= bytes left
     and rdx,-256
     jnz .vsz
     mov edx,256
 .vsz:
-    mov rax,[m2_vram_cur]
-    test rax,rax
-    jz .oom
-    add rdx,rax
-    jc .oom
-    cmp rdx,[m2_vram_limit]
+    cmp rdx,rcx
     ja .oom
+    add rdx,rax
     mov [m2_vram_cur],rdx
     ret
 .sys:
+    mov rax,[pol_sys_cur]
+    test rax,rax
+    jz .oom
+    mov rcx,[pol_sys_end]
+    sub rcx,rax                         ; bytes left
+    jb .oom
+    cmp rdi,rcx
+    ja .oom
     lea rdx,[rdi+4095]
     and rdx,-4096
     jnz .ssz
     mov edx,4096
 .ssz:
-    mov rax,[pol_sys_cur]
-    test rax,rax
-    jz .oom
-    lea rcx,[rax+rdx]
-    cmp rcx,[pol_sys_end]
+    cmp rdx,rcx
     ja .oom
+    lea rcx,[rax+rdx]
     mov [pol_sys_cur],rcx
     push rdi
     push rax

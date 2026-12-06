@@ -22,6 +22,7 @@
 PLE_NCQ_MAX     equ 16                  ; PLE rows per NCQ batch
 PLE_NCQ_BYTES   equ 4096 + PLE_NCQ_MAX * 1024 + 4096
 DISK_MAX_SECT   equ 32768               ; 16 MiB per command: 4 PRDT entries of 4 MiB
+GGUF_MIN_HDR    equ 24                  ; magic, version, tensor and KV counts
 DISK_BUF_BYTES  equ (16 << 20) + 8192   ; ENV_DISK_BUF: 16 MiB plus sector alignment
 ; pol_disk_dma page: command list, received FIS, command table, one sector
 DISK_CLB        equ 0
@@ -191,6 +192,8 @@ pol_disk_map_file:
     call efi_call
     checked
     mov rbx,[file_info+8]
+    cmp rbx,64                          ; the map header
+    jb .short
     say k_pol_disk_loading
     mov rdx,rbx
     add rdx,4095
@@ -230,12 +233,18 @@ pol_disk_map_file:
     mov rax,[rsi+16]
     cmp rax,[rsi+8]
     ja .bad
+    cmp rax,GGUF_MIN_HDR                ; the header copy holds a GGUF header
+    jb .bad
     mov rax,[rsi+48]
     cmp dword [rsi+rax],0x46554747      ; "GGUF"
     jne .bad
     mov rax,r12
     mov rdx,rbx
     jmp .out
+.short:
+    mov rdi,[file_handle]
+    mov rax,[rdi+16]                    ; Close
+    call efi_call
 .bad:
     say k_pol_disk_bad
     jmp .zero

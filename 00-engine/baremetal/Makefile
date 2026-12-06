@@ -32,16 +32,26 @@ build/polaris10_%.bin: | build
 	else echo "missing $$src[.zst|.xz]: install linux-firmware or set AMD_FW_DIR"; exit 1; fi
 
 # gfx803 kernel pack (llvm-mc with the AMDGPU target)
-GFX803_SRC := ../kernels/gfx803/decode_base.s ../kernels/gfx803/decode_qwen35.s \n              ../kernels/gfx803/iq_grids.s ../kernels/gfx803/decode_qwen4.s
+GFX803_SRC := ../kernels/gfx803/decode_base.s ../kernels/gfx803/decode_qwen35.s \
+              ../kernels/gfx803/iq_grids.s ../kernels/gfx803/decode_qwen4.s
 build/gfx803_kernels.bin build/gfx803_kernels.inc: $(GFX803_SRC) ../tools/build_gfx803.py | build
 	python3 ../tools/build_gfx803.py $(GFX803_SRC) build/
 
 build/gfx803_tests.bin: build/gfx803_kernels.inc ../tools/gfx803_testpack.py ../tools/iq_grids.py
 	python3 ../tools/gfx803_testpack.py build/gfx803_kernels.inc $@
 
-build/BOOTX64.EFI: loader.asm $(wildcard *.inc ui/*.inc $(DRV_DIR)/* drivers/nvidia_ga10x/*.asm tests/*.inc) $(NET_DEPS) $(POLARIS_FW) build/gfx803_kernels.bin build/gfx803_kernels.inc build/gfx803_tests.bin
-	nasm -Wall -Werror $(BAREMETAL_DEFINES) $(NASMFLAGS) -f bin $< -o $@
+# what the EFI images link in: microcode and the gfx803 kernel / test packs
+TARGET_BLOBS := $(POLARIS_FW) build/gfx803_kernels.bin build/gfx803_kernels.inc build/gfx803_tests.bin
+TARGET_NASM := -w-reloc-abs-dword -w-reloc-abs-qword
+QWEN35_DEPS := $(wildcard ../kernels/gfx803/host_*.asm) build/gfx803_kernels.bin build/gfx803_kernels.inc
+
+# BOOTX64.EFI: the bring-up image (POST, DPM, test pack) without the engine
+build/BOOTX64.EFI: loader.asm $(wildcard *.inc ui/*.inc $(DRV_DIR)/* drivers/nvidia_ga10x/*.asm tests/*.inc) $(NET_DEPS) $(TARGET_BLOBS) build/nasm.flags
+	nasm -Wall -Werror $(TARGET_NASM) $(filter-out -DQWEN35_ENGINE,$(BAREMETAL_DEFINES)) $(NASMFLAGS) -f bin $< -o $@
 else
+TARGET_BLOBS := build/manifest.inc build/ga102_blobs.inc
+TARGET_NASM :=
+QWEN35_DEPS :=
 all: build/BOOTX64.EFI build/libgpu.so
 endif
 
@@ -54,12 +64,11 @@ build/manifest.inc: tests/fixtures.py $(MODEL) $(FIRMWARE) | build
 build/ga102_blobs.inc: tests/extract_ga102_blobs.py | build
 	python3 $< "$(NVIDIA)" $@
 
-NET_DEPS := $(wildcard hal/*.inc drivers/net_e1000/*.inc net/*.inc)
 OS_DEPS := $(wildcard os/*.inc)
 
 .PHONY: build/nasm.flags.force
 build/nasm.flags: build/nasm.flags.force | build
-	@printf '%s\n' '$(NASMFLAGS)' > $@.tmp
+	@printf '%s\n' '$(TARGET) $(BAREMETAL_DEFINES) $(NASMFLAGS)' > $@.tmp
 	@cmp -s $@ $@.tmp 2>/dev/null && rm -f $@.tmp || mv -f $@.tmp $@
 
 ifneq ($(GPU_DRIVER),amd_polaris10)
@@ -67,11 +76,11 @@ build/BOOTX64.EFI: loader.asm $(wildcard *.inc ui/*.inc $(DRV_DIR)/* tests/*.inc
 	nasm -Wall -Werror $(NASMFLAGS) -f bin $< -o $@
 endif
 
-qwen35/build/qwen35_bm.bin: qwen35/bm_qwen35_main.asm qwen35/bm_qwen35.ld $(wildcard ../kernels/$(GPU_ISA)/qwen35-moe/*.asm ../kernels/$(GPU_ISA)/qwen35-moe/*.inc)
+qwen35/build/qwen35_bm.bin: qwen35/bm_qwen35_main.asm qwen35/bm_qwen35.ld $(wildcard ../kernels/sm86/qwen35-moe/*.asm ../kernels/sm86/qwen35-moe/*.inc) $(QWEN35_DEPS) build/nasm.flags
 	$(MAKE) -C qwen35 GPU_ISA=$(GPU_ISA)
 
-build/BOOTX64_QWEN35.EFI: loader.asm $(wildcard *.inc ui/*.inc $(DRV_DIR)/* tests/*.inc) $(NET_DEPS) $(OS_DEPS) qwen35/build/qwen35_bm.bin build/manifest.inc build/ga102_blobs.inc build/nasm.flags
-	nasm -Wall -Werror $(BAREMETAL_DEFINES) $(NASMFLAGS) -f bin $< -o $@
+build/BOOTX64_QWEN35.EFI: loader.asm $(wildcard *.inc ui/*.inc $(DRV_DIR)/* tests/*.inc) $(NET_DEPS) $(OS_DEPS) qwen35/build/qwen35_bm.bin $(TARGET_BLOBS) build/nasm.flags
+	nasm -Wall -Werror $(TARGET_NASM) $(BAREMETAL_DEFINES) $(NASMFLAGS) -f bin $< -o $@
 
 qwen35-efi: build/BOOTX64_QWEN35.EFI
 
