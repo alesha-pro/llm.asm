@@ -276,11 +276,12 @@ model_init:
     lsr     x9, x8, #3                      /* (max_K/32)*4 f32 scales */
     abuf    CTX_BUF_XS, x9
 
-    /* RoPE: inv_freq head_dim/2 * 8; cos/sin head_dim/2 * 4 */
+    /* RoPE: inv_freq head_dim/2 * 8; cos/sin head_dim * 4 — compute_rope_cs
+       REPLICATES (sin[i]+sin[i+half]) so each table holds head_dim floats;
+       the old head_dim/2*4 size overflowed SIN into the next arena slot */
     ldr     x8, [x19, #CTX_HEAD_DIM]
     lsl     x8, x8, #2
     abuf    CTX_BUF_INV_FREQ, x8
-    lsr     x8, x8, #1
     abuf    CTX_BUF_COS, x8
     abuf    CTX_BUF_SIN, x8
 

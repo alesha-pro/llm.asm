@@ -70,6 +70,12 @@ write_cstr_raw:
     ldrb    w1, [x19, x20]
     cbz     w1, .w_done
     mov     x0, #UART0
+    add     x0, x0, #0x18
+.w_txff:
+    ldr     w2, [x0]               /* round-95 fix: UARTFR — wait for TX space */
+    tst     w2, #0x20              /* TXFF */
+    b.ne    .w_txff
+    mov     x0, #UART0
     str     w1, [x0]
     add     x20, x20, #1
     b       .w_loop
@@ -85,7 +91,15 @@ write_cstr_raw:
 .globl read_char
 read_char:
     mov     x0, #UART0
-    ldr     w0, [x0]
+    add     x0, x0, #0x18            /* round-95 fix: UARTFR.RXFE -- don't read DR when FIFO empty */
+    ldr     w1, [x0]
+    tst     w1, #0x10                /* RXFE bit 4: RX FIFO empty -> no byte yet */
+    b.ne    .rc_empty
+    mov     x0, #UART0
+    ldr     w0, [x0]                 /* UARTDR: RX data byte */
+    ret
+.rc_empty:
+    mov     x0, xzr
     ret
 
 /* char_echo: echo w0 to UART (w0 = char) */
@@ -142,6 +156,12 @@ print_u64_raw:
     add     x4, sp, w8
     ldrb    w3, [x4]
     add     w3, w3, #'0'
+    mov     x0, #UART0
+    add     x0, x0, #0x18
+.pt_txff:
+    ldr     w2, [x0]               /* round-95 fix: UARTFR — wait for TX space */
+    tst     w2, #0x20              /* TXFF */
+    b.ne    .pt_txff
     mov     x0, #UART0
     str     w3, [x0]
     b       .print_loop
@@ -2004,7 +2024,7 @@ kernel_main:
     adrp    x0, msg_nl
     add     x0, x0, :lo12:msg_nl
     bl      write_cstr_raw
-    b       .repl_prompt
+    b       .chat_loop
 .smoke_init_err:
     adrp    x0, msg_engine_err
     add     x0, x0, :lo12:msg_engine_err
@@ -2013,6 +2033,312 @@ kernel_main:
     add     x0, x0, :lo12:msg_nl
     bl      write_cstr_raw
     b       .repl_prompt
+
+/* ======================================================================
+ * round-95: interactive multi-turn chat for the bare-metal kernel.
+ * Reached from .engine_smoke on success (the echo REPL stays as the
+ * fallback when engine_init_bare fails).  This is the 02 adaptation of
+ * 01-qwen3's .m_chat_loop + run_tokens: read a line, tokenize it into the
+ * Qwen3 chat template with the shared tok_build_chat_prompt, run greedy
+ * inference (argmax replaces 01's pick_next_token top-p sampler) streaming
+ * each token via tok_write_stdout, then close the assistant turn in the KV
+ * cache and persist g_chat_pos for the next turn.  Bare-metal drops 01's
+ * sys_clock_ns timing, token-CSV dumps and the opt_* flag machinery; UART
+ * I/O replaces the Linux sys_write_all.
+ * ====================================================================== */
+
+    .macro adrl reg, sym
+    adrp    \reg, \sym
+    add     \reg, \reg, :lo12:\sym
+    .endm
+
+/* int64 str_eq(const char *a x0, const char *b x1) -> 1 equal / 0 */
+    .globl str_eq
+str_eq:
+    ldrb    w2, [x0]
+    ldrb    w3, [x1]
+    cmp     w2, w3
+    b.ne    .seq_no
+    cbz     w2, .seq_yes
+    add     x0, x0, #1
+    add     x1, x1, #1
+    b       str_eq
+.seq_yes:
+    mov     x0, #1
+    ret
+.seq_no:
+    mov     x0, #0
+    ret
+
+/* int64 read_line(void *buf x0, uint64 max x1)
+ * Read one UART line into buf (echoing as we go), NUL-terminate, return the
+ * length; -1 on Ctrl-A X.  Polls read_char and wfi-s when idle, mirroring
+ * the echo REPL.  CR and LF both end the line. */
+    .globl read_line
+read_line:
+    stp     x19, x20, [sp, #-48]!     /* round-95 fix: frame 48B — x30 slot @+32 */
+    stp     x21, x22, [sp, #16]
+    str     x30, [sp, #32]            /* round-95 fix: bl read_char clobbers x30 */
+    mov     x19, x0
+    mov     x20, x1
+    mov     x21, xzr                  /* len */
+    mov     x22, xzr                  /* ctrl-a flag */
+.rl_read:
+    bl      read_char
+    cbz     w0, .rl_wait
+    mov     w1, w0
+    mov     x9, #UART0                /* round-95 fix: x9 not x0 -- mov x0,#imm aliases w0! */
+    str     w1, [x9]                  /* echo */
+    cmp     w0, #1
+    b.ne    .rl_no_ca
+    mov     x22, #1                   /* Ctrl-A: set flag */
+    b       .rl_read
+.rl_no_ca:
+    cmp     x22, #0
+    b.eq    .rl_store
+    cmp     w0, #0x58                 /* Ctrl-A X: quit */
+    b.ne    .rl_ca_clr
+    mov     x0, #-1
+    b       .rl_ret
+.rl_ca_clr:
+    mov     x22, xzr                  /* flag set, not X: clear it */
+.rl_store:
+    cmp     w0, #10
+    b.eq    .rl_eol
+    cmp     w0, #13
+    b.eq    .rl_eol
+    cmp     x21, x20
+    b.ge    .rl_eol                   /* buffer full */
+    strb    w0, [x19, x21]
+    add     x21, x21, #1
+    b       .rl_read
+.rl_eol:
+    mov     w0, #10
+    mov     x1, #UART0
+    str     w0, [x1]                  /* echo newline */
+    strb    wzr, [x19, x21]
+    mov     x0, x21
+.rl_ret:
+    ldr     x30, [sp, #32]            /* round-95 fix: bl read_char clobbers LR */
+    ldp     x21, x22, [sp, #16]
+    ldp     x19, x20, [sp], #48
+    ret
+.rl_wait:
+    wfi
+    b       .rl_read
+
+/* void run_chat_tokens(uint64 n_prompt x0)
+ * Prefill the prompt tokens from g_chat_pos, greedy-decode to EOS / the
+ * generation cap (streaming via tok_write_stdout), close the assistant turn
+ * in KV (im_end + nl), persist g_chat_pos.  Mirrors 01 run_tokens minus the
+ * Linux timing / opt_* / token-CSV machinery; argmax_f32 is greedy. */
+    .equ CHAT_MAX_GEN, 128
+    .globl run_chat_tokens
+run_chat_tokens:
+    stp     x19, x20, [sp, #-64]!
+    stp     x21, x22, [sp, #16]
+    stp     x23, x24, [sp, #32]
+    stp     x29, x30, [sp, #48]
+    mov     x19, x0                   /* n_prompt */
+    adrl    x20, g_ctx
+
+    /* KV room: reset g_chat_pos when the turn would not fit */
+    adrl    x8, g_chat_pos
+    ldr     x9, [x8]
+    cbz     x9, .rct_room
+    ldr     x10, [x20, #CTX_MAX_SEQ]
+    add     x11, x9, x19
+    add     x11, x11, #64
+    cmp     x11, x10
+    b.cc    .rct_room
+    str     xzr, [x8]
+    adrl    x0, msg_ctx_full
+    bl      write_cstr_raw
+.rct_room:
+    ldr     x10, [x20, #CTX_MAX_SEQ]
+    cmp     x19, x10
+    b.ls    .rct_lenok
+    mov     x19, x10
+.rct_lenok:
+    adrl    x8, g_chat_pos
+    ldr     x22, [x8]                 /* pos */
+    mov     x21, xzr                  /* i */
+    ldr     x23, [x20, #CTX_BUF_PROMPT]
+.rct_pf:
+    cmp     x21, x19
+    b.ge    .rct_pfd
+    ldr     w0, [x23, x21, lsl #2]
+    mov     x1, x22
+    add     x9, x21, #1
+    cmp     x9, x19
+    cset    w2, eq                    /* logits on the last prompt token */
+    bl      transformer_forward
+    add     x21, x21, #1
+    add     x22, x22, #1
+    b       .rct_pf
+.rct_pfd:
+    ldr     x0, [x20, #CTX_BUF_LOGITS]
+    ldr     x1, [x20, #CTX_VOCAB_SIZE]
+    bl      argmax_f32
+    mov     x23, x0                   /* next_tok */
+    mov     x24, xzr                  /* unfed flag */
+    mov     x21, xzr                  /* n_gen (reuse i) */
+.rct_dec:
+    ldr     x9, =CHAT_MAX_GEN
+    cmp     x21, x9
+    b.ge    .rct_dd
+    ldr     x9, [x20, #CTX_EOS_1]
+    cmp     x23, x9
+    b.eq    .rct_dd
+    ldr     x9, [x20, #CTX_EOS_2]
+    cmp     x23, x9
+    b.eq    .rct_dd
+    ldr     x9, [x20, #CTX_BUF_GEN]
+    str     w23, [x9, x21, lsl #2]
+    add     x21, x21, #1
+    mov     x0, x23
+    bl      tok_write_stdout
+    ldr     x9, =CHAT_MAX_GEN
+    cmp     x21, x9
+    b.ge    .rct_unfed
+    ldr     x9, [x20, #CTX_MAX_SEQ]
+    cmp     x22, x9
+    b.hs    .rct_unfed
+    mov     x0, x23
+    mov     x1, x22
+    mov     w2, #1
+    bl      transformer_forward
+    add     x22, x22, #1
+    ldr     x0, [x20, #CTX_BUF_LOGITS]
+    ldr     x1, [x20, #CTX_VOCAB_SIZE]
+    bl      argmax_f32
+    mov     x23, x0
+    b       .rct_dec
+.rct_unfed:
+    mov     x24, #1                   /* last printed token not fed */
+.rct_dd:
+    adrl    x0, msg_nl
+    bl      write_cstr_raw
+    cmp     x24, #0
+    b.eq    .rct_eot
+    ldr     x9, [x20, #CTX_MAX_SEQ]
+    cmp     x22, x9
+    b.hs    .rct_eot
+    mov     x0, x23
+    mov     x1, x22
+    mov     x2, xzr
+    bl      transformer_forward
+    add     x22, x22, #1
+.rct_eot:
+    ldr     x9, [x20, #CTX_MAX_SEQ]
+    add     x10, x22, #2
+    cmp     x10, x9
+    b.hs    .rct_save
+    ldr     w0, =TOK_IM_END
+    mov     x1, x22
+    mov     x2, xzr
+    bl      transformer_forward
+    add     x22, x22, #1
+    ldr     w0, =TOK_NL
+    mov     x1, x22
+    mov     x2, xzr
+    bl      transformer_forward
+    add     x22, x22, #1
+.rct_save:
+    adrl    x8, g_chat_pos
+    str     x22, [x8]
+    ldp     x29, x30, [sp, #48]
+    ldp     x23, x24, [sp, #32]
+    ldp     x21, x22, [sp, #16]
+    ldp     x19, x20, [sp], #64
+    ret
+
+/* ---- chat REPL ---- */
+.chat_loop:
+    adrl    x0, msg_chat_help
+    bl      write_cstr_raw
+.chat_prompt:
+    adrl    x0, msg_chat_prompt
+    bl      write_cstr_raw
+    adrl    x0, g_line_buf
+    mov     x1, #4096
+    bl      read_line
+    cmp     x0, #0
+    b.lt    .chat_quit                /* Ctrl-A X */
+    adrl    x24, g_line_buf           /* trim leading whitespace */
+.cl_trim:
+    ldrb    w9, [x24]
+    cmp     w9, #' '
+    b.eq    .cl_adv
+    cmp     w9, #9
+    b.eq    .cl_adv
+    b       .cl_tail
+.cl_adv:
+    add     x24, x24, #1
+    b       .cl_trim
+.cl_tail:
+    mov     x0, x24
+    bl      str_len
+    cbz     x0, .chat_prompt          /* empty line */
+    add     x10, x24, x0
+    sub     x10, x10, #1
+.cl_tt:
+    cmp     x10, x24
+    b.lo    .cl_cmds
+    ldrb    w9, [x10]
+    cmp     w9, #' '
+    b.eq    .cl_chop
+    cmp     w9, #9
+    b.eq    .cl_chop
+    b       .cl_cmds
+.cl_chop:
+    strb    wzr, [x10]
+    sub     x10, x10, #1
+    b       .cl_tt
+.cl_cmds:
+    mov     x0, x24
+    adrl    x1, cmd_quit
+    bl      str_eq
+    cbnz    w0, .chat_quit
+    mov     x0, x24
+    adrl    x1, cmd_quit_bare
+    bl      str_eq
+    cbnz    w0, .chat_quit
+    mov     x0, x24
+    adrl    x1, cmd_exit
+    bl      str_eq
+    cbnz    w0, .chat_quit
+    mov     x0, x24
+    adrl    x1, cmd_clear
+    bl      str_eq
+    cbnz    w0, .chat_clear
+    mov     x0, x24
+    adrl    x1, cmd_clear_bare
+    bl      str_eq
+    cbnz    w0, .chat_clear
+    b       .chat_infer
+.chat_clear:
+    adrl    x8, g_chat_pos
+    str     xzr, [x8]
+    adrl    x0, msg_chat_cleared
+    bl      write_cstr_raw
+    b       .chat_prompt
+.chat_infer:
+    mov     x0, x24
+    adrl    x1, g_ctx
+    ldr     x1, [x1, #CTX_BUF_PROMPT]
+    mov     x2, #MAX_PROMPT_TOKENS
+    mov     x3, xzr                   /* raw = 0 */
+    mov     x4, xzr                   /* think = 0 */
+    bl      tok_build_chat_prompt
+    cbz     x0, .chat_prompt          /* nothing tokenized */
+    bl      run_chat_tokens
+    b       .chat_prompt
+.chat_quit:
+    adrl    x0, msg_quit
+    bl      write_cstr_raw
+    wfe
+    b       .chat_quit
 
     /* REPL: echo + Ctrl-A X quit */
 .repl_prompt:
@@ -2397,8 +2723,10 @@ str_len:
     mov     x0, x1
     ret
 
-/* model_init syscall stubs — never executed on the 02 path (the .asmbin is
- * bound straight from RAM below); they only have to resolve at link time. */
+/* model_init syscall shims.  02 binds the .asmbin straight from RAM and never
+ * calls model_init, so open/fstat/mmap/munmap/close only have to resolve at
+ * link time; sys_write_all is REAL (round-95 chat) — the shared tok_write_stdout
+ * detokenizes generated tokens then calls it, so it must reach the UART. */
     .globl sys_openat_ro
 sys_openat_ro:
     mov     x0, #-1
@@ -2425,7 +2753,26 @@ sys_close:
     ret
     .globl sys_write_all
 sys_write_all:
-    mov     x0, #0
+    stp     x19, x20, [sp, #-16]!
+    mov     x19, x1                   /* buf */
+    mov     x20, xzr                  /* i */
+.swa_lp:
+    cmp     x20, x2
+    b.ge    .swa_done
+    ldrb    w1, [x19, x20]
+    mov     x0, #UART0
+    add     x0, x0, #0x18
+.swa_txff:
+    ldr     w3, [x0]               /* round-95 fix: UARTFR — wait for TX space */
+    tst     w3, #0x20              /* TXFF */
+    b.ne    .swa_txff
+    mov     x0, #UART0
+    str     w1, [x0]
+    add     x20, x20, #1
+    b       .swa_lp
+.swa_done:
+    mov     x0, x2                    /* wrote len bytes */
+    ldp     x19, x20, [sp], #16
     ret
 
 /* abuf — arena buffer allocator, mirror of transformer.S:67.  x19 = g_ctx,
@@ -2583,7 +2930,9 @@ engine_init_bare:
     ldr     x8, [x19, #CTX_HEAD_DIM]
     lsl     x8, x8, #2
     abuf    CTX_BUF_INV_FREQ, x8
-    lsr     x8, x8, #1
+    /* round-95 fix: compute_rope_cs REPLICATES (sin[i]+sin[i+half]) so each
+       table is head_dim floats, not head_dim/2; the old head_dim*2 size
+       overflowed SIN into the adjacent CTX_BUF_PROMPT and ate the tokens */
     abuf    CTX_BUF_COS, x8
     abuf    CTX_BUF_SIN, x8
     ldr     x8, =MAX_PROMPT_TOKENS * 4
@@ -2709,6 +3058,9 @@ k_ones:
     .endr
     .section .bss
 .align 6
+g_chat_pos:  .space 8                 /* round-95: chat KV position */
+g_line_buf:  .space 4096              /* round-95: chat input line */
+.align 6
 k_out:
     .space 4096
 k_buf1:
@@ -2821,6 +3173,37 @@ msg_hfok:      .asciz " hf"
 msg_tok:       .asciz " argmax="
 msg_engine_ok: .asciz "ENGINE-OK"
 msg_engine_err:.asciz "ENGINE-INIT-ERR"
+cmd_quit:        .asciz "/quit"
+cmd_quit_bare:   .asciz "quit"
+cmd_exit:        .asciz "exit"
+cmd_clear:       .asciz "/clear"
+cmd_clear_bare:  .asciz "clear"
+msg_chat_help:   .asciz "Interactive chat: /clear resets, /quit or Ctrl-A X exits\n"
+msg_chat_prompt: .asciz "\nasm-llm chat> "
+msg_chat_cleared:.asciz "[chat] history cleared\n"
+msg_ctx_full:    .asciz "[chat] context full, resetting KV-cache\n"
+    .globl msg_dbg_x19
+msg_dbg_x19:     .asciz " x19="
+    .globl msg_dbg_x20
+msg_dbg_x20:     .asciz " x20="
+    .globl msg_dbg_x21
+msg_dbg_x21:     .asciz " x21="
+    .globl msg_dbg_x0
+msg_dbg_x0:      .asciz " x0="
+    .globl msg_dbg_x22
+msg_dbg_x22:     .asciz " x22="
+    .globl msg_dbg_x30
+msg_dbg_x30:     .asciz " x30="
+    .globl msg_dbg_x29
+msg_dbg_x29:     .asciz " x29="
+    .globl msg_dbg_xsp
+msg_dbg_xsp:     .asciz " xsp="
+    .globl msg_dbg_cur
+msg_dbg_cur:     .asciz " cur="
+    .globl msg_dbg_spsel
+msg_dbg_spsel:   .asciz " spsel="
+    .globl msg_dbg_spsr
+msg_dbg_spsr:    .asciz " spsr="
 msg_stg7_err:  .asciz "[ERR] stage7 final/hf/logits"
 .align 2
 k_layer_gold2:                        /* position-1 per-layer h rotsums (prefill2.py tok1) */

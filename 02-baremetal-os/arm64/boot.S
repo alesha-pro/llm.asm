@@ -49,6 +49,14 @@ vector_table:
 
 /* panic handler — prints fault info and waits forever */
 .panic:
+    /* round-95 dbg: capture the faulted SP first.  Layout from sp:
+       ESR=0 FAR=8 x29=16 x22=32 x30=40 x21=48 x0=56 x19=64 x20=72 xsp=80 */
+    mov     x9, sp
+    str     x9, [sp, #-16]!
+    stp     x19, x20, [sp, #-16]!
+    stp     x21, x0, [sp, #-16]!
+    stp     x22, x30, [sp, #-16]!
+    str     x29, [sp, #-16]!
     /* save ESR and FAR on the kernel stack */
     mrs     x0, ESR_EL1
     str     x0, [sp, #-16]!
@@ -72,6 +80,64 @@ vector_table:
     add     x0, x0, :lo12:msg_elr
     bl      write_cstr_raw
     mrs     x0, elr_el1
+    bl      print_u64_raw
+    /* round-95 dbg: dump fault-context registers */
+    adrp    x0, msg_dbg_x19
+    add     x0, x0, :lo12:msg_dbg_x19
+    bl      write_cstr_raw
+    ldr     x0, [sp, #64]
+    bl      print_u64_raw
+    adrp    x0, msg_dbg_x20
+    add     x0, x0, :lo12:msg_dbg_x20
+    bl      write_cstr_raw
+    ldr     x0, [sp, #72]
+    bl      print_u64_raw
+    adrp    x0, msg_dbg_x21
+    add     x0, x0, :lo12:msg_dbg_x21
+    bl      write_cstr_raw
+    ldr     x0, [sp, #48]
+    bl      print_u64_raw
+    adrp    x0, msg_dbg_x0
+    add     x0, x0, :lo12:msg_dbg_x0
+    bl      write_cstr_raw
+    ldr     x0, [sp, #56]
+    bl      print_u64_raw
+    adrp    x0, msg_dbg_x22
+    add     x0, x0, :lo12:msg_dbg_x22
+    bl      write_cstr_raw
+    ldr     x0, [sp, #32]
+    bl      print_u64_raw
+    adrp    x0, msg_dbg_x30
+    add     x0, x0, :lo12:msg_dbg_x30
+    bl      write_cstr_raw
+    ldr     x0, [sp, #40]
+    bl      print_u64_raw
+    adrp    x0, msg_dbg_x29
+    add     x0, x0, :lo12:msg_dbg_x29
+    bl      write_cstr_raw
+    ldr     x0, [sp, #16]
+    bl      print_u64_raw
+    adrp    x0, msg_dbg_xsp
+    add     x0, x0, :lo12:msg_dbg_xsp
+    bl      write_cstr_raw
+    ldr     x0, [sp, #80]
+    bl      print_u64_raw
+    /* round-95: EL / SP-select / SPSR at crash (named regs; SP_EL1 and
+       HCR_EL2 reads trap on cortex-a72, so they stay out of the dump) */
+    adrp    x0, msg_dbg_cur
+    add     x0, x0, :lo12:msg_dbg_cur
+    bl      write_cstr_raw
+    mrs     x0, CurrentEL
+    bl      print_u64_raw
+    adrp    x0, msg_dbg_spsel
+    add     x0, x0, :lo12:msg_dbg_spsel
+    bl      write_cstr_raw
+    mrs     x0, SPSel
+    bl      print_u64_raw
+    adrp    x0, msg_dbg_spsr
+    add     x0, x0, :lo12:msg_dbg_spsr
+    bl      write_cstr_raw
+    mrs     x0, SPSR_EL1
     bl      print_u64_raw
     /* newline */
     adrp    x0, msg_nl
