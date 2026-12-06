@@ -6,6 +6,7 @@ datagrams. Written so any kernel in this tree can use it; 02 is the first (`NET=
 
 ```
 dhcp.asm        DHCPv4 client: acquire, renew when the owner next asks (dhcp_refresh)
+tokxfer.asm     blob GET / PUT over UDP (stop-and-wait, 1 KiB chunks); host side is tools/tokhost.py
 netstack.asm    ARP (answers, announces, a 16-entry cache), ICMP echo replies, UDP send and receive
 nic.asm         picks the first card that answers and gives the stack one interface
 drivers/        one file per chip family (below); usb_ecm.asm is a USB class driver
@@ -67,9 +68,12 @@ configuration. It has to be plugged in when the kernel boots (the USB code has n
 ## Security
 
 For a trusted LAN only. The stack authenticates nothing, and ARP is unauthenticated, as everywhere.
+Token logs (the conversation) cross the network readable. `tokxfer` takes replies only from the
+configured host and port, which a forged source address defeats; `tools/tokhost.py` answers anyone
+unless started with `--allow ADDR`.
 With DHCP, whoever answers first chooses the address and the gateway; replies are taken only from the
 server that was asked, which a forged source address defeats.
-Malformed frames were tested by fuzzing `netstack` and `dhcp` in a user program (about 24 million mutated or random
+Malformed frames were tested by fuzzing `netstack`, `dhcp` and `tokxfer` in a user program (about 24 million mutated or random
 frames, with inaccessible pages after the output buffers: no crash, overrun or hang); the drivers'
 descriptor handling was only read, not fuzzed. The USB class drivers' descriptor parsing was fuzzed
 (2 million mutated or random configurations each for `usb_ecm` and the HID driver, against a stub of the
