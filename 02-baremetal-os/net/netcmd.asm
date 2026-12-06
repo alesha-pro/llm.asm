@@ -1,9 +1,10 @@
 ; ============================================================================
-; netcmd.asm - the /net command: network card, address and gateway (NET=1 builds)
+; netcmd.asm - the /net command: network card, address and gateway (NET=1 builds, with or
+;              without the token log)
 ;
 ; Generic network control for the kernel: which card, this machine's address and the
 ; gateway, and starting or stopping them. It knows nothing about what the network is
-; used for. Nothing starts at
+; used for (the token-log transfer in tlognet.asm is one user). Nothing starts at
 ; boot: `/net start` brings the card and the stack up, and says what is wrong if it
 ; cannot, so a card or address problem is reported there and never mixed into
 ; whatever uses the network afterwards.
@@ -16,9 +17,12 @@
 ; /net ip=dhcp                /net start asks a DHCP server for address, mask and
 ;                             gateway (gw= is then ignored). The lease is renewed
 ;                             when the network is next used, not in the background.
+; /net nic=usb                skip the PCI cards, use a USB Ethernet adapter
+; /net nic=pci                PCI cards again (after /net stop when another kind is up)
+;                             (a card that is up is let go by /net stop plus the other nic=)
 ; /net start, /net stop       start, or stop using, the network; options and words
 ;                             can share a line: /net ip=10.0.0.5 start
-; The boot options ip= (also ip=dhcp) gw= are the same settings as defaults.
+; The boot options ip= (also ip=dhcp) gw= nic=usb|pci are the same settings as defaults.
 ;
 ; API (System V, callee-saved rbx rbp r12-r15 preserved)
 ;   int  netcmd(char *line /*rdi*/)
@@ -46,6 +50,7 @@ extern str_eq
 extern write_cstr
 extern write_u64
 extern nic_init
+extern nic_skip_pci
 extern nic_link
 extern nic_type
 extern net_init
@@ -102,7 +107,7 @@ net_parse_ip:
 
 ; ---------------------------------------------------------------------------
 ; netcmd_opt: one key=value setting (a boot option or a /net word)
-;   ip= (address or dhcp) gw=;  eax = 1 taken, 2 ours but the value is bad (nothing changed), 0 not ours
+;   ip= (address or dhcp) gw= nic=usb|pci;  eax = 1 taken, 2 ours but the value is bad (nothing changed), 0 not ours
 ; ---------------------------------------------------------------------------
 netcmd_opt:
     push    rbx
@@ -135,7 +140,7 @@ netcmd_opt:
     lea     rsi, [rel key_gw]
     call    str_eq
     test    eax, eax
-    jz      .no
+    jz      .nic
     mov     rsi, r12
     call    parse_ip
     test    eax, eax
@@ -145,6 +150,42 @@ netcmd_opt:
     jne     .yes                        ; DHCP supplies the gateway
     mov     dword [rel g_up], 0
     jmp     .yes
+.nic:
+    mov     rdi, rbx
+    lea     rsi, [rel key_nic]
+    call    str_eq
+    test    eax, eax
+    jz      .no
+    mov     rdi, r12
+    lea     rsi, [rel val_usb]
+    call    str_eq
+    mov     edx, 1                      ; edx = 1 usb, 0 pci
+    test    eax, eax
+    jnz     .nic_set
+    mov     rdi, r12
+    lea     rsi, [rel val_pci]
+    call    str_eq
+    test    eax, eax
+    jz      .yes                        ; nic=<anything else>: accepted, nothing to do
+    xor     edx, edx
+.nic_set:
+    cmp     dword [rel g_nicup], 0
+    je      .nic_store
+    xor     ecx, ecx                    ; the card is up: is it the kind asked for?
+    cmp     dword [rel nic_type], 5
+    sete    cl
+    cmp     ecx, edx
+    je      .nic_store
+    cmp     dword [rel g_up], 0
+    je      .nic_free
+    lea     rsi, [rel s_nic_run]        ; running: switching needs /net stop first
+    call    puts
+    jmp     .yes
+.nic_free:
+    mov     dword [rel g_nicup], 0      ; let go of the card; /net start looks for the other kind
+    mov     dword [rel nic_type], -1
+.nic_store:
+    mov     [rel nic_skip_pci], edx
 .yes:
     mov     eax, 1
     jmp     .ret
@@ -314,7 +355,11 @@ net_status:
     jne     card_line
     lea     rsi, [rel s_ns_cold]
     call    puts
-    lea     rsi, [rel s_n_nl]
+    cmp     dword [rel nic_skip_pci], 0
+    je      .nl
+    lea     rsi, [rel s_ns_usbonly]
+    call    puts
+.nl:lea     rsi, [rel s_n_nl]
     jmp     puts
 
 ; lease_line: "a.b.c.d  gw a.b.c.d  (DHCP, lease N s)" for the current lease
@@ -383,8 +428,8 @@ netstart:
     call    puts
 .r: ret
 
-; netstop: /net stop. Users of the network refuse until /net start; the card itself is
-; left as it is
+; netstop: /net stop. /tlog send and /tlog load refuse until /net start; the card
+; itself is left as it is
 netstop:
     cmp     dword [rel g_up], 0
     je      .no
@@ -395,7 +440,7 @@ netstop:
     lea     rsi, [rel s_n_notrunning]
     jmp     puts
 
-; netcmd_check: for users of the network. eax 0 = started, -1 = not (said so)
+; netcmd_check: for users of the network (/tlog). eax 0 = started, -1 = not (said so)
 netcmd_check:
     cmp     dword [rel g_up], 0
     jne     .ok
@@ -456,7 +501,7 @@ pip:
     ret
 
 
-; exported for other modules that print next to /net
+; exported for the modules that print next to /net (tlognet.asm)
 net_print:   jmp puts
 net_print_u: jmp putu
 net_print_ip: jmp pip
@@ -519,11 +564,14 @@ netup:
 section .rodata
 key_ip:     db "ip", 0
 key_gw:     db "gw", 0
+key_nic:    db "nic", 0
+val_usb:    db "usb", 0
+val_pci:    db "pci", 0
 val_dhcp:   db "dhcp", 0
 s_dot:      db ".", 0
 s_noip:     db "Network not configured: /net ip=dhcp, or /net ip=a.b.c.d gw=a.b.c.d, then /net start.", 10, 0
-s_nonic:    db "No supported network card (PCI: RTL8168g/gu/h, RTL8139, Intel e1000 / 82574L, virtio-net).", 10, 0
-s_n_usage:  db "Usage: /net [ip=a.b.c.d|dhcp] [gw=a.b.c.d] [start|stop]", 10, 0
+s_nonic:    db "No supported network card (PCI: RTL8168g/gu/h, RTL8139, Intel e1000 / 82574L, virtio-net; or a USB CDC-ECM adapter on a root port).", 10, 0
+s_n_usage:  db "Usage: /net [ip=a.b.c.d|dhcp] [gw=a.b.c.d] [nic=usb|pci] [start|stop]", 10, 0
 s_n_unknown: db "Unknown option: ", 0
 s_n_bad:    db "Bad value for: ", 0
 s_n_nl:     db 10, 0
@@ -534,11 +582,13 @@ s_n_notrunning: db "Network is not started.", 10, 0
 s_n_notstarted: db "Network is not started: set the addresses with /net, then /net start.", 10, 0
 w_start:    db "start", 0
 w_stop:     db "stop", 0
+s_nic_run:  db "Network is running: /net stop first, then nic=usb or nic=pci switches the card.", 10, 0
 s_ns_on:    db "Network started: ip ", 0
 s_ns_off:   db "Network stopped: ip ", 0
 s_ns_gw:    db "  gw ", 0
 s_ns_unset: db "not set", 0
 s_ns_cold:  db "Card: not started yet (/net start brings it up).", 0
+s_ns_usbonly: db " nic=usb: PCI cards are skipped.", 0
 s_ns_card:  db "Card: ", 0
 s_ns_unk:   db "unknown", 0
 s_ns_link:  db ", link ", 0
@@ -548,6 +598,7 @@ nic_n1:     db "Realtek RTL8168 family (PCI)", 0
 nic_n2:     db "Intel e1000 / 82574L (PCI)", 0
 nic_n3:     db "Realtek RTL8139 (PCI)", 0
 nic_n4:     db "virtio-net (PCI)", 0
+nic_n5:     db "USB Ethernet (CDC-ECM)", 0
 s_ns_dhcp:  db "DHCP (no lease yet)", 0
 s_ns_lease: db "  (DHCP, lease ", 0
 s_ns_secs:  db " s)", 0
@@ -556,7 +607,7 @@ s_ns_got:   db "Address: ", 0
 s_nolease:  db "No DHCP answer. Check the cable and the server, or set /net ip=a.b.c.d gw=a.b.c.d.", 10, 0
 s_n_lost:   db "The DHCP lease ended and could not be renewed; the network is stopped.", 10, 0
 align 8
-nic_names:  dq s_ns_unk, nic_n1, nic_n2, nic_n3, nic_n4
+nic_names:  dq s_ns_unk, nic_n1, nic_n2, nic_n3, nic_n4, nic_n5
 
 section .bss
 align 8

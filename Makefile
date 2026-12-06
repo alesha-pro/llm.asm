@@ -163,17 +163,19 @@ OS_OBJS := \
 	$(OS_BUILD)/transformer.o \
 	$(OS_BUILD)/ctxshift.o \
 	$(OS_BUILD)/usb2ps2.o \
-	$(OS_BUILD)/xhci.o \
-	$(OS_BUILD)/xhci_drivers_hid.o
+	$(OS_BUILD)/xhci.o
 ifeq ($(TLOG),1)
 OS_OBJS += $(OS_BUILD)/tlog.o $(OS_BUILD)/tlogcmd.o
 endif
 
-# NET=1 adds the network drivers (shared/net/) and /net (02-baremetal-os/net/)
+# NET=1 adds the network drivers (shared/net/) and /net (02-baremetal-os/net/). The xhci class
+# driver table then also lists the USB Ethernet driver; without it the table is keyboard / mouse only.
 NET_CORE    := nic nicutil netstack dhcp
-NET_DRIVERS := e1000 r8169 rtl8139 virtio_net
+NET_DRIVERS := e1000 r8169 rtl8139 virtio_net usb_ecm
 ifeq ($(NET),1)
-OS_OBJS += $(OS_BUILD)/netcmd.o $(OS_BUILD)/pci.o $(foreach m,$(NET_CORE) $(NET_DRIVERS),$(OS_BUILD)/$(m).o)
+OS_OBJS += $(OS_BUILD)/netcmd.o $(OS_BUILD)/pci.o $(foreach m,$(NET_CORE) $(NET_DRIVERS),$(OS_BUILD)/$(m).o) $(OS_BUILD)/xhci_drivers_net.o
+else
+OS_OBJS += $(OS_BUILD)/xhci_drivers_hid.o
 endif
 
 # --- Phase 3: Pure x86-64 Mini-GPT Training & Inference Engine (32 KB ELF) ---
@@ -297,8 +299,8 @@ $(foreach m,$(NET_CORE),$(OS_BUILD)/$(m).o): $(OS_BUILD)/%.o: $(SHARED_DIR)/net/
 $(OS_BUILD)/pci.o: $(SHARED_DIR)/pci/pci.asm | $(OS_BUILD)
 	$(NASM) $(OS_AFLAGS) $< -o $@
 
-$(foreach m,$(NET_DRIVERS),$(OS_BUILD)/$(m).o): $(OS_BUILD)/%.o: $(SHARED_DIR)/net/drivers/%.asm | $(OS_BUILD)
-	$(NASM) $(OS_AFLAGS) $< -o $@
+$(foreach m,$(NET_DRIVERS) xhci_drivers_net,$(OS_BUILD)/$(m).o): $(OS_BUILD)/%.o: $(SHARED_DIR)/net/drivers/%.asm $(SHARED_DIR)/usb/xhci.inc | $(OS_BUILD)
+	$(NASM) $(OS_AFLAGS) -I$(SHARED_DIR)/usb/ $< -o $@
 
 $(foreach m,usb2ps2 xhci xhci_drivers_hid,$(OS_BUILD)/$(m).o): $(OS_BUILD)/%.o: $(SHARED_DIR)/usb/%.asm $(SHARED_DIR)/usb/xhci.inc | $(OS_BUILD)
 	$(NASM) $(OS_AFLAGS) -I$(SHARED_DIR)/usb/ $< -o $@

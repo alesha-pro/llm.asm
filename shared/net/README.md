@@ -8,11 +8,11 @@ datagrams. Written so any kernel in this tree can use it; 02 is the first (`NET=
 dhcp.asm        DHCPv4 client: acquire, renew when the owner next asks (dhcp_refresh)
 netstack.asm    ARP (answers, announces, a 16-entry cache), ICMP echo replies, UDP send and receive
 nic.asm         picks the first card that answers and gives the stack one interface
-drivers/        one file per chip family (below)
+drivers/        one file per chip family (below); usb_ecm.asm is a USB class driver
 ```
 
 `nic_init(tsc_mhz)` tries the drivers in the table at the end of `nic.asm`, in order, and stops at the
-first that finds a card. `nic_skip_pci` set non-zero skips the ones marked PCI. The stack talks only to
+first that finds a card (PCI cards, then a USB adapter). `nic_skip_pci` set non-zero skips the ones marked PCI and goes straight to the USB adapter. The stack talks only to
 `nic_send` / `nic_recv` / `nic_link` / `nic_mac`, so it does not know which card it is on.
 
 A new card is one file in `drivers/` that exports `NAME_init`, `NAME_link`, `NAME_send`, `NAME_recv` and a
@@ -45,6 +45,8 @@ The rules a driver follows:
 | `e1000.asm` | Intel 8254x family (QEMU's `-device e1000`), 82574L IDs | QEMU only |
 | `rtl8139.asm` | RTL8139 and register-compatible clones (10/100, port I/O only) | QEMU only |
 | `virtio_net.asm` | virtio-net, legacy (1af4:1000) and modern (1af4:1041) interfaces | QEMU only (both interfaces) |
+| `usb_ecm.asm` | USB Ethernet adapters with a CDC-ECM configuration, on an xHCI root port (class driver on `shared/usb/xhci.asm`) | TP-Link UE300 (2357:0601, RTL8153, SuperSpeed) on real hardware: ARP, 30 of 30 pings with a 500-byte payload, 0% loss, with an earlier build. QEMU: see below |
+| `xhci_drivers_net.asm` | the class driver table for a kernel with a USB keyboard / mouse and an adapter | - |
 
 ## What a consumer provides
 
@@ -58,7 +60,9 @@ The rules a driver follows:
 Nothing runs in the background, so a DHCP lease is renewed only when the owner calls `dhcp_refresh`,
 and an idle machine's lease can run out. No address conflict probe. One card; one bound UDP port; one received
 datagram queued; no IP fragmentation or options; UDP checksums not generated or checked (IPv4 header and
-ICMP checksums are checked); no multicast. The address is set by the caller: `net_init(ip, gateway, mask, tsc_mhz)`, or by `dhcp_acquire`.
+ICMP checksums are checked); virtio-net and the USB driver cap frames at 1514 bytes; no multicast.
+The USB adapter must be on a root port (no hubs), with one adapter at a time, and have a CDC-ECM
+configuration. It has to be plugged in when the kernel boots (the USB code has no hotplug). The address is set by the caller: `net_init(ip, gateway, mask, tsc_mhz)`, or by `dhcp_acquire`.
 
 ## Security
 
@@ -67,7 +71,9 @@ With DHCP, whoever answers first chooses the address and the gateway; replies ar
 server that was asked, which a forged source address defeats.
 Malformed frames were tested by fuzzing `netstack` and `dhcp` in a user program (about 24 million mutated or random
 frames, with inaccessible pages after the output buffers: no crash, overrun or hang); the drivers'
-descriptor handling was only read, not fuzzed.
+descriptor handling was only read, not fuzzed. The USB class drivers' descriptor parsing was fuzzed
+(2 million mutated or random configurations each for `usb_ecm` and the HID driver, against a stub of the
+controller code); the controller code was reviewed by reading only.
 
 ## Testing without hardware
 
@@ -76,3 +82,7 @@ QEMU models the PCI cards (`-device e1000`, `e1000e`, `rtl8139`, `virtio-net-pci
 (`-netdev socket,udp=127.0.0.1:7001,localaddr=127.0.0.1:7002`) lets a script send raw Ethernet frames
 and check the replies, which is how ARP, ICMP and bulk transfers were checked. There is no QEMU model of
 the RTL8168 or of the Intel I2xx parts.
+
+With QEMU 5.2, `usb-net` (behind `qemu-xhci`) holds a transmitted frame of 64 bytes or more until a
+shorter one follows, so large frames, DHCP and anything bulk fail there; the same traffic works over a
+real adapter. Small frames (ARP, a ping with an 18-byte payload) work.
