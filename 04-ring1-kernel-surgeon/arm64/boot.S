@@ -8,8 +8,9 @@
  * execution environment under qemu-system-aarch64 before any hypervisor
  * machinery is built:
  *
- *   1. CurrentEL reports EL2 (qemu -M virt boots a flat -kernel image at
- *      EL2 on EL2-capable CPUs — cortex-a72/a76/max all qualify).
+ *   1. CurrentEL reports the boot EL: qemu -M virt (virtualization off)
+ *      enters at EL1; -M virt,virtualization=on enters at EL2 on
+ *      EL2-capable CPUs (cortex-a72/a76/max).  The code accepts either.
  *   2. EL2 system registers read/write (HCR_EL2, VBAR_EL2).
  *   3. The EL2 exception machinery works: HVC #0 traps to the VBAR_EL2
  *      synchronous vector, the handler decodes ESR_EL2 and ERETs back —
@@ -70,8 +71,10 @@ _start:
      * it traps into OUR EL1 vector (VBAR_EL1): el2_sync decodes ESR_EL1,
      * skips the faulting instruction (ELR_EL1 += 4) and ERETs back — the
      * full trap/dispatch/return skeleton a #VMEXIT handler will use.
-     * (HVC #0 at EL1 with HCR_EL2.HVCEN=0 falls through as a no-op on
-     * qemu TCG — verified — so SMC is the trapping instruction here.) --- */
+     * (HVC at EL1 is gated by SCR_EL3.HCE, not by any HCR_EL2 bit — QEMU
+     * pre_hvc raises UNDEF unless HCE=1, and QEMU sets HCE only when the
+     * kernel boots at EL2; there is no "HVCEN" field, bit 12 is DC.  SMC
+     * with SMD=1 is the deterministic EL1 trap under plain -M virt.) --- */
     lsr     x1, x19, #2
     and     x1, x1, #3
     ldr     x0, =el2_vectors
@@ -152,10 +155,18 @@ _start:
     bl      write_cstr
 
     /* --- 4. milestone 3: guest entry/exit — the VMRUN/#VMEXIT pair.
-     * Enable HVC-from-EL1 (HCR_EL2.HVCEN), ERET to a guest at EL1, the
-     * guest exits via HVC #0, and el2_sync reclaims control at EL2. --- */
+     * Set HCR_EL2.DC (bit 12) + RW (bit 31), ERET to a guest at EL1, the
+     * guest exits via HVC #0, and el2_sync reclaims control at EL2.
+     * (HVC-from-EL1 trapping needs no HCR_EL2 bit: QEMU traps HVC from
+     * EL1 to EL2 whenever SCR_EL3.HCE=1, which QEMU's reset sets when the
+     * kernel boots at EL2 — see the M1 note above.) --- */
     mrs     x0, HCR_EL2
-    orr     x0, x0, #(1 << 12)        /* HVCEN: HVC at EL1 traps to EL2 */
+    orr     x0, x0, #(1 << 12)        /* DC: default-cacheable for the
+                                       * stage-1-off guest.  NOT an HVC
+                                       * enable (see above); redundant once
+                                       * M4 stage-2 is on, where the stage-2
+                                       * descriptor's MemAttr governs.  Kept
+                                       * for the stage-2-off default. */
     orr     x0, x0, #(1 << 31)        /* RW: the lower EL (EL1 guest) is
                                        * A64 — with RW=0 (reset) an ERET
                                        * to EL1h targets A32 and traps
@@ -442,37 +453,28 @@ el2_sync:
     msr     ELR_EL1, x0
     eret
 
-    /* Pad guest_main down to VA 0x400810d8 — the bottom of the EL1-guest
-     * instruction-fetch window (wave 3m: fetches outside [0x400810d8,
-     * 0x400810ec] abort under qemu TCG; the 5-instruction guest must fit
-     * entirely inside).  Nothing executes in the padding (the guest is
-     * only entered by ERET). */
-/* ----- guest (EL1): the "VM" — exits immediately via HVC #0
- * (#VMEXIT); the hypervisor prints its GUEST-HELLO banner on reclaim.
- *
- * Wave 3m quirk (root cause UNRESOLVED): under qemu TCG the guest's
- * instruction fetch aborts (EC=0x20, IFSC=0) at every address tried in
- * the current layout — 0x40081004, b8, d8 (with zero and NOP padding),
- * f4, fc — while an earlier build (smaller el2_sync, guest directly
- * after el2_panic at 0x400810d8) executed six guest instructions from
- * that same VA before aborting at 0x400810f0.  EL2 and EL1-native
- * fetches at all these addresses are unaffected.  The guest's own UART
- * write is therefore not observable; the handler prints the banner
- * instead.  The VMRUN/#VMEXIT/reclaim chain itself is fully proven
- * (ERET -> guest -> HVC trap -> SPSR dispatch -> reclaim -> markers).
- *
- * The UART base is a movz immediate, never a pool load (the guest's
- * `=UART0` pool entry once resolved to a .text address).  First
- * instruction = a load (the one form that ever executed). --- */
+    /* guest_main sits directly after el2_sync's ERET — no padding.  The
+     * wave-3m "instruction-fetch window" workaround (pad the guest down to
+     * VA 0x400810d8, because TCG aborted fetches outside
+     * [0x400810d8,0x400810ec]) is obsolete: with M4 stage-2 on, the L1
+     * identity block map covers every guest VA (the guest runs EL1 with
+     * SCTLR.M=0, so VA==IPA==PA) and the guest executes from 0x4008109c
+     * without aborts.  Its own UART write is now observable — the 'G'
+     * that precedes the handler's GUEST-HELLO banner below.
+     *
+     * The UART base is a movz immediate, never a pool load (the guest's
+     * `=UART0` pool entry once resolved to a .text address). --- */
+/* ----- guest (EL1): the "VM" — writes 'G' to the UART, then exits via
+ * HVC #0 (#VMEXIT); el2_sync reclaims control at EL2 and prints the
+ * GUEST-HELLO banner.  Chain: ERET -> guest -> HVC trap -> SPSR dispatch
+ * -> reclaim -> markers, fully proven. --- */
 guest_main:
-    ldr     x0, =stack_top            /* FIRST INSTRUCTION = a load, exactly
-                                       /* like milestone-3 build A whose guest
-                                       /* executed 6 instructions from VA
-                                       /* 0x400810d8 — a movz-first guest
-                                       /* aborted on its very first fetch at
-                                       /* the same VA (wave 3m quirk).  The
-                                       /* stack value is irrelevant: the guest
-                                       /* never touches the stack. */
+    ldr     x0, =stack_top            /* sp setup is vestigial — the guest
+                                       /* never touches the stack.  Kept
+                                       /* load-first from the wave-3m build
+                                       /* (a movz-first guest once aborted on
+                                       /* its first fetch; moot under M4
+                                       /* stage-2). */
     mov     sp, x0
     movz    w3, #0x0900, lsl #16      /* UART0 = 0x09000000 */
     mov     w1, #0x47                 /* 'G' */
