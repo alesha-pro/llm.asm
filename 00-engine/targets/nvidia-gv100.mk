@@ -9,6 +9,6 @@ GPU_DRIVER        := nvidia_gv100
 BAREMETAL_DEFINES :=
 
 # Volta GV100 Linux Static ELF core binaries (UEFI bare-metal excluded: GV100 lacks GSP-RM)
-LINUX_BINS        := bin/asm-llm-gpu bin/asm-llm-server bin/llm-asm
+UNPORTED_BINS     := qwen35 multi-arch asm-llm-gpu-os
 SASS_VERIFY_DEPS  := bin/asm-llm-gpu
 SASS_VERIFY_OBJS  := kernels/sm70/dense/build/kernels_sm70.o

@@ -10,7 +10,7 @@ SASS_ARCH      ?= $(shell echo $(GPU_ISA) | tr a-z A-Z)
 KERNELS := kernels/$(GPU_KERNEL_DIR)
 RUNTIME := runtime
 
-LINUX_BINS ?= \
+LINUX_BINS := \
 	$(BIN)/asm-llm-gpu \
 	$(BIN)/qwen35 \
 	$(BIN)/multi-arch \

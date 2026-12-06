@@ -8,6 +8,9 @@
 %include "engine_abi_io.inc"
 
 %define ABI_CACHE_CAP 32768
+%ifndef GPU_ERR_TIMEOUT
+%define GPU_ERR_TIMEOUT -110
+%endif
 
 section .bss
 alignb 8
@@ -21,6 +24,7 @@ abi_pending_tok:    resd 1
 abi_prev_tok:       resd 1
 abi_active:         resd 1
 abi_need_step:      resd 1
+abi_poisoned:       resd 1
 
 section .text
 serve_abi_loop:
@@ -28,6 +32,7 @@ serve_abi_loop:
     mov     qword [rel abi_kv_pos], 0
     mov     dword [rel abi_active], 0
     mov     dword [rel abi_need_step], 0
+    mov     dword [rel abi_poisoned], 0
 .cmd_lp:
     lea     rdi, [rel abi_hdr_rx]
     mov     esi, ABI_HEADER
@@ -86,6 +91,12 @@ serve_abi_loop:
     call    abi_read_exact
     cmp     rax, 1
     jne     .exit_err
+
+    ; Fail closed on all subsequent requests once the GPU channel is poisoned
+    cmp     dword [rel abi_poisoned], 0
+    jne     .send_err
+    cmp     dword [rel g_gpu_poisoned], 0
+    jne     .send_err
 
     ; NUL-terminate prompt bytes and scrub embedded NULs to spaces for C-string tokenizer
     lea     rdi, [rel abi_rx_buf + 8]
@@ -241,6 +252,10 @@ serve_abi_loop:
 .do_next:
     test    r12d, r12d
     jnz     .exit_err
+    cmp     dword [rel abi_poisoned], 0
+    jne     .send_err
+    cmp     dword [rel g_gpu_poisoned], 0
+    jne     .send_err
     cmp     dword [rel abi_active], 0
     je      .send_err
     cmp     qword [rel abi_remaining], 0
@@ -335,9 +350,19 @@ serve_abi_loop:
     jmp     .cmd_lp
 
 .gpu_err:
-    ; Invalidate KV prefix cache after any GPU wait/execution failure
+    ; Invalidate KV prefix cache after any GPU wait/execution failure.
+    ; Latch sticky poison on GPU timeout (or already-poisoned driver state) so
+    ; all subsequent serve requests fail closed with ABI_ERROR instead of
+    ; submitting new work onto a potentially wedged channel.
     mov     qword [rel abi_prev_len], 0
     mov     qword [rel abi_kv_pos], 0
+    cmp     rax, GPU_ERR_TIMEOUT
+    je      .gpu_poison
+    cmp     dword [rel g_gpu_poisoned], 0
+    je      .send_err
+.gpu_poison:
+    lock or dword [rel g_gpu_poisoned], 1
+    mov     dword [rel abi_poisoned], 1
 .send_err:
     mov     dword [rel abi_active], 0
     mov     dword [rel abi_need_step], 0

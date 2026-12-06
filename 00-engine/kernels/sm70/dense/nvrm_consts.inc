@@ -339,3 +339,7 @@
 %define QMD_VERSION_V02_02      0x00000022  ; DW18[7:0]: major=2, minor=2
 %define QMD_SASS_SM70           0x70        ; DW31[31:24]
 %define QMD_MAX_SMEM_CFG_VOLTA  0x19        ; 96 KiB max SMEM on Volta (DW17[31:25])
+
+; Distinct negative error code for GPU wait timeouts / poisoned channels
+; (-ETIMEDOUT, distinct from -1 invalid-argument / bounds errors).
+%define GPU_ERR_TIMEOUT         -110

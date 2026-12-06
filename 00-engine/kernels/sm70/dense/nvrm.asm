@@ -15,8 +15,8 @@
 ;       flags bit 4: 1 = write-combined CPU mapping
 ;   gpu_submit_compute(rdi = pushbuf_va, rsi = num_dwords) -> void
 ;   gpu_submit_copy(rdi = pushbuf_va, rsi = num_dwords) -> void
-;   gpu_wait_u64(rdi = cpu_ptr_to_sem, rsi = target_val) -> rax (0 on ok, -1 on timeout)
-;   gpu_dma_copy(rdi = dst_va, rsi = src_va, rdx = size_bytes) -> rax (0 on ok, -1 on timeout)
+;   gpu_wait_u64(rdi = cpu_ptr_to_sem, rsi = target_val) -> rax (0 on ok, GPU_ERR_TIMEOUT on timeout/poisoned)
+;   gpu_dma_copy(rdi = dst_va, rsi = src_va, rdx = size_bytes) -> rax (0 on ok, GPU_ERR_TIMEOUT on timeout/poisoned)
 ;   gpu_fill_qmd_base(rdi = qmd_ptr, rsi = prog_va, rdx = prog_sz,
 ;                     rcx = cbuf0_va, r8 = regs_bar_packed, r9 = shmem_bytes)
 ;   g_gpu - global GPU context struct
@@ -92,8 +92,10 @@ str_dev_pfx:    db "/dev/nvidia", 0
 section .bss
 alignb 64
 global g_gpu
+global g_gpu_poisoned
 g_gpu:          resb GPU_CTX_SIZE
 g_active_gpu:   resq 1
+g_gpu_poisoned: resd 1              ; sticky 1 once gpu_wait_u64 hits a timeout
 
 ; Static ioctl scratch buffers (zero stack bloat!)
 alignb 64
@@ -601,6 +603,8 @@ gpu_alloc:
 ; gpu_submit_compute(rdi = pushbuf_va, rsi = num_dwords)
 ; ============================================================================
 gpu_submit_compute:
+    cmp     dword [rel g_gpu_poisoned], 0
+    jne     .sc_poisoned
     push    r9
     push    r10
     mov     r8, [rel g_active_gpu]
@@ -627,12 +631,15 @@ gpu_submit_compute:
     sfence
     pop     r10
     pop     r9
+.sc_poisoned:
     ret
 
 ; ============================================================================
 ; gpu_submit_copy(rdi = pushbuf_va, rsi = num_dwords)
 ; ============================================================================
 gpu_submit_copy:
+    cmp     dword [rel g_gpu_poisoned], 0
+    jne     .sy_poisoned
     push    r9
     push    r10
     mov     r8, [rel g_active_gpu]
@@ -658,12 +665,15 @@ gpu_submit_copy:
     sfence
     pop     r10
     pop     r9
+.sy_poisoned:
     ret
 
 ; ============================================================================
-; gpu_wait_u64(rdi = cpu_ptr_to_sem, rsi = target_val)
+; gpu_wait_u64(rdi = cpu_ptr_to_sem, rsi = target_val) -> rax (0 ok, GPU_ERR_TIMEOUT)
 ; ============================================================================
 gpu_wait_u64:
+    cmp     dword [rel g_gpu_poisoned], 0
+    jne     .poisoned_fast
     push    rbx
     push    r12
     push    r13
@@ -693,17 +703,21 @@ gpu_wait_u64:
     syscall
     cmp     [rsp + 16], rbx
     jb      .spin
-    ; Timeout! Print warning to stderr and return -1 instead of hanging forever
+    ; Timeout! Latch sticky poison flag atomically, warn on stderr, and return GPU_ERR_TIMEOUT
+    lock or dword [rel g_gpu_poisoned], 1
     mov     edi, 2
     lea     rsi, [rel str_gpu_timeout]
     mov     edx, str_gpu_timeout_len
     mov     eax, SYS_write
     syscall
-    mov     rax, -1
+    mov     rax, GPU_ERR_TIMEOUT
     add     rsp, 32
     pop     r13
     pop     r12
     pop     rbx
+    ret
+.poisoned_fast:
+    mov     rax, GPU_ERR_TIMEOUT
     ret
 .done:
     lfence
@@ -719,6 +733,8 @@ gpu_wait_u64:
 ; Uses Volta Copy Engine (0xC3B5) on COPY channel + waits for semaphore
 ; ============================================================================
 gpu_dma_copy:
+    cmp     dword [rel g_gpu_poisoned], 0
+    jne     .dma_poisoned
     push    rbx
     push    r12
     push    r13
@@ -799,6 +815,9 @@ gpu_dma_copy:
     pop     r13
     pop     r12
     pop     rbx
+    ret
+.dma_poisoned:
+    mov     rax, GPU_ERR_TIMEOUT
     ret
 
 ; ============================================================================

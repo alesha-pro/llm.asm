@@ -18,6 +18,7 @@ extern kv_fp16
 extern gg_arch, gg_encode_prompt
 extern g_ctx
 extern g_gpu
+extern g_gpu_poisoned
 extern gpu_model_init
 extern gpu_forward
 extern gpu_prefill_batch

@@ -43,6 +43,7 @@ extern compute_rope_cs
 
 ; --- NVRM & SM86 SASS symbols ---
 extern g_gpu
+extern g_gpu_poisoned
 extern gpu_init
 extern gpu_alloc
 extern gpu_submit_compute
@@ -3229,9 +3230,12 @@ gpu_model_init:
 ; rdi = token_id, rsi = pos, rdx = compute_logits
 ; A single BAR0 doorbell write submits the complete decode graph
 ; + GPU argmax with ZERO intermediate CPU syncs!
-; Returns the predicted ID when compute_logits != 0, or UINT32_MAX on invalid input.
+; Returns the predicted ID when compute_logits != 0, -1 on invalid input,
+; or GPU_ERR_TIMEOUT (-110) on wait timeout / poisoned channel.
 ; ============================================================================
 gpu_forward:
+    cmp     dword [rel g_gpu_poisoned], 0
+    jne     .poisoned
     cmp     rsi,[g_ctx+CTX_MAX_SEQ]
     jae     .invalid
     cmp     rdi,[g_ctx+CTX_VOCAB_SIZE]
@@ -3289,10 +3293,13 @@ gpu_forward:
     pop     rbx
     ret
 .wait_fail:
-    mov     rax, -1
+    mov     rax, GPU_ERR_TIMEOUT
     add     rsp, 8
     pop     r12
     pop     rbx
+    ret
+.poisoned:
+    mov     rax, GPU_ERR_TIMEOUT
     ret
 .invalid:
     mov     rax, -1
@@ -3305,9 +3312,12 @@ gpu_forward:
 ; Executes batched Volta SM70 Tensor Core (HMMA.884.F32.F32) + tiled
 ; Flash-Attention prefill in chunks of up to MAX_PREFILL_CHUNK (512) tokens.
 ; Populates exact same KV-cache used by gpu_forward for seamless 750+ tok/s
-; decode handoff. Returns argmax next_token_id in eax when compute_logits != 0.
+; decode handoff. Returns argmax next_token_id in eax when compute_logits != 0,
+; -1 on invalid input, or GPU_ERR_TIMEOUT (-110) on timeout / poisoned channel.
 ; ============================================================================
 gpu_prefill_batch:
+    cmp     dword [rel g_gpu_poisoned], 0
+    jne     .poisoned
     mov     rax,[g_ctx+CTX_MAX_SEQ]
     sub     rax,rdx
     jc      .invalid
@@ -3681,7 +3691,7 @@ gpu_prefill_batch:
     pop     rbx
     ret
 .wait_fail:
-    mov     rax, -1
+    mov     rax, GPU_ERR_TIMEOUT
     add     rsp, 192
     pop     r15
     pop     r14
@@ -3689,6 +3699,9 @@ gpu_prefill_batch:
     pop     r12
     pop     rbp
     pop     rbx
+    ret
+.poisoned:
+    mov     rax, GPU_ERR_TIMEOUT
     ret
 .invalid:
     mov     rax, -1
