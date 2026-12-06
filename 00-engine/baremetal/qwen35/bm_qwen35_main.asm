@@ -577,6 +577,20 @@ bm_llm_prefill:
     pop rbx
     ret
 
+; eax = a token id from the head: one outside the vocabulary (NaN logits,
+; bad weights) stops the engine instead of reaching the detokenizer
+bm_tok_check:
+    mov ecx,eax
+    cmp rcx,[vocab]
+    jae .bad
+    ret
+.bad:
+    lea rdi,[bm_m_badtok]
+    jmp fatal
+section .data
+bm_m_badtok: db 'engine: the head chose a token outside the vocabulary (NaN logits?)',10,0
+section .text
+
 ; eax=tok_id bm_llm_greedy_head(void)
 bm_llm_greedy_head:
     push rbx
@@ -586,6 +600,16 @@ bm_llm_greedy_head:
     push r14
     push r15
     call greedy_head
+    call bm_tok_check
+%ifdef G8_TRACE
+    push rax
+    push rax
+    lea rdi,[g8_t_tok]
+    mov esi,eax
+    call g8_trace
+    pop rax
+    pop rax
+%endif
     pop r15
     pop r14
     pop r13
@@ -598,6 +622,14 @@ bm_llm_greedy_head:
 %ifdef G8_PROF_AUTO
 section .data
 g8_pa_n: dd 0
+g8_ple_t0: dd 0
+g8_step_t0: dd 0
+g8_ple_ticks: dq 0
+g8_ple_nm: dd 0
+g8_ple_nc: dd 0
+g8_m_nc: db ' multi ok/calls=',0
+g8_m_step: db 10,'decode step us=',0
+g8_m_ple: db ' PLE disk us=',0
 section .text
 %endif
 bm_llm_decode_step:
@@ -607,8 +639,47 @@ bm_llm_decode_step:
     push r13
     push r14
     push r15
-    call decode_step_and_head
 %ifdef G8_PROF_AUTO
+    mov qword [g8_ple_ticks],0
+    push rdi
+    call g8_pm_now
+    mov [g8_step_t0],eax
+    pop rdi
+%endif
+    call decode_step_and_head
+    call bm_tok_check
+%ifdef G8_PROF_AUTO
+    push rax
+    push rax
+    call g8_pm_now
+    sub eax,[g8_step_t0]
+    and eax,0xffffff
+    mov ebx,eax
+    cmp dword [g8_pa_n],4
+    jb .no_st
+    cmp dword [g8_pa_n],7
+    jae .no_st
+    lea rdi,[g8_m_step]
+    call sys_write_str
+    mov edi,ebx
+    call g8_ticks_us
+    mov rdi,rax
+    call sys_print_u64
+    lea rdi,[g8_m_ple]
+    call sys_write_str
+    mov rdi,[g8_ple_ticks]
+    call g8_ticks_us
+    mov rdi,rax
+    call sys_print_u64
+    lea rdi,[g8_m_nc]
+    call sys_write_str
+    mov edi,[g8_ple_nm]
+    call sys_print_u64
+    mov edi,[g8_ple_nc]
+    call sys_print_u64
+.no_st:
+    pop rax
+    pop rax
     inc dword [g8_pa_n]
     cmp dword [g8_pa_n],10          ; once, at the 10th decoded token
     jne .no_prof
@@ -839,7 +910,7 @@ sys_write_all:
     pop rbx
     ret
 
-%ifdef G8_TRACE
+%if %isdef(G8_TRACE) || %isdef(G8_PLE_CHECK)
 ; g8_trace: print the string at rdi, then rsi as a decimal number; keeps
 ; every register and the flags (progress trace for hangs, -DG8_TRACE)
 g8_trace:
