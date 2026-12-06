@@ -112,6 +112,12 @@ endif
 ifeq ($(filter 0 1,$(NET)),)
 $(error NET must be 0 or 1)
 endif
+ifneq ($(words $(TLOG)),1)
+$(error TLOG must be 0 or 1)
+endif
+ifeq ($(filter 0 1,$(TLOG)),)
+$(error TLOG must be 0 or 1)
+endif
 
 # Stamp file tracks FAST_Q8 / AVX1 / SSE2 compile-time toggles so toggling rebuilds cleanly
 FAST_Q8_STAMP := $(BUILD)/.cfg_q8_$(FAST_Q8)_avx1_$(AVX1)_sse2_$(SSE2)
