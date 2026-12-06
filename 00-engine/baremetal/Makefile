@@ -71,7 +71,7 @@ OS_DEPS := $(wildcard os/*.inc)
 
 .PHONY: build/nasm.flags.force
 build/nasm.flags: build/nasm.flags.force | build
-	@printf '%s\n' '$(NASMFLAGS)' > $@.tmp
+	@printf '%s\n' '$(TARGET) $(BAREMETAL_DEFINES) $(NASMFLAGS)' > $@.tmp
 	@cmp -s $@ $@.tmp 2>/dev/null && rm -f $@.tmp || mv -f $@.tmp $@
 
 # The flat EFI loader uses intentional absolute relocations, including in its PE fixups.
