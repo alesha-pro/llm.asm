@@ -105,6 +105,52 @@ _start:
     add     x0, x0, :lo12:m_ok2
     bl      write_cstr
 
+    /* --- M4: stage-2 translation — the NPT counterpart of SVM's nested
+     * paging (x86 NPT <-> ARM stage-2).  HCR_EL2.VM turns stage-2 on for
+     * the EL1&0 regime.  The guest runs EL1 with SCTLR.M=0, so its VA==IPA;
+     * stage-2 then maps IPA==PA through an L1 identity block table — the
+     * mirror of 02's stage-1 pagetab_l1, but in stage-2 descriptor encoding
+     * (S2AP=RW, Normal-WB MemAttr, AF).  The start level is VTCR.SL0=1
+     * (explicit): QEMU check_s2_mmu_setup computes startlevel = 2 - SL0 for
+     * a 4 KiB granule, so SL0=1 walks from L1 — NOT the stage-1
+     * inputsize formula.  T0SZ=25 gives a 39-bit IPA window, inside the
+     * [31,43] range QEMU requires for SL0=1. --- */
+    ldr     x0, =stage2_pgtab
+    mov     x1, #0x4FD                    /* AF|S2AP=0b11(RW)|MemAttr=0b1111(Normal WB)|block */
+    mov     x2, xzr
+.s2_pt_fill:
+    lsl     x3, x2, #30                   /* entry i -> 1 GiB block at i<<30 */
+    orr     x3, x3, x1
+    str     x3, [x0, x2, lsl #3]
+    add     x2, x2, #1
+    cmp     x2, #37                       /* cover 0..37 GiB, like 02 */
+    b.lt    .s2_pt_fill
+    dsb     sy                            /* table stores visible to the walker */
+
+    /* VTTBR_EL2 = stage-2 table base; VMID=0 lives in [63:48]. */
+    ldr     x0, =stage2_pgtab
+    msr     VTTBR_EL2, x0
+    /* VTCR_EL2 = T0SZ=25 | SL0=1 (start at L1) | TG0=0b00 (4 KiB) |
+     * PS=0b010 (40-bit PA == cortex-a72 PARange).  QEMU ignores the
+     * IRGN0/ORGN0/SH0 fields, left 0.  (0x20059: bits[15:14]=TG0 must be
+     * 0b00 for the 4 KiB granule the table below is built for — a 64 KiB
+     * TG0 would make QEMU start the S2 walk at L2 and misread the table.) */
+    ldr     x0, =0x20059
+    msr     VTCR_EL2, x0
+    dsb     sy
+    isb
+
+    /* HCR_EL2.VM=1: EL1&0 accesses now traverse stage-2 (IPA->PA). */
+    mrs     x0, HCR_EL2
+    orr     x0, x0, #1
+    msr     HCR_EL2, x0
+    dsb     sy
+    isb
+
+    adrp    x0, m_ok_m4
+    add     x0, x0, :lo12:m_ok_m4
+    bl      write_cstr
+
     /* --- 4. milestone 3: guest entry/exit — the VMRUN/#VMEXIT pair.
      * Enable HVC-from-EL1 (HCR_EL2.HVCEN), ERET to a guest at EL1, the
      * guest exits via HVC #0, and el2_sync reclaims control at EL2. --- */
@@ -522,6 +568,7 @@ m_hvc_ok:     .asciz "TRAP-RT-OK\n"
 m_ok:         .asciz "RING1-M1-OK\n"
 m_ok2:        .asciz "RING1-M2-OK\n"
 m_ok3:        .asciz "RING1-M3-OK\n"
+m_ok_m4:      .asciz "RING1-M4-OK (stage-2 identity on, guest unchanged)\n"
 m_guest_hello: .asciz "GUEST-HELLO (EL1 guest — HVC #VMEXIT trapped, reclaimed at EL2)\n"
 m_guest_trap: .asciz " <- trap from EL1 guest, reclaiming at EL2\n"
 m_guest_handled: .asciz "GUEST-EXIT-HANDLED\n"
@@ -548,3 +595,12 @@ bss_start:
     .space  16384                     /* 16 KiB EL2 stack */
 stack_top:
 bss_end:
+
+    /* M4: stage-2 (NPT) L1 identity block table — NOBITS, built at runtime
+     * by boot.S (.s2_pt_fill).  4 KiB aligned; an L1 table holds 512 entries
+     * but we fill only 37 (0..37 GiB), mirroring 02's pagetab_l1.  Kept out
+     * of .bss so the zeroing loop can never wipe it (02's lesson). */
+    .section .pgtab, "aw", %nobits
+    .align 12
+stage2_pgtab:
+    .space 4096
