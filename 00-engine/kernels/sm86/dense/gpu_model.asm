@@ -56,13 +56,18 @@ extern k_matvec_q6_k_q8_1, k_matvec_q6_k_q8_1_4w
 ; Split-K prefill GEMMs: a GEMM whose tiles at a full MAX_PREFILL_CHUNK batch
 ; leave SMs idle splits K, as long as tiles * splits still run in one wave on
 ; the RTX 5090's SPLITK_SMS SMs. Partials go to sk_part_va (SPLITK_MAX x
-; MAX_PREFILL_CHUNK x dim floats), the per-tile arrival counters
-; (tile = bm * 8 + bn) to sk_ctr_va.
+; MAX_PREFILL_CHUNK x SK_MAX_COLS floats at most), the per-tile arrival
+; counters (tile = bm * 8 + bn) to sk_ctr_va. splitk_scratch allocates both
+; when bake_bp_gemm first splits a GEMM; without them every GEMM runs unsplit.
 %define SPLITK_SMS          170
 %define SPLITK_MAX          2
 %define SPLITK_MIN_ITERS    4       ; Q8_0: BK=64 steps per split at least
 %define SPLITK_KQ_MIN_SB    2       ; Q4_K/Q6_K: super-blocks per split at least
 %define SK_CTR_BYTES        0x4000
+; Widest output bake_bp_gemm can split: the K-quant test (64x64 tiles at a full
+; chunk, doubled, within three CTAs per SM) passes M / 64 <= 31; the Q8_0 test
+; (64x128 tiles, one wave) passes M / 64 <= 21.
+%define SK_MAX_COLS (((SPLITK_SMS * 3) / (2 * MAX_PREFILL_CHUNK / 64) + 1) * 64)
 %endif
 
 ; --- Shared symbols (tokenizer.asm, math.asm, syscalls.asm) ---
@@ -187,6 +192,14 @@ extern k_copy_last_x
 
 %define MAX_PREFILL_CHUNK   512
 %define BATCH_PREFETCH_BYTES 16384
+%ifdef SASS_SM120
+%if ((SPLITK_SMS) / (2 * MAX_PREFILL_CHUNK / 128) + 1) * 64 > SK_MAX_COLS
+%error "SK_MAX_COLS must cover the Q8_0 split test"
+%endif
+%if (SK_MAX_COLS / 64) * (MAX_PREFILL_CHUNK / 64) * 4 > SK_CTR_BYTES
+%error "SK_CTR_BYTES must hold one counter per split tile"
+%endif
+%endif
 %define QCLASS_Q8           0
 %define QCLASS_Q4K          1
 %define QCLASS_Q6K          2
@@ -225,8 +238,11 @@ att_grid_splits: resd 1     ; splits the attention QMD grids hold now
 att_pb_pref_dw: resd 1      ; dwords in the SKED-invalidating twin of pb_prefill (at +64)
 att_pb_dec_dw: resd 1       ; dwords in the SKED-invalidating twin of pb_decode (at +64)
 slot_mirror: resq 1         ; VRAM copy of the QMD slots that chain QMDs take cbuf0 from
-sk_part_va: resq 1          ; split-K prefill GEMM partials
+sk_part_va: resq 1          ; split-K prefill GEMM partials (0 = none)
 sk_ctr_va: resq 1           ; split-K prefill GEMM tile counters
+sk_tried: resd 1            ; splitk_scratch has run
+global pp_serial
+pp_serial: resd 1           ; main.asm --pp-serial: no batched prefill
 %endif
 gqa_group: resd 1
 gqa_pair: resd 1
@@ -1009,6 +1025,70 @@ bake_decode_matvec:
     pop     rbx
     ret
 
+%ifdef SASS_SM120
+; ----------------------------------------------------------------------------
+; Internal helper: splitk_scratch() -> rax = split-K partials VA, or 0 when the
+; GEMM must bake unsplit. The first call allocates the partials (SPLITK_MAX x
+; MAX_PREFILL_CHUNK x min(dim, SK_MAX_COLS) floats) and the tile counters in
+; one VRAM buffer and zeroes the counters. It allocates nothing under
+; --pp-serial or for a model gpu_prefill_batch runs serially, and a failed
+; allocation leaves every split-K GEMM unsplit. -DSPLITK_FORCE_ALLOC_FAIL
+; fails it on purpose (test build; make clean after).
+; ----------------------------------------------------------------------------
+splitk_scratch:
+    mov     rax, [rel sk_part_va]
+    test    rax, rax
+    jnz     .ret
+    cmp     dword [rel sk_tried], 0
+    jne     .ret                        ; tried and failed: rax = 0
+    mov     dword [rel sk_tried], 1
+    cmp     dword [rel pp_serial], 0
+    jne     .ret
+    mov     rcx, [rel g_ctx + CTX_DIM]
+    or      rcx, [rel g_ctx + CTX_HIDDEN_DIM]
+    test    ecx, 128                    ; gpu_prefill_batch's serial shape
+    jnz     .ret
+    push    rbx
+    push    r12
+    push    r13
+    mov     rax, [rel g_ctx + CTX_DIM]
+    add     rax, 63
+    and     rax, -64
+    mov     ecx, SK_MAX_COLS
+    cmp     rax, rcx
+    cmova   rax, rcx
+    imul    r12, rax, SPLITK_MAX * MAX_PREFILL_CHUNK * 4    ; partial bytes
+    lea     rdi, [r12 + SK_CTR_BYTES]
+    xor     esi, esi
+%ifdef SPLITK_FORCE_ALLOC_FAIL
+    xor     eax, eax
+%else
+    call    gpu_alloc
+%endif
+    test    rax, rax
+    jz      .pop_ret
+    mov     rbx, rax
+    lea     r13, [rax + r12]            ; counters after the partials
+    mov     rdi, [rel g_gmod + GMOD_STAGE_VA]
+    mov     ecx, SK_CTR_BYTES / 8
+    xor     eax, eax
+    rep     stosq
+    sfence
+    mov     rdi, r13
+    mov     rsi, [rel g_gmod + GMOD_STAGE_VA]
+    mov     edx, SK_CTR_BYTES
+    call    gpu_dma_copy
+    mov     [rel sk_ctr_va], r13
+    mov     [rel sk_part_va], rbx
+    mov     rax, rbx
+.pop_ret:
+    pop     r13
+    pop     r12
+    pop     rbx
+.ret:
+    ret
+%endif
+
 ; ----------------------------------------------------------------------------
 ; Internal helper: bake_bp_gemm(rdi=slot, rsi=y_va, rdx=w_va, rcx=x_va, r8d=M, r9d=K)
 ; Uses globals: arg_stride, arg_add, arg_ldy, arg_qc.
@@ -1080,6 +1160,14 @@ bake_bp_gemm:
     jnz     .q8_sk_done
     cmp     r9d, 2 * SPLITK_MIN_ITERS
     jb      .q8_sk_done
+    push    rdx
+    push    r9
+    call    splitk_scratch
+    pop     r9
+    pop     rdx
+    xor     r10d, r10d
+    test    rax, rax
+    jz      .q8_sk_done                 ; no scratch: unsplit
     mov     r10d, 2
     shr     r9d, 1
     mov     [rdx + 0x198], r9d          ; BK=64 steps per split
@@ -1154,6 +1242,15 @@ bake_bp_gemm:
     jnz     .kq_sk_done
     cmp     eax, 2 * SPLITK_KQ_MIN_SB
     jb      .kq_sk_done
+    push    rdx
+    push    rax
+    call    splitk_scratch
+    mov     rcx, rax
+    pop     rax
+    pop     rdx
+    xor     r10d, r10d
+    test    rcx, rcx
+    jz      .kq_sk_done                 ; no scratch: unsplit
     mov     r10d, 2
     shr     eax, 1
     mov     [rdx + 0x198], eax          ; super-blocks per split
@@ -1773,13 +1870,13 @@ gpu_model_init:
 %ifdef SASS_SM120
     ; Block counters for the SwiGLU matvec's Q8_1 output, one u32 per 32 rows,
     ; then the split-KV attention buffer (u32 counter per head at +0, (m, l)
-    ; per CTA at +0x1000, o per CTA at +0x2000), then the split-K GEMM tile
-    ; counters. Zero once here; each last CTA leaves its counter at zero.
+    ; per CTA at +0x1000, o per CTA at +0x2000). Zero once here; each last CTA
+    ; leaves its counter at zero.
     mov     r12, [rbx + CTX_HIDDEN_DIM]
     shr     r12, 3                      ; (H / 32) * 4 bytes
     add     r12, 4095
     and     r12, -4096
-    lea     rdi, [r12 + ATT_SPLIT_BYTES + SK_CTR_BYTES]
+    lea     rdi, [r12 + ATT_SPLIT_BYTES]
     xor     esi, esi
     call    gpu_alloc
     test    rax, rax
@@ -1787,9 +1884,7 @@ gpu_model_init:
     mov     [rel ffn_q8_ctr], rax
     add     rax, r12
     mov     [rel att_split_buf], rax
-    add     rax, ATT_SPLIT_BYTES
-    mov     [rel sk_ctr_va], rax
-    add     r12, ATT_SPLIT_BYTES + SK_CTR_BYTES
+    add     r12, ATT_SPLIT_BYTES
     mov     dword [rel att_n_qmds], 0
     mov     dword [rel att_n_patch], 0
     mov     dword [rel att_grid_splits], 1
@@ -1819,14 +1914,6 @@ gpu_model_init:
     call    gpu_dma_copy
     test    r12, r12
     jnz     .ctr_copy
-    ; Split-K prefill GEMM partials: SPLITK_MAX x MAX_PREFILL_CHUNK x dim floats
-    mov     rdi, [rbx + CTX_DIM]
-    imul    rdi, SPLITK_MAX * MAX_PREFILL_CHUNK * 4
-    xor     esi, esi
-    call    gpu_alloc
-    test    rax, rax
-    jz      .err_alloc
-    mov     [rel sk_part_va], rax
 %endif
 
     ; KV-cache in GDDR6X VRAM
