@@ -86,3 +86,5 @@ the RTL8168 or of the Intel I2xx parts.
 With QEMU 5.2, `usb-net` (behind `qemu-xhci`) holds a transmitted frame of 64 bytes or more until a
 shorter one follows, so large frames, DHCP and anything bulk fail there; the same traffic works over a
 real adapter. Small frames (ARP, a ping with an 18-byte payload) work.
+
+`nettest/` is a boot image that only tests these drivers, for debugging on real hardware: `make nettest`.
