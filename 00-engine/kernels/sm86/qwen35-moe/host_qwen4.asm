@@ -564,6 +564,13 @@ qwen4_alloc:
     mov esi,2|8|16
     call alloc_checked
     mov [mtp_verify_pool],rax
+%ifdef SASS_SM120
+    push rax
+    mov rdi,rax
+    mov esi,2624*1024
+    call qmd5_shadow_alloc
+    pop rax
+%endif
     add rax,2048*1024
     mov [mtp_draft_pool0],rax
     add rax,64*1024
