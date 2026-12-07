@@ -2385,6 +2385,108 @@ full_resume:
     ldp     x21, x22, [sp], #16
     ldp     x19, x20, [sp], #16
 
+    /* m8g: input layer.  aarch64 virt has no PS/2 controller (no i8042 node
+     * in its DTB, no such -device model, no A64 port I/O), so drive the
+     * decoder through ps2_feed_byte and verify the games' 5-bit mask, the
+     * scancode->ASCII ring, shift, E0 prefixes, the mouse packet (sign
+     * extension + clamping), ESC and flush. */
+    adrp    x0, msg_inp_hdr
+    add     x0, x0, :lo12:msg_inp_hdr
+    bl      write_cstr
+    mov     w0, #0x1E                       /* 'a' make */
+    mov     w1, wzr
+    bl      ps2_feed_byte
+    bl      ps2_sample_input5
+    cmp     w0, #1                          /* bit0 = Left */
+    b.ne    .Lin_fail
+    mov     w0, #0x2A                       /* shift make (no ring push) */
+    mov     w1, wzr
+    bl      ps2_feed_byte
+    bl      ps2_pop_key
+    cmp     w0, #0x61                       /* ring: 'a' */
+    b.ne    .Lin_fail
+    mov     w0, #0x9E                       /* 'a' break */
+    mov     w1, wzr
+    bl      ps2_feed_byte
+    mov     w0, #0x1E                       /* 'a' make while shifted */
+    mov     w1, wzr
+    bl      ps2_feed_byte
+    bl      ps2_pop_key
+    cmp     w0, #0x41                       /* ring: 'A' (shift table) */
+    b.ne    .Lin_fail
+    mov     w0, #0x9E                       /* 'a' break */
+    mov     w1, wzr
+    bl      ps2_feed_byte
+    mov     w0, #0xAA                       /* shift break -> shift off */
+    mov     w1, wzr
+    bl      ps2_feed_byte
+    bl      ps2_sample_input5
+    cmp     w0, #0
+    b.ne    .Lin_fail
+    mov     w0, #0xE0                       /* E0 prefix must be swallowed */
+    mov     w1, wzr
+    bl      ps2_feed_byte
+    mov     w0, #0x48                       /* Up arrow make */
+    mov     w1, wzr
+    bl      ps2_feed_byte
+    bl      ps2_sample_input5
+    cmp     w0, #4                          /* bit2 = Up */
+    b.ne    .Lin_fail
+    mov     w0, #0xC8                       /* Up break */
+    mov     w1, wzr
+    bl      ps2_feed_byte
+    mov     w0, #0x19                       /* mouse b0: bit3 valid, L btn, */
+    mov     w1, #1                          /*   bit4 set => dX is NEGATIVE  */
+    bl      ps2_feed_byte
+    mov     w0, #0xF6                       /* dX magnitude 0xF6 -> -10       */
+    mov     w1, #1
+    bl      ps2_feed_byte
+    mov     w0, #0x05                       /* dY = +5 (bit5 clear)           */
+    mov     w1, #1
+    bl      ps2_feed_byte
+    bl      ps2_sample_input5
+    cmp     w0, #16                         /* action from mouse L */
+    b.ne    .Lin_fail
+    adrp    x8, g_abi_page
+    add     x8, x8, :lo12:g_abi_page
+    add     x8, x8, #0x40
+    ldr     w0, [x8, #8]                    /* INP_MOUSE_DX sign-extended */
+    cmn     w0, #10                         /* == -10 ? */
+    b.ne    .Lin_fail
+    ldr     w0, [x8, #0x0C]                 /* INP_MOUSE_DY = +5 */
+    cmp     w0, #5
+    b.ne    .Lin_fail
+    ldr     w0, [x8, #0]                    /* mouse X: 0-10 -> clamp 0 */
+    cmp     w0, #0
+    b.ne    .Lin_fail
+    ldr     w0, [x8, #4]                    /* mouse Y: 0-5  -> clamp 0 */
+    cmp     w0, #0
+    b.ne    .Lin_fail
+    mov     w0, #0x01                       /* ESC make */
+    mov     w1, wzr
+    bl      ps2_feed_byte
+    adrp    x8, g_esc_pressed
+    add     x8, x8, :lo12:g_esc_pressed
+    ldrb    w0, [x8]
+    cbz     w0, .Lin_fail
+    bl      ps2_flush_keys
+    adrp    x8, g_esc_pressed
+    add     x8, x8, :lo12:g_esc_pressed
+    ldrb    w0, [x8]
+    cbnz    w0, .Lin_fail
+    bl      ps2_pop_key
+    cmn     w0, #1                          /* ring empty -> -1 */
+    b.ne    .Lin_fail
+    adrp    x0, msg_inp_ok
+    add     x0, x0, :lo12:msg_inp_ok
+    bl      write_cstr
+    b       .Lin_end
+.Lin_fail:
+    adrp    x0, msg_inp_fail
+    add     x0, x0, :lo12:msg_inp_fail
+    bl      write_cstr
+.Lin_end:
+
     b       .m8_test                  /* m8: interactive shell (was halt) */
 .m7_asm_fail:
     adrp    x0, msg_m7_asm_fail
@@ -3811,6 +3913,7 @@ g_fb160_buf:
                                              attribute field (0x453) and broke EL0 writes */
 
 .align 12
+    .globl g_abi_page
 g_abi_page:
     .space 4096                           /* user ABI + InputState (VA 0x10000000) */
 
@@ -4131,6 +4234,9 @@ msg_disp_ok:      .asciz "display OK\n"
 msg_disp_fail:    .asciz "display FAIL\n"
 msg_hud_text:     .asciz "A"
 msg_console:      .asciz "AB"
+msg_inp_hdr:      .asciz "[inp] "
+msg_inp_ok:       .asciz "input OK\n"
+msg_inp_fail:     .asciz "input FAIL\n"
 msg_m8_prompt:    .asciz "zero-app> "
 msg_m8_got:       .asciz "[m8] got line\n"
 msg_m8_eof:       .asciz "[m8] EOF (Ctrl-D)\n"

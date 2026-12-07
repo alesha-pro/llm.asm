@@ -658,3 +658,396 @@ fb_console_write_cstr:
     ldr   x30, [sp], #16
     ret
     .size fb_console_write_cstr, .-fb_console_write_cstr
+
+/* ===========================================================================
+ * INPUT LAYER  — x86 drivers.asm ps2_* lift.
+ *
+ * Hardware note (verified, not assumed): QEMU aarch64 `virt` instantiates NO
+ * i8042/PS-2 controller -- its generated DTB has no i8042/kbd/ps2 node and
+ * `qemu-system-aarch64 -M virt -device help` lists no 8042/ps2 device -- and
+ * A64 has no port I/O for the x86 `in al,0x60/0x64`.  So the *only*
+ * ISA/board-specific part of ps2_poll_all is the byte source, isolated in
+ * ps2_hw_get_byte below (returns "no byte" -> behaviourally identical to an
+ * x86 box with no keyboard attached).  Every decode rule (make/break, shift,
+ * ESC-abort flag, scancode->ASCII tables, 64-byte key ring, 3-byte mouse
+ * packet with sign-extend + clamp) is lifted unchanged and split out as
+ * ps2_feed_byte so the decode path is unit-testable with no hardware.
+ * Wave m8d-2 already established PL011 UART RX as this platform's textual
+ * input source (it feeds INP_LAST_KEY); this layer adds the games' live key
+ * bitmap / mouse state on the same InputState struct.
+ * ========================================================================= */
+
+    /* constants.inc:124-133 InputState (at g_abi_page + 0x40). */
+    .set INP_MOUSE_X,        0x00
+    .set INP_MOUSE_Y,        0x04
+    .set INP_MOUSE_DX,       0x08
+    .set INP_MOUSE_DY,       0x0C
+    .set INP_MOUSE_BUTTONS,  0x10
+    .set INP_LAST_KEY,       0x14
+    .set INP_LAST_SCANCODE,  0x18
+    .set INP_KEY_SEQ,        0x1C
+    .set INP_KEYS,           0x20
+    .set ABI_INPUT,          0x40          /* InputState offset inside abi page */
+
+    .section .rodata
+    .balign 16
+/* scancode set 1 -> ASCII, normal / shifted (x86 drivers.asm:1491,1498).
+ * Written as hex: gas has no NASM-style 'x' character literals. */
+    .globl ps2_tbl_norm
+ps2_tbl_norm:
+    .byte 0x00,0x1B,0x31,0x32,0x33,0x34,0x35,0x36
+    .byte 0x37,0x38,0x39,0x30,0x2D,0x3D,0x08,0x09
+    .byte 0x71,0x77,0x65,0x72,0x74,0x79,0x75,0x69
+    .byte 0x6F,0x70,0x5B,0x5D,0x0A,0x00,0x61,0x73
+    .byte 0x64,0x66,0x67,0x68,0x6A,0x6B,0x6C,0x3B
+    .byte 0x27,0x60,0x00,0x5C,0x7A,0x78,0x63,0x76
+    .byte 0x62,0x6E,0x6D,0x2C,0x2E,0x2F,0x00,0x2A
+    .byte 0x00,0x20,0x00,0x00,0x00,0x00,0x00,0x00
+    .space 64, 0x00
+    .globl ps2_tbl_shift
+ps2_tbl_shift:
+    .byte 0x00,0x1B,0x21,0x40,0x23,0x24,0x25,0x5E
+    .byte 0x26,0x2A,0x28,0x29,0x5F,0x2B,0x08,0x09
+    .byte 0x51,0x57,0x45,0x52,0x54,0x59,0x55,0x49
+    .byte 0x4F,0x50,0x7B,0x7D,0x0A,0x00,0x41,0x53
+    .byte 0x44,0x46,0x47,0x48,0x4A,0x4B,0x4C,0x3A
+    .byte 0x22,0x7E,0x00,0x7C,0x5A,0x58,0x43,0x56
+    .byte 0x42,0x4E,0x4D,0x3C,0x3E,0x3F,0x00,0x2A
+    .byte 0x00,0x20,0x00,0x00,0x00,0x00,0x00,0x00
+    .space 64, 0x00
+
+    .section .bss
+    .align 4
+key_ring_head:
+    .space 4
+key_ring_tail:
+    .space 4
+key_ring_buf:
+    .space 64
+mouse_pkt:
+    .space 4
+mouse_cycle:
+    .space 1
+ps2_shift:
+    .space 1
+    .globl g_esc_pressed
+g_esc_pressed:
+    .space 1
+
+    .text
+
+/* ---------------------------------------------------------------------------
+ * int64 ps2_hw_get_byte(void) -> bit0..7 = data, bit8 = aux(mouse) flag,
+ * or -1 when no byte is pending.
+ * The x86 original is `in al,PS2_STATUS(0x64)` + `in al,PS2_DATA(0x60)`; the
+ * aux bit is status bit 5, carried here in bit 8.
+ * No such controller exists on aarch64 virt (see the note above), so this is
+ * the single place a PS/2 host bridge (i8042-MMIO / PL050 on Pi4 SPI) would
+ * be read.  Returns -1 = "output buffer empty".  NOTE: must return a *64-bit*
+ * -1 — the drain loop signs on x0; a 32-bit mov here zero-extends to
+ * 0xFFFFFFFF (positive) and the loop would feed garbage.
+ * ------------------------------------------------------------------------- */
+    .globl ps2_hw_get_byte
+    .type  ps2_hw_get_byte, @function
+ps2_hw_get_byte:
+    mov   x0, #-1
+    ret
+    .size ps2_hw_get_byte, .-ps2_hw_get_byte
+
+/* ---------------------------------------------------------------------------
+ * void ps2_poll_all(void)                    x86 drivers.asm:1280
+ * Drain up to 32 bytes from the controller into the decoder.
+ * ------------------------------------------------------------------------- */
+    .globl ps2_poll_all
+    .type  ps2_poll_all, @function
+ps2_poll_all:
+    stp   x19, x30, [sp, #-16]!
+    mov   x19, #32                       /* bound work per poll */
+.Lpa_lp:
+    bl    ps2_hw_get_byte
+    tst   x0, x0
+    b.lt  .Lpa_done
+    lsr   w1, w0, #8                     /* bit 8 = aux (mouse) flag */
+    and   w1, w1, #1
+    and   w0, w0, #0xFF                  /* data byte */
+    bl    ps2_feed_byte
+    subs  x19, x19, #1
+    b.ne  .Lpa_lp
+.Lpa_done:
+    ldp   x19, x30, [sp], #16
+    ret
+    .size ps2_poll_all, .-ps2_poll_all
+
+/* ---------------------------------------------------------------------------
+ * void ps2_feed_byte(uint8 b, uint32 aux)      x86 drivers.asm:1295-1440
+ * x0 = raw PS/2 byte, w1 != 0 -> aux (mouse) device.  The full scancode /
+ * packet decode lifted verbatim from the x86 poll loop body; split out so it
+ * is reachable (and testable) without a PS/2 host controller.
+ * ------------------------------------------------------------------------- */
+    .globl ps2_feed_byte
+    .type  ps2_feed_byte, @function
+ps2_feed_byte:
+    stp   x19, x20, [sp, #-16]!
+    stp   x21, x22, [sp, #-16]!
+    adrp  x19, g_abi_page
+    add   x19, x19, :lo12:g_abi_page
+    add   x19, x19, #ABI_INPUT           /* x19 = InputState * */
+    and   w20, w0, #0xFF                 /* x20 = byte */
+    cbnz  w1, .Lfb_mouse
+
+    /* ---- keyboard: scancode set 1 ---- */
+    cmp   w20, #0xE0
+    b.eq  .Lfb_ret
+    cmp   w20, #0xE1
+    b.eq  .Lfb_ret
+    mov   w21, w20
+    and   w21, w21, #0x7F                /* scancode index */
+    tst   w20, #0x80
+    b.ne  .Lfb_release
+
+    mov   w9, #1
+    add   x8, x19, #INP_KEYS
+    strb  w9, [x8, x21]                  /* keys[sc] = 1 */
+    str   w21, [x19, #INP_LAST_SCANCODE]
+    ldr   w9, [x19, #INP_KEY_SEQ]
+    add   w9, w9, #1
+    str   w9, [x19, #INP_KEY_SEQ]
+    cmp   w20, #0x2A
+    b.eq  .Lfb_shift_on
+    cmp   w20, #0x36
+    b.eq  .Lfb_shift_on
+    cmp   w20, #0x01
+    b.ne  .Lfb_ascii
+    adrp  x8, g_esc_pressed
+    add   x8, x8, :lo12:g_esc_pressed
+    mov   w9, #1
+    strb  w9, [x8]                       /* ESC -> sandbox abort flag */
+.Lfb_ascii:
+    adrp  x8, ps2_shift
+    add   x8, x8, :lo12:ps2_shift
+    ldrb  w9, [x8]
+    cbnz  w9, .Lfb_shifted
+    adrp  x8, ps2_tbl_norm
+    add   x8, x8, :lo12:ps2_tbl_norm
+    b     .Lfb_lookup
+.Lfb_shifted:
+    adrp  x8, ps2_tbl_shift
+    add   x8, x8, :lo12:ps2_tbl_shift
+.Lfb_lookup:
+    ldrb  w9, [x8, x21]
+    cbz   w9, .Lfb_ret
+    str   w9, [x19, #INP_LAST_KEY]
+    adrp  x10, key_ring_head
+    add   x10, x10, :lo12:key_ring_head
+    ldr   w11, [x10]                     /* head */
+    adrp  x12, key_ring_tail
+    add   x12, x12, :lo12:key_ring_tail
+    ldr   w12, [x12]                     /* tail */
+    add   w13, w11, #1
+    and   x13, x13, #63
+    cmp   w13, w12
+    b.eq  .Lfb_ret                       /* ring full -> drop */
+    adrp  x14, key_ring_buf
+    add   x14, x14, :lo12:key_ring_buf
+    strb  w9, [x14, x11]
+    str   w13, [x10]
+    b     .Lfb_ret
+.Lfb_shift_on:
+    adrp  x8, ps2_shift
+    add   x8, x8, :lo12:ps2_shift
+    mov   w9, #1
+    strb  w9, [x8]
+    b     .Lfb_ret
+.Lfb_release:
+    add   x8, x19, #INP_KEYS
+    strb  wzr, [x8, x21]                 /* keys[sc] = 0 */
+    cmp   w20, #0xAA
+    b.eq  .Lfb_shift_off
+    cmp   w20, #0xB6
+    b.eq  .Lfb_shift_off
+    b     .Lfb_ret
+.Lfb_shift_off:
+    adrp  x8, ps2_shift
+    add   x8, x8, :lo12:ps2_shift
+    strb  wzr, [x8]
+
+.Lfb_ret:
+    ldp   x21, x22, [sp], #16
+    ldp   x19, x20, [sp], #16
+    ret
+
+/* ---- mouse: standard 3-byte packet (x86 drivers.asm:1363) ---- */
+.Lfb_mouse:
+    adrp  x8, mouse_cycle
+    add   x8, x8, :lo12:mouse_cycle
+    ldrb  w22, [x8]
+    cbz   w22, .Lfb_m0
+    cmp   w22, #1
+    b.eq  .Lfb_m1
+    adrp  x9, mouse_pkt
+    add   x9, x9, :lo12:mouse_pkt
+    strb  w20, [x9, #2]                  /* byte 2 closes the packet */
+    strb  wzr, [x8]
+    ldrb  w21, [x9]                      /* flags */
+    and   w10, w21, #7
+    str   w10, [x19, #INP_MOUSE_BUTTONS]
+    tst   x21, #0xC0
+    b.ne  .Lfb_ret                       /* X/Y overflow -> ignore deltas */
+    mov   w10, #0xFFFFFF00
+    ldrb  w0, [x9, #1]                   /* dX */
+    tst   x21, #0x10
+    b.eq  .Lfb_dxpos
+    orr   w0, w0, w10                    /* sign-extend */
+.Lfb_dxpos:
+    str   w0, [x19, #INP_MOUSE_DX]
+    ldr   w11, [x19, #INP_MOUSE_X]
+    add   w0, w0, w11
+    cmp   w0, #0
+    b.ge  .Lfb_mxlo
+    mov   w0, wzr
+.Lfb_mxlo:
+    cmp   w0, #APP_FB_WIDTH - 1
+    b.le  .Lfb_mxhi
+    mov   w0, #APP_FB_WIDTH - 1
+.Lfb_mxhi:
+    str   w0, [x19, #INP_MOUSE_X]
+    ldrb  w0, [x9, #2]                   /* dY */
+    tst   x21, #0x20
+    b.eq  .Lfb_dypos
+    orr   w0, w0, w10                    /* sign-extend */
+.Lfb_dypos:
+    str   w0, [x19, #INP_MOUSE_DY]
+    ldr   w11, [x19, #INP_MOUSE_Y]
+    sub   w11, w11, w0                   /* PS/2 Y is up-positive */
+    cmp   w11, #0
+    b.ge  .Lfb_mylo
+    mov   w11, wzr
+.Lfb_mylo:
+    cmp   w11, #APP_FB_HEIGHT - 1
+    b.le  .Lfb_myhi
+    mov   w11, #APP_FB_HEIGHT - 1
+.Lfb_myhi:
+    str   w11, [x19, #INP_MOUSE_Y]
+    b     .Lfb_ret
+.Lfb_m0:
+    tst   w20, #0x08                     /* bit3 set = valid byte 0 (resync) */
+    b.eq  .Lfb_ret
+    adrp  x9, mouse_pkt
+    add   x9, x9, :lo12:mouse_pkt
+    strb  w20, [x9]
+    mov   w10, #1
+    adrp  x8, mouse_cycle
+    add   x8, x8, :lo12:mouse_cycle
+    strb  w10, [x8]
+    b     .Lfb_ret
+.Lfb_m1:
+    adrp  x9, mouse_pkt
+    add   x9, x9, :lo12:mouse_pkt
+    strb  w20, [x9, #1]
+    mov   w10, #2
+    adrp  x8, mouse_cycle
+    add   x8, x8, :lo12:mouse_cycle
+    strb  w10, [x8]
+    b     .Lfb_ret
+    .size ps2_feed_byte, .-ps2_feed_byte
+
+/* ---------------------------------------------------------------------------
+ * uint32 ps2_sample_input5(void) -> 5-bit mask  x86 drivers.asm:455
+ * bit0 L, bit1 R, bit2 U, bit3 D, bit4 Action.  A/left, D/right, W/up,
+ * S/down, Space or mouse-L = action.
+ * ------------------------------------------------------------------------- */
+    .globl ps2_sample_input5
+    .type  ps2_sample_input5, @function
+ps2_sample_input5:
+    stp   x19, x20, [sp, #-16]!
+    str   x30, [sp, #-16]!
+    bl    ps2_poll_all
+    adrp  x19, g_abi_page
+    add   x19, x19, :lo12:g_abi_page
+    add   x19, x19, #ABI_INPUT
+    add   x8, x19, #INP_KEYS
+    mov   w20, wzr                       /* mask */
+    ldrb  w0, [x8, #0x1E]                /* 'A' */
+    ldrb  w1, [x8, #0x4B]                /* Left  */
+    orr   w0, w0, w1
+    cbz   w0, .Lsi_1
+    orr   w20, w20, #1
+.Lsi_1:
+    ldrb  w0, [x8, #0x20]                /* 'D' */
+    ldrb  w1, [x8, #0x4D]                /* Right */
+    orr   w0, w0, w1
+    cbz   w0, .Lsi_2
+    orr   w20, w20, #2
+.Lsi_2:
+    ldrb  w0, [x8, #0x11]                /* 'W' */
+    ldrb  w1, [x8, #0x48]                /* Up */
+    orr   w0, w0, w1
+    cbz   w0, .Lsi_3
+    orr   w20, w20, #4
+.Lsi_3:
+    ldrb  w0, [x8, #0x1F]                /* 'S' */
+    ldrb  w1, [x8, #0x50]                /* Down */
+    orr   w0, w0, w1
+    cbz   w0, .Lsi_4
+    orr   w20, w20, #8
+.Lsi_4:
+    ldrb  w0, [x8, #0x39]                /* Space */
+    cbnz  w0, .Lsi_act
+    ldr   w1, [x19, #INP_MOUSE_BUTTONS]
+    tst   w1, #1
+    b.eq  .Lsi_done
+.Lsi_act:
+    orr   w20, w20, #16
+.Lsi_done:
+    mov   w0, w20
+    ldr   x30, [sp], #16
+    ldp   x19, x20, [sp], #16
+    ret
+    .size ps2_sample_input5, .-ps2_sample_input5
+
+/* ---------------------------------------------------------------------------
+ * void ps2_flush_keys(void)                  x86 drivers.asm:1443
+ * ------------------------------------------------------------------------- */
+    .globl ps2_flush_keys
+    .type  ps2_flush_keys, @function
+ps2_flush_keys:
+    str   x30, [sp, #-16]!
+    bl    ps2_poll_all
+    adrp  x8, key_ring_head
+    add   x8, x8, :lo12:key_ring_head
+    str   wzr, [x8]
+    adrp  x8, key_ring_tail
+    add   x8, x8, :lo12:key_ring_tail
+    str   wzr, [x8]
+    adrp  x8, g_esc_pressed
+    add   x8, x8, :lo12:g_esc_pressed
+    strb  wzr, [x8]
+    ldr   x30, [sp], #16
+    ret
+    .size ps2_flush_keys, .-ps2_flush_keys
+
+/* ---------------------------------------------------------------------------
+ * int32 ps2_pop_key(void) -> ASCII or -1     x86 drivers.asm:1450
+ * ------------------------------------------------------------------------- */
+    .globl ps2_pop_key
+    .type  ps2_pop_key, @function
+ps2_pop_key:
+    adrp  x8, key_ring_tail
+    add   x8, x8, :lo12:key_ring_tail
+    ldr   w9, [x8]
+    adrp  x10, key_ring_head
+    add   x10, x10, :lo12:key_ring_head
+    ldr   w11, [x10]
+    cmp   w9, w11
+    b.eq  .Lpk_empty
+    adrp  x12, key_ring_buf
+    add   x12, x12, :lo12:key_ring_buf
+    ldrb  w0, [x12, x9]
+    add   w9, w9, #1
+    and   w9, w9, #63
+    str   w9, [x8]
+    ret
+.Lpk_empty:
+    mov   w0, #-1
+    ret
+    .size ps2_pop_key, .-ps2_pop_key
