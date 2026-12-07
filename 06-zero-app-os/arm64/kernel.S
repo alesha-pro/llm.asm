@@ -2355,6 +2355,13 @@ shell_loop:
     add     x1, x1, :lo12:cmd_str_run_ro
     bl      str_startswith
     cbnz    w0, .sl_run_ro
+    /* m8d: run hang — infinite loop, timer watchdog preempts */
+    adrp    x0, g_line_buf
+    add     x0, x0, :lo12:g_line_buf
+    adrp    x1, cmd_str_run_hang
+    add     x1, x1, :lo12:cmd_str_run_hang
+    bl      str_startswith
+    cbnz    w0, .sl_run_hang
     /* unknown command: echo it back */
     adrp    x0, msg_unknown
     add     x0, x0, :lo12:msg_unknown
@@ -2397,6 +2404,15 @@ shell_loop:
     mov     x2, #5000
     adrp    x3, name_ro
     add     x3, x3, :lo12:name_ro
+    bl      assemble_and_run
+    b       .sl_prompt
+.sl_run_hang:
+    adrp    x0, demo_hang_src
+    add     x0, x0, :lo12:demo_hang_src
+    ldr     x1, =demo_hang_len
+    mov     x2, #2000                   /* timeout_ms — watchdog preempts */
+    adrp    x3, name_hang
+    add     x3, x3, :lo12:name_hang
     bl      assemble_and_run
     b       .sl_prompt
 .sl_help:
@@ -2683,6 +2699,25 @@ irq_handler:
     msr     CNTV_CVAL_EL0, x0
     mov     w0, #1
     msr     CNTV_CTL_EL0, x0               /* enable, fresh compare */
+    /* --- m8d: sandbox watchdog.  A timer IRQ may have preempted a running
+     * EL0 sandbox app (vector 0x480).  g_sandbox_active is only set while a
+     * general sandbox run is in flight, so the kernel-context IRQ (0x280)
+     * skips this.  Period is freq/100 = 10 ms, so each IRQ = 10 ms. --- */
+    ldr     x0, =g_sandbox_active
+    ldr     w0, [x0]
+    cbz     w0, .irq_eoi                   /* no sandbox -> normal resume */
+    ldr     x0, =g_sandbox_ticks
+    ldr     x1, [x0]
+    add     x1, x1, #10                    /* +10 ms per IRQ */
+    str     x1, [x0]
+    ldr     x0, =g_abi_page
+    str     x1, [x0, #0x10]                /* publish ABI_TICKS_MS */
+    ldr     x0, =g_sandbox_timeout
+    ldr     x0, [x0]
+    cbz     x0, .irq_eoi                   /* timeout 0 = unlimited -> resume */
+    cmp     x1, x0
+    b.lo    .irq_eoi                       /* not elapsed -> resume EL0 */
+    b       .irq_unwind_timeout            /* TIMEOUT -> unwind to kernel */
 .irq_eoi:
     ldr     x0, =GICC
     str     w2, [x0, #GICC_EOIR]
@@ -2698,6 +2733,48 @@ irq_handler:
     ldr     x30, [sp, #144]
     add     sp, sp, #152
     eret
+
+/* .irq_unwind_timeout — m8d: the sandbox app overran its timeout.  Fill
+ * SandboxResult (REASON=TIMEOUT), deactivate, EOI, then manually unwind
+ * PAST both the irq frame and sandbox_run's frame back to assemble_and_run
+ * (a plain ret, not eret — we are abandoning the EL0 exception). */
+.irq_unwind_timeout:
+    ldr     x9, =g_sandbox_result_ptr
+    ldr     x9, [x9]
+    cbz     x9, .irq_unwind_nores
+    mov     w10, #2
+    str     w10, [x9]                      /* REASON = SB_REASON_TIMEOUT */
+    mrs     x10, ELR_EL1
+    str     x10, [x9, #0x18]               /* RIP = preempted PC */
+    mrs     x10, SP_EL0
+    str     x10, [x9, #0x28]               /* RSP = user stack */
+    ldr     x10, =g_sandbox_ticks
+    ldr     x10, [x10]
+    str     x10, [x9, #0x40]               /* TICKS_MS */
+.irq_unwind_nores:
+    adrp    x9, g_sandbox_active
+    add     x9, x9, :lo12:g_sandbox_active
+    str     xzr, [x9]                      /* deactivate */
+    ldr     x0, =GICC
+    str     w2, [x0, #GICC_EOIR]           /* EOI before unwinding */
+    ldp     x0, x1, [sp]
+    ldp     x2, x3, [sp, #16]
+    ldp     x4, x5, [sp, #32]
+    ldp     x6, x7, [sp, #48]
+    ldp     x8, x9, [sp, #64]
+    ldp     x10, x11, [sp, #80]
+    ldp     x12, x13, [sp, #96]
+    ldp     x14, x15, [sp, #112]
+    ldp     x16, x17, [sp, #128]
+    ldr     x30, [sp, #144]
+    add     sp, sp, #152                   /* -> sandbox_run frame base */
+    ldp     x27, x28, [sp], #16            /* restore sandbox_run frame */
+    ldp     x25, x26, [sp], #16
+    ldp     x23, x24, [sp], #16
+    ldp     x21, x22, [sp], #16
+    ldp     x19, x20, [sp], #16
+    ldp     x29, x30, [sp], #16
+    ret                                    /* -> assemble_and_run */
 
 /* gic_init (02 :228) — GIC-400 dist + CPU interface for the EL1-virt timer
  * PPI 27, arm CNTV, unmask DAIF.I.  (02's uart RX SPI 33 deferred.) */
@@ -3186,7 +3263,9 @@ sandbox_run:
     msr   SP_EL0, x1
     ldr   x1, =0x10010000               /* ELR = user code */
     msr   ELR_EL1, x1
-    ldr   x1, =0x3C0                    /* SPSR = EL0t, DAIF masked */
+    ldr   x1, =0x340                    /* SPSR = EL0t, IRQ UNMASKED (m8d:
+                                         * timer watchdog can preempt the app;
+                                         * D/A/F still masked) */
     msr   SPSR_EL1, x1
     eret
 
@@ -3318,6 +3397,19 @@ report_sandbox_result:
     bl    print_u64
     b     .rsr_nl
 .rsr_not_exit:
+    cmp   w10, #2
+    b.ne  .rsr_fault
+    /* m8d: TIMEOUT — report elapsed ms */
+    adrp  x0, msg_sb_timeout
+    add   x0, x0, :lo12:msg_sb_timeout
+    bl    write_cstr
+    ldr   x0, [x9, #0x40]             /* TICKS_MS */
+    bl    print_u64
+    adrp  x0, msg_sb_ms
+    add   x0, x0, :lo12:msg_sb_ms
+    bl    write_cstr
+    b     .rsr_nl
+.rsr_fault:
     adrp  x0, msg_sb_fault
     add   x0, x0, :lo12:msg_sb_fault
     bl    write_cstr
@@ -3662,6 +3754,7 @@ cmd_str_run_pf:     .asciz "run pf"
 cmd_str_run_ud:     .asciz "run ud"
 cmd_str_run_de:     .asciz "run de"
 cmd_str_run_ro:     .asciz "run ro"
+cmd_str_run_hang:   .asciz "run hang"
 cmd_str_asm:        .asciz "asm"
 msg_asm_enter:      .asciz "[uasm] Enter micro-asm lines, finish with 'END':\n"
 kw_END_up:          .asciz "END"
@@ -3676,6 +3769,8 @@ msg_sb_bytes:       .asciz " bytes\n"
 msg_sb_tag:         .asciz "[sandbox] "
 msg_sb_exit:        .asciz "EXIT code="
 msg_sb_fault:       .asciz "FAULT reason="
+msg_sb_timeout:     .asciz "TIMEOUT after "
+msg_sb_ms:          .asciz "ms"
 msg_sb_nl:          .asciz "\n"
 
 /* m8c: sandbox-verification demo uasm sources (x86 src/demos.asm ports).
@@ -3711,10 +3806,26 @@ demo_ro_src:
     .ascii "mov qword [rdi + 0x00], 0\n"
     .ascii "exit 0\n"
 demo_ro_len = . - demo_ro_src
+/* m8d: hang demo — paint 200 px then infinite loop; the timer watchdog
+ * must preempt it (x86 demo_hang port, src/demos.asm:183). */
+demo_hang_src:
+    .ascii "mov r12, [rdi + 0x00]\n"
+    .ascii "xor ecx, ecx\n"
+    .ascii "mark:\n"
+    .ascii "  cmp ecx, 200\n"
+    .ascii "  jae hang_forever\n"
+    .ascii "  mov dword [r12 + rcx*4], 0x00FFAA00\n"
+    .ascii "  inc ecx\n"
+    .ascii "  jmp mark\n"
+    .ascii "hang_forever:\n"
+    .ascii "  inc rax\n"
+    .ascii "  jmp hang_forever\n"
+demo_hang_len = . - demo_hang_src
 name_pf: .asciz "pf"
 name_ud: .asciz "ud"
 name_de: .asciz "de"
 name_ro: .asciz "ro"
+name_hang: .asciz "hang"
 msg_m7_asm_fail:  .asciz "sandbox frame160 FAIL (uasm_assemble)\n"
 msg_m7_cam_fail:  .asciz "sandbox frame160 FAIL (camera init)\n"
 msg_m7_pix_fail:  .asciz "sandbox frame160 FAIL (no pixels drawn)\n"

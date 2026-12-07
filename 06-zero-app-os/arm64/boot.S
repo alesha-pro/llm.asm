@@ -33,7 +33,11 @@ vector_table:
     Vec   0x380
     .org  vector_table + 0x400
     b     el0_exit                         /* 0x400 SVC from EL0 (m4d) */
-    Vec   0x480
+    .org  vector_table + 0x480
+    b     irq_handler                      /* 0x480 IRQ from EL0 (m8d watchdog:
+                                            * timer preempts a running sandbox
+                                            * app; same handler, eret returns
+                                            * to EL0 via SPSR=EL0t) */
     Vec   0x500
     Vec   0x580
     Vec   0x600
