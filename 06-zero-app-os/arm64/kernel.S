@@ -2267,6 +2267,52 @@ full_resume:
     movk    w21, #0xFFFF, lsl #16
     cmp     w0, w21
     b.ne    .Ldisp_fail
+    /* fb_blit_160x120_6x: fill g_fb160_buf pixel(i,j)=i*256+j+1, upscale,
+     * verify display (32,40)/(38,40)/(32,46) = source (0,0)/(1,0)/(0,1). */
+    adrp    x0, g_fb160_buf
+    add     x0, x0, :lo12:g_fb160_buf
+    mov     w1, #0
+.Lblit_fill_row:
+    mov     w2, #0
+.Lblit_fill_col:
+    mov     w3, w2
+    lsl     w3, w3, #8
+    add     w3, w3, w1
+    add     w3, w3, #1
+    str     w3, [x0], #4
+    add     w2, w2, #1
+    cmp     w2, #160
+    b.lt    .Lblit_fill_col
+    add     w1, w1, #1
+    cmp     w1, #120
+    b.lt    .Lblit_fill_row
+    adrp    x0, g_fb160_buf
+    add     x0, x0, :lo12:g_fb160_buf
+    bl      fb_blit_160x120_6x
+    mov     x20, #40
+    lsl     x20, x20, #12
+    add     x20, x20, #128            /* (32,40) */
+    ldr     w0, [x19, x20]
+    cmp     w0, #1
+    b.ne    .Ldisp_fail
+    mov     x20, #40
+    lsl     x20, x20, #12
+    add     x20, x20, #152            /* (38,40) */
+    ldr     w0, [x19, x20]
+    cmp     w0, #257
+    b.ne    .Ldisp_fail
+    mov     x20, #46
+    lsl     x20, x20, #12
+    add     x20, x20, #128            /* (32,46) */
+    ldr     w0, [x19, x20]
+    cmp     w0, #2
+    b.ne    .Ldisp_fail
+    mov     x20, #41
+    lsl     x20, x20, #12
+    add     x20, x20, #128            /* (32,41) vertical dup of row 40 */
+    ldr     w0, [x19, x20]
+    cmp     w0, #1
+    b.ne    .Ldisp_fail
     adrp    x0, msg_disp_ok
     add     x0, x0, :lo12:msg_disp_ok
     bl      write_cstr

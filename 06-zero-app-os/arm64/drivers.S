@@ -83,11 +83,11 @@ fb_clear_app:
     mov   x9, #32
     lsl   x9, x9, #12                 /* HUD_ROWS * FB_STRIDE = row 32 */
     add   x8, x8, x9
-    dup   v8.4s, w0
+    dup   v1.4s, w0
     movz  x10, #0xE000
     movk  x10, #0x2, lsl #16          /* 0x2E000 = 188416 */
 .Lca:
-    st1   { v8.4s }, [x8], #16
+    st1   { v1.4s }, [x8], #16
     subs  x10, x10, #1
     b.ne  .Lca
     ret
@@ -170,16 +170,16 @@ fb_draw_hud_bar:
     mov   x21, x1                     /* fg */
     mov   x22, x2                     /* string ptr */
     LFB_BASE x8
-    dup   v8.4s, w20
+    dup   v1.4s, w20
     movz  x10, #0x1E00                /* 1024*30/4 = 7680 */
 .Lhud_bg:
-    st1   { v8.4s }, [x8], #16
+    st1   { v1.4s }, [x8], #16
     subs  x10, x10, #1
     b.ne  .Lhud_bg
-    dup   v8.4s, w21
+    dup   v1.4s, w21
     mov   x10, #512                   /* 1024*2/4 = 512 */
 .Lhud_fg:
-    st1   { v8.4s }, [x8], #16
+    st1   { v1.4s }, [x8], #16
     subs  x10, x10, #1
     b.ne  .Lhud_fg
     mov   x19, #12                    /* x = 12 */
@@ -202,3 +202,130 @@ fb_draw_hud_bar:
     ldr   x30, [sp], #16
     ret
     .size fb_draw_hud_bar, .-fb_draw_hud_bar
+
+/* ---------------------------------------------------------------------------
+ * void fb_blit_160x120_6x(const uint32 *src)
+ * x86 drivers.asm:300.  Integer 6x nearest-neighbor upscale: 160x120 ->
+ * 960x720 centred at (32,40).  g_split_mode != 0 -> 4x at (374,72).
+ * Horizontal 6x = 6 str per pixel; vertical 6x = rendered row replicated to
+ * the 5 rows below via a NEON ldr/str q loop (x86 `rep movsq` 480 qwords).
+ * ------------------------------------------------------------------------- */
+    .globl fb_blit_160x120_6x
+    .type  fb_blit_160x120_6x, @function
+fb_blit_160x120_6x:
+    str   x30, [sp, #-16]!
+    stp   x19, x20, [sp, #-16]!
+    stp   x21, x22, [sp, #-16]!
+    stp   x23, x24, [sp, #-16]!
+    adrp  x8, g_split_mode
+    add   x8, x8, :lo12:g_split_mode
+    ldr   w8, [x8]
+    cbz   w8, .Lb6_full
+    mov   w1, #374
+    mov   w2, #72
+    bl    fb_blit_160x120_4x
+    b     .Lb6_ret
+.Lb6_full:
+    mov   x19, x0                     /* src 160x120 */
+    LFB_BASE x20
+    mov   w8, #40
+    lsl   x8, x8, #12                 /* FB160_OFF_Y * FB_STRIDE */
+    add   x20, x20, x8
+    mov   w8, #32
+    lsl   x8, x8, #2                  /* FB160_OFF_X * 4 */
+    add   x20, x20, x8                /* dst top-left (32,40) */
+    mov   x21, #120                   /* FB160_HEIGHT */
+.Lb6_row:
+    mov   x22, x19                    /* src row */
+    mov   x23, x20                    /* dst row */
+    mov   x24, #160                   /* FB160_WIDTH */
+.Lb6_px:
+    ldr   w8, [x22], #4
+    str   w8, [x23], #4               /* 6x horizontal */
+    str   w8, [x23], #4
+    str   w8, [x23], #4
+    str   w8, [x23], #4
+    str   w8, [x23], #4
+    str   w8, [x23], #4
+    subs  x24, x24, #1
+    b.ne  .Lb6_px
+    mov   x24, #5                     /* 5 vertical dups */
+    mov   x11, x20
+.Lb6_dup:
+    add   x11, x11, #1, lsl #12       /* +FB_STRIDE */
+    mov   x12, x20                    /* src = rendered row */
+    mov   x13, x11                    /* dst */
+    mov   x14, #240                   /* 960*4/16 = 240 */
+.Lb6_dupcopy:
+    ldr   q0, [x12], #16
+    str   q0, [x13], #16
+    subs  x14, x14, #1
+    b.ne  .Lb6_dupcopy
+    subs  x24, x24, #1
+    b.ne  .Lb6_dup
+    add   x19, x19, #640              /* FB160_STRIDE */
+    add   x20, x20, #6, lsl #12       /* FB_STRIDE*6 */
+    subs  x21, x21, #1
+    b.ne  .Lb6_row
+.Lb6_ret:
+    ldp   x23, x24, [sp], #16
+    ldp   x21, x22, [sp], #16
+    ldp   x19, x20, [sp], #16
+    ldr   x30, [sp], #16
+    ret
+    .size fb_blit_160x120_6x, .-fb_blit_160x120_6x
+
+/* ---------------------------------------------------------------------------
+ * void fb_blit_160x120_4x(const uint32 *src, uint32 off_x, uint32 off_y)
+ * x86 drivers.asm:366.  Integer 4x upscale: 160x120 -> 640x480 at (off_x,off_y).
+ * ------------------------------------------------------------------------- */
+    .globl fb_blit_160x120_4x
+    .type  fb_blit_160x120_4x, @function
+fb_blit_160x120_4x:
+    str   x30, [sp, #-16]!
+    stp   x19, x20, [sp, #-16]!
+    stp   x21, x22, [sp, #-16]!
+    stp   x23, x24, [sp, #-16]!
+    mov   x19, x0                     /* src */
+    LFB_BASE x20
+    lsl   x8, x2, #12                 /* off_y * 4096 */
+    add   x20, x20, x8
+    lsl   x8, x1, #2                  /* off_x * 4 */
+    add   x20, x20, x8                /* dst */
+    mov   x21, #120
+.Lb4_row:
+    mov   x22, x19
+    mov   x23, x20
+    mov   x24, #160
+.Lb4_px:
+    ldr   w8, [x22], #4
+    str   w8, [x23], #4               /* 4x horizontal */
+    str   w8, [x23], #4
+    str   w8, [x23], #4
+    str   w8, [x23], #4
+    subs  x24, x24, #1
+    b.ne  .Lb4_px
+    mov   x24, #3                     /* 3 vertical dups */
+    mov   x11, x20
+.Lb4_dup:
+    add   x11, x11, #1, lsl #12
+    mov   x12, x20
+    mov   x13, x11
+    mov   x14, #160                   /* 640*4/16 = 160 */
+.Lb4_dupcopy:
+    ldr   q0, [x12], #16
+    str   q0, [x13], #16
+    subs  x14, x14, #1
+    b.ne  .Lb4_dupcopy
+    subs  x24, x24, #1
+    b.ne  .Lb4_dup
+    add   x19, x19, #640
+    add   x20, x20, #4, lsl #12       /* FB_STRIDE*4 */
+    subs  x21, x21, #1
+    b.ne  .Lb4_row
+    ldp   x23, x24, [sp], #16
+    ldp   x21, x22, [sp], #16
+    ldp   x19, x20, [sp], #16
+    ldr   x30, [sp], #16
+    ret
+    .size fb_blit_160x120_4x, .-fb_blit_160x120_4x
