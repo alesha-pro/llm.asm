@@ -3,7 +3,6 @@
 # macOS  : Apple ld/objcopy only targets Mach-O; use LLVM (ld.lld, llvm-objcopy) or mold.
 UNAME_S := $(shell uname -s)
 UNAME_M := $(shell uname -m)
-CPUCOUNT := $(shell sysctl -n hw.physicalcpu)
 
 #Default to using kvm if we are running on Linux and the architecture is x86_64.
 QEMU_ACCEL := "-enable-kvm -cpu host"
