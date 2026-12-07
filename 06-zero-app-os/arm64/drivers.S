@@ -22,6 +22,18 @@
     .set FB160_OFF_X,   32
     .set FB160_OFF_Y,   40
 
+    /* x86 drivers.asm:619-631.  Full-screen console geometry + split. */
+    .set FBC_COLS,       124
+    .set FBC_ROWS,       44
+    .set FBC_ORIGIN_X,   12
+    .set FBC_ORIGIN_Y,   40
+    .set SPLIT_COLS,     43
+    .set SPLIT_ROWS,     43
+    .set SPLIT_ORIGIN_X, 8
+    .set SPLIT_ORIGIN_Y, 60
+    .set SPLIT_CLEAR_X,  6
+    .set SPLIT_CLEAR_W,  352
+
 /* LFB base -> g_fb1024_buf (RAM framebuffer, identity-mapped in .bss). */
 .macro LFB_BASE rd
     adrp \rd, g_fb1024_buf
@@ -37,6 +49,19 @@
     .align 4
 g_split_mode:
     .space 4
+    .globl fbc_col
+fbc_col:
+    .space 4
+    .globl fbc_row
+fbc_row:
+    .space 4
+
+    .section .data
+    .align 4
+fbc_fg:
+    .int 0x00E0E8F0
+fbc_bg:
+    .int 0x0010141C
 
     .text
 
@@ -329,3 +354,307 @@ fb_blit_160x120_4x:
     ldr   x30, [sp], #16
     ret
     .size fb_blit_160x120_4x, .-fb_blit_160x120_4x
+
+/* ---------------------------------------------------------------------------
+ * void fb_console_clear(void)          x86 drivers.asm:635
+ * Reset cursor to (0,0); clear the console area (full) or split left panel
+ * to fbc_bg.
+ * ------------------------------------------------------------------------- */
+    .globl fb_console_clear
+    .type  fb_console_clear, @function
+fb_console_clear:
+    str   x30, [sp, #-16]!
+    adrp  x8, fbc_col
+    add   x8, x8, :lo12:fbc_col
+    str   wzr, [x8]
+    adrp  x8, fbc_row
+    add   x8, x8, :lo12:fbc_row
+    str   wzr, [x8]
+    adrp  x8, g_split_mode
+    add   x8, x8, :lo12:g_split_mode
+    ldr   w8, [x8]
+    cbnz  w8, .Lccl_split
+    adrp  x8, fbc_bg
+    add   x8, x8, :lo12:fbc_bg
+    ldr   w0, [x8]
+    bl    fb_clear_app
+    b     .Lccl_ret
+.Lccl_split:
+    mov   w0, #SPLIT_CLEAR_X
+    mov   w1, #58
+    mov   w2, #SPLIT_CLEAR_W
+    mov   w3, #696
+    adrp  x8, fbc_bg
+    add   x8, x8, :lo12:fbc_bg
+    ldr   w4, [x8]
+    bl    fb_fill_rect
+.Lccl_ret:
+    ldr   x30, [sp], #16
+    ret
+    .size fb_console_clear, .-fb_console_clear
+
+/* ---------------------------------------------------------------------------
+ * void fb_console_set_fg(uint32 fg)    x86 drivers.asm:652
+ * ------------------------------------------------------------------------- */
+    .globl fb_console_set_fg
+    .type  fb_console_set_fg, @function
+fb_console_set_fg:
+    adrp  x8, fbc_fg
+    add   x8, x8, :lo12:fbc_fg
+    str   w0, [x8]
+    ret
+    .size fb_console_set_fg, .-fb_console_set_fg
+
+/* ---------------------------------------------------------------------------
+ * void fb_console_scroll(void)         x86 drivers.asm:656
+ * Scroll the console up 16 scanlines (one text row).  Full-screen: copy
+ * [origin+16..] up over [origin..], clear the bottom text row.  Split: left
+ * panel only (never touches the right game pane).  Leaf (no bl) so no x30
+ * save; clobbers x8-x15 + v1 (caller-saved).
+ * ------------------------------------------------------------------------- */
+    .globl fb_console_scroll
+    .type  fb_console_scroll, @function
+fb_console_scroll:
+    adrp  x8, g_split_mode
+    add   x8, x8, :lo12:g_split_mode
+    ldr   w8, [x8]
+    cbnz  w8, .Lscrl_split
+    LFB_BASE x9
+    mov   w10, #FBC_ORIGIN_Y
+    lsl   x10, x10, #12
+    add   x9, x9, x10                /* dst = console origin */
+    mov   x11, x9
+    mov   w12, #16
+    lsl   x12, x12, #12
+    add   x11, x11, x12              /* src = origin + 16 rows */
+    mov   w13, #FBC_ROWS - 1
+    mov   w14, #16
+    mul   w13, w13, w14
+    mov   w14, #FB_WIDTH / 4
+    mul   w13, w13, w14              /* NEON iters */
+.Lscrl_copy:
+    ldr   q0, [x11], #16
+    str   q0, [x9], #16
+    subs  x13, x13, #1
+    b.ne  .Lscrl_copy
+    adrp  x8, fbc_bg
+    add   x8, x8, :lo12:fbc_bg
+    ldr   w14, [x8]
+    dup   v1.4s, w14
+    mov   x13, #16 * FB_WIDTH / 4    /* bottom text row */
+.Lscrl_fill:
+    st1   { v1.4s }, [x9], #16
+    subs  x13, x13, #1
+    b.ne  .Lscrl_fill
+    adrp  x8, fbc_row
+    add   x8, x8, :lo12:fbc_row
+    mov   w10, #FBC_ROWS - 1
+    str   w10, [x8]
+    ret
+.Lscrl_split:
+    LFB_BASE x9
+    mov   w10, #SPLIT_ORIGIN_Y
+    lsl   x10, x10, #12
+    add   x9, x9, x10
+    mov   w10, #SPLIT_CLEAR_X
+    lsl   x10, x10, #2
+    add   x9, x9, x10                /* rbx */
+    mov   w11, #SPLIT_ROWS - 1
+    mov   w12, #16
+    mul   w11, w11, w12              /* scanlines */
+.Lscrl_srow:
+    add   x14, x9, #16, lsl #12      /* rsi = rbx + 16 rows */
+    mov   x13, x9                    /* rdi = rbx (copy; x9 stays) */
+    mov   x15, #SPLIT_CLEAR_W / 4    /* NEON iters (352px = 88) */
+.Lscrlscopy:
+    ldr   q0, [x14], #16
+    str   q0, [x13], #16
+    subs  x15, x15, #1
+    b.ne  .Lscrlscopy
+    add   x9, x9, #FB_STRIDE
+    subs  w11, w11, #1
+    b.ne  .Lscrl_srow
+    adrp  x8, fbc_bg
+    add   x8, x8, :lo12:fbc_bg
+    ldr   w12, [x8]
+    dup   v1.4s, w12
+    mov   w11, #16
+.Lscrlsclr:
+    mov   x13, x9                    /* rdi = rbx */
+    mov   x15, #SPLIT_CLEAR_W / 4
+.Lscrlsclr2:
+    st1   { v1.4s }, [x13], #16
+    subs  x15, x15, #1
+    b.ne  .Lscrlsclr2
+    add   x9, x9, #FB_STRIDE
+    subs  w11, w11, #1
+    b.ne  .Lscrlsclr
+    adrp  x8, fbc_row
+    add   x8, x8, :lo12:fbc_row
+    mov   w10, #SPLIT_ROWS - 1
+    str   w10, [x8]
+    ret
+    .size fb_console_scroll, .-fb_console_scroll
+
+/* ---------------------------------------------------------------------------
+ * void fb_console_putc(uint32 ch)      x86 drivers.asm:716
+ * Print one char at the console cursor (\n \r \b handled), advance the
+ * cursor, scroll on row overflow.  x19 (ch) is held across the fb_draw_char
+ * call so it is saved.
+ * ------------------------------------------------------------------------- */
+    .globl fb_console_putc
+    .type  fb_console_putc, @function
+fb_console_putc:
+    str   x30, [sp, #-16]!
+    stp   x19, x20, [sp, #-16]!
+    cmp   w0, #10
+    b.eq  .Lputc_nl
+    cmp   w0, #13
+    b.eq  .Lputc_cr
+    cmp   w0, #8
+    b.eq  .Lputc_bs
+    cmp   w0, #0x20
+    b.lt  .Lputc_ret
+    cmp   w0, #0x7E
+    b.gt  .Lputc_ret
+    mov   w19, w0                    /* ch */
+    adrp  x8, fbc_col
+    add   x8, x8, :lo12:fbc_col
+    ldr   w0, [x8]
+    lsl   w0, w0, #3                 /* x = col*8 */
+    adrp  x8, fbc_row
+    add   x8, x8, :lo12:fbc_row
+    ldr   w1, [x8]
+    lsl   w1, w1, #4                 /* y = row*16 */
+    adrp  x8, g_split_mode
+    add   x8, x8, :lo12:g_split_mode
+    ldr   w8, [x8]
+    cbnz  w8, .Lputc_psplit
+    add   w0, w0, #FBC_ORIGIN_X
+    add   w1, w1, #FBC_ORIGIN_Y
+    b     .Lputc_draw
+.Lputc_psplit:
+    add   w0, w0, #SPLIT_ORIGIN_X
+    add   w1, w1, #SPLIT_ORIGIN_Y
+.Lputc_draw:
+    mov   w2, w19                    /* ch */
+    adrp  x8, fbc_fg
+    add   x8, x8, :lo12:fbc_fg
+    ldr   w3, [x8]
+    adrp  x8, fbc_bg
+    add   x8, x8, :lo12:fbc_bg
+    ldr   w4, [x8]
+    bl    fb_draw_char_8x16
+    adrp  x8, fbc_col
+    add   x8, x8, :lo12:fbc_col
+    ldr   w5, [x8]
+    add   w5, w5, #1
+    adrp  x8, g_split_mode
+    add   x8, x8, :lo12:g_split_mode
+    ldr   w8, [x8]
+    mov   w6, #FBC_COLS
+    cbnz  w8, .Lputc_csplit
+    b     .Lputc_chkcol
+.Lputc_csplit:
+    mov   w6, #SPLIT_COLS
+.Lputc_chkcol:
+    cmp   w5, w6
+    b.lt  .Lputc_storecol
+    adrp  x8, fbc_col
+    add   x8, x8, :lo12:fbc_col
+    str   wzr, [x8]
+    b     .Lputc_advrow
+.Lputc_storecol:
+    adrp  x8, fbc_col
+    add   x8, x8, :lo12:fbc_col
+    str   w5, [x8]
+    b     .Lputc_ret
+.Lputc_cr:
+    adrp  x8, fbc_col
+    add   x8, x8, :lo12:fbc_col
+    str   wzr, [x8]
+    b     .Lputc_ret
+.Lputc_bs:
+    adrp  x8, fbc_col
+    add   x8, x8, :lo12:fbc_col
+    ldr   w5, [x8]
+    cbz   w5, .Lputc_ret
+    sub   w5, w5, #1
+    str   w5, [x8]
+    mov   w0, w5
+    lsl   w0, w0, #3                 /* x = col*8 */
+    adrp  x8, fbc_row
+    add   x8, x8, :lo12:fbc_row
+    ldr   w1, [x8]
+    lsl   w1, w1, #4                 /* y = row*16 */
+    adrp  x8, g_split_mode
+    add   x8, x8, :lo12:g_split_mode
+    ldr   w8, [x8]
+    cbnz  w8, .Lputc_bsplit
+    add   w0, w0, #FBC_ORIGIN_X
+    add   w1, w1, #FBC_ORIGIN_Y
+    b     .Lputc_bdraw
+.Lputc_bsplit:
+    add   w0, w0, #SPLIT_ORIGIN_X
+    add   w1, w1, #SPLIT_ORIGIN_Y
+.Lputc_bdraw:
+    mov   w2, #0x20                  /* ch = ' ' */
+    adrp  x8, fbc_fg
+    add   x8, x8, :lo12:fbc_fg
+    ldr   w3, [x8]
+    adrp  x8, fbc_bg
+    add   x8, x8, :lo12:fbc_bg
+    ldr   w4, [x8]
+    bl    fb_draw_char_8x16
+    b     .Lputc_ret
+.Lputc_nl:
+    adrp  x8, fbc_col
+    add   x8, x8, :lo12:fbc_col
+    str   wzr, [x8]
+.Lputc_advrow:
+    adrp  x8, fbc_row
+    add   x8, x8, :lo12:fbc_row
+    ldr   w5, [x8]
+    add   w5, w5, #1
+    adrp  x8, g_split_mode
+    add   x8, x8, :lo12:g_split_mode
+    ldr   w8, [x8]
+    mov   w6, #FBC_ROWS
+    cbnz  w8, .Lputc_rsplit
+    b     .Lputc_chkrow
+.Lputc_rsplit:
+    mov   w6, #SPLIT_ROWS
+.Lputc_chkrow:
+    cmp   w5, w6
+    b.lt  .Lputc_storerow
+    bl    fb_console_scroll
+    b     .Lputc_ret
+.Lputc_storerow:
+    adrp  x8, fbc_row
+    add   x8, x8, :lo12:fbc_row
+    str   w5, [x8]
+.Lputc_ret:
+    ldp   x19, x20, [sp], #16
+    ldr   x30, [sp], #16
+    ret
+    .size fb_console_putc, .-fb_console_putc
+
+/* ---------------------------------------------------------------------------
+ * void fb_console_write_cstr(const char *s)  x86 drivers.asm:812
+ * ------------------------------------------------------------------------- */
+    .globl fb_console_write_cstr
+    .type  fb_console_write_cstr, @function
+fb_console_write_cstr:
+    str   x30, [sp, #-16]!
+    stp   x19, x20, [sp, #-16]!
+    mov   x19, x0
+.Lwcstr_lp:
+    ldrb  w0, [x19], #1
+    cbz   w0, .Lwcstr_done
+    bl    fb_console_putc
+    b     .Lwcstr_lp
+.Lwcstr_done:
+    ldp   x19, x20, [sp], #16
+    ldr   x30, [sp], #16
+    ret
+    .size fb_console_write_cstr, .-fb_console_write_cstr

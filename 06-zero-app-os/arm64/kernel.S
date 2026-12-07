@@ -2313,6 +2313,66 @@ full_resume:
     ldr     w0, [x19, x20]
     cmp     w0, #1
     b.ne    .Ldisp_fail
+    /* fb_console test: set_fg(0xFF0000FF), clear (fills fbc_bg + resets
+     * cursor), write_cstr("AB").  'A' at (12,40) row0=0x18 cols3,4;
+     * 'B' at (20,40) row0=0x3C cols2-5. */
+    movz    w0, #0x00FF
+    movk    w0, #0xFF00, lsl #16
+    bl      fb_console_set_fg
+    bl      fb_console_clear
+    adrp    x0, msg_console
+    add     x0, x0, :lo12:msg_console
+    bl      fb_console_write_cstr
+    movz    w22, #0x00FF
+    movk    w22, #0xFF00, lsl #16               /* fg */
+    movz    w23, #0x141C
+    movk    w23, #0x0010, lsl #16               /* bg 0x0010141C */
+    mov     x20, #40
+    lsl     x20, x20, #12
+    add     x20, x20, #60                       /* (15,40) A row0 col3 */
+    ldr     w0, [x19, x20]
+    cmp     w0, w22
+    b.ne    .Ldisp_fail
+    mov     x20, #40
+    lsl     x20, x20, #12
+    add     x20, x20, #48                       /* (12,40) A row0 col0=bg */
+    ldr     w0, [x19, x20]
+    cmp     w0, w23
+    b.ne    .Ldisp_fail
+    mov     x20, #40
+    lsl     x20, x20, #12
+    add     x20, x20, #88                       /* (22,40) B row0 col2 */
+    ldr     w0, [x19, x20]
+    cmp     w0, w22
+    b.ne    .Ldisp_fail
+    /* fb_console_scroll test: draw 'A' at row1 (12,56), force row overflow
+     * at (col 123,row 43) -> scroll; verify the 'A' moved up to row0
+     * (apex (15,40) = fg), proving the 16-scanline copy ran. */
+    bl      fb_console_clear
+    adrp    x8, fbc_row
+    add     x8, x8, :lo12:fbc_row
+    mov     w0, #1
+    str     w0, [x8]
+    adrp    x0, msg_hud_text
+    add     x0, x0, :lo12:msg_hud_text
+    bl      fb_console_write_cstr
+    adrp    x8, fbc_col
+    add     x8, x8, :lo12:fbc_col
+    mov     w0, #123
+    str     w0, [x8]
+    adrp    x8, fbc_row
+    add     x8, x8, :lo12:fbc_row
+    mov     w0, #43
+    str     w0, [x8]
+    adrp    x0, msg_hud_text
+    add     x0, x0, :lo12:msg_hud_text
+    bl      fb_console_write_cstr
+    mov     x20, #40
+    lsl     x20, x20, #12
+    add     x20, x20, #60                   /* (15,40) scrolled A apex */
+    ldr     w0, [x19, x20]
+    cmp     w0, w22
+    b.ne    .Ldisp_fail
     adrp    x0, msg_disp_ok
     add     x0, x0, :lo12:msg_disp_ok
     bl      write_cstr
@@ -4070,6 +4130,7 @@ msg_disp_hdr:     .asciz "[disp] "
 msg_disp_ok:      .asciz "display OK\n"
 msg_disp_fail:    .asciz "display FAIL\n"
 msg_hud_text:     .asciz "A"
+msg_console:      .asciz "AB"
 msg_m8_prompt:    .asciz "zero-app> "
 msg_m8_got:       .asciz "[m8] got line\n"
 msg_m8_eof:       .asciz "[m8] EOF (Ctrl-D)\n"
