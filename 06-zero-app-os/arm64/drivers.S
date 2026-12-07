@@ -1051,3 +1051,70 @@ ps2_pop_key:
     mov   w0, #-1
     ret
     .size ps2_pop_key, .-ps2_pop_key
+
+/* ---------------------------------------------------------------------------
+ * void console_putc(uint32 ch)           x86 drivers.asm:827
+ * Unified output: serial (COM1 -> PL011) + the framebuffer console.
+ * ------------------------------------------------------------------------- */
+    .globl console_putc
+    .type  console_putc, @function
+console_putc:
+    stp   x19, x30, [sp, #-16]!
+    mov   w19, w0
+    bl    uart_putc
+    mov   w0, w19
+    bl    fb_console_putc
+    ldp   x19, x30, [sp], #16
+    ret
+    .size console_putc, .-console_putc
+
+/* ---------------------------------------------------------------------------
+ * void console_write_cstr(const char *s) x86 drivers.asm:837
+ * ------------------------------------------------------------------------- */
+    .globl console_write_cstr
+    .type  console_write_cstr, @function
+console_write_cstr:
+    stp   x19, x30, [sp, #-16]!
+    mov   x19, x0
+.Lcwc_lp:
+    ldrb  w0, [x19]
+    cbz   w0, .Lcwc_done
+    bl    uart_putc
+    ldrb  w0, [x19]
+    bl    fb_console_putc
+    add   x19, x19, #1
+    b     .Lcwc_lp
+.Lcwc_done:
+    ldp   x19, x30, [sp], #16
+    ret
+    .size console_write_cstr, .-console_write_cstr
+
+/* ---------------------------------------------------------------------------
+ * void pit_delay_us(uint64 us)           x86 drivers.asm:1039
+ * The 8254 PIT does not exist on qemu aarch64 virt (no node in its generated
+ * DTB, no such -device model), so the same "wait N microseconds" contract is
+ * served by the ARM generic timer: ticks = us * CNTFRQ_EL0 / 1e6, minimum 1
+ * tick (both rounding rules match the x86), then spin until CNTPCT_EL0 passes
+ * start+ticks.  The x86 chunking at 50000 ticks only existed to re-arm the
+ * 16-bit counter channel, which this timer does not need.
+ * ------------------------------------------------------------------------- */
+    .globl pit_delay_us
+    .type  pit_delay_us, @function
+pit_delay_us:
+    stp   x19, x20, [sp, #-16]!
+    mrs   x1, CNTFRQ_EL0
+    mul   x0, x0, x1
+    ldr   x2, =1000000
+    udiv  x19, x0, x2                    /* ticks */
+    cbnz  x19, .Ldu_have
+    mov   x19, #1
+.Ldu_have:
+    mrs   x20, CNTPCT_EL0
+    add   x20, x20, x19                  /* deadline */
+.Ldu_lp:
+    mrs   x0, CNTPCT_EL0
+    cmp   x0, x20
+    b.lt  .Ldu_lp
+    ldp   x19, x20, [sp], #16
+    ret
+    .size pit_delay_us, .-pit_delay_us

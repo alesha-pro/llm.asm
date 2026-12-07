@@ -2487,6 +2487,50 @@ full_resume:
     bl      write_cstr
 .Lin_end:
 
+    /* m8h: zapp_ai prerequisite glue — unified console output and the
+     * generic-timer replacement for the absent 8254 PIT.  The delay is
+     * verified by measurement (timer_ns delta), not by assumption. */
+    stp     x19, x20, [sp, #-16]!
+    adrp    x0, msg_glue_hdr
+    add     x0, x0, :lo12:msg_glue_hdr
+    bl      write_cstr
+    bl      fb_console_clear
+    adrp    x0, msg_console
+    add     x0, x0, :lo12:msg_console
+    bl      console_write_cstr
+    adrp    x8, g_fb1024_buf
+    add     x8, x8, :lo12:g_fb1024_buf
+    mov     x20, #40
+    lsl     x20, x20, #12
+    add     x20, x20, #60                    /* (15,40) = 'A' apex */
+    ldr     w0, [x8, x20]
+    movz    w1, #0x00FF
+    movk    w1, #0xFF00, lsl #16             /* fbc_fg still 0xFF0000FF */
+    cmp     w0, w1
+    b.ne    .Lgl_fail
+    bl      timer_ns
+    mov     x19, x0                          /* t0 */
+    mov     x0, #1000                        /* 1 ms */
+    bl      pit_delay_us
+    bl      timer_ns
+    sub     x0, x0, x19                      /* elapsed ns */
+    ldr     x1, =900000
+    cmp     x0, x1
+    b.lt    .Lgl_fail                        /* slept < 0.9 ms */
+    ldr     x1, =20000000
+    cmp     x0, x1
+    b.gt    .Lgl_fail                        /* runaway */
+    adrp    x0, msg_glue_ok
+    add     x0, x0, :lo12:msg_glue_ok
+    bl      write_cstr
+    b       .Lgl_end
+.Lgl_fail:
+    adrp    x0, msg_glue_fail
+    add     x0, x0, :lo12:msg_glue_fail
+    bl      write_cstr
+.Lgl_end:
+    ldp     x19, x20, [sp], #16
+
     b       .m8_test                  /* m8: interactive shell (was halt) */
 .m7_asm_fail:
     adrp    x0, msg_m7_asm_fail
@@ -3260,6 +3304,33 @@ timer_ns:
     mul     x0, x0, x2
     udiv    x0, x0, x1
     ret
+
+/* enable_avx2_cpu (x86 avx_asm.asm): sets CR4.OSXSAVE + XCR0 AVX/SSE bits and
+ * clears EM/MP so AVX2 works.  AArch64 has no such runtime gate at EL1 --
+ * FP/SIMD access is switched on once in the boot path (CPACR_EL1.FPEN,
+ * milestone m4a) -- so the contract "SIMD is usable from here on" is already
+ * satisfied.  Kept as an explicitly empty function so zapp_ai's call site
+ * stays 1:1 with the x86 source instead of being edited away. */
+.globl enable_avx2_cpu
+.type  enable_avx2_cpu, @function
+enable_avx2_cpu:
+    ret
+.size enable_avx2_cpu, .-enable_avx2_cpu
+
+/* g_mb_magic / g_mb_info (x86 boot.asm): the multiboot header magic and the
+ * info-block pointer the firmware passed in EBX.  This kernel boots on
+ * aarch64 via `-kernel` (or EFI/u-boot) with NO multiboot hand-off, so both
+ * read 0: the HUD reports "no multiboot" rather than the port dropping fields
+ * zapp_ai reads. */
+    .section .bss
+    .balign 8
+    .globl g_mb_magic
+    .globl g_mb_info
+g_mb_magic:
+    .space 8
+g_mb_info:
+    .space 8
+    .text
 
 /* print_u64 (02 :119 print_u64_raw) — decimal MSB-first via stack buffer. */
 print_u64:
@@ -4237,6 +4308,9 @@ msg_console:      .asciz "AB"
 msg_inp_hdr:      .asciz "[inp] "
 msg_inp_ok:       .asciz "input OK\n"
 msg_inp_fail:     .asciz "input FAIL\n"
+msg_glue_hdr:     .asciz "[glue] "
+msg_glue_ok:      .asciz "glue OK\n"
+msg_glue_fail:    .asciz "glue FAIL\n"
 msg_m8_prompt:    .asciz "zero-app> "
 msg_m8_got:       .asciz "[m8] got line\n"
 msg_m8_eof:       .asciz "[m8] EOF (Ctrl-D)\n"
