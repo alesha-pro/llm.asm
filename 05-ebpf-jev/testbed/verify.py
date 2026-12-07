@@ -106,6 +106,7 @@ def main():
                   timing="hook entry through ring record population, before submission and return; syscall includes clock reads",
                   modes={})
     CG.parent.mkdir(exist_ok=True)
+    OUT.mkdir(exist_ok=True)
     reference=sp.check_output(["/tmp/jev-latency"],preexec_fn=join,text=True).splitlines()
     result["unattached_syscall_ns"]=quantiles(list(map(int,reference[1:])))
     for index, mode in [(-1, "bare_noop"), *enumerate(MODES)]:
