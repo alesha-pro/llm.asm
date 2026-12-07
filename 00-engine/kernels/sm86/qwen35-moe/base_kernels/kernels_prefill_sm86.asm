@@ -504,6 +504,9 @@ k_swiglu_quant_q8_batch:
 ; ============================================================================
 align 256
 k_gemm_imma_q8_0:
+%ifdef SASS_SM120
+    S_CCTL_IVALL                                        ; SM120: L1 invalidate before X loads (PORTING_SM120 3.6)
+%endif
     S_S2R               R0, SR_TID_X, CTRL_WR(0, 4)
     S_S2R               R1, SR_CTAID_Y, CTRL_WR(1, 4)   ; bm_idx = ctaid.y (L2 W reuse!)
     S_S2R               R2, SR_CTAID_X, CTRL_WR(2, 4)   ; bn_idx = ctaid.x
@@ -1012,6 +1015,9 @@ k_gemm_imma_q8_0:
 
 align 256
 k_gemm_imma_64x128_q8_0:
+%ifdef SASS_SM120
+    S_CCTL_IVALL                                        ; SM120: L1 invalidate before X loads (PORTING_SM120 3.6)
+%endif
     S_S2R               R0, SR_TID_X, CTRL_WR(0, 1)         ; tid = 0..255
     S_S2R               R1, SR_CTAID_Y, CTRL_WR(1, 1)       ; bm_idx = ctaid.y (slow -> L2 W reuse!)
     S_S2R               R2, SR_CTAID_X, CTRL_WR(2, 1)       ; bn_idx = ctaid.x (fast)
@@ -1368,6 +1374,9 @@ k_gemm_imma_64x128_q8_0:
 ; ============================================================================
 align 256
 k_gemm_imma_16x16_sk4_q8_0:
+%ifdef SASS_SM120
+    S_CCTL_IVALL                                        ; SM120: L1 invalidate before X loads (PORTING_SM120 3.6)
+%endif
     S_S2R               R0, SR_TID_X, CTRL_WR(0, 4)         ; tid = 0..127
     S_S2R               R1, SR_CTAID_X, CTRL_WR(1, 4)       ; bm_idx = ctaid.x
     S_S2R               R2, SR_CTAID_Y, CTRL_WR(2, 4)       ; bn_idx = ctaid.y

@@ -127,6 +127,9 @@
 ;   R14 = half (0..1), R15 = K, R16 = W_row_stride.
 ; ============================================================================
 %macro EMIT_PF_GEMM_64x64_SETUP 0
+%ifdef SASS_SM120
+    S_CCTL_IVALL                                        ; SM120: L1 invalidate before X loads (PORTING_SM120 3.6)
+%endif
     S_S2R               R0, SR_TID_X, CTRL_WR(0, 1)
     S_S2R               R1, SR_CTAID_X, CTRL_WR(1, 1)       ; bm_idx
     S_S2R               R2, SR_CTAID_Y, CTRL_WR(2, 1)       ; bn_idx
@@ -1132,6 +1135,9 @@ KERNEL k_moe_bucket_512
 %endmacro
 %macro MOE_GROUPED_GU_HMMA 2
 KERNEL %1
+%ifdef SASS_SM120
+    S_CCTL_IVALL                                        ; SM120: L1 invalidate before X loads (PORTING_SM120 3.6)
+%endif
     S_S2R               R0, SR_TID_X, CTRL_WR(0, 1)
     S_S2R               R1, SR_CTAID_X, CTRL_WR(1, 1)       ; bm_idx
     S_S2R               R2, SR_CTAID_Y, CTRL_WR(2, 1)       ; expert e
@@ -1416,6 +1422,9 @@ MOE_GROUPED_GU_HMMA k_moe_grouped_q5k_gu_hmma, 1
 ; ============================================================================
 %macro MOE_GROUPED_DOWN_HMMA 2
 KERNEL %1
+%ifdef SASS_SM120
+    S_CCTL_IVALL                                        ; SM120: L1 invalidate before X loads (PORTING_SM120 3.6)
+%endif
     S_S2R               R0, SR_TID_X, CTRL_WR(0, 1)
     S_S2R               R1, SR_CTAID_X, CTRL_WR(1, 1)       ; bm_idx
     S_S2R               R2, SR_CTAID_Y, CTRL_WR(2, 1)       ; expert e
@@ -2929,6 +2938,9 @@ KERNEL k_gemm_q6k_hmma_sm86
 %endmacro
 
 KERNEL k_moe_grouped_iq4xs_hmma
+%ifdef SASS_SM120
+    S_CCTL_IVALL                                        ; SM120: L1 invalidate before X loads (PORTING_SM120 3.6)
+%endif
     S_S2R               R0, SR_TID_X, CTRL_WR(0, 1)
     S_S2R               R1, SR_CTAID_X, CTRL_WR(1, 1)       ; bm_idx
     S_S2R               R2, SR_CTAID_Y, CTRL_WR(2, 1)       ; tile desc idx
