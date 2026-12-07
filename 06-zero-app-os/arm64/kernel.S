@@ -2323,6 +2323,31 @@ shell_loop:
     add     x1, x1, :lo12:cmd_str_selftest
     bl      str_eq
     cbnz    w0, .sl_selftest
+    /* m8c: run pf / ud / de / ro — assemble & run sandbox demos */
+    adrp    x0, g_line_buf
+    add     x0, x0, :lo12:g_line_buf
+    adrp    x1, cmd_str_run_pf
+    add     x1, x1, :lo12:cmd_str_run_pf
+    bl      str_startswith
+    cbnz    w0, .sl_run_pf
+    adrp    x0, g_line_buf
+    add     x0, x0, :lo12:g_line_buf
+    adrp    x1, cmd_str_run_ud
+    add     x1, x1, :lo12:cmd_str_run_ud
+    bl      str_startswith
+    cbnz    w0, .sl_run_ud
+    adrp    x0, g_line_buf
+    add     x0, x0, :lo12:g_line_buf
+    adrp    x1, cmd_str_run_de
+    add     x1, x1, :lo12:cmd_str_run_de
+    bl      str_startswith
+    cbnz    w0, .sl_run_de
+    adrp    x0, g_line_buf
+    add     x0, x0, :lo12:g_line_buf
+    adrp    x1, cmd_str_run_ro
+    add     x1, x1, :lo12:cmd_str_run_ro
+    bl      str_startswith
+    cbnz    w0, .sl_run_ro
     /* unknown command: echo it back */
     adrp    x0, msg_unknown
     add     x0, x0, :lo12:msg_unknown
@@ -2330,6 +2355,42 @@ shell_loop:
     adrp    x0, g_line_buf
     add     x0, x0, :lo12:g_line_buf
     bl      write_cstr
+    b       .sl_prompt
+.sl_run_pf:
+    adrp    x0, demo_pf_src
+    add     x0, x0, :lo12:demo_pf_src
+    ldr     x1, =demo_pf_len
+    mov     x2, #5000                   /* timeout_ms */
+    adrp    x3, name_pf
+    add     x3, x3, :lo12:name_pf
+    bl      assemble_and_run
+    b       .sl_prompt
+.sl_run_ud:
+    adrp    x0, demo_ud_src
+    add     x0, x0, :lo12:demo_ud_src
+    ldr     x1, =demo_ud_len
+    mov     x2, #5000
+    adrp    x3, name_ud
+    add     x3, x3, :lo12:name_ud
+    bl      assemble_and_run
+    b       .sl_prompt
+.sl_run_de:
+    adrp    x0, demo_de_src
+    add     x0, x0, :lo12:demo_de_src
+    ldr     x1, =demo_de_len
+    mov     x2, #5000
+    adrp    x3, name_de
+    add     x3, x3, :lo12:name_de
+    bl      assemble_and_run
+    b       .sl_prompt
+.sl_run_ro:
+    adrp    x0, demo_ro_src
+    add     x0, x0, :lo12:demo_ro_src
+    ldr     x1, =demo_ro_len
+    mov     x2, #5000
+    adrp    x3, name_ro
+    add     x3, x3, :lo12:name_ro
+    bl      assemble_and_run
     b       .sl_prompt
 .sl_help:
     adrp    x0, msg_help
@@ -2668,7 +2729,13 @@ sandbox_init:
     str   x1, [x0, #1024]               /* 128*8 */
     ldr   x0, =pt_user_main
     ldr   x1, =g_abi_page
-    orr   x1, x1, x5
+    ldr   x8, =0x4C3                    /* m8c fix: ABI page AP[2:1]=11 -> EL0 RO
+                                             (user VA 0x10000000).  Was 0x403
+                                             (AP=00, EL1-only) -> the first EL0
+                                             reader (run pf) aborted at FAR=0x10000000.
+                                             Kernel populates the ABI via g_abi_page
+                                             (identity RW under L1[1]), unaffected. */
+    orr   x1, x1, x8
     orr   x1, x1, x6                    /* UXN=1: ABI non-exec */
     str   x1, [x0]                      /* L3[0] = VA 0x10000000 */
     ldr   x2, =g_user_code_buf
@@ -2762,9 +2829,16 @@ el0_exit:
     cmp   x0, #0                        /* m7: EC=0 = UDF guard (app fell off
                                           the end of its code) -> treat as done */
     b.eq  .el0_svc
-    /* data abort / other EL0 sync fault -> forensics (FAR) -> fault_resume */
+    /* data abort / other EL0 sync fault -> forensics (FAR) -> resume */
     mrs   x1, FAR_EL1
     str   x1, [sp, #-16]!               /* save FAR across the calls */
+    mrs   x2, ELR_EL1                   /* m8c: faulting PC (stash before .el0_unwind overwrites ELR) */
+    adrp  x9, g_fault_far
+    add   x9, x9, :lo12:g_fault_far
+    str   x1, [x9]
+    adrp  x9, g_fault_elr
+    add   x9, x9, :lo12:g_fault_elr
+    str   x2, [x9]
     adrp  x0, msg_fault
     add   x0, x0, :lo12:msg_fault
     bl    write_cstr
@@ -2774,7 +2848,16 @@ el0_exit:
     adrp  x0, msg_fault_nl
     add   x0, x0, :lo12:msg_fault_nl
     bl    write_cstr
+    /* m8c: general sandbox run in flight? -> sandbox_fault_resume
+     * (unwind to sandbox_run's caller, not the m4f EL0 re-entry) */
+    adrp  x9, g_sandbox_active
+    add   x9, x9, :lo12:g_sandbox_active
+    ldr   x10, [x9]
+    cbnz  x10, .el0_sandbox_fault
     ldr   x0, =fault_resume
+    b     .el0_unwind
+.el0_sandbox_fault:
+    ldr   x0, =sandbox_fault_resume
     b     .el0_unwind
 .el0_svc:
     /* m7: frame160 run in flight? -> frame160_resume */
@@ -2782,6 +2865,11 @@ el0_exit:
     add   x9, x9, :lo12:g_frame160_active
     ldr   x10, [x9]
     cbnz  x10, .el0_frame160
+    /* m8c: general sandbox run in flight? -> sandbox_resume */
+    adrp  x9, g_sandbox_active
+    add   x9, x9, :lo12:g_sandbox_active
+    ldr   x10, [x9]
+    cbnz  x10, .el0_sandbox
     mrs   x0, SP_EL0                    /* user stack pointer (m4f test sets it) */
     ldr   x1, =0x10310000               /* user stack top = the m4f full-user-mode test */
     cmp   x0, x1
@@ -2793,6 +2881,10 @@ el0_exit:
     b     .el0_unwind
 .el0_frame160:
     ldr   x0, =frame160_resume
+    b     .el0_unwind
+.el0_sandbox:
+    ldr   x0, =sandbox_resume
+    b     .el0_unwind
 .el0_unwind:
     msr   ELR_EL1, x0
     ldr   x0, =0x345                    /* SPSR: EL1h, DAIF.I clear (bit7=0) so timer IRQ stays unmasked after EL0 */
@@ -2912,6 +3004,253 @@ frame160_resume:
     ldp   x29, x30, [sp], #16
     ret
 
+/* ============================================================================
+ * m8c: sandbox_run (general, ABI-page contract) — x86 sandbox.asm:223 port.
+ * void sandbox_run(uint64 code_len, uint64 timeout_ms, SandboxResult *out)
+ * App enters EL0 with rdi = USER_ABI_VA (0x10000000) — x86 rdi is enc 7, so
+ * A64 x7 — all other GPRs zeroed (x86 identity map).  Exits via svc #0 /
+ * UDF guard -> el0_exit -> sandbox_resume.  Timeout watchdog: later.
+ * ========================================================================== */
+.globl sandbox_run
+sandbox_run:
+    stp   x29, x30, [sp, #-16]!
+    stp   x19, x20, [sp, #-16]!
+    stp   x21, x22, [sp, #-16]!
+    stp   x23, x24, [sp, #-16]!
+    stp   x25, x26, [sp, #-16]!
+    stp   x27, x28, [sp, #-16]!
+    /* stash timeout (x1) + result ptr (x2) */
+    adrp  x9, g_sandbox_timeout
+    add   x9, x9, :lo12:g_sandbox_timeout
+    str   x1, [x9]
+    adrp  x9, g_sandbox_result_ptr
+    add   x9, x9, :lo12:g_sandbox_result_ptr
+    str   x2, [x9]
+    /* zero SandboxResult (0x78 = 15 qwords) */
+    mov   x10, x2
+    mov   x11, #15
+.sr_z:
+    str   xzr, [x10], #8
+    subs  x11, x11, #1
+    b.ne  .sr_z
+    /* zero user stack (16 pages = 64 KiB = 8192 qwords) */
+    ldr   x10, =g_user_stack_buf
+    mov   x11, #8192
+.sr_zstack:
+    str   xzr, [x10], #8
+    subs  x11, x11, #1
+    b.ne  .sr_zstack
+    /* zero first 64 KiB of user data */
+    ldr   x10, =g_user_data_buf
+    mov   x11, #8192
+.sr_zdata:
+    str   xzr, [x10], #8
+    subs  x11, x11, #1
+    b.ne  .sr_zdata
+    /* populate ABI page (g_abi_page @ user VA 0x10000000) */
+    ldr   x10, =g_abi_page
+    ldr   x11, =0x20400000
+    str   x11, [x10, #0x00]            /* ABI_FB_PTR = fb160 */
+    mov   x11, #640
+    str   x11, [x10, #0x08]            /* ABI_STRIDE */
+    str   xzr, [x10, #0x10]            /* ABI_TICKS_MS = 0 */
+    ldr   x11, =0x10000040
+    str   x11, [x10, #0x18]            /* ABI_INPUT_PTR = ABI+0x40 */
+    mov   x11, #160
+    str   w11, [x10, #0x20]            /* ABI_FB_WIDTH */
+    mov   x11, #120
+    str   w11, [x10, #0x24]            /* ABI_FB_HEIGHT */
+    str   wzr, [x10, #0x54]            /* INP_LAST_KEY (InputState+0x14) */
+    str   wzr, [x10, #0x58]            /* INP_LAST_SCANCODE (InputState+0x18) */
+    /* arm control state */
+    adrp  x9, g_sandbox_ticks
+    add   x9, x9, :lo12:g_sandbox_ticks
+    str   xzr, [x9]
+    adrp  x9, g_sandbox_active
+    add   x9, x9, :lo12:g_sandbox_active
+    mov   x10, #1
+    str   x10, [x9]
+    /* zero every GPR, then x7 (x86 rdi) = USER_ABI_VA */
+    mov   x0, xzr
+    mov   x1, xzr
+    mov   x2, xzr
+    mov   x3, xzr
+    mov   x4, xzr
+    mov   x5, xzr
+    mov   x6, xzr
+    mov   x8, xzr
+    mov   x9, xzr
+    mov   x10, xzr
+    mov   x11, xzr
+    mov   x12, xzr
+    mov   x13, xzr
+    mov   x14, xzr
+    mov   x15, xzr
+    mov   x16, xzr
+    mov   x17, xzr
+    mov   x18, xzr
+    mov   x19, xzr
+    mov   x20, xzr
+    mov   x21, xzr
+    mov   x22, xzr
+    mov   x23, xzr
+    mov   x24, xzr
+    mov   x25, xzr
+    mov   x26, xzr
+    mov   x27, xzr
+    mov   x28, xzr
+    mov   x29, xzr
+    mov   x30, xzr
+    ldr   x7, =0x10000000              /* rdi = USER_ABI_VA (x86 enc 7 -> x7) */
+    /* enter EL0 */
+    ldr   x1, =0x10310000               /* SP_EL0 = user stack top */
+    msr   SP_EL0, x1
+    ldr   x1, =0x10010000               /* ELR = user code */
+    msr   ELR_EL1, x1
+    ldr   x1, =0x3C0                    /* SPSR = EL0t, DAIF masked */
+    msr   SPSR_EL1, x1
+    eret
+
+/* sandbox_resume — kernel continuation after the general app's svc/UDF. */
+sandbox_resume:
+    adrp  x9, g_sandbox_active
+    add   x9, x9, :lo12:g_sandbox_active
+    str   xzr, [x9]                     /* deactivate */
+    ldr   x9, =g_sandbox_result_ptr
+    ldr   x9, [x9]
+    cbz   x9, .sres_ret
+    str   xzr, [x9]                    /* SBR_REASON = SB_REASON_EXIT (0) */
+    ldr   x10, =g_el0_exit_code
+    ldr   x10, [x10]
+    str   x10, [x9, #0x38]             /* SBR_EXIT_CODE = user w7 */
+    mrs   x10, SP_EL0
+    str   x10, [x9, #0x28]             /* SBR_RSP */
+    ldr   x10, =g_sandbox_ticks
+    ldr   x10, [x10]
+    str   x10, [x9, #0x40]             /* SBR_TICKS_MS */
+.sres_ret:
+    ldp   x27, x28, [sp], #16
+    ldp   x25, x26, [sp], #16
+    ldp   x23, x24, [sp], #16
+    ldp   x21, x22, [sp], #16
+    ldp   x19, x20, [sp], #16
+    ldp   x29, x30, [sp], #16
+    ret
+
+/* sandbox_fault_resume — EL0 data abort / sync fault during a GENERAL
+ * sandbox run: record FAULT result + unwind to sandbox_run's caller
+ * (restore its frame).  fault_resume (m4e/m4f) re-enters EL0 for the
+ * full-user-mode test, so the sandbox needs its own unwind target. */
+sandbox_fault_resume:
+    adrp  x9, g_sandbox_active
+    add   x9, x9, :lo12:g_sandbox_active
+    str   xzr, [x9]                     /* deactivate */
+    ldr   x9, =g_sandbox_result_ptr
+    ldr   x9, [x9]
+    cbz   x9, .sfr_ret
+    mov   w10, #1
+    str   w10, [x9]                     /* SBR_REASON = SB_REASON_FAULT (1) */
+    ldr   x10, =g_fault_elr
+    ldr   x10, [x10]
+    str   x10, [x9, #0x18]              /* SBR_RIP = faulting PC */
+    ldr   x10, =g_fault_far
+    ldr   x10, [x10]
+    str   x10, [x9, #0x20]              /* SBR_CR2 = FAR */
+.sfr_ret:
+    ldp   x27, x28, [sp], #16
+    ldp   x25, x26, [sp], #16
+    ldp   x23, x24, [sp], #16
+    ldp   x21, x22, [sp], #16
+    ldp   x19, x20, [sp], #16
+    ldp   x29, x30, [sp], #16
+    ret
+
+/* ============================================================================
+ * m8c: assemble_and_run — x86 kernel.asm:706 port (UART console variant).
+ * void assemble_and_run(const char *src, uint64 len, uint64 timeout_ms,
+ *                       const char *name)
+ * uasm_assemble -> sandbox_run -> report_sandbox_result.
+ * ========================================================================== */
+.globl assemble_and_run
+assemble_and_run:
+    stp   x29, x30, [sp, #-16]!
+    stp   x19, x20, [sp, #-16]!
+    stp   x21, x22, [sp, #-16]!
+    mov   x19, x0                     /* src */
+    mov   x20, x1                     /* len */
+    mov   x21, x2                     /* timeout_ms */
+    mov   x22, x3                     /* name */
+    /* uasm_assemble(src, len, g_user_code_buf, USER_CODE_MAX) */
+    mov   x0, x19
+    mov   x1, x20
+    ldr   x2, =g_user_code_buf
+    mov   x3, #65536
+    bl    uasm_assemble
+    cmp   x0, #0
+    b.lt  .aar_asm_err
+    mov   x20, x0                     /* code_len */
+    /* log: [uasm] <name>: N bytes, M insns */
+    adrp  x0, msg_uasm_ok
+    add   x0, x0, :lo12:msg_uasm_ok
+    bl    write_cstr
+    mov   x0, x22
+    bl    write_cstr
+    adrp  x0, msg_sb_colon
+    add   x0, x0, :lo12:msg_sb_colon
+    bl    write_cstr
+    mov   x0, x20
+    bl    print_u64
+    adrp  x0, msg_sb_bytes
+    add   x0, x0, :lo12:msg_sb_bytes
+    bl    write_cstr
+    /* sandbox_run(code_len, timeout, g_last_res) */
+    mov   x0, x20
+    mov   x1, x21
+    ldr   x2, =g_last_res
+    bl    sandbox_run
+    bl    report_sandbox_result
+    ldp   x21, x22, [sp], #16
+    ldp   x19, x20, [sp], #16
+    ldp   x29, x30, [sp], #16
+    ret
+.aar_asm_err:
+    adrp  x0, msg_uasm_err
+    add   x0, x0, :lo12:msg_uasm_err
+    bl    write_cstr
+    ldp   x21, x22, [sp], #16
+    ldp   x19, x20, [sp], #16
+    ldp   x29, x30, [sp], #16
+    ret
+
+/* report_sandbox_result — print g_last_res to serial (x86 kernel.asm:795). */
+report_sandbox_result:
+    str   x30, [sp, #-16]!        /* save LR: bl write_cstr/print_u64 clobber x30 */
+    adrp  x0, msg_sb_tag
+    add   x0, x0, :lo12:msg_sb_tag
+    bl    write_cstr
+    ldr   x9, =g_last_res
+    ldr   w10, [x9]                    /* REASON */
+    cmp   w10, #0
+    b.ne  .rsr_not_exit
+    adrp  x0, msg_sb_exit
+    add   x0, x0, :lo12:msg_sb_exit
+    bl    write_cstr
+    ldr   x0, [x9, #0x38]             /* EXIT_CODE */
+    bl    print_u64
+    b     .rsr_nl
+.rsr_not_exit:
+    adrp  x0, msg_sb_fault
+    add   x0, x0, :lo12:msg_sb_fault
+    bl    write_cstr
+    mov   x0, x10
+    bl    print_u64
+.rsr_nl:
+    adrp  x0, msg_sb_nl
+    add   x0, x0, :lo12:msg_sb_nl
+    bl    write_cstr
+    ldr   x30, [sp], #16          /* restore LR */
+    ret
+
 .section .bss
 .align 3
 g_timer_irqs:
@@ -2987,6 +3326,18 @@ g_sandbox_ticks:
 .align 3
 g_sandbox_input:
     .space 8                              /* input_bits arg (m7) */
+
+g_sandbox_active:
+    .space 8                              /* general sandbox run flag (m8c) */
+g_sandbox_timeout:
+    .space 8                              /* timeout_ms arg (m8c) */
+g_fault_far:
+    .space 8                              /* stashed FAR_EL1 at EL0 fault (m8c) */
+g_fault_elr:
+    .space 8                              /* stashed ELR_EL1 (faulting PC) (m8c) */
+    .align 3
+g_last_res:
+    .space 120                            /* SandboxResult for assemble_and_run (m8c) */
 
 .align 4
 t_sbr:
@@ -3225,6 +3576,58 @@ cmd_str_help:       .asciz "help"
 cmd_str_selftest:   .asciz "selftest"
 cmd_str_halt:       .asciz "halt"
 cmd_str_clear:      .asciz "clear"
+cmd_str_run_pf:     .asciz "run pf"
+cmd_str_run_ud:     .asciz "run ud"
+cmd_str_run_de:     .asciz "run de"
+cmd_str_run_ro:     .asciz "run ro"
+
+/* m8c: assemble_and_run + report messages */
+msg_uasm_ok:        .asciz "[uasm] "
+msg_uasm_err:       .asciz "[uasm] assemble error\n"
+msg_sb_colon:       .asciz ": "
+msg_sb_bytes:       .asciz " bytes\n"
+msg_sb_tag:         .asciz "[sandbox] "
+msg_sb_exit:        .asciz "EXIT code="
+msg_sb_fault:       .asciz "FAULT reason="
+msg_sb_nl:          .asciz "\n"
+
+/* m8c: sandbox-verification demo uasm sources (x86 src/demos.asm ports).
+ * len-delimited (uasm_assemble src,len); no NUL needed. */
+demo_pf_src:
+    .ascii "mov r12, [rdi + 0x00]\n"
+    .ascii "mov r13, [rdi + 0x08]\n"
+    .ascii "xor ecx, ecx\n"
+    .ascii "paint_bar:\n"
+    .ascii "  cmp ecx, 200\n"
+    .ascii "  jae trigger_pf\n"
+    .ascii "  mov dword [r12 + rcx*4], 0x0000FFCC\n"
+    .ascii "  inc ecx\n"
+    .ascii "  jmp paint_bar\n"
+    .ascii "trigger_pf:\n"
+    .ascii "  mov rax, 0xDEADBEEF\n"
+    .ascii "  mov dword [rax], 0x12345678\n"
+    .ascii "  exit 0\n"
+demo_pf_len = . - demo_pf_src
+demo_ud_src:
+    .ascii "mov rax, 42\n"
+    .ascii "ud2\n"
+    .ascii "exit 0\n"
+demo_ud_len = . - demo_ud_src
+demo_de_src:
+    .ascii "mov eax, 100\n"
+    .ascii "xor edx, edx\n"
+    .ascii "xor ecx, ecx\n"
+    .ascii "div ecx\n"
+    .ascii "exit 0\n"
+demo_de_len = . - demo_de_src
+demo_ro_src:
+    .ascii "mov qword [rdi + 0x00], 0\n"
+    .ascii "exit 0\n"
+demo_ro_len = . - demo_ro_src
+name_pf: .asciz "pf"
+name_ud: .asciz "ud"
+name_de: .asciz "de"
+name_ro: .asciz "ro"
 msg_m7_asm_fail:  .asciz "sandbox frame160 FAIL (uasm_assemble)\n"
 msg_m7_cam_fail:  .asciz "sandbox frame160 FAIL (camera init)\n"
 msg_m7_pix_fail:  .asciz "sandbox frame160 FAIL (no pixels drawn)\n"
