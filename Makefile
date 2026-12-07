@@ -10,14 +10,12 @@ QEMU_ACCEL := "-enable-kvm -cpu host"
 
 #For macOS, we use TCG or HVF depending on the architecture.
 ifeq ($(UNAME_S),Darwin)
-ifeq ($(UNAME_M),arm64)
-  QEMU_ACCEL := --accel tcg,thread=multi -cpu max
-endif
-endif
-ifeq ($(UNAME_S),Darwin)
-ifeq ($(UNAME_M),x86_64)
-  QEMU_ACCEL := --accel hvf -cpu host
-endif
+	ifeq ($(UNAME_M),arm64)
+  		QEMU_ACCEL := --accel tcg,thread=multi -cpu max
+	endif
+	ifeq ($(UNAME_M),x86_64)
+  		QEMU_ACCEL := --accel hvf -cpu host
+	endif
 endif
 
 ifeq ($(UNAME_S),Darwin)
@@ -86,7 +84,7 @@ endif
 endif
 MODEL   ?= models/qwen3-0.6b-q8_0.asmbin
 DATA    ?= data/tinyshakespeare.txt
-SMP     ?= $(shell sysctl -n hw.physicalcpu)
+SMP     ?= 16
 RAM     ?= 2G
 CMDLINE ?=
 CHAT_SESSIONS ?= 1
