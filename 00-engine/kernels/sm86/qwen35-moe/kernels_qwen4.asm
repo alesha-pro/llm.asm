@@ -998,7 +998,7 @@ KERNEL k_gemv_q5k_1w
     S_IMAD_WIDE_U32_I   R10, R28, Q5K_BLOCK_BYTES, R10, CTRL_ALU(1)
     S_IMAD_WIDE_U32_I   R42, R28, Q5K_BLOCK_BYTES, R42, CTRL_ALU(1)
     S_IMAD_WIDE_U32_I   R8,  R28, 1024,            R8,  CTRL_ALU(1)
-    S_IADD3_I           R3, R3, -1, RZ, CTRL_ALU(4)
+    S_IADD3_I           R3, R3, -1, RZ, CTRL_ALU(PAD120(4, 1))
     S_ISETP_U32_I       CMP_NE, P1, R3, 0, CTRL_YLD(13)
 
 .q5_1w_lp:
@@ -1014,7 +1014,7 @@ KERNEL k_gemv_q5k_1w
     S_IMAD_WIDE_U32_I   R10, R28, Q5K_BLOCK_BYTES, R10, CTRL_ALU(1)
     S_IMAD_WIDE_U32_I   R42, R28, Q5K_BLOCK_BYTES, R42, CTRL_ALU(1)
     S_IMAD_WIDE_U32_I   R8,  R28, 1024,            R8,  CTRL_ALU(1)
-    S_IADD3_I           R3, R3, -1, RZ, CTRL_ALU(4)
+    S_IADD3_I           R3, R3, -1, RZ, CTRL_ALU(PAD120(4, 1))
     S_ISETP_U32_I       CMP_NE, P1, R3, 0, CTRL_YLD(13)
 
     S_LDG_E_128         R12, R6,  0, CTRL_WR_RD_WAIT(1, 0, 0, 1), PRED_P1
@@ -1029,7 +1029,7 @@ KERNEL k_gemv_q5k_1w
     S_IMAD_WIDE_U32_I   R10, R28, Q5K_BLOCK_BYTES, R10, CTRL_ALU(1)
     S_IMAD_WIDE_U32_I   R42, R28, Q5K_BLOCK_BYTES, R42, CTRL_ALU(1)
     S_IMAD_WIDE_U32_I   R8,  R28, 1024,            R8,  CTRL_ALU(1)
-    S_IADD3_I           R3, R3, -1, RZ, CTRL_ALU(4)
+    S_IADD3_I           R3, R3, -1, RZ, CTRL_ALU(PAD120(4, 1))
     S_ISETP_U32_I       CMP_NE, P1, R3, 0, CTRL_YLD(13)
     S_BRA               .q5_1w_lp, PRED_PT, CTRL_ALU(5)
 
@@ -1413,8 +1413,8 @@ KERNEL %1
     S_ISETP_U32_I       CMP_NE, P1, R3, 0, CTRL_ALU(2)
 
     ; Wait bar 1 (mask 2): decode scales + mins + 8 float weights into R32..R39!
-    S_SHF_R_U32_I       R31, R31, 4, CTRL_WAIT(2, 4), PRED_P4
-    S_SHF_R_U32_I       R31, R31, 2, CTRL_ALU(4), PRED_P5
+    S_SHF_R_U32_I       R31, R31, 4, CTRL_WAIT(2, PAD120(4, 1)), PRED_P4
+    S_SHF_R_U32_I       R31, R31, 2, CTRL_ALU(PAD120(4, 1)), PRED_P5
 
     S_LOP3_I            R24, R31, 0x01010101, LOP3_AND, CTRL_ALU(1)
     S_LOP3_I            R25, R31, 0x02020202, LOP3_AND, CTRL_ALU(4)
