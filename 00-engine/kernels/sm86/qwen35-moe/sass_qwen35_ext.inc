@@ -1,6 +1,6 @@
 ; Extended Ampere SM86 (GA102) SASS macros and constants for Qwen3.5 kernels.
 ; Supplements ../07-gpu-sass/sass_sm86.inc. Every 128-bit encoding verified
-; against nvdisasm -b SM86.
+; against nvdisasm -b SM86, and with -DSASS_SM120 against nvdisasm -b SM120.
 
 ; Legacy 8-byte parameter slot helpers (used by fallback kernels)
 %define ARG(n) (0x160 + 8*(n))
@@ -83,9 +83,15 @@
 %endmacro
 
 ; S_IMIN_U32_R Rd, Ra, Rb, ctrl [, pred]  (IMNMX.U32 Rd, Ra, Rb, PT; verified via ptxas sm_86)
+; SM120: VIMNMX.U32 register form, opcode 0x248 (verified with nvdisasm -b SM120).
 %macro S_IMIN_U32_R 4-5 PRED_PT
+%ifdef SASS_SM120
+    dq (0x0248 | (((%5) & 15) << 12) | (((%1) & 255) << 16) | (((%2) & 255) << 24) | (((%3) & 255) << 32))
+    dq (0x0000000003fe0000 | (%4))
+%else
     dq (0x0217 | (((%5) & 15) << 12) | (((%1) & 255) << 16) | (((%2) & 255) << 24) | (((%3) & 255) << 32))
     dq (0x0000000003800000 | (%4))
+%endif
 %endmacro
 
 ; S_FFMA_NEGA_R Rd, Ra, Rb, Rc, ctrl [, pred]  (Rd = -Ra * Rb + Rc)
@@ -126,7 +132,7 @@
 
 ; S_LDG_E_U8 Rd, Ra64, imm24, ctrl [, pred]
 %macro S_LDG_E_U8 4-5 PRED_PT
-    dq (0x0981 | (((%5) & 15) << 12) | (((%1) & 255) << 16) | (((%2) & 255) << 24) | (0x3f << 32) | (((%3) & 0xffffff) << 40))
+    dq (0x0981 | (((%5) & 15) << 12) | (((%1) & 255) << 16) | (((%2) & 255) << 24) | (S_URZ << 32) | (((%3) & 0xffffff) << 40))
     dq (0x000000000c1e1100 | (%4))
 %endmacro
 
