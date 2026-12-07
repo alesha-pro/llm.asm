@@ -2089,7 +2089,7 @@ full_resume:
     adrp    x0, msg_fw_ok
     add     x0, x0, :lo12:msg_fw_ok
     bl      write_cstr
-    b       .neon_end
+    b       .m7_frame160
 .fw_init_fail:
     adrp    x0, msg_fw_init_fail
     add     x0, x0, :lo12:msg_fw_init_fail
@@ -2099,6 +2099,69 @@ full_resume:
     adrp    x0, msg_fw_best_fail
     add     x0, x0, :lo12:msg_fw_best_fail
     bl      write_cstr
+.m7_frame160:
+    /* m7: sandbox full-app — assemble apps160/mandelbrot.uasm with the ported
+     * uasm, run ONE frame160 in the sandbox, verify camera init + pixels. */
+    adrp    x0, mandel160_src
+    add     x0, x0, :lo12:mandel160_src
+    ldr     x1, =mandel160_len
+    adrp    x2, g_user_code_buf
+    add     x2, x2, :lo12:g_user_code_buf
+    mov     w3, #65536
+    bl      uasm_assemble
+    cmp     x0, #0
+    b.lt    .m7_asm_fail
+    /* reset camera state: data[0] = 0 -> first frame re-inits */
+    ldr     x0, =g_user_data_buf
+    str     xzr, [x0]
+    /* clear fb so the pixel check is meaningful */
+    ldr     x0, =g_fb160_buf
+    mov     x1, #9600                    /* 76800/8 quadwords */
+.m7_clr:
+    str     xzr, [x0], #8
+    subs    x1, x1, #1
+    b.ne    .m7_clr
+    /* sandbox_run_frame160(ticks=0, input=0, timeout=2000, &t_sbr) */
+    mov     x0, xzr
+    mov     x1, xzr
+    ldr     x2, =2000
+    adrp    x3, t_sbr
+    add     x3, x3, :lo12:t_sbr
+    bl      sandbox_run_frame160
+    /* camera init: g_user_data_buf[0] == 1 */
+    ldr     x0, =g_user_data_buf
+    ldr     w2, [x0]
+    cmp     w2, #1
+    b.ne    .m7_cam_fail
+    /* at least one non-zero pixel in g_fb160_buf */
+    ldr     x0, =g_fb160_buf
+    mov     x3, #19200
+.m7_pix:
+    ldr     w4, [x0], #4
+    cbnz    w4, .m7_pix_ok
+    subs    x3, x3, #1
+    b.ne    .m7_pix
+    b       .m7_pix_fail
+.m7_pix_ok:
+    adrp    x0, msg_m7_ok
+    add     x0, x0, :lo12:msg_m7_ok
+    bl      write_cstr
+    b       .neon_end
+.m7_asm_fail:
+    adrp    x0, msg_m7_asm_fail
+    add     x0, x0, :lo12:msg_m7_asm_fail
+    bl      write_cstr
+    b       .neon_end
+.m7_cam_fail:
+    adrp    x0, msg_m7_cam_fail
+    add     x0, x0, :lo12:msg_m7_cam_fail
+    bl      write_cstr
+    b       .neon_end
+.m7_pix_fail:
+    adrp    x0, msg_m7_pix_fail
+    add     x0, x0, :lo12:msg_m7_pix_fail
+    bl      write_cstr
+
 .neon_end:
     b       .                              /* halt */
 .neon_dot_fail:
@@ -2412,6 +2475,39 @@ sandbox_init:
     add   x3, x3, #1
     cmp   x3, #272                        /* 16 pages: 0x10300000..0x1030FFFF */
     b.lt  .sb_stack
+    /* m7: user scratch/heap 1 MiB @ VA 0x10100000 = pt_user_main L3[256..511]
+     * (RW+NX, EL0).  x86 sandbox.asm maps indices 256..511 for the data page. */
+    ldr   x0, =pt_user_main
+    ldr   x2, =g_user_data_buf
+    ldr   x8, =0x443                    /* RW, EL0-accessible */
+    mov   x3, #256
+.sb_data:
+    orr   x1, x2, x8
+    orr   x1, x1, x6                    /* UXN=1: non-exec */
+    str   x1, [x0, x3, lsl #3]
+    add   x2, x2, #4096
+    add   x3, x3, #1
+    cmp   x3, #512
+    b.lt  .sb_data
+
+    /* m7: fb160 19 pages @ VA 0x20400000 = L2[258] -> pt_user_fb L3[0..18]
+     * (RW+NX, EL0 writes pixels; 160x120x4 = 76800 B <= 19 pages). */
+    ldr   x0, =pagetab_l2
+    ldr   x1, =pt_user_fb
+    orr   x1, x1, x7
+    str   x1, [x0, #2064]               /* 258*8 */
+    ldr   x0, =pt_user_fb
+    ldr   x2, =g_fb160_buf
+    mov   x3, #0
+.sb_fb:
+    orr   x1, x2, x8
+    orr   x1, x1, x6                    /* UXN=1 */
+    str   x1, [x0, x3, lsl #3]
+    add   x2, x2, #4096
+    add   x3, x3, #1
+    cmp   x3, #19
+    b.lt  .sb_fb
+
     ldr   x0, =pagetab_l1
     ldr   x1, =pagetab_l2
     orr   x1, x1, x7                    /* L1[0]: block -> table descriptor */
@@ -2427,9 +2523,20 @@ sandbox_init:
  * minimal EL0 entry/exit proof. */
 .globl el0_exit
 el0_exit:
+    /* m7: user GPRs are still live — capture w0 (frame status) / w7 (exit
+     * code) BEFORE the ESR read clobbers x0. */
+    adrp  x9, g_el0_frame_status
+    add   x9, x9, :lo12:g_el0_frame_status
+    str   x0, [x9]
+    adrp  x9, g_el0_exit_code
+    add   x9, x9, :lo12:g_el0_exit_code
+    str   x7, [x9]
     mrs   x0, ESR_EL1
     lsr   x0, x0, #26                   /* EC: exception class */
     cmp   x0, #0x15                     /* SVC from EL0? */
+    b.eq  .el0_svc
+    cmp   x0, #0                        /* m7: EC=0 = UDF guard (app fell off
+                                          the end of its code) -> treat as done */
     b.eq  .el0_svc
     /* data abort / other EL0 sync fault -> forensics (FAR) -> fault_resume */
     mrs   x1, FAR_EL1
@@ -2446,6 +2553,11 @@ el0_exit:
     ldr   x0, =fault_resume
     b     .el0_unwind
 .el0_svc:
+    /* m7: frame160 run in flight? -> frame160_resume */
+    adrp  x9, g_frame160_active
+    add   x9, x9, :lo12:g_frame160_active
+    ldr   x10, [x9]
+    cbnz  x10, .el0_frame160
     mrs   x0, SP_EL0                    /* user stack pointer (m4f test sets it) */
     ldr   x1, =0x10310000               /* user stack top = the m4f full-user-mode test */
     cmp   x0, x1
@@ -2454,20 +2566,140 @@ el0_exit:
     b     .el0_unwind
 .el0_full:
     ldr   x0, =full_resume
+    b     .el0_unwind
+.el0_frame160:
+    ldr   x0, =frame160_resume
 .el0_unwind:
     msr   ELR_EL1, x0
     ldr   x0, =0x345                    /* SPSR: EL1h, DAIF.I clear (bit7=0) so timer IRQ stays unmasked after EL0 */
     msr   SPSR_EL1, x0
     eret
 
+/* ============================================================================
+ * m7: sandbox_run_frame160 — run ONE frame of a uasm app in the sandbox.
+ * void sandbox_run_frame160(uint64 ticks_ms, uint64 input_bits,
+ *                           uint64 timeout_ms, SandboxResult *out)
+ * v1 5-primitive contract (x86 identity map): x15 = fb VA 0x20400000,
+ * x14 = 640 stride, x13 = input_bits, x12 = ticks_ms.  The app exits via
+ * svc #0 (w0 = frame status 0=present/1=exit, w7 = exit code) or falls off
+ * the end into the UDF guard (EC=0).  Timeout: frame loops are app-bounded;
+ * the timer watchdog is a later milestone.
+ * ========================================================================== */
+.globl sandbox_run_frame160
+sandbox_run_frame160:
+    stp   x29, x30, [sp, #-16]!
+    stp   x19, x20, [sp, #-16]!
+    stp   x21, x22, [sp, #-16]!
+    stp   x23, x24, [sp, #-16]!
+    stp   x25, x26, [sp, #-16]!
+    stp   x27, x28, [sp, #-16]!
+    /* stash args */
+    adrp  x9, g_sandbox_ticks
+    add   x9, x9, :lo12:g_sandbox_ticks
+    str   x0, [x9]
+    adrp  x9, g_sandbox_input
+    add   x9, x9, :lo12:g_sandbox_input
+    str   x1, [x9]
+    adrp  x9, g_sandbox_result_ptr
+    add   x9, x9, :lo12:g_sandbox_result_ptr
+    str   x3, [x9]
+    /* zero SandboxResult (0x78 = 15 qwords) */
+    mov   x10, x3
+    mov   x11, #15
+.sf160_z:
+    str   xzr, [x10], #8
+    subs    x11, x11, #1
+    b.ne  .sf160_z
+    /* zero every GPR except the contract regs (set next) */
+    mov   x0, xzr
+    mov   x1, xzr
+    mov   x2, xzr
+    mov   x3, xzr
+    mov   x4, xzr
+    mov   x5, xzr
+    mov   x6, xzr
+    mov   x7, xzr
+    mov   x8, xzr
+    mov   x9, xzr
+    mov   x10, xzr
+    mov   x11, xzr
+    mov   x16, xzr
+    mov   x17, xzr
+    mov   x18, xzr
+    mov   x19, xzr
+    mov   x20, xzr
+    mov   x21, xzr
+    mov   x22, xzr
+    mov   x23, xzr
+    mov   x24, xzr
+    mov   x25, xzr
+    mov   x26, xzr
+    mov   x27, xzr
+    mov   x28, xzr
+    mov   x29, xzr
+    mov   x30, xzr
+    /* v1 contract */
+    ldr   x15, =0x20400000              /* fb_ptr */
+    mov   x14, #640                     /* stride bytes */
+    ldr   x13, =g_sandbox_input
+    ldr   x13, [x13]                    /* input_bits */
+    ldr   x12, =g_sandbox_ticks
+    ldr   x12, [x12]                    /* ticks_ms */
+    /* enter EL0 */
+    ldr   x0, =0x10310000               /* SP_EL0 = user stack top */
+    msr   SP_EL0, x0
+    ldr   x0, =0x10010000               /* ELR = user code (g_user_code_buf) */
+    msr   ELR_EL1, x0
+    ldr   x0, =0x3C0                    /* SPSR = EL0t, DAIF masked (bounded frame) */
+    msr   SPSR_EL1, x0
+    adrp  x9, g_frame160_active
+    add   x9, x9, :lo12:g_frame160_active
+    mov   x10, #1
+    str   x10, [x9]
+    eret
+
+/* frame160_resume — kernel continuation after the app's svc/UDF (EL1h).
+ * ELR was set to here by el0_exit; the kernel stack still holds
+ * sandbox_run_frame160's frame. */
+frame160_resume:
+    adrp  x9, g_frame160_active
+    add   x9, x9, :lo12:g_frame160_active
+    str   xzr, [x9]                     /* deactivate */
+    ldr   x9, =g_sandbox_result_ptr
+    ldr   x9, [x9]
+    str   xzr, [x9]                     /* SBR_REASON = SB_REASON_EXIT (0) */
+    ldr   x10, =g_el0_exit_code
+    ldr   x10, [x10]
+    str   x10, [x9, #0x38]              /* SBR_EXIT_CODE = user w7 */
+    ldr   x10, =g_el0_frame_status
+    ldr   x10, [x10]
+    str   x10, [x9, #0x48]              /* SBR_RAX = frame status (user w0) */
+    mrs   x10, SP_EL0
+    str   x10, [x9, #0x28]              /* SBR_RSP */
+    ldr   x10, =g_sandbox_ticks
+    ldr   x10, [x10]
+    str   x10, [x9, #0x40]              /* SBR_TICKS_MS */
+    /* restore + return */
+    ldp   x27, x28, [sp], #16
+    ldp   x25, x26, [sp], #16
+    ldp   x23, x24, [sp], #16
+    ldp   x21, x22, [sp], #16
+    ldp   x19, x20, [sp], #16
+    ldp   x29, x30, [sp], #16
+    ret
+
 .section .bss
 .align 3
 g_timer_irqs:
     .space 8                               /* timer IRQ counter (boot zeroes .bss) */
 
-.align 4
+.align 12
 g_fb160_buf:
-    .space 76800                          /* app drawing FB 160x120x32bpp (m4b) */
+    .space 76800                          /* app drawing FB 160x120x32bpp (m4b).
+                                             m7: 4K-aligned — the user fb160 L3 page
+                                             descriptor stores PA[47:12]; an unaligned
+                                             buffer leaked low address bits into the
+                                             attribute field (0x453) and broke EL0 writes */
 
 .align 12
 g_abi_page:
@@ -2492,6 +2724,43 @@ g_user_stack_buf:
 .align 12
 pt_user_stack:
     .space 4096                           /* L3 user stack pages (m4f) */
+
+.align 12
+g_user_data_buf:
+    .space 1048576                        /* user scratch/heap 1 MiB RW+NX
+                                             (VA 0x10100000) (m7) */
+
+.align 12
+pt_user_fb:
+    .space 4096                           /* L3 fb160 pages (VA 0x20400000) (m7) */
+
+.align 3
+g_frame160_active:
+    .space 8                              /* 1 while a frame160 run is in flight (m7) */
+
+.align 3
+g_el0_frame_status:
+    .space 8                              /* user w0 at svc/UDF: 0=present, 1=exit (m7) */
+
+.align 3
+g_el0_exit_code:
+    .space 8                              /* user w7 at svc (m7) */
+
+.align 3
+g_sandbox_result_ptr:
+    .space 8                              /* SandboxResult* of the running frame (m7) */
+
+.align 3
+g_sandbox_ticks:
+    .space 8                              /* ticks_ms arg (m7) */
+
+.align 3
+g_sandbox_input:
+    .space 8                              /* input_bits arg (m7) */
+
+.align 4
+t_sbr:
+    .space 120                            /* SandboxResult, SBR_SIZE 0x78 (m7) */
 
 .align 4
 t_rms_out:
@@ -2702,6 +2971,15 @@ msg_fault_nl: .asciz "\n"
 msg_recovery: .asciz "trap-recovery OK (user fault unwound to kernel)\n"
 msg_full_ok:   .asciz "full-user-mode OK (user ran with stack, write verified)\n"
 msg_full_fail: .asciz "full-user-mode FAIL (stack write mismatch)\n"
+msg_m7_ok:        .asciz "sandbox frame160 mandelbrot OK (uasm e2e)\n"
+msg_m7_asm_fail:  .asciz "sandbox frame160 FAIL (uasm_assemble)\n"
+msg_m7_cam_fail:  .asciz "sandbox frame160 FAIL (camera init)\n"
+msg_m7_pix_fail:  .asciz "sandbox frame160 FAIL (no pixels drawn)\n"
+
+    /* m7: apps160/mandelbrot.uasm source — assembled at runtime by uasm */
+mandel160_src:
+    .incbin "../apps160/mandelbrot.uasm"
+mandel160_len = . - mandel160_src
 
 /* ---- milestone 4h: NEON kernel golden test data (goldens: tests/neon_golden.py) ---- */
 msg_neon_ok:         .asciz "NEON kernel golden OK (dot=474, rmsnorm+eps, q8_0 quant+matmul)\n"

@@ -5,7 +5,7 @@ include ../../shared/arm64/Makefile.defs
 .PHONY: all qemu-run run clean
 all: kernel.elf
 
-boot.o kernel.o zapp_llm.o: %.o: %.S linker.ld
+boot.o kernel.o zapp_llm.o uasm.o: %.o: %.S linker.ld
 	$(AS) $(ASFLAGS) $< -o $@
 
 # shared/arm64 NEON inference kernels (math.S + matmul.S) — milestone 4h.
@@ -19,7 +19,7 @@ math.o: $(SHARED_DIR)/math.S $(SHARED_DIR)/constants.inc
 matmul.o: $(SHARED_DIR)/matmul.S $(SHARED_DIR)/constants.inc
 	$(AS) $(ASFLAGS) $< -o $@
 
-kernel.elf: boot.o kernel.o zapp_llm.o math.o matmul.o
+kernel.elf: boot.o kernel.o zapp_llm.o uasm.o math.o matmul.o
 	$(LD) -T linker.ld -o $@ $^
 
 qemu-run: kernel.elf
