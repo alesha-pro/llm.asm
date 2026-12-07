@@ -2146,6 +2146,38 @@ full_resume:
     adrp    x0, msg_m7_ok
     add     x0, x0, :lo12:msg_m7_ok
     bl      write_cstr
+
+    stp     x19, x20, [sp, #-16]!              /* m8e: zapp_smp bring-up test */
+    adrp    x0, g_ap_stacks_buf
+    add     x0, x0, :lo12:g_ap_stacks_buf
+    mov     w1, #8                             /* probe up to 8 vCPUs */
+    bl      zapp_smp_init
+    mov     x19, x0                             /* online count */
+    adrp    x0, msg_smp_hdr
+    add     x0, x0, :lo12:msg_smp_hdr
+    bl      write_cstr
+    mov     x0, x19
+    bl      print_u64
+    adrp    x0, msg_smp_nl
+    add     x0, x0, :lo12:msg_smp_nl
+    bl      write_cstr
+    ldr     x0, =g_smp_test_count               /* dispatch smoke test */
+    str     wzr, [x0]
+    adrp    x0, smp_test_fn
+    add     x0, x0, :lo12:smp_test_fn
+    mov     x1, xzr
+    bl      zapp_smp_dispatch
+    adrp    x0, msg_smp_disp
+    add     x0, x0, :lo12:msg_smp_disp
+    bl      write_cstr
+    ldr     x0, =g_smp_test_count
+    ldr     x0, [x0]
+    bl      print_u64
+    adrp    x0, msg_smp_nl
+    add     x0, x0, :lo12:msg_smp_nl
+    bl      write_cstr
+    ldp     x19, x20, [sp], #16
+
     b       .m8_test                  /* m8: interactive shell (was halt) */
 .m7_asm_fail:
     adrp    x0, msg_m7_asm_fail
@@ -2277,6 +2309,18 @@ console_readline:
     ldp     x22, x23, [sp, #16]
     ldp     x20, x21, [sp]
     add     sp, sp, #32
+    ret
+
+/* smp_test_fn(tid, nthreads, ctx) — atomic counter increment (m8e dispatch
+ * smoke test): each active core bumps g_smp_test_count exactly once via the
+ * ldxr/stlxr exclusive loop, so the printed total == active_cpus. */
+smp_test_fn:
+    ldr     x0, =g_smp_test_count
+.Lstf_atom:
+    ldxr    w1, [x0]
+    add     w1, w1, #1
+    stlxr   w2, w1, [x0]
+    cbnz    w2, .Lstf_atom
     ret
 
 /* m8b: interactive shell — .m8_test entry -> shell_loop */
@@ -3609,6 +3653,14 @@ pt_user_fb_a:
 pt_user_fb_b:
     .space 4096                           /* L3 pages for VA 0x20200000 (m8d-3) */
 
+.balign 64
+g_ap_stacks_buf:
+    .space (8 * 65536)                    /* 8 AP stacks x 64 KiB (m8e zapp_smp) */
+
+.align 2
+g_smp_test_count:
+    .space 4                              /* dispatch smoke-test counter (m8e) */
+
 .align 3
 g_frame160_active:
     .space 8                              /* 1 while a frame160 run is in flight (m7) */
@@ -3862,6 +3914,9 @@ msg_recovery: .asciz "trap-recovery OK (user fault unwound to kernel)\n"
 msg_full_ok:   .asciz "full-user-mode OK (user ran with stack, write verified)\n"
 msg_full_fail: .asciz "full-user-mode FAIL (stack write mismatch)\n"
 msg_m7_ok:        .asciz "sandbox frame160 mandelbrot OK (uasm e2e)\n"
+msg_smp_hdr:      .asciz "[smp] online cpus: "
+msg_smp_disp:     .asciz "[smp] dispatch ran cores: "
+msg_smp_nl:       .asciz "\n"
 msg_m8_prompt:    .asciz "zero-app> "
 msg_m8_got:       .asciz "[m8] got line\n"
 msg_m8_eof:       .asciz "[m8] EOF (Ctrl-D)\n"
