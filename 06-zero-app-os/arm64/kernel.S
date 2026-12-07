@@ -2768,6 +2768,83 @@ full_resume:
     add     sp, sp, #64
     ldp     x19, x20, [sp], #16
 
+    /* m8j: zapp_ai batch B2 — the printf family.  Every expectation in the
+     * table below is the output of the C model (/tmp/vsn_model.c) that mirrors
+     * the x86 control flow, so the ARM build is checked against reference
+     * semantics rather than hand-computed values (and the 8-argument case
+     * exercises the stack/overflow half of the AAPCS64 va_list window). */
+    stp     x19, x20, [sp, #-16]!
+    stp     x21, x22, [sp, #-16]!
+    sub     sp, sp, #96                   /* sp+0..23 vararg slots, +32 buf */
+    adrp    x0, msg_fmt_hdr
+    add     x0, x0, :lo12:msg_fmt_hdr
+    bl      write_cstr
+    add     x19, sp, #32                  /* the output buffer */
+    adrp    x21, fmt_cases
+    add     x21, x21, :lo12:fmt_cases
+    mov     x22, #12
+.Lfmt_lp:
+    ldr     x2, [x21, #0]                 /* fmt */
+    ldr     x1, [x21, #8]                 /* cap */
+    ldr     x3, [x21, #32]                /* a0 */
+    ldr     x4, [x21, #40]
+    ldr     x5, [x21, #48]
+    ldr     x6, [x21, #56]
+    ldr     x7, [x21, #64]
+    ldr     x8, [x21, #72]                /* a5, a6, a7 go on the stack */
+    ldr     x9, [x21, #80]
+    ldr     x10, [x21, #88]
+    str     x8, [sp, #0]
+    str     x9, [sp, #8]
+    str     x10, [sp, #16]
+    mov     x0, x19
+    bl      zapp_snprintf
+    ldr     x11, [x21, #24]               /* expected return value */
+    cmp     w0, w11
+    b.ne    .Lfmt_fail
+    ldr     x12, [x21, #16]               /* expected bytes */
+    mov     x13, x19
+.Lfmt_cmp:
+    ldrb    w14, [x12]
+    ldrb    w15, [x13]
+    cmp     w14, w15
+    b.ne    .Lfmt_fail
+    cbz     w14, .Lfmt_next
+    add     x12, x12, #1
+    add     x13, x13, #1
+    b     .Lfmt_cmp
+.Lfmt_next:
+    add     x21, x21, #96
+    subs    x22, x22, #1
+    b.ne    .Lfmt_lp
+    /* ai_printf end to end: format, then hand the string to the unified
+     * console.  A cleared console plus "ab=42" must leave the cursor at
+     * column 5, which proves the text really reached fb_console_putc. */
+    bl      fb_console_clear
+    adrp    x0, fmt_aip
+    add     x0, x0, :lo12:fmt_aip
+    adrp    x1, fmt_str_ab
+    add     x1, x1, :lo12:fmt_str_ab
+    mov     x2, #42
+    bl      ai_printf
+    adrp    x8, fbc_col
+    add     x8, x8, :lo12:fbc_col
+    ldr     w0, [x8]
+    cmp     w0, #5
+    b.ne    .Lfmt_fail
+    adrp    x0, msg_fmt_ok
+    add     x0, x0, :lo12:msg_fmt_ok
+    bl      write_cstr
+    b       .Lfmt_end
+.Lfmt_fail:
+    adrp    x0, msg_fmt_fail
+    add     x0, x0, :lo12:msg_fmt_fail
+    bl      write_cstr
+.Lfmt_end:
+    add     sp, sp, #96
+    ldp     x21, x22, [sp], #16
+    ldp     x19, x20, [sp], #16
+
     b       .m8_test                  /* m8: interactive shell (was halt) */
 .m7_asm_fail:
     adrp    x0, msg_m7_asm_fail
@@ -4554,6 +4631,63 @@ msg_lib_fail:     .asciz "lib FAIL\n"
 lib_hello:        .asciz "hello"
 lib_abc:          .asciz "abc"
 lib_abd:          .asciz "abd"
+msg_fmt_hdr:      .asciz "[fmt] "
+msg_fmt_ok:       .asciz "printf OK\n"
+msg_fmt_fail:     .asciz "printf FAIL\n"
+/* zapp_snprintf test vectors: {fmt, cap, expected, expected_ret, a0..a7}.
+ * Goldens copied from the C model run of 2026-12-08 (memory fact #301 line). */
+    .balign 8
+fmt_cases:
+    .quad fmt_c1, 16, exp_c1,  5
+    .quad 0xFFFFFFFFFFFFFFD6, 0, 0, 0, 0, 0, 0, 0
+    .quad fmt_c2, 16, exp_c2,  8
+    .quad 0xABCD, 0, 0, 0, 0, 0, 0, 0
+    .quad fmt_c3, 16, exp_c3,  5
+    .quad 42, 0, 0, 0, 0, 0, 0, 0
+    .quad fmt_c4, 24, exp_c4,  9
+    .quad fmt_str_ab, 0, 0, 0, 0, 0, 0, 0
+    .quad fmt_c5, 16, exp_c5,  2
+    .quad 0x5A, 0x79, 0, 0, 0, 0, 0, 0
+    .quad fmt_c6, 24, exp_c6, 10
+    .quad 4000000000, 0, 0, 0, 0, 0, 0, 0
+    .quad fmt_c7, 16, exp_c7,  8
+    .quad 0, 0, 0, 0, 0, 0, 0, 0
+    .quad fmt_c8,  4, exp_c8,  5
+    .quad 12345, 0, 0, 0, 0, 0, 0, 0
+    .quad fmt_c9, 24, exp_c9, 12
+    .quad 0x123456789ABC, 0, 0, 0, 0, 0, 0, 0
+    .quad fmt_c10, 16, exp_c10, 3
+    .quad 7, 0, 0, 0, 0, 0, 0, 0
+    .quad fmt_c11, 24, exp_c11, 8
+    .quad 1, 2, 3, 4, 5, 6, 7, 8
+    .quad fmt_c12, 16, exp_c12, 4
+    .quad 0xABCD, 0, 0, 0, 0, 0, 0, 0
+fmt_c1:  .asciz "n=%d"
+fmt_c2:  .asciz "%08x"
+fmt_c3:  .asciz "%5d"
+fmt_c4:  .asciz "%s %s"
+fmt_c5:  .asciz "%c%c"
+fmt_c6:  .asciz "%u"
+fmt_c7:  .asciz "100%%done"
+fmt_c8:  .asciz "%d"
+fmt_c9:  .asciz "%lx"
+fmt_c10: .asciz "%q%d"
+fmt_c11: .asciz "%d%d%d%d%d%d%d%d"
+fmt_c12: .asciz "%4X"
+exp_c1:  .asciz "n=-42"
+exp_c2:  .asciz "0000abcd"
+exp_c3:  .asciz "   42"
+exp_c4:  .asciz "ab (null)"
+exp_c5:  .asciz "Zy"
+exp_c6:  .asciz "4000000000"
+exp_c7:  .asciz "100%done"
+exp_c8:  .asciz "123"
+exp_c9:  .asciz "123456789abc"
+exp_c10: .asciz "%q7"
+exp_c11: .asciz "12345678"
+exp_c12: .asciz "ABCD"
+fmt_str_ab:     .asciz "ab"
+fmt_aip:        .asciz "%s=%d"
 msg_m8_prompt:    .asciz "zero-app> "
 msg_m8_got:       .asciz "[m8] got line\n"
 msg_m8_eof:       .asciz "[m8] EOF (Ctrl-D)\n"

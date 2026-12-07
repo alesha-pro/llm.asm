@@ -264,3 +264,302 @@ fmt_u64:
     add   sp, sp, #48
     ret
     .size fmt_u64, .-fmt_u64
+
+/* ===========================================================================
+ * BATCH B2 — the printf family (src/zapp_ai.asm:381-653).
+ *
+ * va_list translation (the one unavoidable ABI difference, documented rather
+ * than hidden): the SysV ap is {u32 gp_offset, u32 fp_offset, void *overflow,
+ * void *reg_save} with the GP window ending at 48 (6 registers rdi..r9 minus
+ * the 0 used here -> offsets 0..40 reachable).  AAPCS64 has 8 GP argument
+ * registers, so the SAME struct shape is kept and only the bound changes to
+ * 64; reg_save is an 8-entry array indexed by the register number, exactly as
+ * the x86 producer does it.  There is no float vararg path (no %f exists in
+ * this formatter), so fp_offset is dropped.
+ *
+ * arm64 ap layout:  +0 u32 gp_offset | +8 u64 overflow | +16 u64 reg_save
+ * ========================================================================= */
+
+    .macro VSB reg                    /* == the x86 VSN_PUTC (zapp_ai.asm:385) */
+    add   x9, x23, #1
+    cmp   x9, x20
+    b.ge  9f
+    strb  \reg, [x19, x23]
+9:  add   x23, x23, #1
+    .endm
+
+    .macro VSG dst                    /* == the x86 VA_ARG_GP (zapp_ai.asm:394) */
+    ldr   w9, [x22]
+    cmp   x9, #64
+    b.hs  7f
+    ldr   x10, [x22, #16]
+    ldr   \dst, [x10, x9]
+    add   w9, w9, #8
+    str   w9, [x22]
+    b     8f
+7:  ldr   x10, [x22, #8]
+    ldr   \dst, [x10]
+    add   x10, x10, #8
+    str   x10, [x22, #8]
+8:
+    .endm
+
+/* ---------------------------------------------------------------------------
+ * int32 zapp_vsnprintf(char *buf, size_t cap, const char *fmt, ap *ap)
+ * x86 zapp_ai.asm:414.  rdi,rsi,rdx,rcx -> x0,x1,x2,x3.  Internals keep the
+ * x86 role map: r12->x19 buf, r13->x20 cap, r14->x21 p, r15->x22 ap,
+ * rbx->x23 pos, rbp->x24 is_long, r9->x25 width, r10b->x26 pad_ch,
+ * tmp[32] -> x27 (the frame bottom).
+ * ------------------------------------------------------------------------- */
+    .globl zapp_vsnprintf
+    .type  zapp_vsnprintf, @function
+zapp_vsnprintf:
+    sub   sp, sp, #144
+    stp   x19, x20, [sp, #64]
+    stp   x21, x22, [sp, #80]
+    stp   x23, x24, [sp, #96]
+    stp   x25, x26, [sp, #112]
+    stp   x27, x28, [sp, #128]
+    str   x30, [sp, #136]
+    mov   x19, x0
+    mov   x20, x1
+    mov   x21, x2
+    mov   x22, x3
+    mov   x23, xzr                   /* pos = 0 */
+    mov   x27, sp                    /* tmp[32] */
+.Lvs_loop:
+    ldrb  w4, [x21]
+    cbz   w4, .Lvs_done
+    cmp   w4, #0x25                  /* '%' */
+    b.eq  .Lvs_pct
+    VSB   w4
+    add   x21, x21, #1
+    b     .Lvs_loop
+.Lvs_pct:
+    add   x21, x21, #1
+    mov   w26, #0x20                 /* pad_ch = ' ' */
+    ldrb  w4, [x21]
+    cmp   w4, #0x30                  /* '0' */
+    b.ne  .Lvs_width
+    mov   w26, #0x30
+    add   x21, x21, #1
+.Lvs_width:
+    mov   x25, xzr                   /* width = 0 */
+.Lvs_wlp:
+    ldrb  w4, [x21]
+    sub   w4, w4, #0x30
+    cmp   w4, #9
+    b.hi  .Lvs_long                  /* unsigned: also catches chars < '0' */
+    mov   w5, #10
+    mul   x25, x25, x5
+    add   x25, x25, x4
+    add   x21, x21, #1
+    b     .Lvs_wlp
+.Lvs_long:
+    mov   x24, xzr                   /* is_long = 0 */
+.Lvs_lloop:
+    ldrb  w4, [x21]
+    cmp   w4, #0x6C                  /* 'l' */
+    b.ne  .Lvs_disp
+    mov   w24, #1
+    add   x21, x21, #1
+    b     .Lvs_lloop
+.Lvs_disp:
+    ldrb  w4, [x21]
+    cbz   w4, .Lvs_done
+    add   x21, x21, #1
+    cmp   w4, #0x25
+    b.eq  .Lvs_pct_spec
+    cmp   w4, #0x63                  /* 'c' */
+    b.eq  .Lvs_c
+    cmp   w4, #0x73                  /* 's' */
+    b.eq  .Lvs_s
+    cmp   w4, #0x64                  /* 'd' */
+    b.eq  .Lvs_signed
+    cmp   w4, #0x69                  /* 'i' */
+    b.eq  .Lvs_signed
+    cmp   w4, #0x75                  /* 'u' */
+    b.eq  .Lvs_unsigned
+    cmp   w4, #0x78                  /* 'x' */
+    b.eq  .Lvs_hexlo
+    cmp   w4, #0x58                  /* 'X' */
+    b.eq  .Lvs_hexhi
+    mov   w5, w4                     /* unknown: emit '%' then the char */
+    mov   w4, #0x25
+    VSB   w4
+    VSB   w5
+    b     .Lvs_loop
+.Lvs_pct_spec:
+    mov   w4, #0x25
+    VSB   w4
+    b     .Lvs_loop
+.Lvs_c:
+    VSG   x5
+    and   w4, w5, #0xFF
+    VSB   w4
+    b     .Lvs_loop
+.Lvs_s:
+    VSG   x5
+    cbnz  x5, .Lvs_s_lp
+    adrp  x5, str_null
+    add   x5, x5, :lo12:str_null
+.Lvs_s_lp:
+    ldrb  w4, [x5]
+    cbz   w4, .Lvs_loop
+    VSB   w4
+    add   x5, x5, #1
+    b     .Lvs_s_lp
+.Lvs_signed:
+    VSG   x5
+    cbnz  x24, .Lvs_signed_64
+    sxtw  x5, w5                     /* movsxd: int argument */
+.Lvs_signed_64:
+    cmp   x5, #0
+    b.ge  .Lvs_signed_pos
+    mov   w4, #0x2D                  /* '-' */
+    VSB   w4
+    neg   x5, x5
+    cmp   x25, #0
+    b.le  .Lvs_signed_pos
+    sub   x25, x25, #1               /* the sign occupies one width slot */
+.Lvs_signed_pos:
+    mov   x6, #10
+    mov   x7, xzr
+    b     .Lvs_num
+.Lvs_unsigned:
+    VSG   x5
+    cbnz  x24, .Lvs_u64
+    mov   w5, w5                     /* zero-extend: unsigned int */
+.Lvs_u64:
+    mov   x6, #10
+    mov   x7, xzr
+    b     .Lvs_num
+.Lvs_hexlo:
+    VSG   x5
+    cbnz  x24, .Lvs_x64                  /* NOTE: the x86 jumps to .x_64, i.e.
+                                         * PAST the zero-extend but BEFORE the
+                                         * base setup — merging that label away
+                                         * would leave base/upper stale. */
+    mov   w5, w5                         /* unsigned int */
+.Lvs_x64:
+    mov   x6, #16
+    mov   x7, xzr
+    b     .Lvs_num
+.Lvs_hexhi:
+    VSG   x5
+    cbnz  x24, .Lvs_X64
+    mov   w5, w5
+.Lvs_X64:
+    mov   x6, #16
+    mov   w7, #1
+.Lvs_num:                            /* x5=v x6=base x7=upper, x25/x26 */
+    mov   x0, x27
+    mov   x1, #32
+    mov   x2, x5
+    mov   w3, w6
+    mov   w4, w7
+    mov   w5, w25
+    mov   w6, w26
+    bl    fmt_u64
+    cmp   w0, #31
+    b.le  .Lvs_cp_init
+    mov   w0, #31                    /* count = min(k, 31) */
+.Lvs_cp_init:
+    mov   x28, xzr
+.Lvs_cp_lp:
+    cmp   x28, x0
+    b.ge  .Lvs_loop
+    ldrb  w4, [x27, x28]
+    VSB   w4
+    add   x28, x28, #1
+    b     .Lvs_cp_lp
+.Lvs_done:
+    cbz   x20, .Lvs_ret              /* cap == 0 -> no terminator */
+    mov   x0, x23
+    cmp   x0, x20
+    b.lo  .Lvs_term
+    sub   x0, x20, #1                /* terminator at cap-1 */
+.Lvs_term:
+    strb  wzr, [x19, x0]
+.Lvs_ret:
+    mov   w0, w23
+    ldp   x27, x28, [sp, #128]
+    ldp   x25, x26, [sp, #112]
+    ldp   x23, x24, [sp, #96]
+    ldp   x21, x22, [sp, #80]
+    ldp   x19, x20, [sp, #64]
+    ldr   x30, [sp, #136]
+    add   sp, sp, #144
+    ret
+    .size zapp_vsnprintf, .-zapp_vsnprintf
+
+/* ---------------------------------------------------------------------------
+ * int32 zapp_snprintf(char *buf, size_t cap, const char *fmt, ...)
+ * x86 zapp_ai.asm:608.  Named args take x0-x2, so the varargs window starts at
+ * register 3 (gp_offset = 24) with 5 register slots (x3..x7) and the rest in
+ * the caller's argument stack area = incoming sp+8.
+ * ------------------------------------------------------------------------- */
+    .globl zapp_snprintf
+    .type  zapp_snprintf, @function
+zapp_snprintf:
+    sub   sp, sp, #112
+    str   x30, [sp, #104]
+    str   x3, [sp, #24]              /* reg_save[3] */
+    str   x4, [sp, #32]
+    str   x5, [sp, #40]
+    str   x6, [sp, #48]
+    str   x7, [sp, #56]              /* reg_save[7] */
+    mov   w8, #24
+    str   w8, [sp, #64]              /* ap.gp_offset */
+    add   x9, sp, #112               /* ap.overflow = the incoming sp: unlike
+                                     * x86-64, `bl` does not push a return
+                                     * address here, so the caller's argument
+                                     * slots start at incoming sp+0 (the x86
+                                     * producer used rbp+16 for exactly that
+                                     * pushed 8 + saved rbp) */
+    str   x9, [sp, #72]
+    mov   x10, sp                    /* ap.reg_save */
+    str   x10, [sp, #80]
+    add   x3, sp, #64
+    bl    zapp_vsnprintf
+    ldr   x30, [sp, #104]
+    add   sp, sp, #112
+    ret
+    .size zapp_snprintf, .-zapp_snprintf
+
+/* ---------------------------------------------------------------------------
+ * void ai_printf(const char *fmt, ...)      x86 zapp_ai.asm:630
+ * Formats into a 1 KiB buffer then hands it to the unified console.  fmt takes
+ * x0, so the varargs window starts at register 1 (gp_offset = 8).
+ * ------------------------------------------------------------------------- */
+    .globl ai_printf
+    .type  ai_printf, @function
+ai_printf:
+    sub   sp, sp, #1120
+    mov   x9, x0                     /* fmt */
+    str   x30, [sp, #1112]
+    str   x1, [sp, #1032]            /* reg_save[1] */
+    str   x2, [sp, #1040]
+    str   x3, [sp, #1048]
+    str   x4, [sp, #1056]
+    str   x5, [sp, #1064]
+    str   x6, [sp, #1072]
+    str   x7, [sp, #1080]            /* reg_save[7] */
+    mov   w8, #8
+    str   w8, [sp, #1088]            /* ap.gp_offset */
+    add   x10, sp, #1120             /* ap.overflow = the incoming sp (see the
+                                     * zapp_snprintf note on A64 stack args) */
+    str   x10, [sp, #1096]
+    add   x10, sp, #1024
+    str   x10, [sp, #1104]           /* ap.reg_save */
+    mov   x0, sp                     /* buf = tmp[1024] */
+    mov   x1, #1024                  /* cap */
+    mov   x2, x9
+    add   x3, sp, #1088
+    bl    zapp_vsnprintf
+    mov   x0, sp
+    bl    console_write_cstr
+    ldr   x30, [sp, #1112]
+    add   sp, sp, #1120
+    ret
+    .size ai_printf, .-ai_printf
