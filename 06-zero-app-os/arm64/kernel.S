@@ -2706,6 +2706,22 @@ irq_handler:
     ldr     x0, =g_sandbox_active
     ldr     w0, [x0]
     cbz     w0, .irq_eoi                   /* no sandbox -> normal resume */
+    /* m8d-2: poll UART RX into ABI INP_LAST_KEY; ESC (0x1B) aborts.
+     * Uses x0/x1 (free here); the ticks/timeout math below reloads them.
+     * w2 (GIC id) is preserved for the EOI.  INP_LAST_KEY is ASCII, so
+     * the UART char maps 1:1 (x86 PS/2 ISR did scancode->ASCII). */
+    mov     x0, #UART0
+    add     x0, x0, #0x18
+    ldr     w1, [x0]                       /* UARTFR */
+    tst     w1, #0x10                      /* RXFE bit4 */
+    b.ne    .irq_no_key
+    mov     x0, #UART0
+    ldr     w1, [x0]                       /* UARTDR = char */
+    ldr     x0, =g_abi_page
+    str     w1, [x0, #0x54]                /* INP_LAST_KEY (ABI+0x40+0x14) */
+    cmp     w1, #0x1B
+    b.eq    .irq_unwind_abort              /* ESC -> ABORT */
+.irq_no_key:
     ldr     x0, =g_sandbox_ticks
     ldr     x1, [x0]
     add     x1, x1, #10                    /* +10 ms per IRQ */
@@ -2734,14 +2750,15 @@ irq_handler:
     add     sp, sp, #152
     eret
 
-/* .irq_unwind_timeout — m8d: the sandbox app overran its timeout.  Fill
- * SandboxResult (REASON=TIMEOUT), deactivate, EOI, then manually unwind
- * PAST both the irq frame and sandbox_run's frame back to assemble_and_run
- * (a plain ret, not eret — we are abandoning the EL0 exception). */
+/* .irq_unwind_timeout / .irq_unwind_abort — m8d: the sandbox app overran
+ * its timeout or the user hit ESC.  Fill SandboxResult, deactivate, EOI,
+ * then manually unwind PAST both the irq frame and sandbox_run's frame
+ * back to assemble_and_run (a plain ret, not eret — we abandon the EL0
+ * exception). */
 .irq_unwind_timeout:
     ldr     x9, =g_sandbox_result_ptr
     ldr     x9, [x9]
-    cbz     x9, .irq_unwind_nores
+    cbz     x9, .irq_unwind_common
     mov     w10, #2
     str     w10, [x9]                      /* REASON = SB_REASON_TIMEOUT */
     mrs     x10, ELR_EL1
@@ -2751,7 +2768,18 @@ irq_handler:
     ldr     x10, =g_sandbox_ticks
     ldr     x10, [x10]
     str     x10, [x9, #0x40]               /* TICKS_MS */
-.irq_unwind_nores:
+    b       .irq_unwind_common
+.irq_unwind_abort:
+    ldr     x9, =g_sandbox_result_ptr
+    ldr     x9, [x9]
+    cbz     x9, .irq_unwind_common
+    mov     w10, #3
+    str     w10, [x9]                      /* REASON = SB_REASON_ABORT */
+    mrs     x10, ELR_EL1
+    str     x10, [x9, #0x18]
+    mrs     x10, SP_EL0
+    str     x10, [x9, #0x28]
+.irq_unwind_common:
     adrp    x9, g_sandbox_active
     add     x9, x9, :lo12:g_sandbox_active
     str     xzr, [x9]                      /* deactivate */
@@ -3398,7 +3426,7 @@ report_sandbox_result:
     b     .rsr_nl
 .rsr_not_exit:
     cmp   w10, #2
-    b.ne  .rsr_fault
+    b.ne  .rsr_not_timeout
     /* m8d: TIMEOUT — report elapsed ms */
     adrp  x0, msg_sb_timeout
     add   x0, x0, :lo12:msg_sb_timeout
@@ -3407,6 +3435,14 @@ report_sandbox_result:
     bl    print_u64
     adrp  x0, msg_sb_ms
     add   x0, x0, :lo12:msg_sb_ms
+    bl    write_cstr
+    b     .rsr_nl
+.rsr_not_timeout:
+    cmp   w10, #3
+    b.ne  .rsr_fault
+    /* m8d-2: ABORT — user pressed ESC */
+    adrp  x0, msg_sb_abort
+    add   x0, x0, :lo12:msg_sb_abort
     bl    write_cstr
     b     .rsr_nl
 .rsr_fault:
@@ -3771,6 +3807,7 @@ msg_sb_exit:        .asciz "EXIT code="
 msg_sb_fault:       .asciz "FAULT reason="
 msg_sb_timeout:     .asciz "TIMEOUT after "
 msg_sb_ms:          .asciz "ms"
+msg_sb_abort:       .asciz "ABORT (ESC)"
 msg_sb_nl:          .asciz "\n"
 
 /* m8c: sandbox-verification demo uasm sources (x86 src/demos.asm ports).
