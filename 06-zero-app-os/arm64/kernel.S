@@ -2178,6 +2178,107 @@ full_resume:
     bl      write_cstr
     ldp     x19, x20, [sp], #16
 
+    /* m8e: display backend smoke test — fb_clear_app + fb_fill_rect.
+     * Clear the app canvas to 0x00102030, fill rect (100,100,50,30) red,
+     * then verify inside/outside pixels. */
+    stp     x19, x20, [sp, #-16]!
+    stp     x21, x22, [sp, #-16]!
+    movz    w0, #0x2030
+    movk    w0, #0x0010, lsl #16              /* 0x00102030 */
+    bl      fb_clear_app
+    mov     w0, #100
+    mov     w1, #100
+    mov     w2, #50
+    mov     w3, #30
+    movz    w4, #0xFFFF
+    movk    w4, #0xFFFF, lsl #16              /* 0xFFFF0000 */
+    bl      fb_fill_rect
+    adrp    x0, msg_disp_hdr
+    add     x0, x0, :lo12:msg_disp_hdr
+    bl      write_cstr
+    adrp    x19, g_fb1024_buf
+    add     x19, x19, :lo12:g_fb1024_buf
+    mov     x20, #100
+    lsl     x20, x20, #12
+    add     x20, x20, #400                    /* (100,100) = base+410000 */
+    ldr     w0, [x19, x20]
+    movz    w21, #0xFFFF
+    movk    w21, #0xFFFF, lsl #16
+    cmp     w0, w21
+    b.ne    .Ldisp_fail
+    mov     x20, #100
+    lsl     x20, x20, #12
+    add     x20, x20, #600                    /* (150,100) = base+410200 */
+    ldr     w0, [x19, x20]
+    movz    w21, #0x2030
+    movk    w21, #0x0010, lsl #16
+    cmp     w0, w21
+    b.ne    .Ldisp_fail
+    mov     x20, #50
+    lsl     x20, x20, #12
+    add     x20, x20, #200                    /* (50,50) cleared canvas */
+    ldr     w0, [x19, x20]
+    cmp     w0, w21
+    b.ne    .Ldisp_fail
+    /* fb_draw_char_8x16: 'A' at (0,0), fg=0xFFFFFFFF bg=0.  font8x8 'A'
+     * row0 = 0x18 (...XX...), row4 = 0x7e (.XXXXX.). */
+    mov     w0, #0
+    mov     w1, #0
+    mov     w2, #0x41
+    movz    w3, #0xFFFF
+    movk    w3, #0xFFFF, lsl #16
+    mov     w4, wzr
+    bl      fb_draw_char_8x16
+    movz    w21, #0xFFFF
+    movk    w21, #0xFFFF, lsl #16
+    ldr     w0, [x19, #12]                    /* (3,0) row0 col3 = X */
+    cmp     w0, w21
+    b.ne    .Ldisp_fail
+    ldr     w0, [x19]                         /* (0,0) row0 col0 = . */
+    cbnz    w0, .Ldisp_fail
+    mov     x20, #8
+    lsl     x20, x20, #12
+    add     x20, x20, #12                     /* (3,8) row4 col3 = X */
+    ldr     w0, [x19, x20]
+    cmp     w0, w21
+    b.ne    .Ldisp_fail
+    /* fb_draw_hud_bar: HUD banner bg rows 0..29, fg separator 30..31,
+     * text "A" at (12,7).  Verify the bg/separator rows. */
+    movz    w0, #0x2030
+    movk    w0, #0x0010, lsl #16
+    movz    w1, #0xFFFF
+    movk    w1, #0xFFFF, lsl #16
+    adrp    x2, msg_hud_text
+    add     x2, x2, :lo12:msg_hud_text
+    bl      fb_draw_hud_bar
+    mov     x20, #10
+    lsl     x20, x20, #12
+    add     x20, x20, #2000                   /* (500,10) HUD bg row */
+    ldr     w0, [x19, x20]
+    movz    w21, #0x2030
+    movk    w21, #0x0010, lsl #16
+    cmp     w0, w21
+    b.ne    .Ldisp_fail
+    mov     x20, #30
+    lsl     x20, x20, #12
+    add     x20, x20, #2000                   /* (500,30) fg separator */
+    ldr     w0, [x19, x20]
+    movz    w21, #0xFFFF
+    movk    w21, #0xFFFF, lsl #16
+    cmp     w0, w21
+    b.ne    .Ldisp_fail
+    adrp    x0, msg_disp_ok
+    add     x0, x0, :lo12:msg_disp_ok
+    bl      write_cstr
+    b       .Ldisp_end
+.Ldisp_fail:
+    adrp    x0, msg_disp_fail
+    add     x0, x0, :lo12:msg_disp_fail
+    bl      write_cstr
+.Ldisp_end:
+    ldp     x21, x22, [sp], #16
+    ldp     x19, x20, [sp], #16
+
     b       .m8_test                  /* m8: interactive shell (was halt) */
 .m7_asm_fail:
     adrp    x0, msg_m7_asm_fail
@@ -3075,8 +3176,8 @@ sandbox_init:
     cmp   x3, #19
     b.lt  .sb_fb
 
-    /* m8d-3: games' 1024x736 FB @ VA 0x20000000 = L2[256]+L2[257] ->
-     * pt_user_fb_a L3[0..511] + pt_user_fb_b L3[0..223] (736 pages RW+NX,
+    /* m8d-3/m8e: games' 1024x768 FB @ VA 0x20000000 = L2[256]+L2[257] ->
+     * pt_user_fb_a L3[0..511] + pt_user_fb_b L3[0..255] (768 pages RW+NX,
      * EL0 writes pixels).  x8 still = 0x443 (RW, EL0) from .sb_data; x6 =
      * UXN bit, x7 = table-descriptor bits. */
     ldr   x0, =pagetab_l2
@@ -3105,7 +3206,7 @@ sandbox_init:
     str   x1, [x0, x3, lsl #3]
     add   x2, x2, #4096
     add   x3, x3, #1
-    cmp   x3, #224
+    cmp   x3, #256
     b.lt  .sb_fbb
 
     ldr   x0, =pagetab_l1
@@ -3636,14 +3737,16 @@ g_user_data_buf:
 pt_user_fb:
     .space 4096                           /* L3 fb160 pages (VA 0x20400000) (m7) */
 
-/* m8d-3: the interactive games (snake/arkanoid/sand) render to the x86
- * general-sandbox framebuffer USER_FB_VA = 0x20000000, 1024x736x32bpp
- * (APP_FB_WIDTH/HEIGHT, FB_STRIDE=4096).  736 pages span two L2 regions:
+/* m8d-3/m8e: the interactive games (snake/arkanoid/sand) render to the
+ * general-sandbox framebuffer USER_FB_VA = 0x20000000, 1024x768x32bpp
+ * (FB_WIDTH/FB_HEIGHT, FB_STRIDE=4096; 32px HUD + 736px app canvas).
+ * 768 pages span two L2 regions:
  * L2[256] (0x20000000..0x201FFFFF) -> pt_user_fb_a, L2[257]
- * (0x20200000..0x203FFFFF) -> pt_user_fb_b (224 of 512 entries used). */
+ * (0x20200000..0x203FFFFF) -> pt_user_fb_b (256 of 512 entries used). */
+.globl g_fb1024_buf
 .align 12
 g_fb1024_buf:
-    .space 3014656                        /* 1024*736*4 = 736 pages RW+NX (m8d-3) */
+    .space 3145728                        /* 1024*768*4 = 768 pages RW+NX (m8e) */
 
 .align 12
 pt_user_fb_a:
@@ -3917,6 +4020,10 @@ msg_m7_ok:        .asciz "sandbox frame160 mandelbrot OK (uasm e2e)\n"
 msg_smp_hdr:      .asciz "[smp] online cpus: "
 msg_smp_disp:     .asciz "[smp] dispatch ran cores: "
 msg_smp_nl:       .asciz "\n"
+msg_disp_hdr:     .asciz "[disp] "
+msg_disp_ok:      .asciz "display OK\n"
+msg_disp_fail:    .asciz "display FAIL\n"
+msg_hud_text:     .asciz "A"
 msg_m8_prompt:    .asciz "zero-app> "
 msg_m8_got:       .asciz "[m8] got line\n"
 msg_m8_eof:       .asciz "[m8] EOF (Ctrl-D)\n"
