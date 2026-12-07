@@ -2531,6 +2531,243 @@ full_resume:
 .Lgl_end:
     ldp     x19, x20, [sp], #16
 
+    /* m8i: zapp_ai foundations (batch B1: memset/memcpy/memmove/strlen/
+     * strcmp/strncmp/fmt_u64).  Every expected value comes from the C model of
+     * the x86 control flow (/tmp/fmt_model.c), not from mental math. */
+    stp     x19, x20, [sp, #-16]!
+    sub     sp, sp, #64
+    mov     x19, sp                          /* 64-byte scratch buffer */
+    adrp    x0, msg_lib_hdr
+    add     x0, x0, :lo12:msg_lib_hdr
+    bl      write_cstr
+    /* memset(buf, 0xAB, 5): returns dst, b[0]==b[4]==0xAB */
+    mov     x0, x19
+    mov     w1, #0xAB
+    mov     x2, #5
+    bl      zapp_memset
+    cmp     x0, x19
+    b.ne    .Llb_fail
+    ldrb    w0, [x19]
+    cmp     w0, #0xAB
+    b.ne    .Llb_fail
+    ldrb    w0, [x19, #4]
+    cmp     w0, #0xAB
+    b.ne    .Llb_fail
+    /* strlen */
+    adrp    x0, lib_hello
+    add     x0, x0, :lo12:lib_hello
+    bl      zapp_strlen
+    cmp     x0, #5
+    b.ne    .Llb_fail
+    mov     x0, xzr
+    bl      zapp_strlen
+    cbnz    x0, .Llb_fail
+    /* strcmp("abc","abd") == -1 */
+    adrp    x0, lib_abc
+    add     x0, x0, :lo12:lib_abc
+    adrp    x1, lib_abd
+    add     x1, x1, :lo12:lib_abd
+    bl      zapp_strcmp
+    cmn     w0, #1
+    b.ne    .Llb_fail
+    /* strncmp n=2 stops before the difference -> 0; n=3 sees it -> -1 */
+    adrp    x0, lib_abc
+    add     x0, x0, :lo12:lib_abc
+    adrp    x1, lib_abd
+    add     x1, x1, :lo12:lib_abd
+    mov     x2, #2
+    bl      zapp_strncmp
+    cbnz    w0, .Llb_fail
+    adrp    x0, lib_abc
+    add     x0, x0, :lo12:lib_abc
+    adrp    x1, lib_abd
+    add     x1, x1, :lo12:lib_abd
+    mov     x2, #3
+    bl      zapp_strncmp
+    cmn     w0, #1
+    b.ne    .Llb_fail
+    /* memcpy(buf+8, buf, 5) */
+    add     x0, x19, #8
+    mov     x1, x19
+    mov     x2, #5
+    bl      zapp_memcpy
+    ldrb    w0, [x19, #12]
+    cmp     w0, #0xAB
+    b.ne    .Llb_fail
+    /* memmove(buf+2, buf, 5) over the distinct pattern 11 22 33 44 55:
+     * the backward path must keep the source sequence intact.  A forward
+     * byte copy would leave buf[4] == 0x11 instead of 0x33, so this check
+     * discriminates the two directions. */
+    mov     w0, #0x11
+    strb    w0, [x19]
+    mov     w0, #0x22
+    strb    w0, [x19, #1]
+    mov     w0, #0x33
+    strb    w0, [x19, #2]
+    mov     w0, #0x44
+    strb    w0, [x19, #3]
+    mov     w0, #0x55
+    strb    w0, [x19, #4]
+    add     x0, x19, #2
+    mov     x1, x19
+    mov     x2, #5
+    bl      zapp_memmove
+    ldrb    w0, [x19, #2]
+    cmp     w0, #0x11
+    b.ne    .Llb_fail
+    ldrb    w0, [x19, #4]
+    cmp     w0, #0x33
+    b.ne    .Llb_fail
+    ldrb    w0, [x19, #6]
+    cmp     w0, #0x55
+    b.ne    .Llb_fail
+    /* (a) v=0, base=16, lower, pad=8 '0' -> "00000000", ret 8 */
+    mov     x0, x19
+    mov     w1, #0xCC
+    mov     x2, #16
+    bl      zapp_memset
+    mov     x0, x19
+    mov     x1, #16
+    mov     x2, xzr
+    mov     w3, #16
+    mov     w4, wzr
+    mov     w5, #8
+    mov     w6, #0x30
+    bl      fmt_u64
+    cmp     w0, #8
+    b.ne    .Llb_fail
+    ldrb    w0, [x19]
+    cmp     w0, #0x30
+    b.ne    .Llb_fail
+    ldrb    w0, [x19, #7]
+    cmp     w0, #0x30
+    b.ne    .Llb_fail
+    /* (a2) LOWER-case hex, base=16 upper=0, v=0xdeadbeef -> "deadbeef" ret 8.
+     * This is the case that discriminates the two digit tables: every other
+     * fmt_u64 case here is either base-10, v==0, or already uppercase. */
+    mov     x0, x19
+    mov     w1, #0xCC
+    mov     x2, #16
+    bl      zapp_memset
+    mov     x0, x19
+    mov     x1, #16
+    mov     x2, #0xBEEF
+    movk    x2, #0xDEAD, lsl #16           /* 0xdeadbeef */
+    mov     w3, #16
+    mov     w4, wzr
+    mov     w5, wzr
+    mov     w6, wzr
+    bl      fmt_u64
+    cmp     w0, #8
+    b.ne    .Llb_fail
+    ldrb    w0, [x19]
+    cmp     w0, #0x64                      /* 'd' (uppercase 'D' would mean the
+                                             * wrong table was selected) */
+    b.ne    .Llb_fail
+    ldrb    w0, [x19, #7]
+    cmp     w0, #0x66                      /* 'f' */
+    b.ne    .Llb_fail
+    /* (b) v=255, base=16, UPPER, pad=4 ' ' -> "  FF", ret 4 (also proves the
+     *     upper flag is read before buf overwrites that argument register) */
+    mov     x0, x19
+    mov     w1, #0xCC
+    mov     x2, #16
+    bl      zapp_memset
+    mov     x0, x19
+    mov     x1, #16
+    mov     x2, #255
+    mov     w3, #16
+    mov     w4, #1
+    mov     w5, #4
+    mov     w6, #0x20
+    bl      fmt_u64
+    cmp     w0, #4
+    b.ne    .Llb_fail
+    ldrb    w0, [x19]
+    cmp     w0, #0x20
+    b.ne    .Llb_fail
+    ldrb    w0, [x19, #2]
+    cmp     w0, #0x46                      /* 'F' */
+    b.ne    .Llb_fail
+    /* (c) truncation: cap=4, v=0x1234, base=16, upper -> "123" written,
+     *     index 3 untouched, ret = 4 (the untruncated count) */
+    mov     x0, x19
+    mov     w1, #0xCC
+    mov     x2, #16
+    bl      zapp_memset
+    mov     x0, x19
+    mov     x1, #4
+    mov     x2, #0x1234
+    mov     w3, #16
+    mov     w4, #1
+    mov     w5, wzr
+    mov     w6, wzr
+    bl      fmt_u64
+    cmp     w0, #4
+    b.ne    .Llb_fail
+    ldrb    w0, [x19]
+    cmp     w0, #0x31
+    b.ne    .Llb_fail
+    ldrb    w0, [x19, #2]
+    cmp     w0, #0x33
+    b.ne    .Llb_fail
+    ldrb    w0, [x19, #3]
+    cmp     w0, #0xCC
+    b.ne    .Llb_fail
+    /* (d) u64max decimal: cap=24 -> "18446744073709551615", ret 20 */
+    mov     x0, x19
+    mov     w1, #0xCC
+    mov     x2, #24
+    bl      zapp_memset
+    mov     x0, x19
+    mov     x1, #24
+    mov     x2, #0xFFFF
+    movk    x2, #0xFFFF, lsl #16
+    movk    x2, #0xFFFF, lsl #32
+    movk    x2, #0xFFFF, lsl #48
+    mov     w3, #10
+    mov     w4, wzr
+    mov     w5, wzr
+    mov     w6, wzr
+    bl      fmt_u64
+    cmp     w0, #20
+    b.ne    .Llb_fail
+    ldrb    w0, [x19]
+    cmp     w0, #0x31
+    b.ne    .Llb_fail
+    ldrb    w0, [x19, #19]
+    cmp     w0, #0x35                      /* trailing '5' */
+    b.ne    .Llb_fail
+    /* (e) cap=0: nothing may be written, ret = 3 */
+    mov     x0, x19
+    mov     w1, #0xCC
+    mov     x2, #16
+    bl      zapp_memset
+    mov     x0, x19
+    mov     x1, xzr
+    mov     x2, #42
+    mov     w3, #10
+    mov     w4, wzr
+    mov     w5, #3
+    mov     w6, #0x37
+    bl      fmt_u64
+    cmp     w0, #3
+    b.ne    .Llb_fail
+    ldrb    w0, [x19]
+    cmp     w0, #0xCC
+    b.ne    .Llb_fail
+    adrp    x0, msg_lib_ok
+    add     x0, x0, :lo12:msg_lib_ok
+    bl      write_cstr
+    b       .Llb_end
+.Llb_fail:
+    adrp    x0, msg_lib_fail
+    add     x0, x0, :lo12:msg_lib_fail
+    bl      write_cstr
+.Llb_end:
+    add     sp, sp, #64
+    ldp     x19, x20, [sp], #16
+
     b       .m8_test                  /* m8: interactive shell (was halt) */
 .m7_asm_fail:
     adrp    x0, msg_m7_asm_fail
@@ -4311,6 +4548,12 @@ msg_inp_fail:     .asciz "input FAIL\n"
 msg_glue_hdr:     .asciz "[glue] "
 msg_glue_ok:      .asciz "glue OK\n"
 msg_glue_fail:    .asciz "glue FAIL\n"
+msg_lib_hdr:      .asciz "[lib] "
+msg_lib_ok:       .asciz "lib OK\n"
+msg_lib_fail:     .asciz "lib FAIL\n"
+lib_hello:        .asciz "hello"
+lib_abc:          .asciz "abc"
+lib_abd:          .asciz "abd"
 msg_m8_prompt:    .asciz "zero-app> "
 msg_m8_got:       .asciz "[m8] got line\n"
 msg_m8_eof:       .asciz "[m8] EOF (Ctrl-D)\n"

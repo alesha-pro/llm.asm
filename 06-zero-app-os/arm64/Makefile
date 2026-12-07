@@ -8,6 +8,10 @@ all: kernel.elf
 boot.o kernel.o zapp_llm.o uasm.o zapp_smp.o: %.o: %.S linker.ld
 	$(AS) $(ASFLAGS) $< -o $@
 
+# zapp_ai port (batch B1: memset/memcpy/memmove/str*/fmt_u64).
+zapp_ai.o: zapp_ai.S linker.ld
+	$(AS) $(ASFLAGS) $< -o $@
+
 # display backend (m8e): includes font8x8.inc (the .rodata glyph table).
 drivers.o: drivers.S font8x8.inc linker.ld
 	$(AS) $(ASFLAGS) $< -o $@
@@ -23,7 +27,7 @@ math.o: $(SHARED_DIR)/math.S $(SHARED_DIR)/constants.inc
 matmul.o: $(SHARED_DIR)/matmul.S $(SHARED_DIR)/constants.inc
 	$(AS) $(ASFLAGS) $< -o $@
 
-kernel.elf: boot.o kernel.o zapp_llm.o uasm.o zapp_smp.o drivers.o math.o matmul.o
+kernel.elf: boot.o kernel.o zapp_llm.o uasm.o zapp_smp.o zapp_ai.o drivers.o math.o matmul.o
 	$(LD) -T linker.ld -o $@ $^
 
 qemu-run: kernel.elf
