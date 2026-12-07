@@ -805,7 +805,7 @@ k_matvec_q6_k_q8_1:
     S_ISETP_U32_I       CMP_NE, P0, R0, 0, CTRL_YLD(13)
     S_EXIT              PRED_P0, CTRL_ALU(4)
 
-    S_MOV_C0            R6,  0x160, CTRL_ALU(1)
+    S_MOV_C0            R6,  0x160, CTRL_WAIT(WB120(1), 1) ; SM120: LD_B rd bar 0 on R6/R14 (3.8)
     S_MOV_C0            R7,  0x164, CTRL_ALU(1)
     S_MOV_C0            R14, 0x184, CTRL_ALU(6)
     S_IMAD_WIDE_U32_I   R6, R1, 4, R6, CTRL_ALU(6)
