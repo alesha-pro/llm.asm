@@ -2323,6 +2323,13 @@ shell_loop:
     add     x1, x1, :lo12:cmd_str_selftest
     bl      str_eq
     cbnz    w0, .sl_selftest
+    /* m8e: asm — live micro-asm lines until 'END' */
+    adrp    x0, g_line_buf
+    add     x0, x0, :lo12:g_line_buf
+    adrp    x1, cmd_str_asm
+    add     x1, x1, :lo12:cmd_str_asm
+    bl      str_eq
+    cbnz    w0, .sl_asm
     /* m8c: run pf / ud / de / ro — assemble & run sandbox demos */
     adrp    x0, g_line_buf
     add     x0, x0, :lo12:g_line_buf
@@ -2401,6 +2408,13 @@ shell_loop:
     adrp    x0, msg_shutdown
     add     x0, x0, :lo12:msg_shutdown
     bl      write_cstr
+    /* m8e: PSCI SYSTEM_OFF — qemu virt -M virt PSCI conduit is HVC at EL1
+     * (02-baremetal-os round-91: SMC traps at EL1 without EL3 firmware;
+     * HVC -> EL2 qemu PSCI).  w0 = 0x84000008.  Falls back to halt loop
+     * if the call returns. */
+    movz  w0, #8
+    movk  w0, #0x8400, lsl #16
+    hvc     #0
     b       .sl_ret
 .sl_clear:
     adrp    x0, msg_clear
@@ -2412,8 +2426,73 @@ shell_loop:
     add     x0, x0, :lo12:msg_selftest_todo
     bl      write_cstr
     b       .sl_prompt
+.sl_asm:
+    bl      cmd_live_asm
+    b       .sl_prompt
 .sl_ret:
     ldr     x30, [sp], #16
+    ret
+
+/* cmd_live_asm: read micro-asm lines until 'END'/'end'/EOF, assemble & run.
+ * x86 kernel.asm:504 port.  Saves x30 (bl console_readline/str_eq/
+ * assemble_and_run clobber LR — retro #262). */
+cmd_live_asm:
+    stp   x29, x30, [sp, #-16]!
+    stp   x19, x20, [sp, #-16]!
+    adrp  x0, msg_asm_enter
+    add   x0, x0, :lo12:msg_asm_enter
+    bl    write_cstr
+    adrp  x19, asm_src_buf
+    add   x19, x19, :lo12:asm_src_buf  /* x19 = asm_src_buf */
+    mov   w20, wzr                     /* x20 = accumulated len */
+.cla_rd:
+    adrp  x0, g_line_buf
+    add   x0, x0, :lo12:g_line_buf
+    mov   x1, #256
+    bl    console_readline
+    cmp   w0, #-1
+    beq   .cla_run                     /* EOF -> run */
+    adrp  x0, g_line_buf
+    add   x0, x0, :lo12:g_line_buf
+    adrp  x1, kw_END_up
+    add   x1, x1, :lo12:kw_END_up
+    bl    str_eq
+    cbnz  w0, .cla_run
+    adrp  x0, g_line_buf
+    add   x0, x0, :lo12:g_line_buf
+    adrp  x1, kw_END_lo
+    add   x1, x1, :lo12:kw_END_lo
+    bl    str_eq
+    cbnz  w0, .cla_run
+    /* append line_buf + '\n' to asm_src_buf (x21/x22/x23 scratch, no calls) */
+    adrp  x21, g_line_buf
+    add   x21, x21, :lo12:g_line_buf
+    mov   w22, wzr                     /* src index */
+.cla_cpy:
+    ldrb  w23, [x21, x22]
+    cbz   w23, .cla_nl
+    cmp   x20, #16384                  /* ASM_SRC_MAX(16384) - 2 */
+    b.hs  .cla_rd                      /* full -> discard this line */
+    strb  w23, [x19, x20]
+    add   x20, x20, #1
+    add   x22, x22, #1
+    b     .cla_cpy
+.cla_nl:
+    cmp   x20, #16384
+    b.hs  .cla_rd
+    mov   w23, #10
+    strb  w23, [x19, x20]
+    add   x20, x20, #1
+    b     .cla_rd
+.cla_run:
+    mov   x0, x19                      /* src = asm_src_buf */
+    mov   x1, x20                      /* len */
+    mov   x2, #3000                    /* timeout_ms safety */
+    adrp  x3, name_custom
+    add   x3, x3, :lo12:name_custom
+    bl    assemble_and_run
+    ldp   x19, x20, [sp], #16
+    ldp   x29, x30, [sp], #16
     ret
 
 /* str_eq: x0 = s1, x1 = s2 -> w0 = 1 (equal) / 0 */
@@ -3338,6 +3417,9 @@ g_fault_elr:
     .align 3
 g_last_res:
     .space 120                            /* SandboxResult for assemble_and_run (m8c) */
+    .align 3
+asm_src_buf:
+    .space 16384                          /* live-asm source accumulator (m8e, x86 ASM_SRC_MAX) */
 
 .align 4
 t_sbr:
@@ -3580,6 +3662,11 @@ cmd_str_run_pf:     .asciz "run pf"
 cmd_str_run_ud:     .asciz "run ud"
 cmd_str_run_de:     .asciz "run de"
 cmd_str_run_ro:     .asciz "run ro"
+cmd_str_asm:        .asciz "asm"
+msg_asm_enter:      .asciz "[uasm] Enter micro-asm lines, finish with 'END':\n"
+kw_END_up:          .asciz "END"
+kw_END_lo:          .asciz "end"
+name_custom:        .asciz "custom"
 
 /* m8c: assemble_and_run + report messages */
 msg_uasm_ok:        .asciz "[uasm] "
