@@ -2146,7 +2146,7 @@ full_resume:
     adrp    x0, msg_m7_ok
     add     x0, x0, :lo12:msg_m7_ok
     bl      write_cstr
-    b       .neon_end
+    b       .m8_test                  /* m8: interactive shell (was halt) */
 .m7_asm_fail:
     adrp    x0, msg_m7_asm_fail
     add     x0, x0, :lo12:msg_m7_asm_fail
@@ -2164,6 +2164,230 @@ full_resume:
 
 .neon_end:
     b       .                              /* halt */
+
+/* =====================================================================
+ * m8: UART console input + interactive shell (PL011 RX)
+ * x86 console_readline polls serial_try_getc + PS2 key ring; arm64 qemu
+ * serial (UART0) is the input.  Lift 02-baremetal-os read_char/echo_char
+ * (round-95 UARTFR.RXFE/TXFF fixes, proven on the qemu chat REPL).
+ * ===================================================================== */
+
+/* uart_putc: w0 = char -> UART TX (TXFF poll) */
+.globl uart_putc
+uart_putc:
+    mov     x1, #UART0
+    add     x1, x1, #0x18           /* UARTFR */
+.up_txff:
+    ldr     w2, [x1]
+    tst     w2, #0x20               /* TXFF bit 5 */
+    b.ne    .up_txff
+    mov     x1, #UART0
+    str     w0, [x1]                /* UARTDR */
+    ret
+
+/* uart_try_getc: w0 = char, or -1 if RX FIFO empty (RXFE poll) */
+.globl uart_try_getc
+uart_try_getc:
+    mov     x0, #UART0
+    add     x0, x0, #0x18           /* UARTFR */
+    ldr     w1, [x0]
+    tst     w1, #0x10               /* RXFE bit 4 (02-proven) */
+    b.ne    .utg_empty
+    mov     x0, #UART0
+    ldr     w0, [x0]                /* UARTDR */
+    ret
+.utg_empty:
+    mov     w0, #-1
+    ret
+
+/* console_readline: x0 = buf, x1 = max -> w0 = len (0 = Enter/empty,
+ * -1 = Ctrl-D EOF).  CR triggers Enter; a following LF is consumed
+ * (x86 last_was_cr logic).  Busy-wait poll (x86: pause). */
+.globl console_readline
+console_readline:
+    stp     x20, x21, [sp, #-32]!
+    stp     x22, x23, [sp, #16]     /* offset store into frame (no writeback) */
+    str     x30, [sp, #-16]!        /* save LR: bl uart_putc/uart_try_getc clobbers x30 */
+    mov     x20, x0                 /* buf */
+    sub     x21, x1, #1             /* max index */
+    mov     w22, wzr                /* len */
+.cr_poll:
+    bl      uart_try_getc
+    cmp     w0, #-1
+    b.ne    .cr_got
+    b       .cr_poll
+.cr_got:
+    cmp     w0, #10                 /* LF */
+    b.ne    .cr_not_lf
+    adrp    x1, g_last_was_cr
+    add     x1, x1, :lo12:g_last_was_cr
+    ldrb    w2, [x1]
+    cbz     w2, .cr_enter           /* LF w/o preceding CR -> Enter */
+    strb    wzr, [x1]               /* LF after CR -> consume */
+    b       .cr_poll
+.cr_not_lf:
+    adrp    x1, g_last_was_cr
+    add     x1, x1, :lo12:g_last_was_cr
+    strb    wzr, [x1]               /* clear last_was_cr */
+    cmp     w0, #13                 /* CR -> Enter */
+    b.eq    .cr_enter_cr
+    cmp     w0, #4                  /* Ctrl-D -> EOF */
+    b.eq    .cr_eof
+    cmp     w0, #8                  /* BS */
+    b.eq    .cr_bs
+    cmp     w0, #127                /* DEL */
+    b.eq    .cr_bs
+    cmp     w0, #0x20
+    b.lo    .cr_poll                /* other control -> ignore */
+    cmp     w22, w21
+    b.hs    .cr_poll                /* buffer full -> ignore */
+    strb    w0, [x20, x22]
+    add     w22, w22, #1
+    bl      uart_putc               /* echo (w0 = char) */
+    b       .cr_poll
+.cr_bs:
+    cbz     w22, .cr_poll
+    sub     w22, w22, #1
+    mov     w0, #8
+    bl      uart_putc
+    mov     w0, #32
+    bl      uart_putc
+    mov     w0, #8
+    bl      uart_putc
+    b       .cr_poll
+.cr_enter_cr:
+    adrp    x1, g_last_was_cr
+    add     x1, x1, :lo12:g_last_was_cr
+    mov     w2, #1
+    strb    w2, [x1]
+.cr_enter:
+    strb    wzr, [x20, x22]         /* NUL terminate */
+    mov     w0, #10
+    bl      uart_putc               /* echo newline */
+    mov     w0, w22
+    ldr     x30, [sp], #16          /* restore LR */
+    ldp     x22, x23, [sp, #16]
+    ldp     x20, x21, [sp]
+    add     sp, sp, #32
+    ret
+.cr_eof:
+    strb    wzr, [x20, x22]
+    mov     w0, #-1
+    ldr     x30, [sp], #16          /* restore LR */
+    ldp     x22, x23, [sp, #16]
+    ldp     x20, x21, [sp]
+    add     sp, sp, #32
+    ret
+
+/* m8b: interactive shell — .m8_test entry -> shell_loop */
+.m8_test:
+    bl      shell_loop
+    b       .neon_end
+
+/* shell_loop: zero-app> prompt; console_readline; dispatch; returns on
+ * halt / Ctrl-D.  x86 kernel.asm .shell_loop port (UART console). */
+shell_loop:
+    str     x30, [sp, #-16]!
+.sl_prompt:
+    adrp    x0, msg_m8_prompt
+    add     x0, x0, :lo12:msg_m8_prompt
+    bl      write_cstr
+    adrp    x0, g_line_buf
+    add     x0, x0, :lo12:g_line_buf
+    mov     x1, #256
+    bl      console_readline
+    cmp     w0, #-1
+    beq     .sl_ret                   /* Ctrl-D -> exit */
+    cbz     w0, .sl_prompt            /* empty line -> re-prompt */
+    adrp    x0, g_line_buf
+    add     x0, x0, :lo12:g_line_buf
+    adrp    x1, cmd_str_help
+    add     x1, x1, :lo12:cmd_str_help
+    bl      str_eq
+    cbnz    w0, .sl_help
+    adrp    x0, g_line_buf
+    add     x0, x0, :lo12:g_line_buf
+    adrp    x1, cmd_str_halt
+    add     x1, x1, :lo12:cmd_str_halt
+    bl      str_eq
+    cbnz    w0, .sl_halt
+    adrp    x0, g_line_buf
+    add     x0, x0, :lo12:g_line_buf
+    adrp    x1, cmd_str_clear
+    add     x1, x1, :lo12:cmd_str_clear
+    bl      str_eq
+    cbnz    w0, .sl_clear
+    adrp    x0, g_line_buf
+    add     x0, x0, :lo12:g_line_buf
+    adrp    x1, cmd_str_selftest
+    add     x1, x1, :lo12:cmd_str_selftest
+    bl      str_eq
+    cbnz    w0, .sl_selftest
+    /* unknown command: echo it back */
+    adrp    x0, msg_unknown
+    add     x0, x0, :lo12:msg_unknown
+    bl      write_cstr
+    adrp    x0, g_line_buf
+    add     x0, x0, :lo12:g_line_buf
+    bl      write_cstr
+    b       .sl_prompt
+.sl_help:
+    adrp    x0, msg_help
+    add     x0, x0, :lo12:msg_help
+    bl      write_cstr
+    b       .sl_prompt
+.sl_halt:
+    adrp    x0, msg_shutdown
+    add     x0, x0, :lo12:msg_shutdown
+    bl      write_cstr
+    b       .sl_ret
+.sl_clear:
+    adrp    x0, msg_clear
+    add     x0, x0, :lo12:msg_clear
+    bl      write_cstr
+    b       .sl_prompt
+.sl_selftest:
+    adrp    x0, msg_selftest_todo
+    add     x0, x0, :lo12:msg_selftest_todo
+    bl      write_cstr
+    b       .sl_prompt
+.sl_ret:
+    ldr     x30, [sp], #16
+    ret
+
+/* str_eq: x0 = s1, x1 = s2 -> w0 = 1 (equal) / 0 */
+.globl str_eq
+str_eq:
+    ldrb    w2, [x0], #1
+    ldrb    w3, [x1], #1
+    cmp     w2, w3
+    b.ne    .se_no
+    cbz     w2, .se_yes               /* both NUL -> equal */
+    b       str_eq
+.se_yes:
+    mov     w0, #1
+    ret
+.se_no:
+    mov     w0, #0
+    ret
+
+/* str_startswith: x0 = s, x1 = prefix -> w0 = 1 / 0 */
+.globl str_startswith
+str_startswith:
+    ldrb    w2, [x0], #1
+    ldrb    w3, [x1], #1
+    cbz     w3, .sw_yes               /* prefix exhausted -> match */
+    cmp     w2, w3
+    b.ne    .sw_no
+    cbz     w2, .sw_no                /* s ended before prefix -> no */
+    b       str_startswith
+.sw_yes:
+    mov     w0, #1
+    ret
+.sw_no:
+    mov     w0, #0
+    ret
+
 .neon_dot_fail:
     adrp    x0, msg_neon_dot_fail
     add     x0, x0, :lo12:msg_neon_dot_fail
@@ -2693,6 +2917,12 @@ frame160_resume:
 g_timer_irqs:
     .space 8                               /* timer IRQ counter (boot zeroes .bss) */
 
+g_last_was_cr:
+    .space 1                               /* m8 console_readline CR/LF state */
+    .align 3
+g_line_buf:
+    .space 256                             /* m8 shell command line buffer */
+
 .align 12
 g_fb160_buf:
     .space 76800                          /* app drawing FB 160x120x32bpp (m4b).
@@ -2972,6 +3202,29 @@ msg_recovery: .asciz "trap-recovery OK (user fault unwound to kernel)\n"
 msg_full_ok:   .asciz "full-user-mode OK (user ran with stack, write verified)\n"
 msg_full_fail: .asciz "full-user-mode FAIL (stack write mismatch)\n"
 msg_m7_ok:        .asciz "sandbox frame160 mandelbrot OK (uasm e2e)\n"
+msg_m8_prompt:    .asciz "zero-app> "
+msg_m8_got:       .asciz "[m8] got line\n"
+msg_m8_eof:       .asciz "[m8] EOF (Ctrl-D)\n"
+msg_help:
+    .ascii "Commands:\n"
+    .ascii "  run mouse [ms]  - mouse-controlled pixel square (Ring 3)\n"
+    .ascii "  run pf          - #PF crash test (FAR=0xDEADBEEF)\n"
+    .ascii "  run ro          - RO ABI page write fault\n"
+    .ascii "  run hang [ms]   - infinite loop (timer preempt)\n"
+    .ascii "  run ud          - invalid opcode test\n"
+    .ascii "  run de          - divide-by-zero test\n"
+    .ascii "  run sand|snake|arkanoid|mandelbrot - demos\n"
+    .ascii "  asm             - custom micro-asm until 'END'\n"
+    .ascii "  selftest        - sandbox + uasm checks\n"
+    .asciz "  clear | halt    - clear console / shutdown\n"
+msg_shutdown:     .asciz "[boot] poweroff...\n"
+msg_clear:        .asciz "\033[2J\033[H"
+msg_selftest_todo:.asciz "[selftest] TODO (m8e)\n"
+msg_unknown:      .asciz "unknown: "
+cmd_str_help:       .asciz "help"
+cmd_str_selftest:   .asciz "selftest"
+cmd_str_halt:       .asciz "halt"
+cmd_str_clear:      .asciz "clear"
 msg_m7_asm_fail:  .asciz "sandbox frame160 FAIL (uasm_assemble)\n"
 msg_m7_cam_fail:  .asciz "sandbox frame160 FAIL (camera init)\n"
 msg_m7_pix_fail:  .asciz "sandbox frame160 FAIL (no pixels drawn)\n"
