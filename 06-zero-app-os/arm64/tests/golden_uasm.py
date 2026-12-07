@@ -22,6 +22,14 @@ from uasm_enc_ref import (
 RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI = range(8)
 R12, R13, R14, R15 = 12, 13, 14, 15
 
+# Convention-X call/ret (uasm.S .enc_call/.enc_ret): x86 semantics — each
+# call pushes ITS return address (adr x30,#12 ; stp x30,xzr,[sp,#-16]! ; b),
+# each ret pops it (ldr x30,[sp],#16 ; ret).  Plain bl/ret clobbers the
+# caller's x30 for non-leaf callers.
+ENCALL_ADR = 0x1000007E    # adr  x30, #12
+ENCALL_STP = 0xA9BF7FFE    # stp  x30, xzr, [sp, #-16]!
+ENCRET_POP = 0xF84107FE    # ldr  x30, [sp], #16
+
 
 class Asm:
     """Mirrors uasm.S emission: fixed 4-byte words, forward-label fixups,
@@ -40,6 +48,17 @@ class Asm:
         self.labels[name] = len(self.words)
 
     def branch(self, kind, cond, label):
+        if kind == "bl":
+            # Convention-X call: adr x30,#12 ; stp x30,xzr,[sp,#-16]! ; b lbl
+            # (push the return address, then branch — matches uasm.S .enc_call)
+            self.emit(ENCALL_ADR, ENCALL_STP)
+            idx = len(self.words)
+            self.words.append(0)                      # b lbl placeholder
+            if label in self.labels:
+                self.patch(idx, "b", None, label)
+            else:
+                self.fixups.append((idx, "b", None, label))
+            return
         idx = len(self.words)
         self.words.append(0)
         if label in self.labels:                      # backward: direct
@@ -85,8 +104,9 @@ def t1():
     a.emit(*mov_imm(RAX, 0x1234, w=True))           # mov eax, 0x1234
     a.emit(*mem_ld_st(64, RAX, RBP, -8, False))     # mov rax, [rbp-8]
     a.emit(*mem_ld_st(64, RAX, RBP, -8, True))      # mov [rbp-8], rax
-    a.emit(*mov_imm(16, 7, w=True))                 # mov dword [rbp+4], 7
-    a.emit(*mem_ld_st(32, 16, RBP, 4, True))
+    a.emit(*mov_imm(17, 7, w=True))                # mov dword [rbp+4], 7
+    a.emit(*mem_ld_st(32, 17, RBP, 4, True))       # (x17; x16 reserved for a
+                                                   #  large-disp offset)
     a.emit(*mem_ld_st(32, RAX, RBP, 8, False))      # mov eax, [rbp+8]
     a.emit(*mem_ld_st(32, RAX, RBP, 12, True))      # mov [rbp+12], eax
     a.emit(*mov_imm(RAX, 0))                        # mov rax, 0
@@ -169,7 +189,7 @@ def t3():
     a.branch("bl", None, ".helper")                 # call .helper
     a.branch("b", None, ".done")                    # jmp .done
     a.label(".helper")
-    a.emit(RET)
+    a.emit(ENCRET_POP, RET)                          # ret (pop + ret)
     a.label(".done")
     a.branch("b", None, ".done")                    # jmp .done (backward)
     return a.finalize()
@@ -289,7 +309,7 @@ def t6():
     a.emit(UDF)                                     # ud2
     a.emit(NOP)                                     # nop
     a.emit(WFE)                                     # pause
-    a.emit(RET)                                     # ret
+    a.emit(ENCRET_POP, RET)                          # ret (pop + ret)
     a.branch("b", None, "exit")                     # jmp exit (epilogue)
     return a.finalize()
 
@@ -324,6 +344,29 @@ T("err_unknown_mnem", SRC7a, t7, err=True, err_line=1, err_msg="unknown mnemonic
 T("err_undef_label", SRC7b, t7, err=True, err_line=1, err_msg="undefined label")
 T("err_bad_operands", SRC7c, t7, err=True, err_line=1, err_msg="invalid operand")
 T("err_line3", SRC7d, t7, err=True, err_line=3, err_msg="unknown mnemonic")
+
+
+# --------------------------------------- T8: MEM INDEXED [base+idx*scale]
+# regression for the emit_word-clobbers-w2 scale bug (uasm.S mem_ldst kept
+# the scale in w2 across the x16-materialize emit, so [base+idx*4] stores
+# and loads silently lost the x4 scale; snake ring-buffer corruption).
+def t8():
+    a = Asm()
+    a.emit(*mem_ld_st(32, RDX, RDI, 0, True, index=RCX, scale=4))   # mov dword [rdi+rcx*4], edx
+    a.emit(*mem_ld_st(32, RAX, R15, 0, False, index=RCX, scale=4))  # mov eax, [r15+rcx*4]
+    a.emit(*mem_ld_st(32, RDX, RDI, 0, True, index=RCX, scale=2))   # mov dword [rdi+rcx*2], edx
+    a.emit(*mem_ld_st(32, RDX, RDI, 0, True, index=RCX, scale=8))   # mov dword [rdi+rcx*8], edx
+    a.emit(*mem_ld_st(32, RDX, RDI, 0, True, index=RCX, scale=1))   # mov dword [rdi+rcx], edx
+    return a.finalize()
+
+SRC8 = """\
+mov dword [rdi + rcx*4], edx
+mov eax, [r15 + rcx*4]
+mov dword [rdi + rcx*2], edx
+mov dword [rdi + rcx*8], edx
+mov dword [rdi + rcx], edx
+"""
+T("mem_indexed_scaled", SRC8, t8)
 
 
 # ---------------------------------------------------------------- emit .h

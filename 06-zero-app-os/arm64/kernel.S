@@ -2362,6 +2362,25 @@ shell_loop:
     add     x1, x1, :lo12:cmd_str_run_hang
     bl      str_startswith
     cbnz    w0, .sl_run_hang
+    /* m8d-3: run snake / arkanoid / sand — interactive games */
+    adrp    x0, g_line_buf
+    add     x0, x0, :lo12:g_line_buf
+    adrp    x1, cmd_str_run_snake
+    add     x1, x1, :lo12:cmd_str_run_snake
+    bl      str_startswith
+    cbnz    w0, .sl_run_snake
+    adrp    x0, g_line_buf
+    add     x0, x0, :lo12:g_line_buf
+    adrp    x1, cmd_str_run_arkanoid
+    add     x1, x1, :lo12:cmd_str_run_arkanoid
+    bl      str_startswith
+    cbnz    w0, .sl_run_arkanoid
+    adrp    x0, g_line_buf
+    add     x0, x0, :lo12:g_line_buf
+    adrp    x1, cmd_str_run_sand
+    add     x1, x1, :lo12:cmd_str_run_sand
+    bl      str_startswith
+    cbnz    w0, .sl_run_sand
     /* unknown command: echo it back */
     adrp    x0, msg_unknown
     add     x0, x0, :lo12:msg_unknown
@@ -2413,6 +2432,35 @@ shell_loop:
     mov     x2, #2000                   /* timeout_ms — watchdog preempts */
     adrp    x3, name_hang
     add     x3, x3, :lo12:name_hang
+    bl      assemble_and_run
+    b       .sl_prompt
+/* m8d-3: interactive games.  60 s safety timeout; ESC aborts earlier
+ * (the m8d-2 watchdog polls UART input every 10 ms). */
+.sl_run_snake:
+    adrp    x0, demo_snake_src
+    add     x0, x0, :lo12:demo_snake_src
+    ldr     x1, =demo_snake_len
+    mov     x2, #60000
+    adrp    x3, name_snake
+    add     x3, x3, :lo12:name_snake
+    bl      assemble_and_run
+    b       .sl_prompt
+.sl_run_arkanoid:
+    adrp    x0, demo_arkanoid_src
+    add     x0, x0, :lo12:demo_arkanoid_src
+    ldr     x1, =demo_arkanoid_len
+    mov     x2, #60000
+    adrp    x3, name_arkanoid
+    add     x3, x3, :lo12:name_arkanoid
+    bl      assemble_and_run
+    b       .sl_prompt
+.sl_run_sand:
+    adrp    x0, demo_sand_src
+    add     x0, x0, :lo12:demo_sand_src
+    ldr     x1, =demo_sand_len
+    mov     x2, #60000
+    adrp    x3, name_sand
+    add     x3, x3, :lo12:name_sand
     bl      assemble_and_run
     b       .sl_prompt
 .sl_help:
@@ -2983,6 +3031,39 @@ sandbox_init:
     cmp   x3, #19
     b.lt  .sb_fb
 
+    /* m8d-3: games' 1024x736 FB @ VA 0x20000000 = L2[256]+L2[257] ->
+     * pt_user_fb_a L3[0..511] + pt_user_fb_b L3[0..223] (736 pages RW+NX,
+     * EL0 writes pixels).  x8 still = 0x443 (RW, EL0) from .sb_data; x6 =
+     * UXN bit, x7 = table-descriptor bits. */
+    ldr   x0, =pagetab_l2
+    ldr   x1, =pt_user_fb_a
+    orr   x1, x1, x7
+    str   x1, [x0, #2048]               /* L2[256]: 256*8 */
+    ldr   x1, =pt_user_fb_b
+    orr   x1, x1, x7
+    str   x1, [x0, #2056]               /* L2[257]: 257*8 */
+    ldr   x0, =pt_user_fb_a
+    ldr   x2, =g_fb1024_buf
+    mov   x3, #0
+.sb_fba:
+    orr   x1, x2, x8
+    orr   x1, x1, x6                    /* UXN=1: non-exec */
+    str   x1, [x0, x3, lsl #3]
+    add   x2, x2, #4096
+    add   x3, x3, #1
+    cmp   x3, #512
+    b.lt  .sb_fba
+    ldr   x0, =pt_user_fb_b
+    mov   x3, #0
+.sb_fbb:
+    orr   x1, x2, x8
+    orr   x1, x1, x6
+    str   x1, [x0, x3, lsl #3]
+    add   x2, x2, #4096
+    add   x3, x3, #1
+    cmp   x3, #224
+    b.lt  .sb_fbb
+
     ldr   x0, =pagetab_l1
     ldr   x1, =pagetab_l2
     orr   x1, x1, x7                    /* L1[0]: block -> table descriptor */
@@ -3233,17 +3314,18 @@ sandbox_run:
     b.ne  .sr_zdata
     /* populate ABI page (g_abi_page @ user VA 0x10000000) */
     ldr   x10, =g_abi_page
-    ldr   x11, =0x20400000
-    str   x11, [x10, #0x00]            /* ABI_FB_PTR = fb160 */
-    mov   x11, #640
-    str   x11, [x10, #0x08]            /* ABI_STRIDE */
+    ldr   x11, =0x20000000
+    str   x11, [x10, #0x00]            /* ABI_FB_PTR = games FB 1024x736 (m8d-3;
+                                         * x86 sandbox.asm:202 USER_FB_VA) */
+    mov   x11, #4096
+    str   x11, [x10, #0x08]            /* ABI_STRIDE = 1024*4 (FB_STRIDE) */
     str   xzr, [x10, #0x10]            /* ABI_TICKS_MS = 0 */
     ldr   x11, =0x10000040
     str   x11, [x10, #0x18]            /* ABI_INPUT_PTR = ABI+0x40 */
-    mov   x11, #160
-    str   w11, [x10, #0x20]            /* ABI_FB_WIDTH */
-    mov   x11, #120
-    str   w11, [x10, #0x24]            /* ABI_FB_HEIGHT */
+    mov   x11, #1024
+    str   w11, [x10, #0x20]            /* ABI_FB_WIDTH (APP_FB_WIDTH) */
+    mov   x11, #736
+    str   w11, [x10, #0x24]            /* ABI_FB_HEIGHT (APP_FB_HEIGHT) */
     str   wzr, [x10, #0x54]            /* INP_LAST_KEY (InputState+0x14) */
     str   wzr, [x10, #0x58]            /* INP_LAST_SCANCODE (InputState+0x18) */
     /* arm control state */
@@ -3509,6 +3591,23 @@ g_user_data_buf:
 .align 12
 pt_user_fb:
     .space 4096                           /* L3 fb160 pages (VA 0x20400000) (m7) */
+
+/* m8d-3: the interactive games (snake/arkanoid/sand) render to the x86
+ * general-sandbox framebuffer USER_FB_VA = 0x20000000, 1024x736x32bpp
+ * (APP_FB_WIDTH/HEIGHT, FB_STRIDE=4096).  736 pages span two L2 regions:
+ * L2[256] (0x20000000..0x201FFFFF) -> pt_user_fb_a, L2[257]
+ * (0x20200000..0x203FFFFF) -> pt_user_fb_b (224 of 512 entries used). */
+.align 12
+g_fb1024_buf:
+    .space 3014656                        /* 1024*736*4 = 736 pages RW+NX (m8d-3) */
+
+.align 12
+pt_user_fb_a:
+    .space 4096                           /* L3 pages for VA 0x20000000 (m8d-3) */
+
+.align 12
+pt_user_fb_b:
+    .space 4096                           /* L3 pages for VA 0x20200000 (m8d-3) */
 
 .align 3
 g_frame160_active:
@@ -3791,6 +3890,9 @@ cmd_str_run_ud:     .asciz "run ud"
 cmd_str_run_de:     .asciz "run de"
 cmd_str_run_ro:     .asciz "run ro"
 cmd_str_run_hang:   .asciz "run hang"
+cmd_str_run_snake:  .asciz "run snake"
+cmd_str_run_arkanoid: .asciz "run arkanoid"
+cmd_str_run_sand:   .asciz "run sand"
 cmd_str_asm:        .asciz "asm"
 msg_asm_enter:      .asciz "[uasm] Enter micro-asm lines, finish with 'END':\n"
 kw_END_up:          .asciz "END"
@@ -3858,11 +3960,26 @@ demo_hang_src:
     .ascii "  inc rax\n"
     .ascii "  jmp hang_forever\n"
 demo_hang_len = . - demo_hang_src
+/* m8d-3: interactive games — incbin the apps/*.uasm sources (same pattern
+ * as the m7 mandelbrot).  They read ABI INP_LAST_KEY (ASCII), which the
+ * m8d-2 watchdog IRQ now polls from the UART. */
+demo_snake_src:
+    .incbin "../apps/snake.uasm"
+demo_snake_len = . - demo_snake_src
+demo_arkanoid_src:
+    .incbin "../apps/arkanoid.uasm"
+demo_arkanoid_len = . - demo_arkanoid_src
+demo_sand_src:
+    .incbin "../apps/falling_sand.uasm"
+demo_sand_len = . - demo_sand_src
 name_pf: .asciz "pf"
 name_ud: .asciz "ud"
 name_de: .asciz "de"
 name_ro: .asciz "ro"
 name_hang: .asciz "hang"
+name_snake: .asciz "snake"
+name_arkanoid: .asciz "arkanoid"
+name_sand: .asciz "sand"
 msg_m7_asm_fail:  .asciz "sandbox frame160 FAIL (uasm_assemble)\n"
 msg_m7_cam_fail:  .asciz "sandbox frame160 FAIL (camera init)\n"
 msg_m7_pix_fail:  .asciz "sandbox frame160 FAIL (no pixels drawn)\n"

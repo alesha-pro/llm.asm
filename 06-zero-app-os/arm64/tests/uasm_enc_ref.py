@@ -154,7 +154,7 @@ def mem_ld_st(width, rt, rn, disp, store, index=None, scale=1):
     words = []
     if index is not None:
         # off = index*scale + disp computed in x16
-        words += mov_reg(16, index)
+        words.append(mov_reg(16, index))       # mov_reg returns one word (not a list)
         if scale != 1:
             words.append(lsl_imm(16, 16, scale.bit_length() - 1))
         if disp != 0:

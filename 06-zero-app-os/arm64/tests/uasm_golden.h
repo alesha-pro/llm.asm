@@ -4,7 +4,7 @@
 #include <stdint.h>
 
 static const uint32_t exp_0[] = {
-    0xAA0303E0u, 0xD28000A0u, 0x2A0103E0u, 0x52824680u, 0xF85F80A0u, 0xF81F80A0u, 0x528000F0u, 0xB90004B0u,
+    0xAA0303E0u, 0xD28000A0u, 0x2A0103E0u, 0x52824680u, 0xF85F80A0u, 0xF81F80A0u, 0x528000F1u, 0xB90004B1u,
     0xB94008A0u, 0xB9000CA0u, 0xD2800000u, 0x92800000u, 0x00000000u,
 };
 static const char src_0[] = "mov rax, rbx\nmov rax, 5\nmov eax, ecx\nmov eax, 0x1234\nmov rax, [rbp-8]\nmov [rbp-8], rax\nmov dword [rbp+4], 7\nmov eax, [rbp+8]\nmov [rbp+12], eax\nmov rax, 0\nmov rax, -1\n";
@@ -19,8 +19,8 @@ static const char src_1[] = "add rax, rbx\nadd rax, 5\nadd rax, 5000\nsub rax, r
 static const char err_msg_1[] = "";
 
 static const uint32_t exp_2[] = {
-    0x4A000000u, 0x14000002u, 0xD503201Fu, 0x54000000u, 0xD503201Fu, 0x94000002u, 0x14000002u, 0xD65F03C0u,
-    0x14000000u, 0x00000000u,
+    0x4A000000u, 0x14000002u, 0xD503201Fu, 0x54000000u, 0xD503201Fu, 0x1000007Eu, 0xA9BF7FFEu, 0x14000002u,
+    0x14000003u, 0xF84107FEu, 0xD65F03C0u, 0x14000000u, 0x00000000u,
 };
 static const char src_2[] = "xor eax, eax\njmp .fwd\nnop\n.fwd:\nje .fwd\nnop\ncall .helper\njmp .done\n.helper:\nret\n.done:\njmp .done\n";
 static const char err_msg_2[] = "";
@@ -43,7 +43,7 @@ static const char err_msg_4[] = "";
 
 static const uint32_t exp_5[] = {
     0x52800007u, 0x52800000u, 0xD4000001u, 0x52800067u, 0x52800000u, 0xD4000001u, 0xD4001001u, 0x00000000u,
-    0xD503201Fu, 0xD503205Fu, 0xD65F03C0u, 0x14000001u, 0xD4000001u, 0x00000000u,
+    0xD503201Fu, 0xD503205Fu, 0xF84107FEu, 0xD65F03C0u, 0x14000001u, 0xD4000001u, 0x00000000u,
 };
 static const char src_5[] = "exit\nexit 3\nint 0x80\nud2\nnop\npause\nret\njmp exit\n";
 static const char err_msg_5[] = "";
@@ -72,6 +72,13 @@ static const uint32_t exp_9[] = {
 static const char src_9[] = "mov rax, 1\nmov rbx, 2\nfoobar\n";
 static const char err_msg_9[] = "unknown mnemonic";
 
+static const uint32_t exp_10[] = {
+    0xAA0103F0u, 0xD37EF610u, 0xB83068E2u, 0xAA0103F0u, 0xD37EF610u, 0xB87069E0u, 0xAA0103F0u, 0xD37FFA10u,
+    0xB83068E2u, 0xAA0103F0u, 0xD37DF210u, 0xB83068E2u, 0xAA0103F0u, 0xB83068E2u, 0x00000000u,
+};
+static const char src_10[] = "mov dword [rdi + rcx*4], edx\nmov eax, [r15 + rcx*4]\nmov dword [rdi + rcx*2], edx\nmov dword [rdi + rcx*8], edx\nmov dword [rdi + rcx], edx\n";
+static const char err_msg_10[] = "";
+
 typedef struct {
     const char *name;
     const char *src;
@@ -85,15 +92,16 @@ typedef struct {
 static const golden_t golden_tests[] = {
     {"mov_family", src_0, exp_0, 13, 0, 0, err_msg_0},
     {"alu", src_1, exp_1, 24, 0, 0, err_msg_1},
-    {"branches", src_2, exp_2, 10, 0, 0, err_msg_2},
+    {"branches", src_2, exp_2, 13, 0, 0, err_msg_2},
     {"stack_mul_div_shift", src_3, exp_3, 29, 0, 0, err_msg_3},
     {"lea_movzx_movsxd", src_4, exp_4, 13, 0, 0, err_msg_4},
-    {"exit_specials", src_5, exp_5, 14, 0, 0, err_msg_5},
+    {"exit_specials", src_5, exp_5, 15, 0, 0, err_msg_5},
     {"err_unknown_mnem", src_6, exp_6, 0, 1, 1, err_msg_6},
     {"err_undef_label", src_7, exp_7, 0, 1, 1, err_msg_7},
     {"err_bad_operands", src_8, exp_8, 0, 1, 1, err_msg_8},
     {"err_line3", src_9, exp_9, 0, 1, 3, err_msg_9},
+    {"mem_indexed_scaled", src_10, exp_10, 15, 0, 0, err_msg_10},
 };
-#define N_TESTS 10
+#define N_TESTS 11
 
 #endif /* UASM_GOLDEN_H */

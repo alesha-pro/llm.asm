@@ -118,6 +118,15 @@
 .set LDP64,     0xA8C00000
 .set ENCB,      0x14000000
 .set ENCB_L,    0x94000000
+/* Convention-X call/ret (x86 semantics: each call pushes ITS return
+ * address, each ret pops it).  Plain bl/ret clobbers the caller's x30
+ * for any non-leaf caller (e.g. arkanoid draw_all_bricks calls
+ * draw_rect_4x in a loop then rets) — the ret then jumps into the loop
+ * instead of home.  These three fixed words implement the stack-based
+ * return-address convention uniformly for leaf and non-leaf callers. */
+.set ENCALL_ADR, 0x1000007E    /* adr  x30, #12   (H_ret = adr+12) */
+.set ENCALL_STP, 0xA9BF7FFE    /* stp  x30, xzr, [sp, #-16]!       */
+.set ENCRET_POP, 0xF84107FE    /* ldr  x30, [sp], #16              */
 .set ENCB_C,    0x54000000
 .set ENCRET,    0xD65F03C0
 .set ENCNOP,    0xD503201F
@@ -1578,7 +1587,7 @@ mem_ldst:
 .ml_sc_done:
     udiv  x6, x3, x5
     cmp   x6, #4095
-    b.hi  .ml_ovf_err
+    b.hi  .ml_big_pos              /* large positive disp -> register-offset */
     bl    .ml_ldst_base               /* w0 = base word (w20 width, w22 store) */
     lsl   x6, x6, #10
     orr   w0, w0, w6
@@ -1613,6 +1622,12 @@ mem_ldst:
     orr   w0, w0, w6
     orr   w0, w0, #16
     bl    emit_word
+    /* emit_word clobbered w2 (it clobbers x0/x1/x2/x8-x12) — reload the
+     * scale from the operand struct, mirroring the disp reload at
+     * .ml_disp_check.  Without this the scale check below reads a
+     * clobbered w2 and [base+idx*4] stores/loads silently lose the x4
+     * scale (snake ring-buffer corruption -> wild tile addresses). */
+    ldrsb w2, [x19, #O_SCALE]
     /* if scale != 1: lsl x16, x16, #log2(scale) */
     cmp   w2, #1
     b.eq  .ml_disp_check
@@ -1621,7 +1636,9 @@ mem_ldst:
     b.eq  .ml_sh3
     cmp   w2, #4
     b.eq  .ml_sh2
-    b     .ml_disp_check
+    b     .ml_do_sh                 /* scale==2: w6=1 set above -> lsl #1
+                                     * (was b .ml_disp_check, silently
+                                     * dropping the *2 scale) */
 .ml_sh3: mov w6, #3
     b     .ml_do_sh
 .ml_sh2: mov w6, #2
@@ -1719,6 +1736,19 @@ mem_ldst:
     orr   w0, w0, w21                 /* Rt */
     bl    emit_word
     b     .ml_ret
+
+.ml_big_pos:
+    /* Positive disp too large for scaled imm12 (e.g. falling-sand
+     * `mov dword [r15+0x5010], #40`: 0x5010/4 = 5124 > 4095).  Materialize
+     * x16 = disp then use the register-offset form [base, x16] via
+     * .ml_idx_emit (which hardcodes Rm=x16).  x3 (disp) is still live here
+     * — no emit_word ran on this path — and mov_imm_rt preserves x19/x21
+     * (the .ml_idx_big path already depends on that). */
+    mov   w0, #16
+    mov   w1, #0                     /* 64-bit */
+    mov   x2, x3                     /* imm = disp */
+    bl    mov_imm_rt                 /* x16 = disp */
+    b     .ml_idx_emit
 
 .ml_ovf_err:
     adrp  x0, err_operand_msg
@@ -2262,7 +2292,8 @@ addsub_imm_emit:
     adrp  x9, op2
     add   x9, x9, :lo12:op2
     ldr   x2, [x9, #O_IMM]
-    mov   w0, #16
+    mov   w0, #17                     /* x17 = imm (x16 reserved for a
+                                       * large-disp offset in mem_ldst) */
     mov   w1, #0
     cmp   w4, #32
     b.ne  .mov_mi_64
@@ -2276,7 +2307,7 @@ addsub_imm_emit:
     mov   w1, #32
 .mov_mi_w:
     mov   w0, #0
-    mov   w2, #16
+    mov   w2, #17
     mov   w3, #1
     bl    mem_ldst
     b     .enci_done
@@ -2545,7 +2576,7 @@ addsub_imm_emit:
     b.eq  .lea_sh3
     cmp   w26, #4
     b.eq  .lea_sh2
-    b     .lea_idx_disp
+    b     .lea_do_sh                /* scale==2: w6=1 set above -> lsl #1 */
 .lea_sh3: mov w6, #3
     b     .lea_do_sh
 .lea_sh2: mov w6, #2
@@ -2801,8 +2832,18 @@ addsub_imm_emit:
     adrp  x8, op1
     add   x8, x8, :lo12:op1
     ldrsb w1, [x8, #O_REG]
+    mov   w2, w1                     /* rn = op1 */
+    /* cmp/test must NOT write back: rd = XZR (mirror .alu_rr's check).
+     * Without this, `cmp r9d,[mem]` encoded as subs w9,w9,x16 and
+     * clobbered r9d — falling-sand's render loop then drifted. */
+    cmp   w23, #5                    /* a64 subs (x86 cmp)? */
+    b.eq  .alu_rm_z
+    cmp   w23, #6                    /* a64 ands (x86 test)? */
+    b.ne  .alu_rm_go
+.alu_rm_z:
+    mov   w1, #31                    /* rd = XZR */
+.alu_rm_go:
     mov   w0, w23
-    mov   w2, w1
     mov   w3, #16
     mov   w4, w25
     bl    alu_shifted
@@ -3893,7 +3934,13 @@ var_shift_emit:
     bl    branch_emit
     b     .enci_done
 .enc_call:
-    mov   w0, #1
+    /* call lbl -> adr x30,#12 ; stp x30,xzr,[sp,#-16]! ; b lbl
+     * (push the return address, then branch — see ENCALL_* comment). */
+    ldr   w0, =ENCALL_ADR
+    bl    emit_word
+    ldr   w0, =ENCALL_STP
+    bl    emit_word
+    mov   w0, #0
     bl    branch_emit
     b     .enci_done
 .enc_je:
@@ -4092,6 +4139,9 @@ branch_emit:
 
 /* --- SPECIALS --- */
 .enc_ret:
+    /* ret -> ldr x30,[sp],#16 ; ret  (pop the address pushed by call) */
+    ldr   w0, =ENCRET_POP
+    bl    emit_word
     ldr   w0, =ENCRET
     bl    emit_word
     b     .enci_done
