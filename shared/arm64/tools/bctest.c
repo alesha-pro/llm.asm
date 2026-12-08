@@ -486,6 +486,76 @@ static void ex(const char *tag, float x)
     printf("\n");
 }
 
+/* ----------------------------------------------------------------- rmsnorm ---- */
+extern void rmsnorm(float *out, const float *x, const float *w, int n, float eps);
+/* integer LCG: the float version overflows after three steps (1.4e13 * 1.1e9 ... inf),
+ * which is how the first run produced NaN in both the asm and the model and then compared
+ * unequal because NaN != NaN */
+static unsigned g_rn_s = 12345u;
+static float g_rn_rand(void) { g_rn_s = g_rn_s * 1664525u + 1013904223u;
+                               return (float)(g_rn_s >> 8) * (1.0f / 16777216.0f) - 0.5f; }
+/* model of src/zapp_llm.asm:797, written from the x86's own accumulator split */
+static void m_rmsnorm(float *out, const float *x, const float *w, int n, float eps)
+{
+    float A[4][8];
+    for (int k = 0; k < 4; k++) for (int j = 0; j < 8; j++) A[k][j] = 0.0f;
+    for (int b = 0; b < n; b += 32)
+        for (int k = 0; k < 4; k++)
+            for (int j = 0; j < 8; j++) {
+                float v = x[b + 8 * k + j];
+                /* the x86 is vfmadd231ps and the A64 is fmla: ONE rounding for v*v + acc.
+                 * A plain `A += v*v` under -ffp-contract=off rounds twice, which agrees
+                 * whenever the accumulator is still zero (single-block inputs) and drifts
+                 * by 1 ulp once it is not -- that is exactly the ragged-65 mismatch. */
+                A[k][j] = fmaf(v, v, A[k][j]);
+            }
+    float S1[8], S3[8], Y5[8], t[4];
+    for (int j = 0; j < 8; j++) { S1[j] = A[0][j] + A[1][j]; S3[j] = A[2][j] + A[3][j];
+                                  Y5[j] = S1[j] + S3[j]; }
+    for (int j = 0; j < 4; j++) t[j] = Y5[j] + Y5[j + 4];
+    float sum  = (t[0] + t[1]) + (t[2] + t[3]);
+    float mean = sum / (float)n;
+    float inv  = 1.0f / sqrtf(mean + eps);
+    for (int i = 0; i < n; i++) out[i] = (x[i] * inv) * w[i];
+}
+static float RN_CAP_F = 160.0f;
+static void rn_case(const char *tag, int n, float eps, float xs, float ws)
+{
+    static float x[256] __attribute__((aligned(16)));
+    static float w[256] __attribute__((aligned(16)));
+    static float a[256] __attribute__((aligned(16)));
+    static float b[256] __attribute__((aligned(16)));
+    g_rn_s = 12345u + (unsigned)n * 7919u;
+    if (xs == 0.0f) {                    /* log-uniform 1e-6 .. 1e6, sign alternating */
+        for (int i = 0; i < 160; i++) {
+            float r = g_rn_rand() + 0.5f;               /* [0,1) */
+            x[i] = powf(10.0f, -6.0f + 12.0f * r) * ((i & 1) ? -1.0f : 1.0f);
+            w[i] = g_rn_rand() * ws;
+        }
+    } else if (xs > 1000.0f) {          /* per-block magnitude walk, 1e-3 .. 1e3 */
+        for (int i = 0; i < 160; i++) {
+            float r = g_rn_rand() + 0.5f;
+            int blk = i / 32;
+            x[i] = powf(10.0f, (float)(blk * 3 - 3)) * (0.5f + r);
+            w[i] = g_rn_rand() * ws;
+        }
+    } else {
+        for (int i = 0; i < 160; i++) { x[i] = g_rn_rand() * xs; w[i] = g_rn_rand() * ws; }
+    }
+    rmsnorm(a, x, w, n, eps);
+    m_rmsnorm(b, x, w, n, eps);
+    int bad = 0, first = -1;
+    for (int i = 0; i < n; i++)
+        if (!(a[i] == b[i]) && !(isnan(a[i]) && isnan(b[i]))) { if (first < 0) first = i; bad++; }
+    cases++;
+    printf("  case %2d %-14s n=%-5d eps=%-8g scale x*%-6g w*%-6g -> %s",
+           cases, tag, n, (double)eps, (double)xs, (double)ws,
+           bad ? "MISMATCH" : "ok");
+    if (bad) { fails++; printf("  (%d bad, first at %d: asm=%.9g model=%.9g)",
+                               bad, first, (double)a[first], (double)b[first]); }
+    printf("\n");
+}
+
 int main(void)
 {
     for (int i = 0; i < 256; i++) b2t[i] = (uint32_t)i + 100;   /* 'a'->197 ... */
@@ -614,6 +684,25 @@ int main(void)
       for (int k = 0; k < 60; k++) big[2 + k] = (char)('0' + (k % 10));
       big[62] = 0;
       text("digits-after-text", big, 200); }
+
+    /* --- rmsnorm: bit-exact against the model of the x86 accumulator split --- */
+    rn_case("dim-32",    32,   1e-6f,  1.0f, 1.0f);
+    rn_case("dim-64",    64,   1e-6f,  1.0f, 1.0f);
+    rn_case("dim-96",    96,   1e-6f,  1.0f, 1.0f);
+    rn_case("dim-128",  128,   1e-6f,  1.0f, 1.0f);
+    rn_case("dim-160",  160,   1e-6f,  1.0f, 1.0f);
+    rn_case("eps-zero",  64,   0.0f,   1.0f, 1.0f);
+    rn_case("eps-half",  64,   0.5f,   1.0f, 1.0f);
+    rn_case("small-x",   64,   1e-6f,  1e-3f, 1.0f);
+    rn_case("big-x",     64,   1e-6f,  100.0f, 1.0f);
+    rn_case("w-random",  64,   1e-6f,  1.0f, 3.7f);
+    /* wide dynamic range: the accumulator grouping only shows up when the partial sums
+     * span exponents, so a uniform [-0.5,0.5) input never separates them (measured: the
+     * grouping change moves the sum in 27% of random wide inputs and in 0% of these) */
+    rn_case("logwide",   160,  1e-6f,  0.0f, 1.0f);
+    rn_case("blkwide",   160,  1e-6f,  2000.0f, 1.0f);
+    rn_case("ragged-33", 33,   1e-6f,  1.0f, 1.0f);
+    rn_case("ragged-65", 65,   1e-6f,  1.0f, 1.0f);
 
     /* --- hv_expf against its own model, with libm reported alongside --- */
     ex("zero", 0.0f);

@@ -3650,3 +3650,144 @@ hv_expf:
     .double 0.00833333333333333333
 .Lhe_inv720:
     .double 0.00138888888888888889
+
+    .text
+    .balign 4
+
+/* ============================================================================
+ * void rmsnorm(float *out x0, const float *x x1, const float *w x2, int n w3, float eps s0)
+ * x86 src/zapp_llm.asm:797 -- out[i] = x[i] * w[i] / sqrt(mean(x^2) + eps).
+ *
+ * Two things decide the shape of this port.  (1) Bit-exactness of the sum: the x86 keeps
+ * four 256-bit accumulators over 128-byte blocks, so the 32 squares of a block are split
+ * 8/8/8/8 and each half-accumulator adds its own lane in block order; the A64 needs the
+ * same 8 groups of 4 floats, in v16..v23.  (2) No frame: v16-v31 are caller-saved (only
+ * v8-v15 are callee-saved, fact #288) and there is no bl in the body, so the broadcast
+ * factor can park in v24 and the function is frameless.
+ * ------------------------------------------------------------------------- */
+    .globl rmsnorm
+rmsnorm:
+    /* void rmsnorm(float *out x0, const float *x x1, const float *w x2,
+     *              int n w3, float eps s0)
+     * x86 src/zapp_llm.asm:797.  out[i] = x[i] * w[i] / sqrt(mean(x^2) + eps).
+     *
+     * The x86 keeps four 256-bit accumulators (ymm1..ymm4) over 128-byte blocks, i.e. the
+     * 32 squares of a block are split 8/8/8/8 and each half-accumulator adds its own lane
+     * in block order.  Bit-exactness therefore needs the same 8 groups of 4 floats: they
+     * live in v16..v23.  v16-v31 are caller-saved (only v8-v15 are callee-saved, fact
+     * #288) and this function calls nothing, so there is NO frame at all -- the broadcast
+     * factor parks in v24.
+     *
+     * eps arrives in s0 and the sum also wants s0, so eps is copied out first: the x86
+     * says "; preserve xmm0=eps!" for exactly this reason. */
+    fmov    s4, s0                          /* eps out of the argument register */
+    movi    v16.4s, #0
+    movi    v17.4s, #0
+    movi    v18.4s, #0
+    movi    v19.4s, #0
+    movi    v20.4s, #0
+    movi    v21.4s, #0
+    movi    v22.4s, #0
+    movi    v23.4s, #0
+    mov     w4, w3                          /* zero-extend n (32-bit write clears the top) */
+    lsl     x4, x4, #2                      /* n_bytes = n * 4 */
+    mov     x6, x1                          /* x walk pointer */
+    add     x8, x1, x4                      /* end */
+    /* A64 LDR has no base+index+immediate form (that is the x86 [rsi+r8+32]), so the
+     * 128-byte block is walked with post-index offsets instead. */
+.Lrn_sum:
+    ldr     q0, [x6], #16
+    ldr     q1, [x6], #16
+    fmla    v16.4s, v0.4s, v0.4s
+    fmla    v17.4s, v1.4s, v1.4s
+    ldr     q0, [x6], #16
+    ldr     q1, [x6], #16
+    fmla    v18.4s, v0.4s, v0.4s
+    fmla    v19.4s, v1.4s, v1.4s
+    ldr     q0, [x6], #16
+    ldr     q1, [x6], #16
+    fmla    v20.4s, v0.4s, v0.4s
+    fmla    v21.4s, v1.4s, v1.4s
+    ldr     q0, [x6], #16
+    ldr     q1, [x6], #16
+    fmla    v22.4s, v0.4s, v0.4s
+    fmla    v23.4s, v1.4s, v1.4s
+    cmp     x6, x8
+    b.lo    .Lrn_sum
+
+    /* vaddps ymm1,ymm1,ymm2 / ymm3,ymm3,ymm4 / ymm5,ymm1,ymm3, then vextractf128 + vaddps
+     * for the 256->128 fold.  Each fadd below is one lane-wise step of that tree. */
+    fadd    v0.4s, v16.4s, v18.4s           /* ymm1+ymm2, low half  */
+    fadd    v1.4s, v17.4s, v19.4s           /* ymm1+ymm2, high half */
+    fadd    v2.4s, v20.4s, v22.4s           /* ymm3+ymm4, low half  */
+    fadd    v3.4s, v21.4s, v23.4s           /* ymm3+ymm4, high half */
+    fadd    v0.4s, v0.4s, v2.4s             /* ymm5, low half  */
+    fadd    v1.4s, v1.4s, v3.4s             /* ymm5, high half */
+    fadd    v0.4s, v0.4s, v1.4s             /* t[0..3] */
+
+    /* Horizontal sum.  The x86 spells it vmovshdup/vaddps/vmovhlps/vaddss; the codebase's
+     * own statement of the intent is shared/math.asm:34 -- "HSUM4 v, t : v.lane0 =
+     * (v0+v1)+(v2+v3) (same adds, same order as 2x haddps)" -- which is also the fold the
+     * already-ported rmsnorm_avx2 in shared/arm64/math.S uses.  faddp realizes the two
+     * pairwise adds, the scalar fadd the last one, so the order is identical. */
+    faddp   v0.4s, v0.4s, v0.4s             /* v0[0] = t0+t1, v0[1] = t2+t3 */
+    mov     s1, v0.s[1]
+    mov     s0, v0.s[0]
+    fadd    s0, s0, s1                      /* sum(x^2) */
+
+    scvtf   s2, w3                          /* (float)n -- the x86 converts ecx, 32-bit */
+    fdiv    s0, s0, s2                      /* mean(x^2) */
+    fadd    s0, s0, s4                      /* + eps */
+    fsqrt   s0, s0                          /* rms */
+    fmov    s2, #1.0
+    fdiv    s2, s2, s0                      /* inv = 1 / rms */
+    dup     v24.4s, v2.s[0]                 /* broadcastss */
+
+    mov     x6, x1                          /* restart the x walk */
+    mov     x7, x0                          /* out walk */
+    mov     x5, x2                          /* w walk */
+.Lrn_scale:
+    ldr     q0, [x6], #16
+    ldr     q1, [x6], #16
+    ldr     q2, [x6], #16
+    ldr     q3, [x6], #16
+    ldr     q4, [x6], #16
+    ldr     q5, [x6], #16
+    ldr     q6, [x6], #16
+    ldr     q7, [x6], #16
+    fmul    v0.4s, v0.4s, v24.4s            /* x * inv ... */
+    fmul    v1.4s, v1.4s, v24.4s
+    fmul    v2.4s, v2.4s, v24.4s
+    fmul    v3.4s, v3.4s, v24.4s
+    fmul    v4.4s, v4.4s, v24.4s
+    fmul    v5.4s, v5.4s, v24.4s
+    fmul    v6.4s, v6.4s, v24.4s
+    fmul    v7.4s, v7.4s, v24.4s
+    ldr     q16, [x5], #16                  /* ... then * w, in the source's order */
+    ldr     q17, [x5], #16
+    ldr     q18, [x5], #16
+    ldr     q19, [x5], #16
+    ldr     q20, [x5], #16
+    ldr     q21, [x5], #16
+    ldr     q22, [x5], #16
+    ldr     q23, [x5], #16
+    fmul    v0.4s, v0.4s, v16.4s
+    fmul    v1.4s, v1.4s, v17.4s
+    fmul    v2.4s, v2.4s, v18.4s
+    fmul    v3.4s, v3.4s, v19.4s
+    fmul    v4.4s, v4.4s, v20.4s
+    fmul    v5.4s, v5.4s, v21.4s
+    fmul    v6.4s, v6.4s, v22.4s
+    fmul    v7.4s, v7.4s, v23.4s
+    str     q0, [x7], #16
+    str     q1, [x7], #16
+    str     q2, [x7], #16
+    str     q3, [x7], #16
+    str     q4, [x7], #16
+    str     q5, [x7], #16
+    str     q6, [x7], #16
+    str     q7, [x7], #16
+    cmp     x6, x8
+    b.lo    .Lrn_scale
+    ret
+    .size rmsnorm, .-rmsnorm

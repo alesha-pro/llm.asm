@@ -12,7 +12,7 @@
 set -u
 D="$(cd "$(dirname "$0")" && pwd)"
 T="$(mktemp -d)"; trap 'rm -rf "$T"' EXIT
-MUTS="signed_rank no_rescan clamp64 no_clamp fence_nowindow letter_narrow space_narrow dp_no_clamp nd_no_lastnl nd_cap61 nd_punct57 nd_apos3_len te_think_id te_digit_cap te_nd_terminator rope_even_odd rope_odd_src rope_stride tz_no_bos tz_no_count tz_ready he_no_underflow he_no_clamp_hi he_round he_k_bias he_sign he_fcmp_const"
+MUTS="signed_rank no_rescan clamp64 no_clamp fence_nowindow letter_narrow space_narrow dp_no_clamp nd_no_lastnl nd_cap61 nd_punct57 nd_apos3_len te_think_id te_digit_cap te_nd_terminator rope_even_odd rope_odd_src rope_stride tz_no_bos tz_no_count tz_ready he_no_underflow he_no_clamp_hi he_round he_k_bias he_sign he_fcmp_const rn_acc_swap rn_fold_pair rn_no_eps rn_div_swap rn_no_sqrt rn_scale_w_group rn_inv_lane"
 rc=0
 NCASE=0
 

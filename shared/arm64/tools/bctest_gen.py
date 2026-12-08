@@ -21,7 +21,7 @@ DEFAULT_FNS = ["bpe_lookup_merge", "bpe_encode_chunk", "has_closing_fence",
                "z_is_letter_al", "z_is_space_al", "z_tolower_al",
                "zapp_llm_decode_piece", "llm_memcpy", "bpe_encode_nondigit_span",
                "bpe_encode_text", "llm_strlen", "llm_strncmp",
-               "apply_rope_head_avx2", "zapp_llm_tokenize_raw", "hv_expf"]
+               "apply_rope_head_avx2", "zapp_llm_tokenize_raw", "hv_expf", "rmsnorm"]
 
 # name: (anchor, replacement, what is broken, expected number of anchor occurrences)
 MUTS = {
@@ -91,6 +91,27 @@ MUTS = {
                       "the sign test for the +-0.5 rounding nudge is inverted", 1),
     "he_fcmp_const": ("    fcmp    s0, s1", "    fcmp    s0, s2",
                       "the underflow gate compares against +88 instead of -88", 1),
+    "rn_acc_swap":   ("    fmla    v16.4s, v0.4s, v0.4s", "    fmla    v18.4s, v0.4s, v0.4s",
+                      "the first two accumulator groups trade places: the per-lane addition "
+                      "order no longer matches the x86's ymm1/ymm2 split", 1),
+    "rn_fold_pair":  ("    faddp   v0.4s, v0.4s, v0.4s", "    fadd    v0.4s, v0.4s, v0.4s",
+                      "the horizontal sum loses its pairwise structure (t0+t1)+(t2+t3)", 1),
+    "rn_no_eps":     ("    fadd    s0, s0, s4", "    fadd    s0, s0, s0",
+                      "eps is never added: the mean is doubled instead", 1),
+    "rn_div_swap":   ("    fdiv    s0, s0, s2", "    fdiv    s0, s2, s0",
+                      "mean(x^2) becomes n/sum(x^2)", 1),
+    "rn_no_sqrt":    ("    fsqrt   s0, s0", "    nop",
+                      "the sqrt is dropped: inv becomes 1/(mean+eps)", 1),
+    # NOTE: an earlier rn_scale_order swapped the *operands* of one fmul, and FMUL is
+    # commutative in IEEE-754, so it could never be caught.  The multiply ORDER
+    # ((x*inv)*w, not (x*w)*inv) is pinned by the model instead: measured, the two orders
+    # differ in 71268/200000 random pairs, and the model uses the source's order and
+    # matches bit-exactly.  These two mutations pin the lane-group wiring instead.
+    "rn_scale_w_group":("    fmul    v0.4s, v0.4s, v16.4s", "    fmul    v0.4s, v0.4s, v17.4s",
+                      "output group 0 is scaled by weight group 1: the x/w/out lane groups "
+                      "no longer line up", 1),
+    "rn_inv_lane":   ("    dup     v24.4s, v2.s[0]", "    dup     v24.4s, v3.s[0]",
+                      "the broadcast takes a stale fold intermediate instead of inv", 1),
 }
 
 lines = open(ASM).read().split("\n")
