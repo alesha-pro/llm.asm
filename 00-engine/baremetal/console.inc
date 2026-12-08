@@ -803,6 +803,9 @@ report_gop:
     field k_owner,[gop_owner]
     jmp nl
 report_payload:
+%ifdef GPU_TARGET_POLARIS
+    ret                         ; microcode is linked in; no ESP payloads
+%endif
     lea r12,[payloads]
     mov r13d,2
 .loop:
@@ -850,8 +853,17 @@ report_pat:
     mov rax,cr3
     call hex
     say k_xcr
+%ifdef GPU_TARGET_POLARIS
+    xor eax,eax
+    mov rdx,cr4
+    bt edx,18                   ; xgetbv #UDs without CR4.OSXSAVE
+    jnc .no_xsave
+%endif
     xor ecx,ecx
     xgetbv
+%ifdef GPU_TARGET_POLARIS
+.no_xsave:
+%endif
     call hex
     mov eax,1
     cpuid
@@ -957,9 +969,11 @@ guest_test:
     call hex
     call nl
     int3
+%ifndef GPU_TARGET_POLARIS
     call firmware_radix_test
     test eax,eax
     jz .bad
+%endif
     call shared_selftest
     test eax,eax
     jnz .bad
