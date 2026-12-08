@@ -2707,11 +2707,17 @@ z_is_space_al:
 
     .globl z_tolower_al
 z_tolower_al:
-    cmp     w0, #0x41
+    and     w9, w0, #0xff               /* the source compares *al* and adds to *al*:
+                                         * a caller's garbage above bit 7 must not steer
+                                         * the range test, but must survive the add.
+                                         * Verified by shared/arm64/tools/bctest.sh
+                                         * (case 0x141 -> 0x161), mutation
+                                         * letter_narrow for the sibling predicate. */
+    cmp     w9, #0x41
     b.lo    .Lzt_done
-    cmp     w0, #0x5a
+    cmp     w9, #0x5a
     b.hi    .Lzt_done
-    add     w0, w0, #32               /* no narrowing: see the note above */
+    add     w0, w0, #32
 .Lzt_done:
     ret
     .size z_tolower_al, .-z_tolower_al
