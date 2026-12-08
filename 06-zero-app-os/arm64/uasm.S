@@ -4449,6 +4449,13 @@ u_out_pos:          .space 8
 tmp_int:            .space 8
 mem_reg:            .space 1
 u_mem_sex:          .space 1
+    /* The two one-byte variables above leave the running address at 66 mod 8, so
+     * without this the pointer below and the 32-bit counters after it are all
+     * unaligned: uasm.S only reaches them through adrp/add and never noticed, but
+     * a `ldr w?, [x?, :lo12:sym]` from another object cannot be encoded at all
+     * (ld: relocation truncated to fit: R_AARCH64_LDST32_ABS_LO12_NC), and an
+     * unaligned LDR is a hazard on the A72 once alignment checking is on. */
+    .balign 8
 g_uasm_err_msg:     .space 8
 g_uasm_err_line:    .space 4
 g_uasm_n_labels:    .space 4

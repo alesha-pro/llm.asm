@@ -6,6 +6,18 @@
     .set FB_HEIGHT, 768
     .set FB_BPP, 32
     .set FB_STRIDE, 4096
+    .set USER_ABI_VA, 268435456
+    .set USER_INPUT_VA, 268435520
+    .set USER_CODE_VA, 268500992
+    .set USER_CODE_PAGES, 16
+    .set USER_CODE_MAX, 65536
+    .set USER_TRAMP_VA, 268566528
+    .set USER_DATA_VA, 269484032
+    .set USER_DATA_PAGES, 256
+    .set USER_STACK_VA, 271581184
+    .set USER_STACK_PAGES, 16
+    .set USER_STACK_TOP_VA, 271646720
+    .set USER_FB_VA, 536870912
     .set ABI_FB_PTR, 0
     .set ABI_STRIDE, 8
     .set ABI_TICKS_MS, 16
@@ -21,6 +33,26 @@
     .set INP_LAST_SCANCODE, 24
     .set INP_KEY_SEQ, 28
     .set INP_KEYS, 32
+    .set SB_REASON_EXIT, 0
+    .set SB_REASON_FAULT, 1
+    .set SB_REASON_TIMEOUT, 2
+    .set SB_REASON_ABORT, 3
+    .set SBR_REASON, 0
+    .set SBR_VEC, 8
+    .set SBR_ERR, 16
+    .set SBR_RIP, 24
+    .set SBR_CR2, 32
+    .set SBR_RSP, 40
+    .set SBR_RFLAGS, 48
+    .set SBR_EXIT_CODE, 56
+    .set SBR_TICKS_MS, 64
+    .set SBR_RAX, 72
+    .set SBR_RBX, 80
+    .set SBR_RCX, 88
+    .set SBR_RDX, 96
+    .set SBR_RSI, 104
+    .set SBR_RDI, 112
+    .set SBR_SIZE, 120
     .set FB160_WIDTH, 160
     .set FB160_HEIGHT, 120
     .set FB160_STRIDE, 640
@@ -29,6 +61,8 @@
     .set FB160_SCALE, 6
     .set FB160_OFF_X, 32
     .set FB160_OFF_Y, 40
+    .set USER_FB160_VA, 541065216
+    .set USER_TRAMP160_VA, 268566544
     .set FBC_COLS, 124
     .set FBC_ROWS, 44
     .set FBC_ORIGIN_X, 12
@@ -44,6 +78,7 @@
     .set VIEW_Y, 72
     .set VIEW_W, 640
     .set VIEW_H, 480
+    .set MAX_MAPPED_PA, 12884901888
     .set ZAPP_PATCH_MAX_LINES, 1024
     .set ZAPP_PATCH_MAX_BLOCKS, 64
     .set PB_START, 0
@@ -60,3 +95,21 @@
     .set SC_PROMPT_TOKS, 32
     .set SC_GEN_TOKS, 36
     .set SC_SIZE, 48
+    .set RUN_OK, 0
+    .set RUN_ABORT, 1
+    .set RUN_ASM_ERR, 2
+    .set RUN_FAULT, 3
+    .set RUN_TIMEOUT, 4
+    .set RUN_VISUAL_ERR, 5
+    .set RO_STATUS, 0
+    .set RO_FRAMES, 4
+    .set RO_LINE, 8
+    .set RO_NONBG, 12
+    .set RO_COLORS, 16
+    .set RO_VEC, 24
+    .set RO_RIP, 32
+    .set RO_CR2, 40
+    .set RO_ERR, 48
+    .set RO_OBS, 56
+    .set RO_SHORT_HUD, 312
+    .set RO_SIZE, 496

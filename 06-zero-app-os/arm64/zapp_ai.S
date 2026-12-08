@@ -2189,3 +2189,426 @@ build_repair_prompt:
     ldp   x19, x20, [sp], #96
     ret
     .size build_repair_prompt, .-build_repair_prompt
+
+/* ============================================================================
+ * batch B7: SECTION 4A, the monitored Ring-3 execution and its forensics.
+ * ==========================================================================*/
+
+/* void sandbox_reset_160(void)                                        x86 sandbox.asm:322
+ * Clears the 160x120 framebuffer and the user data page set, then makes the
+ * freshly assembled code fetchable.  The x86 reloads cr3 for that; on AArch64 the
+ * pages are already mapped identity, so what is actually required is cleaning the
+ * data cache and invalidating the instruction cache over the code buffer: the
+ * Cortex-A72 has separate L1 I and D caches and does not keep them coherent for
+ * self-modifying code (QEMU's TCG papers over this, real Pi4 silicon does not).
+ * DC CVAU + IC IVAU by address, then DSB ISH + ISB, is the ARMv8 sequence for it. */
+    .globl sandbox_reset_160
+    .type  sandbox_reset_160, @function
+sandbox_reset_160:
+    stp   x19, x20, [sp, #-32]!
+    stp   x21, x30, [sp, #16]          /* it calls: RETRO #281 */
+    adrp  x19, g_fb160_buf
+    add   x19, x19, :lo12:g_fb160_buf
+    mov   x0, x19
+    mov   x1, xzr
+    ldr   x2, =(FB160_PAGES * 4096)
+    bl    zapp_memset
+    adrp  x20, g_user_data_buf
+    add   x20, x20, :lo12:g_user_data_buf
+    mov   x0, x20
+    mov   x1, xzr
+    ldr   x2, =(USER_DATA_PAGES * 4096)
+    bl    zapp_memset
+
+    adrp  x21, g_user_code_buf
+    add   x21, x21, :lo12:g_user_code_buf
+    ldr   x1, =(USER_CODE_PAGES * 4096)
+    add   x1, x21, x1
+1:  dc    cvau, x21
+    ic    ivau, x21
+    add   x21, x21, #64
+    cmp   x21, x1
+    b.lt  1b
+    dsb   ish
+    isb
+    ldp   x21, x30, [sp, #16]
+    ldp   x19, x20, [sp], #32
+    ret
+    .size sandbox_reset_160, .-sandbox_reset_160
+
+/* static void run160_monitored(src, len, max_frames, hud_ok_title,
+ *                              check_visual, RunOutcome *out)     x86 zapp_ai.asm:2904
+ * x0..x5 positionally.  Frame 224: [0..119] the SandboxResult the x86 keeps at
+ * rsp+16, scalars at 120..143, callee saves at 144..175 (well inside the LDP
+ * plus-512 window, RETRO #319).  x19 src, x20 len, x21 out, x22 frame,
+ * x23 input5, x24/x25 scratch held across calls -- the printf family preserves
+ * x19-x28 as of dfb553d, so none of them needs a memory slot here. */
+    .globl run160_monitored
+    .type  run160_monitored, @function
+run160_monitored:
+    sub   sp, sp, #224
+    stp   x19, x20, [sp, #144]        /* the pairs are 16 bytes apart: an stp writes
+                                      * two registers, so 144/152/160/168 (spaced by
+                                      * 8) had every later pair landing on the
+                                      * previous pair's second slot -- caught by the
+                                      * frame slot map the same round this function
+                                      * was written, before any test exercised it */
+    stp   x21, x22, [sp, #160]
+    stp   x23, x24, [sp, #176]
+    stp   x25, x30, [sp, #192]
+    mov   x19, x0
+    mov   x20, x1
+    mov   x21, x5
+    str   w2, [sp, #128]                /* max_frames */
+    str   x3, [sp, #120]                /* hud_ok_title */
+    str   w4, [sp, #132]                /* check_visual */
+    str   wzr, [sp, #136]               /* nb */
+    str   wzr, [sp, #140]               /* nc */
+
+    mov   x0, x21
+    mov   x1, xzr
+    ldr   x2, =RO_SIZE
+    bl    zapp_memset
+
+    mov   x0, x19
+    mov   x1, x20
+    adrp  x2, g_user_code_buf
+    add   x2, x2, :lo12:g_user_code_buf
+    ldr   w3, =USER_CODE_MAX
+    bl    uasm_assemble
+    cmp   x0, #0
+    b.ge  .Lr1m_ok
+
+    /* assembly error */
+    mov   w8, #RUN_ASM_ERR
+    str   w8, [x21, #RO_STATUS]
+    adrp  x8, g_uasm_err_line
+    ldr   w8, [x8, :lo12:g_uasm_err_line]
+    str   w8, [x21, #RO_LINE]
+    adrp  x9, g_uasm_err_msg
+    ldr   x24, [x9, :lo12:g_uasm_err_msg]
+    cbnz  x24, .Lr1m_emsg
+    adrp  x24, str_syntax_err
+    add   x24, x24, :lo12:str_syntax_err
+.Lr1m_emsg:
+    add   x0, x21, #RO_OBS
+    mov   w1, #256
+    adrp  x2, str_uasm_err_obs
+    add   x2, x2, :lo12:str_uasm_err_obs
+    ldr   w3, [x21, #RO_LINE]
+    mov   x4, x24
+    bl    zapp_snprintf
+    add   x0, x21, #RO_SHORT_HUD
+    mov   w1, #180
+    adrp  x2, str_uasm_err_hud
+    add   x2, x2, :lo12:str_uasm_err_hud
+    ldr   w3, [x21, #RO_LINE]
+    mov   x4, x24
+    bl    zapp_snprintf
+    b     .Lr1m_ret
+
+.Lr1m_ok:
+    mov   x25, x0                       /* the byte count, ai_printf's 2nd argument */
+    adrp  x0, str_uasm_ok
+    add   x0, x0, :lo12:str_uasm_ok
+    mov   x1, x25
+    adrp  x2, g_uasm_n_insns
+    ldr   w2, [x2, :lo12:g_uasm_n_insns]
+    bl    ai_printf
+
+    adrp  x8, g_split_mode
+    ldr   w8, [x8, :lo12:g_split_mode]
+    cbz   w8, .Lr1m_full
+    mov   w0, #VIEW_X
+    mov   w1, #VIEW_Y
+    mov   w2, #VIEW_W
+    mov   w3, #VIEW_H
+    ldr   w4, =0x00070B12
+    bl    fb_fill_rect
+    adrp  x0, str_live_ring3
+    add   x0, x0, :lo12:str_live_ring3
+    ldr   w1, =0x0038EF7D
+    ldr   w2, =0x00123828
+    ldr   w3, =0x0055FFAA
+    bl    ui_set_viewport_state
+    b     .Lr1m_start
+.Lr1m_full:
+    ldr   w0, =0x000A0E14
+    bl    fb_clear_app
+
+.Lr1m_start:
+    bl    sandbox_reset_160
+    bl    ps2_flush_keys
+    ldr   w0, =0x00123828
+    ldr   w1, =0x0055FFAA
+    ldr   x2, [sp, #120]
+    bl    fb_draw_hud_bar
+    mov   w22, wzr                      /* frame */
+
+.Lr1m_loop:
+    ldr   w8, [sp, #128]
+    cbz   w8, .Lr1m_run
+    cmp   w22, w8
+    b.ge  .Lr1m_done
+.Lr1m_run:
+    bl    ps2_sample_input5
+    mov   w23, w0
+    adrp  x8, g_esc_pressed
+    ldrb  w8, [x8, :lo12:g_esc_pressed]
+    cbnz  w8, .Lr1m_abort
+    adrp  x8, g_abi_page
+    add   x8, x8, :lo12:g_abi_page
+    ldrb  w8, [x8, #0x70]
+    cbnz  w8, .Lr1m_abort
+
+    /* ticks_ms = (frame * 1000) / 60, unsigned as on x86 */
+    uxtw  x9, w22
+    ldr   x10, =1000
+    mul   x9, x9, x10
+    ldr   x10, =60
+    udiv  x9, x9, x10
+    mov   x0, x9
+    mov   w1, w23
+    ldr   w2, =150                      /* timeout_ms */
+    mov   x3, sp                        /* &res */
+    bl    sandbox_run_frame160
+
+    ldr   x8, [sp, #SBR_REASON]
+    cmp   x8, #SB_REASON_FAULT
+    b.eq  .Lr1m_fault
+    cmp   x8, #SB_REASON_TIMEOUT
+    b.eq  .Lr1m_timeout
+    cmp   x8, #SB_REASON_ABORT
+    b.eq  .Lr1m_abort
+
+    adrp  x0, g_fb160_buf
+    add   x0, x0, :lo12:g_fb160_buf
+    bl    fb_blit_160x120_6x
+    ldr   x8, [sp, #SBR_RAX]
+    cmp   x8, #1
+    b.ne  .Lr1m_midvis
+    add   w22, w22, #1
+    b     .Lr1m_done
+
+.Lr1m_midvis:
+    ldr   w8, [sp, #132]
+    cbz   w8, .Lr1m_delay
+    ldr   w8, [sp, #128]
+    cbnz  w8, .Lr1m_delay
+    cmp   w22, #59
+    b.ne  .Lr1m_delay
+    add   x0, sp, #136
+    add   x1, sp, #140
+    bl    compute_fb160_stats
+    ldr   w8, [sp, #136]
+    cmp   w8, #32
+    b.lo  .Lr1m_visfail
+    ldr   w9, [sp, #140]
+    cmp   w9, #2
+    b.hs  .Lr1m_delay
+.Lr1m_visfail:
+    bl    ps2_flush_keys
+    mov   w8, #RUN_VISUAL_ERR
+    str   w8, [x21, #RO_STATUS]
+    add   w9, w22, #1
+    str   w9, [x21, #RO_FRAMES]
+    ldr   w8, [sp, #136]
+    str   w8, [x21, #RO_NONBG]
+    ldr   w8, [sp, #140]
+    str   w8, [x21, #RO_COLORS]
+    b     .Lr1m_visfmt
+
+.Lr1m_delay:
+    ldr   w0, =4000
+    ldr   w8, [sp, #128]
+    cbnz  w8, .Lr1m_dodelay
+    ldr   w0, =16000
+.Lr1m_dodelay:
+    bl    pit_delay_us
+    add   w22, w22, #1
+    b     .Lr1m_loop
+
+.Lr1m_abort:
+    bl    ps2_flush_keys
+    mov   w8, #RUN_ABORT
+    str   w8, [x21, #RO_STATUS]
+    str   w22, [x21, #RO_FRAMES]
+    add   x0, sp, #136
+    add   x1, sp, #140
+    bl    compute_fb160_stats
+    ldr   w8, [sp, #136]
+    str   w8, [x21, #RO_NONBG]
+    ldr   w8, [sp, #140]
+    str   w8, [x21, #RO_COLORS]
+    b     .Lr1m_ret
+
+.Lr1m_done:
+    bl    ps2_flush_keys
+    mov   w8, #RUN_OK
+    str   w8, [x21, #RO_STATUS]
+    str   w22, [x21, #RO_FRAMES]
+    add   x0, sp, #136
+    add   x1, sp, #140
+    bl    compute_fb160_stats
+    ldr   w8, [sp, #136]
+    str   w8, [x21, #RO_NONBG]
+    ldr   w8, [sp, #140]
+    str   w8, [x21, #RO_COLORS]
+    ldr   w8, [sp, #132]
+    cbz   w8, .Lr1m_ret                   /* check_visual off */
+    ldr   w8, [x21, #RO_NONBG]
+    cmp   w8, #32
+    b.lo  .Lr1m_postvis
+    ldr   w8, [x21, #RO_COLORS]
+    cmp   w8, #2
+    b.hs  .Lr1m_ret
+.Lr1m_postvis:
+    mov   w8, #RUN_VISUAL_ERR
+    str   w8, [x21, #RO_STATUS]
+.Lr1m_visfmt:
+    add   x0, x21, #RO_OBS
+    mov   w1, #256
+    adrp  x2, str_vis_obs
+    add   x2, x2, :lo12:str_vis_obs
+    ldr   w3, [x21, #RO_NONBG]
+    ldr   w4, [x21, #RO_COLORS]
+    bl    zapp_snprintf
+    add   x0, x21, #RO_SHORT_HUD
+    mov   w1, #180
+    adrp  x2, str_vis_hud
+    add   x2, x2, :lo12:str_vis_hud
+    ldr   w3, [x21, #RO_NONBG]
+    ldr   w4, [x21, #RO_COLORS]
+    bl    zapp_snprintf
+    b     .Lr1m_ret
+
+.Lr1m_fault:
+    bl    ps2_flush_keys
+    mov   w8, #RUN_FAULT
+    str   w8, [x21, #RO_STATUS]
+    str   w22, [x21, #RO_FRAMES]
+    ldr   x8, [sp, #SBR_VEC]
+    str   x8, [x21, #RO_VEC]
+    ldr   x8, [sp, #SBR_RIP]
+    str   x8, [x21, #RO_RIP]
+    ldr   x8, [sp, #SBR_CR2]
+    str   x8, [x21, #RO_CR2]
+    ldr   x8, [sp, #SBR_ERR]
+    str   x8, [x21, #RO_ERR]
+    /* line = the RIP is inside the user code window ? uasm_lookup_line(rip - base) */
+    ldr   x0, [x21, #RO_RIP]
+    ldr   x1, =USER_CODE_VA
+    cmp   x0, x1
+    b.lo  .Lr1m_flt_ok
+    sub   x0, x0, x1
+    bl    uasm_lookup_line
+    b     1f
+.Lr1m_flt_ok:
+    mov   w0, wzr
+1:  str   w0, [x21, #RO_LINE]
+    ldr   x0, [x21, #RO_VEC]
+    bl    exc_name
+    mov   x24, x0
+    ldr   x8, [x21, #RO_VEC]
+    cmp   x8, #14
+    b.eq  .Lr1m_pf
+    cmp   x8, #13
+    b.eq  .Lr1m_gp
+    add   x0, x21, #RO_OBS
+    mov   w1, #256
+    adrp  x2, str_exc_obs
+    add   x2, x2, :lo12:str_exc_obs
+    mov   x3, x24
+    ldr   x4, [x21, #RO_RIP]
+    ldr   w5, [x21, #RO_LINE]
+    mov   x6, x22                       /* the 7th argument: on x86 a stack slot,
+                                        * on A64 simply x6 (fact #305) */
+    bl    zapp_snprintf
+    add   x0, x21, #RO_SHORT_HUD
+    mov   w1, #180
+    adrp  x2, str_exc_hud
+    add   x2, x2, :lo12:str_exc_hud
+    mov   x3, x24
+    ldr   w4, [x21, #RO_LINE]
+    mov   w5, w22
+    bl    zapp_snprintf
+    b     .Lr1m_ret
+.Lr1m_pf:
+    add   x0, x21, #RO_OBS
+    mov   w1, #256
+    adrp  x2, str_pf_obs
+    add   x2, x2, :lo12:str_pf_obs
+    ldr   x3, [x21, #RO_RIP]
+    ldr   w4, [x21, #RO_LINE]
+    mov   w5, w22
+    ldr   x6, [x21, #RO_CR2]            /* 7th and 8th arguments ride in x6/x7 */
+    ldr   x7, [x21, #RO_ERR]
+    bl    zapp_snprintf
+    add   x0, x21, #RO_SHORT_HUD
+    mov   w1, #180
+    adrp  x2, str_pf_hud
+    add   x2, x2, :lo12:str_pf_hud
+    ldr   w3, [x21, #RO_LINE]
+    ldr   x4, [x21, #RO_CR2]
+    bl    zapp_snprintf
+    b     .Lr1m_ret
+.Lr1m_gp:
+    add   x0, x21, #RO_OBS
+    mov   w1, #256
+    adrp  x2, str_gp_obs
+    add   x2, x2, :lo12:str_gp_obs
+    ldr   x3, [x21, #RO_RIP]
+    ldr   w4, [x21, #RO_LINE]
+    mov   w5, w22
+    ldr   x6, [x21, #RO_ERR]
+    bl    zapp_snprintf
+    add   x0, x21, #RO_SHORT_HUD
+    mov   w1, #180
+    adrp  x2, str_gp_hud
+    add   x2, x2, :lo12:str_gp_hud
+    ldr   w3, [x21, #RO_LINE]
+    ldr   x4, [x21, #RO_ERR]
+    bl    zapp_snprintf
+    b     .Lr1m_ret
+
+.Lr1m_timeout:
+    bl    ps2_flush_keys
+    mov   w8, #RUN_TIMEOUT
+    str   w8, [x21, #RO_STATUS]
+    str   w22, [x21, #RO_FRAMES]
+    ldr   x8, [sp, #SBR_RIP]
+    str   x8, [x21, #RO_RIP]
+    ldr   x0, [x21, #RO_RIP]
+    ldr   x1, =USER_CODE_VA
+    cmp   x0, x1
+    b.lo  .Lr1m_to_ok
+    sub   x0, x0, x1
+    bl    uasm_lookup_line
+    b     1f
+.Lr1m_to_ok:
+    mov   w0, wzr
+1:  str   w0, [x21, #RO_LINE]
+    add   x0, x21, #RO_OBS
+    mov   w1, #256
+    adrp  x2, str_to_obs
+    add   x2, x2, :lo12:str_to_obs
+    mov   w3, w22
+    ldr   x4, [x21, #RO_RIP]
+    mov   w5, w0
+    bl    zapp_snprintf
+    add   x0, x21, #RO_SHORT_HUD
+    mov   w1, #180
+    adrp  x2, str_to_hud
+    add   x2, x2, :lo12:str_to_hud
+    ldr   w3, [x21, #RO_LINE]
+    mov   w4, w22
+    bl    zapp_snprintf
+
+.Lr1m_ret:
+    ldp   x25, x30, [sp, #192]
+    ldp   x23, x24, [sp, #176]
+    ldp   x21, x22, [sp, #160]
+    ldp   x19, x20, [sp, #144]
+    add   sp, sp, #224
+    ret
+    .size run160_monitored, .-run160_monitored
