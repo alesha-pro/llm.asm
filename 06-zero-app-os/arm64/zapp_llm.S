@@ -1175,9 +1175,9 @@ pack_x_worker:
     stp     x27, x28, [sp, #64]
     str     x30, [sp, #80]
     stp     q8, q9, [sp, #96]
-    stp     q10, q11, [sp, #112]
-    stp     q12, q13, [sp, #128]
-    stp     q14, q15, [sp, #144]
+    stp     q10, q11, [sp, #128]
+    stp     q12, q13, [sp, #160]
+    stp     q14, q15, [sp, #192]
     mov     x19, x2
     ldr     w8, [x19, #PKX_COLS]
     lsr     w8, w8, #3
@@ -1302,9 +1302,9 @@ pack_x_worker:
     add     x20, x20, #1
     b       .Lpkx_k8
 .Lpkx_done:
-    ldp     q14, q15, [sp, #144]
-    ldp     q12, q13, [sp, #128]
-    ldp     q10, q11, [sp, #112]
+    ldp     q14, q15, [sp, #192]
+    ldp     q12, q13, [sp, #160]
+    ldp     q10, q11, [sp, #128]
     ldp     q8, q9, [sp, #96]
     ldr     x30, [sp, #80]
     ldp     x27, x28, [sp, #64]
@@ -1775,8 +1775,12 @@ transformer_forward:
  * callee-saved x19/x20 across the 8-iteration loop.  Frame 32. */
     .globl dequant_8blocks_q8_0_avx2
 dequant_8blocks_q8_0_avx2:
-    stp     x19, x20, [sp, #-32]!
+    stp     x19, x20, [sp, #-144]!
     str     x30, [sp, #16]
+    stp     q8, q9, [sp, #32]
+    stp     q10, q11, [sp, #64]
+    stp     q12, q13, [sp, #96]
+    str     q14, [sp, #128]
     mov     x19, x0
     mov     x20, x1
     mov     w8, #8
@@ -1822,8 +1826,12 @@ dequant_8blocks_q8_0_avx2:
     add     x20, x20, #128
     subs    w8, w8, #1
     b.ne    .Ldb_lp
+    ldr     q14, [sp, #128]
+    ldp     q12, q13, [sp, #96]
+    ldp     q10, q11, [sp, #64]
+    ldp     q8, q9, [sp, #32]
     ldr     x30, [sp, #16]
-    ldp     x19, x20, [sp], #32
+    ldp     x19, x20, [sp], #144
     ret
 
 /* ---------------------------------------------------------------------------
@@ -1896,12 +1904,14 @@ dequant_emb_row:
  *   (f16->f32 row)@2080, inv_sqrt_hd@2592, nt@2596. */
     .globl flash_attn_8heads_range
 flash_attn_8heads_range:
-    stp     x19, x20, [sp, #-96]!
+    stp     x19, x20, [sp, #-160]!
     stp     x21, x22, [sp, #16]
     stp     x23, x24, [sp, #32]
     stp     x25, x26, [sp, #48]
     stp     x27, x28, [sp, #64]
     stp     x29, x30, [sp, #80]
+    stp     q8, q9, [sp, #96]
+    stp     q10, q11, [sp, #128]
     sub     sp, sp, #2624
     mov     x19, x0                     /* q_group */
     mov     x20, x1                     /* k_base */
@@ -2093,12 +2103,14 @@ flash_attn_8heads_range:
     b.lt    .Lfa_tile
 .Lfa_ret:
     add     sp, sp, #2624
+    ldp     q10, q11, [sp, #128]
+    ldp     q8, q9, [sp, #96]
     ldp     x29, x30, [sp, #80]
     ldp     x27, x28, [sp, #64]
     ldp     x25, x26, [sp, #48]
     ldp     x23, x24, [sp, #32]
     ldp     x21, x22, [sp, #16]
-    ldp     x19, x20, [sp], #96
+    ldp     x19, x20, [sp], #160
     ret
 
 /* ---------------------------------------------------------------------------
@@ -2533,6 +2545,10 @@ decode_attn_run:
  * Cortex-A72 is fine. */
     .globl transpose8x8_store_strided
 transpose8x8_store_strided:
+    stp q8, q9, [sp, #-128]!
+    stp q10, q11, [sp, #32]
+    stp q12, q13, [sp, #64]
+    stp q14, q15, [sp, #96]
     zip1 v16.4s, v0.4s, v4.4s
     zip1 v17.4s, v2.4s, v6.4s
     zip2 v18.4s, v0.4s, v4.4s
@@ -2584,6 +2600,10 @@ transpose8x8_store_strided:
     stp q12, q13, [x0]
     add x0, x0, x1
     stp q14, q15, [x0]
+    ldp q14, q15, [sp, #96]
+    ldp q12, q13, [sp, #64]
+    ldp q10, q11, [sp, #32]
+    ldp q8, q9, [sp], #128
     ret
 
 
