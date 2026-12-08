@@ -20,7 +20,8 @@ ASM = os.path.join(ROOT, "06-zero-app-os", "arm64", "zapp_llm.S")
 DEFAULT_FNS = ["bpe_lookup_merge", "bpe_encode_chunk", "has_closing_fence",
                "z_is_letter_al", "z_is_space_al", "z_tolower_al",
                "zapp_llm_decode_piece", "llm_memcpy", "bpe_encode_nondigit_span",
-               "bpe_encode_text", "llm_strlen", "llm_strncmp"]
+               "bpe_encode_text", "llm_strlen", "llm_strncmp",
+               "apply_rope_head_avx2", "zapp_llm_tokenize_raw"]
 
 # name: (anchor, replacement, what is broken, expected number of anchor occurrences)
 MUTS = {
@@ -61,6 +62,20 @@ MUTS = {
                       "the digit run cap is 4 instead of 3: 1234 collapses into one chunk", 1),
     "te_nd_terminator": ("    b.ls    .Lte_nd_emit", "    b.ls    .Lte_nd_inc",
                       "a digit no longer closes the non-digit span", 1),
+    "rope_even_odd": ("    fmul    v6.2s, v1.2s, v2.2s", "    fmul    v6.2s, v0.2s, v2.2s",
+                      "the even-position output uses even_x instead of odd_x: the pair is "
+                      "never exchanged", 1),
+    "rope_odd_src":  ("    fmul    v7.2s, v0.2s, v3.2s", "    fmul    v7.2s, v1.2s, v3.2s",
+                      "the odd-position output starts from odd_x instead of even_x", 1),
+    "rope_stride":   ("    add     x5, x5, #16", "    add     x5, x5, #32",
+                      "the walk advances 32 bytes per 16-byte block: every other block of a "
+                      "128-float head is left untouched", 1),
+    "tz_no_bos":     ("    str     w9, [x2]", "    str     wzr, [x2]",
+                      "the BOS slot is written with zero instead of the header's id", 1),
+    "tz_no_count":   ("    add     w0, w0, #1", "    nop",
+                      "the BOS token is not counted in the return value", 1),
+    "tz_ready":      ("    cbz     w8, .Ltz_zero", "    cbnz    w8, .Ltz_zero",
+                      "the ready gate is inverted", 1),
 }
 
 lines = open(ASM).read().split("\n")

@@ -26,7 +26,7 @@ struct slot { uint32_t left, right, merged, rank; };
 static struct slot ht[CAP];
 static uint32_t b2t[256];
 static uint32_t hdr[32];   /* two fields matter: [HDR_CAP/4] and [HDR_VOCAB/4] */
-static char st[64];
+static char st[0x140] __attribute__((aligned(16)));  /* ST_READY lives at 0x120 */
 static uint32_t out_asm[256], out_model[256];
 
 extern int bpe_encode_chunk(const void *st, const unsigned char *bytes, int len,
@@ -177,6 +177,8 @@ static void chars(unsigned b)
 #define OFF_VPOOL 48
 #define HDR_VOCAB 32
 #define HDR_THINK 64                 /* HDR_THINK_START_ID = 0x40 */
+#define HDR_BOS   48                 /* HDR_BOS_ID = 0x30 */
+#define OFF_READY 0x120              /* ST_READY */
 extern int zapp_llm_decode_piece(const void *st, unsigned piece, int max_len, char *out);
 extern int bpe_encode_nondigit_span(const void *st, const unsigned char *s, int len,
                                    uint32_t *out, int max_out);
@@ -378,6 +380,69 @@ static void text(const char *tag, const char *t, int max_out)
     printf("\n");
 }
 
+/* ----------------------------------------------------------------- RoPE head ---- */
+/* model of src/zapp_llm.asm:863: the permute form, read from a copy exactly like the asm
+ * reads a whole 16-byte block before it stores */
+static void m_rope(float *v, const float *c, const float *s, int hd)
+{
+    float tmp[1024];
+    memcpy(tmp, v, (size_t)hd * sizeof(float));
+    for (int i = 0; i < hd; i++) {
+        /* the asm's FMUL rounds the sin product and its FMLA keeps the cos product
+         * unrounded, so the model has to say the same or the bits drift */
+        float t = tmp[i ^ 1] * s[i];
+        v[i] = __builtin_fmaf(tmp[i], c[i], t);     /* swap is within a 4-float lane */
+    }
+}
+extern void apply_rope_head_avx2(float *vec, const float *cos2, const float *sin2, int hd);
+static void rope(const char *tag, int hd)
+{
+    static float x[1024], a[1024], b[1024], cx[1024], sx[1024];
+    for (int i = 0; i < hd; i++) {
+        x[i]  = (float)i * 0.125f - 1.0f;
+        cx[i] = 1.0f + (float)i * 0.01f;
+        sx[i] = -0.5f + (float)i * 0.02f;
+    }
+    memcpy(a, x, sizeof x); memcpy(b, x, sizeof x);
+    apply_rope_head_avx2(a, cx, sx, hd);
+    m_rope(b, cx, sx, hd);
+    int bad = 0, first = -1;
+    for (int i = 0; i < hd; i++) if (a[i] != b[i]) { bad++; if (first < 0) first = i; }
+    cases++;
+    printf("  case %2d %-18s rope hd=%3d", cases, tag, hd);
+    if (bad) { fails++; printf("   MISMATCH %d/%d floats, first at %d: asm %g model %g",
+                               bad, hd, first, a[first], b[first]); }
+    printf("\n");
+}
+
+/* ------------------------------------------------------------- tokenizer entry ---- */
+extern int zapp_llm_tokenize_raw(const void *st, const char *raw, uint32_t *out, int max_ids);
+static uint32_t bos_id = 2;
+static int m_tokenize(const char *t, uint32_t *out, int max_ids)
+{
+    if (!st[OFF_READY] || max_ids <= 0) return 0;
+    out[0] = bos_id;
+    int n = m_text(t, out + 1, max_ids - 1);
+    return n + 1;
+}
+static void tok(const char *tag, const char *t, int max_ids)
+{
+    uint32_t a[1024], m[1024];
+    memset(a, 0xAB, sizeof a); memset(m, 0xAB, sizeof m);
+    int ra = zapp_llm_tokenize_raw(st, t, a, max_ids);
+    int rm = m_tokenize(t, m, max_ids);
+    int ok = (ra == rm) && !memcmp(a, m, (size_t)(rm > 0 ? rm : 1) * 4);
+    cases++;
+    printf("  case %2d %-18s tokenize asm ret=%3d model ret=%3d", cases, tag, ra, rm);
+    if (!ok) {
+        fails++;
+        printf("   MISMATCH");
+        for (int k = 0; k < (rm > 0 ? rm : 1); k++)
+            if (a[k] != m[k]) { printf(" first diff [%d]=%08x vs %08x", k, a[k], m[k]); break; }
+    }
+    printf("\n");
+}
+
 int main(void)
 {
     for (int i = 0; i < 256; i++) b2t[i] = (uint32_t)i + 100;   /* 'a'->197 ... */
@@ -394,6 +459,8 @@ int main(void)
     voffs[4] = 16; vlens[4] = 0;                    /* the empty token: 0 bytes, NUL only */
     hdr[HDR_VOCAB / 4] = vsz;
     hdr[HDR_THINK / 4] = think_id;            /* the dispatcher reads this token id */
+    hdr[HDR_BOS / 4] = bos_id;                 /* tokenize_raw writes this first */
+    st[OFF_READY] = 1;                         /* the stream is ready */
     pp = voffs; memcpy(st + OFF_VOFF, &pp, sizeof pp);
     pp = vlens; memcpy(st + OFF_VLEN, &pp, sizeof pp);
     pp = vpool; memcpy(st + OFF_VPOOL, &pp, sizeof pp);
@@ -504,6 +571,27 @@ int main(void)
       for (int k = 0; k < 60; k++) big[2 + k] = (char)('0' + (k % 10));
       big[62] = 0;
       text("digits-after-text", big, 200); }
+
+    /* --- RoPE: the interleaved form, several head widths including the tail --- */
+    rope("rope-hd4", 4);
+    rope("rope-hd8", 8);
+    rope("rope-hd128", 128);
+    rope("rope-hd3", 3);
+    rope("rope-hd0", 0);
+    rope("rope-hd1", 1);
+
+    /* --- tokenizer entry point --- */
+    ht_std();
+    tok("plain", (const char *)"hello", 200);
+    tok("bos-first", (const char *)"ab", 200);
+    tok("think", (const char *)"<think>hi", 200);
+    tok("digits", (const char *)"12345", 200);
+    tok("budget-2", (const char *)"hello world", 2);
+    tok("budget-1", (const char *)"hello world", 1);
+    tok("budget-0", (const char *)"hello", 0);
+    tok("budget-neg", (const char *)"hello", -3);
+    { char saved = st[OFF_READY]; st[OFF_READY] = 0;
+      tok("not-ready", (const char *)"hello", 200); st[OFF_READY] = saved; }
 
     /* --- vocab piece decoding: range gate, max_len gate, truncation, NUL --- */
     dec("full", 0, 64);

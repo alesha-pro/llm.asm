@@ -3438,3 +3438,93 @@ bpe_encode_text:
     add     sp, sp, #TXT_FRAME
     ret
     .size bpe_encode_text, .-bpe_encode_text
+
+    .text
+    .balign 4
+
+/* ============================================================================
+ * void apply_rope_head_avx2(float *vec x0, const float *cos2 x1, const float *sin2 x2, int hd w3)
+ * x86 src/zapp_llm.asm:863.  y[i] = x[swap(i)]*sin[i] + cos[i]*x[i], where swap exchanges
+ * ADJACENT 32-bit elements inside each 128-bit lane -- the interleaved RoPE form used by the
+ * pattern-attention and generate paths.
+ *
+ * This is NOT the same algebra as rope_apply_avx2 in shared/arm64/math.S, which splits the
+ * head into lo/hi halves (y[lo] = lo*cos - hi*sin).  Both exist in the source; porting one
+ * from the other would silently change the token stream, so the permute is kept literally:
+ * The permute is realised with LD2/ST2 (de/interleave) rather than a tbl index vector --
+ * see the note inside the function for why the byte-level index table does not tile.
+ *
+ * Registers: v0..v7 only.  v8-v15 are callee-saved by house rule and stay untouched, and
+ * nothing is called, so there is no frame -- the x86 body is push-free for the same reason.
+ * ------------------------------------------------------------------------- */
+    .globl apply_rope_head_avx2
+apply_rope_head_avx2:
+    /* x86: vmovups ymm0 / vpermilps ymm1, 0xB1 / vmulps ymm1, [sin] /
+     *      vfmadd231ps ymm1, ymm0, [cos] / vmovups [rdi].  Same result, expressed with
+     *      LD2/ST2 instead of a byte permute, because vpermilps' 0xB1 indexes BYTES and
+     *      the element-swap index table {4,5,6,7, 0,1,2,3, 12,13,14,15, 8,9,10,11} is not a
+     *      repeating pattern (a tbl index vector would have to be built lane by lane).
+     *      LD2 de-interleaves 4 floats into even {x0,x2} / odd {x1,x3}; the two FMAs then
+     *      produce y at the even and odd positions; ST2 re-interleaves.  Per element this is
+     *      exactly x[swap(i)]*sin[i] + cos[i]*x[i], and the rounding matches too: FMUL
+     *      rounds the sin product, FMLA keeps the cos product unrounded (as vfmadd231ps).
+     *
+     * Four walk pointers because LD2/ST2 take no register offset: x6/x7/x8 read, x9 writes
+     * the same address the load just consumed.  x4..x9 are all caller-saved and nothing is
+     * called, so there is no frame; v0..v7 stay inside the caller-saved half, leaving the
+     * callee-saved v8..v15 untouched. */
+    lsl     w4, w3, #2                   /* hd * 4 bytes; the 32-bit write zeroes x4's top */
+    mov     x5, xzr
+    mov     x6, x0
+    mov     x7, x1
+    mov     x8, x2
+    mov     x9, x0
+.Lrh_lp:
+    cmp     x5, x4
+    b.ge    .Lrh_done
+    ld2     { v0.2s, v1.2s }, [x6], #16  /* even / odd elements of x */
+    ld2     { v4.2s, v5.2s }, [x7], #16  /* cos even / odd */
+    ld2     { v2.2s, v3.2s }, [x8], #16  /* sin even / odd */
+    fmul    v6.2s, v1.2s, v2.2s          /* odd_x * sin_even */
+    fmla    v6.2s, v0.2s, v4.2s          /* + cos_even * even_x -> y at even indices */
+    fmul    v7.2s, v0.2s, v3.2s          /* even_x * sin_odd */
+    fmla    v7.2s, v1.2s, v5.2s          /* + cos_odd * odd_x   -> y at odd indices */
+    st2     { v6.2s, v7.2s }, [x9], #16  /* re-interleave into vec */
+    add     x5, x5, #16
+    b       .Lrh_lp
+.Lrh_done:
+    ret
+    .size apply_rope_head_avx2, .-apply_rope_head_avx2
+
+    .balign 4
+    .globl zapp_llm_tokenize_raw
+zapp_llm_tokenize_raw:
+    /* int zapp_llm_tokenize_raw(st x0, raw_prompt x1, out_ids x2, max_ids w3) -> w0
+     * x86 src/zapp_llm.asm:1970.  Writes the BOS token then dispatches the text; the four
+     * arguments are already in the positions bpe_encode_text wants, so no shuffling.
+     *
+     * The frame is NOT optional even though the body touches no callee-saved register: the
+     * x86 version keeps the return address on the stack (push rbx / call / pop rbx / ret),
+     * while A64 keeps it in x30, and `bl bpe_encode_text` overwrites it.  Without a save
+     * the callee's ret lands back on this function's own `add w0, w0, #1` and the function
+     * loops forever -- the native harness caught exactly that (a hang, not a wrong value). */
+    stp     x29, x30, [sp, #-16]!
+    mov     x29, sp
+    ldrb    w8, [x0, #ST_READY]
+    cbz     w8, .Ltz_zero
+    cmp     w3, #0
+    b.le    .Ltz_zero
+    ldr     x9, [x0, #ST_HDR]
+    ldr     w9, [x9, #HDR_BOS_ID]
+    str     w9, [x2]
+    add     x2, x2, #4
+    sub     w3, w3, #1
+    bl      bpe_encode_text
+    add     w0, w0, #1                   /* the BOS token is counted too */
+    ldp     x29, x30, [sp], #16
+    ret
+.Ltz_zero:
+    mov     w0, wzr
+    ldp     x29, x30, [sp], #16
+    ret
+    .size zapp_llm_tokenize_raw, .-zapp_llm_tokenize_raw
