@@ -21,7 +21,7 @@ DEFAULT_FNS = ["bpe_lookup_merge", "bpe_encode_chunk", "has_closing_fence",
                "z_is_letter_al", "z_is_space_al", "z_tolower_al",
                "zapp_llm_decode_piece", "llm_memcpy", "bpe_encode_nondigit_span",
                "bpe_encode_text", "llm_strlen", "llm_strncmp",
-               "apply_rope_head_avx2", "zapp_llm_tokenize_raw", "hv_expf", "rmsnorm", "micro_4x24", "micro_4x16", "micro_4x8", "gemm_4rows_blk", "dequant_8blocks_q8_0_avx2", "prefill_attn_worker"]
+               "apply_rope_head_avx2", "zapp_llm_tokenize_raw", "hv_expf", "rmsnorm", "micro_4x24", "micro_4x16", "micro_4x8", "gemm_4rows_blk", "dequant_8blocks_q8_0_avx2", "prefill_attn_worker", "prefill_matmul_worker"]
 
 # name: (anchor, replacement, what is broken, expected number of anchor occurrences)
 MUTS = {
@@ -152,6 +152,20 @@ MUTS = {
                       "the per-KV-head byte stride is doubled", 1),
     "paw_slot":      ("    mov     x5, sp", "    mov     x5, x26",
                       "flash attention is handed the q_group as its partial slot", 1),
+    "pmw_groups":    ("    lsr     w8, w8, #3", "    lsr     w8, w8, #2",
+                      "the group count is ROWS>>2 instead of ROWS>>3", 1),
+    "pmw_zc_rows":   ("    mov     w10, #8", "    mov     w10, #4",
+                      "only half the cbuf rows are zeroed, so rows 4-7 accumulate on "
+                      "whatever the previous group left", 1),
+    "pmw_blk_step":  ("    add     x27, x27, #1", "    add     x27, x27, #2",
+                      "the block loop skips every other X-pack block", 1),
+    "pmw_wadv":      ("    add     x25, x25, #(8 * BLOCK_Q8_0_SIZE)",
+                      "    add     x25, x25, #(4 * BLOCK_Q8_0_SIZE)",
+                      "the weight pointer advances by one half-block per iteration", 1),
+    "pmw_res_inv":   ("    cbnz    w8, .pm_st_add", "    cbz     w8, .pm_st_add",
+                      "the residual test is inverted: set mode adds, add mode overwrites", 1),
+    "pmw_out_base":  ("    lsl     x11, x20, #5", "    lsl     x11, x20, #3",
+                      "the output group base is a quarter of the row group it should be", 1),
 }
 
 lines = open(ASM).read().split("\n")
@@ -187,6 +201,20 @@ for l in lines:                                   # both .set blocks (per-functi
     if m and m.group(2) not in seen:              # first definition wins: gas will not
         seen.add(m.group(2))                      # silently rebind a name
         sets.append(l)
+# gas macros live at the top of the module, outside every function, so grab() never
+# sees them -- prefill_matmul_worker expands COMPUTE_RANGE and failed with
+# "unknown mnemonic `compute_range'".  Copy every .macro/.endm block verbatim; they are
+# position-independent and the harness only needs the ones a ported function expands.
+macros, in_macro = [], False
+for l in lines:
+    if re.match(r"^\s*\.macro\s", l):
+        in_macro = True
+    if in_macro:
+        macros.append(l)
+    if re.match(r"^\s*\.endm\s*$", l):
+        in_macro = False
+        macros.append("")
+
 body = []
 for f in fns:
     body += grab(f) + [""]
@@ -224,7 +252,7 @@ if "bpe_encode_text" in fns and not re.search(r"^str_think:", src_txt, re.M):
              "    .byte 0x3c, 0x74, 0x68, 0x69, 0x6e, 0x6b, 0x3e", "    .byte 0x00", ""]
 
 fn = (["    .text", "    .balign 4", ".equ ST_BYTE_TO_TOK, 0x018"] + sets
-      + ["    .globl " + f for f in fns] + body)
+      + macros + ["    .globl " + f for f in fns] + body)
 if __name__ == "__main__":
     # Guarded so bctest.sh can `import bctest_gen` and read MUTS -- the mutation list
     # used to be duplicated in both files, and adding a mutation to only one of them

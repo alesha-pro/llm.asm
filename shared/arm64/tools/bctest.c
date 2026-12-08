@@ -556,6 +556,13 @@ static void rn_case(const char *tag, int n, float eps, float xs, float ws)
     printf("\n");
 }
 
+/* Bit-exact float equality that tolerates NaN.  The NaN trap has now been hit twice in
+ * this harness (rmsnorm cases, then the gemm/matmul cases): a Q8_0 scale is two
+ * arbitrary bytes and ~1/2048 decode to a NaN half, and `!=` on NaN is always true, so a
+ * plain compare reports agreement as mismatch.  Mechanised here so the third test does
+ * not have to remember it (retro #464, re-hit in round 98). */
+static int feq(float a, float b) { return (a == b) || (isnan(a) && isnan(b)); }
+
 /* ------------------------------------------------- GEMM micro-kernels ---- */
 extern void micro_4x24(const float *w, const float *x, float *cbuf);
 extern void micro_4x16(const float *w, const float *x, float *cbuf);
@@ -663,11 +670,9 @@ static void g4_case(const char *tag, int bpad, long stride, float lo, float hi)
      * run of g4-pad16 did: 48 "bad" entries that were all NaN == NaN). */
     int bad = 0, first = -1;
     for (int i = 0; i < 4 * 256; i++)
-        if (!(g_wbuf_a[i] == g_wbuf_b[i]) && !(isnan(g_wbuf_a[i]) && isnan(g_wbuf_b[i]))) {
-            if (first < 0) first = i; bad++; }
+        if (!feq(g_wbuf_a[i], g_wbuf_b[i])) { if (first < 0) first = i; bad++; }
     for (int i = 0; i < 4 * MK_ROW; i++)
-        if (!(g_cb_a[i] == g_cb_b[i]) && !(isnan(g_cb_a[i]) && isnan(g_cb_b[i]))) {
-            if (first < 0) first = 4*256 + i; bad++; }
+        if (!feq(g_cb_a[i], g_cb_b[i])) { if (first < 0) first = 4*256 + i; bad++; }
     cases++;
     printf("  case %2d %-14s bpad=%-3d stride=%ld range[%g,%g] -> %s",
            cases, tag, bpad, stride, (double)lo, (double)hi, bad ? "MISMATCH" : "ok");
@@ -770,6 +775,85 @@ static void paw_case(const char *tag, int tid, int nthreads)
     cases++;
     printf("  case %2d %-14s tid=%d nthr=%d -> fa=%d nz=%d %s",
            cases, tag, tid, nthreads, half_f, half_n, bad ? "MISMATCH" : "ok");
+    if (bad) { fails++; printf("  (%d bad, first at %d)", bad, first); }
+    printf("\n");
+}
+
+/* -------------------------------------- prefill_matmul_worker (real gemm) ----
+ * Same resolution as apply_rope_head_avx2 in the prefill_attn_worker test: the worker's
+ * only callee, gemm_4rows_blk, is ALREADY extracted (last round's g4_* cases anchor in
+ * it, and its micro-kernel + dequant chain comes with it), so a C stub would be a
+ * multiple definition.  Instead the model calls the SAME real helper on its own buffers:
+ * the cbuf contents are then produced by identical code, and comparing the stored output
+ * isolates the worker's orchestration -- group split, block walk, weight advance, store
+ * mode -- from the GEMM arithmetic that m92 already certified. */
+extern void prefill_matmul_worker(int tid, int nthreads, const void *job);
+extern void gemm_4rows_blk(const void *blk, long stride, const float *xpack,
+                           int bpad, float *wbuf, float *cbuf);
+typedef struct { const void *w, *xpack, *out; int b, bpad, rows, nb, add_res; } PMMJob;
+#define PMW_ROWS 16
+#define PMW_NB   2
+#define PMW_BPAD 24
+#define PMW_B    20
+static uint8_t g_pmw[PMW_ROWS * (PMW_NB * 8 * 34) + 64];
+static float g_pmx[PMW_NB * (PMW_BPAD * 256)] __attribute__((aligned(16)));
+static float g_out_a[PMW_B * PMW_ROWS], g_out_b[PMW_B * PMW_ROWS];
+static float g_wbuf[1024], g_cb[8 * 96];
+static PMMJob g_pmm;
+static int g_g0, g_g1;
+static void pmw_model(int tid, int nthreads)
+{
+    int groups = g_pmm.rows >> 3;
+    g_g0 = groups * tid / nthreads;
+    g_g1 = groups * (tid + 1) / nthreads;
+    long row_stride = (long)g_pmm.nb * 8 * 34;
+    long xblk = (long)g_pmm.bpad << 10;
+    long ostride = (long)g_pmm.rows << 2;
+    for (int g = g_g0; g < g_g1; g++) {
+        for (int r = 0; r < 8; r++) memset(&g_cb[r * 96], 0, g_pmm.bpad * 4);
+        const uint8_t *w = g_pmm.w + (long)(g << 3) * row_stride;
+        /* xpack_blk_stride is a BYTE stride (the x86 adds it to a pointer), and xp is a
+         * float*, so `xp += xblk` would advance 4x too far -- walk it as char* instead. */
+        const char *xpc = (const char *)g_pmm.xpack;
+        for (int blk = 0; blk < g_pmm.nb; blk++) {
+            const float *xp = (const float *)xpc;
+            gemm_4rows_blk(w, row_stride, xp, g_pmm.bpad, g_wbuf, g_cb);
+            gemm_4rows_blk(w + 4 * row_stride, row_stride, xp, g_pmm.bpad,
+                           g_wbuf, g_cb + 4 * 96);
+            w += 8 * 34; xpc += xblk;   /* both advances: the x86 does `add r13, 272`
+                                           and `add r15, blk_stride` per block */
+        }
+        for (int b = 0; b < g_pmm.b; b++)
+            for (int r = 0; r < 8; r++) {
+                float v = g_cb[r * 96 + b];
+                float *o = &g_out_b[b * g_pmm.rows + (g << 3) + r];
+                if (g_pmm.add_res) *o += v; else *o = v;
+            }
+    }
+}
+static void pmw_case(const char *tag, int tid, int nthreads, int add_res)
+{
+    g_pmm.w = g_pmw; g_pmm.xpack = g_pmx; g_pmm.out = g_out_a;
+    g_pmm.b = PMW_B; g_pmm.bpad = PMW_BPAD; g_pmm.rows = PMW_ROWS;
+    g_pmm.nb = PMW_NB; g_pmm.add_res = add_res;
+    for (int i = 0; i < (int)sizeof g_pmw; i++) g_pmw[i] = (uint8_t)(i * 7 + 3);
+    for (int i = 0; i < (int)(PMW_NB * PMW_BPAD * 256); i++)
+        g_pmx[i] = 0.25f * (float)((i % 23) - 11);   /* varied: a skipped block must
+                                                        show up as a different sum */
+    for (int i = 0; i < PMW_B * PMW_ROWS; i++)
+        g_out_a[i] = g_out_b[i] = add_res ? 1.0f : 0.0f;
+    prefill_matmul_worker(tid, nthreads, &g_pmm);
+    pmw_model(tid, nthreads);
+    /* NaN-aware, same rule as g4_case (retro #464): the Q8_0 scale is two arbitrary
+     * bytes and ~1/2048 of them decode to a NaN half, which then propagates through the
+     * whole row -- `!=` on NaN is always true, so a plain compare reports agreement as
+     * mismatch.  This is the second time that trap has been hit in this harness. */
+    int bad = 0, first = -1;
+    for (int i = 0; i < PMW_B * PMW_ROWS; i++)
+        if (!feq(g_out_a[i], g_out_b[i])) { if (first < 0) first = i; bad++; }
+    cases++;
+    printf("  case %2d %-13s tid=%d nthr=%d add=%d g=[%d,%d) out=%s",
+           cases, tag, tid, nthreads, add_res, g_g0, g_g1, bad ? "MISMATCH" : "ok");
     if (bad) { fails++; printf("  (%d bad, first at %d)", bad, first); }
     printf("\n");
 }
@@ -928,6 +1012,12 @@ int main(void)
     paw_case("paw-t1-2", 1, 2);
     paw_case("paw-t0-3", 0, 3);
     paw_case("paw-t2-3", 2, 3);
+
+    /* --- prefill_matmul_worker: orchestration against a stubbed gemm --- */
+    pmw_case("pmw-t0-1", 0, 1, 0);
+    pmw_case("pmw-t0-1a", 0, 1, 1);
+    pmw_case("pmw-t1-2", 1, 2, 0);
+    pmw_case("pmw-t0-2", 0, 2, 1);
 
     /* --- rmsnorm: bit-exact against the model of the x86 accumulator split --- */
     rn_case("dim-32",    32,   1e-6f,  1.0f, 1.0f);

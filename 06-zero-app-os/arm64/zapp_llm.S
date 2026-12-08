@@ -133,6 +133,22 @@
     .equ PATT_INV_SQRT,   0x3C
     .equ PATT_SIZE,       0x40
 
+/* ---- PrefillMatmulJob (prefill matmul worker job, 48 bytes) — round 98 ---- */
+    .equ PMM_W,          0x00
+    .equ PMM_X_PACK,     0x08
+    .equ PMM_OUT,        0x10
+    .equ PMM_B,          0x18
+    .equ PMM_B_PAD,      0x1C
+    .equ PMM_ROWS,       0x20
+    .equ PMM_NB,         0x24
+    .equ PMM_ADD_RES,    0x28
+    .equ PMM_SIZE,       0x30
+
+/* CBUF_ROW_BYTES = PREFILL_B * 4 = 384, the row stride of every cbuf tile in the
+ * prefill workers.  Written as a literal, not as `PREFILL_B * 4`, because the harness
+ * constant extractor matches numeric immediates only. */
+    .equ CBUF_ROW_BYTES, 384
+
 /* ---- DecodeMatvecJob (matvec-worker job, 40 bytes) - m4o ---- */
     .equ DMV_W,          0x00
     .equ DMV_QX0,        0x08
@@ -4293,3 +4309,165 @@ prefill_attn_worker:
     ldp     x29, x30, [sp], #96
     ret
     .size prefill_attn_worker, .-prefill_attn_worker
+
+    .text
+    .balign 4
+
+/* ============================================================================
+ * prefill_matmul_worker (x86 src/zapp_llm.asm:4016) -- the prefill projection worker.
+ * Partitions ROWS>>3 output-row groups across threads with the shared COMPUTE_RANGE
+ * macro, accumulates each group's 8-row cbuf tile through gemm_4rows_blk (two calls
+ * per block), then copies or residual-adds the tile into out[b][g*8+r].
+ * ------------------------------------------------------------------------- */
+    .globl prefill_matmul_worker
+prefill_matmul_worker:
+    /* void prefill_matmul_worker(int tid w0, int nthreads w1, PrefillMatmulJob *j x2)
+     * x86 src/zapp_llm.asm:4016.  Partition the ROWS>>3 output-row groups across
+     * threads (COMPUTE_RANGE, the same macro the other forward-pass workers use);
+     * for each group g zero the 8-row cbuf tile, accumulate NB blocks through
+     * gemm_4rows_blk (two calls per block: rows 0-3 and rows 4-7 of the tile), then
+     * copy or residual-add the tile into out[b][g*8+r].
+     *
+     * It calls, so the frame is mandatory (retro #438).  The x86 parks the four derived
+     * strides in stack slots below its 7232-byte frame and reloads them per iteration;
+     * here they live in x22..x24 for the whole call, which is the same information with
+     * no reload.  7168 bytes of scratch (wbuf 4096 + cbuf 3072) is allocated through a
+     * register because 7168 > 4095, the 12-bit ceiling of SUB/ADD (fact #471). */
+    stp     x29, x30, [sp, #-96]!
+    stp     x19, x20, [sp, #16]
+    stp     x21, x22, [sp, #32]
+    stp     x23, x24, [sp, #48]
+    stp     x25, x26, [sp, #64]
+    stp     x27, x28, [sp, #80]
+    mov     w8, #7168
+    sub     sp, sp, x8
+    mov     x19, x2                          /* j */
+    ldr     w8, [x19, #PMM_ROWS]
+    lsr     w8, w8, #3                       /* groups = ROWS >> 3 */
+    COMPUTE_RANGE x8, x0, x1, x9, x11, x10
+    mov     x20, x9                          /* g0 */
+    mov     x21, x11                         /* g1 */
+    /* row_stride = NB * 8 * BLOCK_Q8_0_SIZE (bytes per weight row) */
+    ldr     w8, [x19, #PMM_NB]
+    lsl     x8, x8, #3
+    mov     w9, #BLOCK_Q8_0_SIZE
+    mul     x22, x8, x9
+    /* xpack_blk_stride = B_PAD << 10 (bytes per X-pack block) */
+    ldr     w8, [x19, #PMM_B_PAD]
+    lsl     x23, x8, #10
+    /* out_stride = ROWS << 2 (bytes per output column: out is [b][ROWS]) */
+    ldr     w8, [x19, #PMM_ROWS]
+    lsl     x24, x8, #2
+.pm_lp:
+    cmp     x20, x21
+    b.ge    .pm_done
+    /* zero the 8-row cbuf tile: B_PAD*4 bytes per row at a 384-byte row stride */
+    ldr     w8, [x19, #PMM_B_PAD]
+    lsl     x8, x8, #2
+    movi    v0.16b, #0
+    add     x9, sp, #4096
+    mov     w10, #8
+.pm_zc_row:
+    mov     x12, x9
+    add     x11, x9, x8
+.pm_zc_b:
+    str     q0, [x12], #16
+    cmp     x12, x11
+    b.lt    .pm_zc_b
+    add     x9, x9, #CBUF_ROW_BYTES
+    subs    w10, w10, #1
+    b.gt    .pm_zc_row
+    /* w = PMM_W + (g << 3) * row_stride ; x_pack = PMM_X_PACK */
+    lsl     x11, x20, #3
+    mul     x11, x11, x22
+    ldr     x25, [x19, #PMM_W]
+    add     x25, x25, x11
+    ldr     x26, [x19, #PMM_X_PACK]
+    mov     x27, xzr
+.pm_blk:
+    ldr     w8, [x19, #PMM_NB]
+    cmp     x27, x8
+    b.ge    .pm_store
+    mov     x0, x25
+    mov     x1, x22
+    mov     x2, x26
+    ldr     w3, [x19, #PMM_B_PAD]
+    mov     x4, sp                           /* wbuf */
+    add     x5, sp, #4096                    /* cbuf rows 0-3 */
+    bl      gemm_4rows_blk
+    lsl     x8, x22, #2
+    add     x0, x25, x8                      /* w + 4 * row_stride */
+    mov     x1, x22
+    mov     x2, x26
+    ldr     w3, [x19, #PMM_B_PAD]
+    mov     x4, sp
+    add     x5, sp, #4096
+    add     x5, x5, #(4 * CBUF_ROW_BYTES)    /* cbuf rows 4-7 */
+    bl      gemm_4rows_blk
+    add     x25, x25, #(8 * BLOCK_Q8_0_SIZE)
+    add     x26, x26, x23
+    add     x27, x27, #1
+    b       .pm_blk
+.pm_store:
+    /* out group base = PMM_OUT + (g << 5) bytes == row g*8 of column 0 */
+    lsl     x11, x20, #5
+    ldr     x13, [x19, #PMM_OUT]
+    add     x13, x13, x11
+    ldr     w10, [x19, #PMM_B]
+    ldr     w8, [x19, #PMM_ADD_RES]
+    cbnz    w8, .pm_st_add
+    mov     x12, xzr
+.pm_st_set:
+    cmp     x12, x10
+    b.ge    .pm_g_next
+    mul     x9, x12, x24
+    add     x9, x13, x9                      /* &out[b][g*8] */
+    add     x11, sp, #4096
+    lsl     x14, x12, #2
+    add     x11, x11, x14                    /* &cbuf[0][b] */
+    mov     w15, #8
+.pm_st_r:
+    ldr     w8, [x11]
+    str     w8, [x9]
+    add     x11, x11, #CBUF_ROW_BYTES
+    add     x9, x9, #4
+    subs    w15, w15, #1
+    b.gt    .pm_st_r
+    add     x12, x12, #1
+    b       .pm_st_set
+.pm_st_add:
+    mov     x12, xzr
+.pm_st_add_lp:
+    cmp     x12, x10
+    b.ge    .pm_g_next
+    mul     x9, x12, x24
+    add     x9, x13, x9
+    add     x11, sp, #4096
+    lsl     x14, x12, #2
+    add     x11, x11, x14
+    mov     w15, #8
+.pm_st_add_r:
+    ldr     s0, [x9]
+    ldr     s1, [x11]
+    fadd    s0, s0, s1                       /* the x86 uses vaddss: one rounding */
+    str     s0, [x9]
+    add     x11, x11, #CBUF_ROW_BYTES
+    add     x9, x9, #4
+    subs    w15, w15, #1
+    b.gt    .pm_st_add_r
+    add     x12, x12, #1
+    b       .pm_st_add_lp
+.pm_g_next:
+    add     x20, x20, #1
+    b       .pm_lp
+.pm_done:
+    mov     w8, #7168
+    add     sp, sp, x8
+    ldp     x27, x28, [sp, #80]
+    ldp     x25, x26, [sp, #64]
+    ldp     x23, x24, [sp, #48]
+    ldp     x21, x22, [sp, #32]
+    ldp     x19, x20, [sp, #16]
+    ldp     x29, x30, [sp], #96
+    ret
+    .size prefill_matmul_worker, .-prefill_matmul_worker
