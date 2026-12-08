@@ -38,6 +38,7 @@ extern net_udp_recv
 extern net_deadline
 extern net_expired
 extern net_rx_src_port
+extern net_rx_src_ip
 
 %define PORTS       (67 | (68 << 16))   ; to the server's 67, from our 68
 %define COOKIE      0x63538263
@@ -321,6 +322,10 @@ dhcp_acquire:
     je      .no_offer
     mov     [rel g_offer], eax
     mov     eax, [rel r_server]
+    test    eax, eax                    ; no server id option: the sender is the server
+    jnz     .have_srv
+    mov     eax, [rel net_rx_src_ip]
+.have_srv:
     mov     [rel g_server], eax
     jmp     .request
 .no_offer:
@@ -371,12 +376,9 @@ dhcp_acquire:
     jz      .pause
     jmp     .discover
 .ack:
-    mov     eax, [rel r_server]
-    test    eax, eax                    ; some servers leave it out of the ACK
-    jz      .srv_ok
-    cmp     eax, [rel g_server]
-    jne     .no_ack
-.srv_ok:
+    call    ack_from_server             ; option 54, or the sender if the option is missing
+    test    eax, eax
+    jz      .no_ack
     mov     eax, [rel r_ip]             ; same test as for the offer
     test    eax, eax
     jz      .no_ack
@@ -412,6 +414,19 @@ dhcp_refresh:
     xor     eax, eax
     ret
 
+; ack_from_server: eax = 1 if the reply just parsed comes from the server we asked: its
+; option 54 names it, or, with no such option, it was sent from its address
+ack_from_server:
+    mov     eax, [rel r_server]
+    test    eax, eax
+    jnz     .id
+    mov     eax, [rel net_rx_src_ip]
+.id:
+    cmp     eax, [rel g_server]
+    sete    al
+    movzx   eax, al
+    ret
+
 ; renew: one REQUEST to the server. No answer keeps the address until the lease
 ; ends; a NAK gives it up and acquires again. eax as dhcp_refresh
 renew:
@@ -432,6 +447,9 @@ renew:
     je      .nak
     cmp     eax, ACK
     jne     .t
+    call    ack_from_server
+    test    eax, eax
+    jz      .t
     mov     eax, [rel r_ip]
     cmp     eax, [rel dhcp_ip]
     jne     .t
@@ -443,6 +461,13 @@ renew:
     test    eax, eax
     jz      .w
     mov     byte [rel g_renew], 0
+    mov     rdi, [rel g_end]            ; no answer: the address is kept only while the lease lasts
+    call    net_expired
+    test    eax, eax
+    jz      .ok
+    mov     edi, [rel g_mhz]
+    pop     r12
+    jmp     dhcp_acquire
 .ok:
     xor     eax, eax
     pop     r12
