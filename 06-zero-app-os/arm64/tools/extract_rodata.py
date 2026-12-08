@@ -17,32 +17,105 @@ import re, os, sys
 SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'src')
 OUT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))   # arm64/
 
+def strip_comment(line):
+    out, q = '', None
+    for ch in line:
+        if q:
+            out += ch
+            if ch == q and not out.endswith('\\'):
+                q = None
+            continue
+        if ch in '"\'':
+            q = ch
+            out += ch
+            continue
+        if ch == ';':
+            break
+        out += ch
+    return out
+
+
 def unescape(s):
     return s.encode('latin1').decode('unicode_escape').encode('latin1')
 
+def split_ops(rhs):
+    """Split a db/dw operand list on top-level commas, keeping quoted strings
+    intact:  db "%s", 10, 10, "Task: %s", 10, 0  ->  ['"%s"', '10', ...]."""
+    out, cur, q = [], '', None
+    for ch in rhs:
+        if q:
+            cur += ch
+            if ch == q and not cur.endswith('\\'):
+                q = None
+            continue
+        if ch in '"\'':
+            q = ch
+            cur += ch
+            continue
+        if ch == ',':
+            out.append(cur.strip())
+            cur = ''
+            continue
+        cur += ch
+    if cur.strip():
+        out.append(cur.strip())
+    return out
+
+
+def ops_to_bytes(ops):
+    """NASM db operands -> bytes.  A trailing bare 0 is the terminator the
+    emitter appends itself, so it is dropped here."""
+    b = bytearray()
+    for o in ops:
+        if o.startswith('"') or o.startswith("'"):
+            b.extend(unescape(o[1:-1]))
+        elif o.startswith('0x') or o.isdigit() or (o.startswith('-')):
+            b.append(int(o, 0) & 0xFF)
+        elif o:
+            return None                  # an expression we do not model
+    if b and b[-1] == 0:
+        b = b[:-1]
+    return b
+
+
 def extract_strings(path):
+    """Every `name: db ...` (and the form where the label sits on its own line
+    with the db lines below it, and continuations) -> {name: bytes}."""
     txt = open(path, encoding='utf-8', errors='replace').read()
     out, order = {}, []
     cur = None
-    for line in txt.split('\n'):
-        m = re.match(r'^([A-Za-z_][\w]*):\s*(?:;.*)?$', line)
+    for raw in txt.split('\n'):
+        line = strip_comment(raw)
+        m = re.match(r'^([A-Za-z_][\w]*):\s*$', line)
         if m:
             cur = m.group(1)
-            continue
-        m = re.match(r'^([A-Za-z_][\w]*):\s+db\s+"((?:[^"\\]|\\.)*)"\s*(?:,\s*0\s*)?(?:;.*)?$', line)
-        if m:
-            cur, val = m.group(1), unescape(m.group(2))
-            out.setdefault(cur, bytearray()).extend(val)
+            out.setdefault(cur, bytearray())
             if cur not in order:
                 order.append(cur)
             continue
-        m = re.match(r'^\s+db\s+"((?:[^"\\]|\\.)*)"\s*(?:,\s*0\s*)?(?:;.*)?$', line)
-        if m and cur is not None and cur in out:
-            out[cur].extend(unescape(m.group(1)))
+        m = re.match(r'^([A-Za-z_][\w]*):\s+db\s+(.*?)\s*$', line)
+        if m:
+            cur = m.group(1)
+            b = ops_to_bytes(split_ops(m.group(2)))
+            if b is None:
+                cur = None
+                continue
+            if cur not in out:
+                order.append(cur)
+            out[cur] = bytearray(b)
             continue
-        if line.strip() and not line.strip().startswith(';'):
-            cur = None if not re.match(r'^\s*align', line) else cur
+        m = re.match(r'^\s+db\s+(.*?)\s*$', line)
+        if m and cur is not None and cur in out:
+            b = ops_to_bytes(split_ops(m.group(1)))
+            if b is None:
+                cur = None
+                continue
+            out[cur].extend(b)
+            continue
+        if line.strip() and not line.strip().startswith(';') and not re.match(r'^\s*align', line):
+            cur = None
     return out, order
+
 
 def extract_defines(files):
     vals, order = {}, []
@@ -50,7 +123,7 @@ def extract_defines(files):
         if not os.path.exists(f):
             continue
         for line in open(f, encoding='utf-8', errors='replace'):
-            m = re.match(r'\s*%define\s+([A-Za-z_]\w*)\s+(\S+)', line)
+            m = re.match(r'\s*%define\s+([A-Za-z_]\w*)\s+(\S.*?)\s*$', strip_comment(line))
             if not m:
                 continue
             name, rhs = m.group(1), m.group(2).split(';')[0].strip()
@@ -60,6 +133,8 @@ def extract_defines(files):
                 m2 = re.match(r'^([A-Za-z_]\w*)\s*([+-])\s*(\w+)$', rhs)
                 if m2 and m2.group(1) in vals:
                     v = vals[m2.group(1)] + int(m2.group(3), 0) * (1 if m2.group(2) == '+' else -1)
+                elif re.match(r'^[0-9A-Fa-fx+*/() -]+$', rhs):
+                    v = int(eval(rhs, {'__builtins__': {}}, {}))   # 160*120 and friends
                 else:
                     continue
             if name not in vals:
@@ -104,9 +179,21 @@ with open(os.path.join(OUT, 'strpool.inc'), 'w') as f:
         n += 1
 print('strpool.inc: %d strings' % n)
 
+# The C model has to format exactly the same strings, so they are emitted as a
+# header too: no hand-typed literal on either side of the comparison.
+with open(os.path.join(OUT, 'strpool.h'), 'w') as f:
+    f.write('/* auto-generated by extract_rodata.py -- do not hand-edit */\n')
+    for name in sorder:
+        blob = bytes(strings[name])
+        if not blob:
+            continue
+        f.write('static const char %s[] = {%s,0};\n'
+                % (name, ','.join(str(c) for c in blob)))
+print('strpool.h written for the C model')
+
 incfiles = [os.path.join(SRC, x) for x in ('constants.inc', 'drivers.asm', 'zapp_ai.asm', 'kernel.asm')]
 vals, order = extract_defines(incfiles)
-want = [k for k in order if re.match(r'^(VIEW_|SPLIT_|FB_|ABI_|INP_|PS2_|ZAPP_PATCH|PB_|SC_|CTX_)', k)]
+want = [k for k in order if re.match(r'^(VIEW_|SPLIT_|FB|ABI_|INP_|PS2_|ZAPP_PATCH|PB_|SC_|CTX_|LLM_|HDR_|ST_)', k)]
 with open(os.path.join(OUT, 'consts.inc'), 'w') as f:
     f.write('/* auto-generated by extract_rodata.py from src/*.inc and src/*.asm -- do not hand-edit */\n')
     for k in want:

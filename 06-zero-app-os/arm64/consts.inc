@@ -21,12 +21,25 @@
     .set INP_LAST_SCANCODE, 24
     .set INP_KEY_SEQ, 28
     .set INP_KEYS, 32
+    .set FB160_WIDTH, 160
+    .set FB160_HEIGHT, 120
+    .set FB160_STRIDE, 640
+    .set FB160_BYTES, 76800
+    .set FB160_PAGES, 19
+    .set FB160_SCALE, 6
+    .set FB160_OFF_X, 32
+    .set FB160_OFF_Y, 40
+    .set FBC_COLS, 124
+    .set FBC_ROWS, 44
+    .set FBC_ORIGIN_X, 12
+    .set FBC_ORIGIN_Y, 40
     .set SPLIT_COLS, 43
     .set SPLIT_ROWS, 43
     .set SPLIT_ORIGIN_X, 8
     .set SPLIT_ORIGIN_Y, 60
     .set SPLIT_CLEAR_X, 6
     .set SPLIT_CLEAR_W, 352
+    .set FB160_PIXELS, 19200
     .set VIEW_X, 374
     .set VIEW_Y, 72
     .set VIEW_W, 640

@@ -1965,3 +1965,222 @@ g_llm:
 g_model_size:
     .space 8
     .text
+
+/* ============================================================================
+ * batch B6: the prompt builders and the forensics helpers (SECTION 3 tail).
+ * ==========================================================================*/
+
+/* static void build_generate_prompt(const char *task, char *dst, size_t cap)
+ *                                                                 x86 :2686
+ * x0=task, x1=dst, x2=cap.  The x86 reshuffles into (dst, cap, fmt, sys, task)
+ * and tail-jumps into zapp_snprintf; the same tail jump is used here, so the
+ * 32-byte frame of the snprintf chain is not nested twice. */
+    .globl build_generate_prompt
+    .type  build_generate_prompt, @function
+build_generate_prompt:
+    mov   x4, x0                        /* task, the 5th argument (x86: r8) */
+    mov   x0, x1                        /* dst */
+    mov   x1, x2                        /* cap */
+    adrp  x2, str_gen_prompt_fmt
+    add   x2, x2, :lo12:str_gen_prompt_fmt
+    adrp  x3, SYSTEM_PROMPT_SHORT
+    add   x3, x3, :lo12:SYSTEM_PROMPT_SHORT
+    b     zapp_snprintf
+    .size build_generate_prompt, .-build_generate_prompt
+
+/* static const char *exc_name(uint64_t vec)                             x86 :2830
+ * The vector numbers are the x86 exception names the sandbox forensics report
+ * with; arm64 faults are mapped onto them where the sandbox builds the record. */
+    .globl exc_name
+    .type  exc_name, @function
+exc_name:
+    cbz   x0, .Len_de
+    cmp   x0, #6
+    b.eq  .Len_ud
+    cmp   x0, #13
+    b.eq  .Len_gp
+    cmp   x0, #14
+    b.eq  .Len_pf
+    adrp  x0, str_exc_other
+    add   x0, x0, :lo12:str_exc_other
+    ret
+.Len_de:
+    adrp  x0, str_exc_de
+    add   x0, x0, :lo12:str_exc_de
+    ret
+.Len_ud:
+    adrp  x0, str_exc_ud
+    add   x0, x0, :lo12:str_exc_ud
+    ret
+.Len_gp:
+    adrp  x0, str_exc_gp
+    add   x0, x0, :lo12:str_exc_gp
+    ret
+.Len_pf:
+    adrp  x0, str_exc_pf
+    add   x0, x0, :lo12:str_exc_pf
+    ret
+    .size exc_name, .-exc_name
+
+/* static void compute_fb160_stats(uint32_t *out_nonbg, uint32_t *out_colors)
+ *                                                                 x86 :2858
+ * x0, x1.  Counts pixels whose low 24 bits are non-zero and the number of
+ * distinct such colours, capped at 64 by the size of the scratch table.  The
+ * x86 keeps the table in a 256-byte rsp region; the same is done here, with the
+ * callee saves placed above it. */
+    .globl compute_fb160_stats
+    .type  compute_fb160_stats, @function
+compute_fb160_stats:
+    sub   sp, sp, #336
+    stp   x19, x20, [sp, #256]
+    stp   x21, x22, [sp, #272]
+    stp   x23, x24, [sp, #288]
+    stp   x25, x30, [sp, #304]
+    mov   x19, x0
+    mov   x20, x1
+    mov   x21, xzr                     /* i */
+    mov   x22, xzr                     /* nonbg */
+    mov   x23, xzr                     /* ncolors */
+    adrp  x24, g_fb160_buf
+    add   x24, x24, :lo12:g_fb160_buf
+    mov   w25, #FB160_PIXELS
+.Lfs_pix:
+    cmp   x21, x25
+    b.hs  .Lfs_done
+    ldr   w8, [x24, x21, lsl #2]
+    and   w8, w8, #0x00FFFFFF
+    cbz   w8, .Lfs_next
+    add   x22, x22, #1
+    cmp   x23, #64
+    b.hs  .Lfs_next
+    mov   x9, xzr                      /* j */
+.Lfs_uniq:
+    cmp   x9, x23
+    b.hs  .Lfs_add
+    ldr   w10, [sp, x9, lsl #2]
+    cmp   w10, w8
+    b.eq  .Lfs_next
+    add   x9, x9, #1
+    b     .Lfs_uniq
+.Lfs_add:
+    str   w8, [sp, x23, lsl #2]
+    add   x23, x23, #1
+.Lfs_next:
+    add   x21, x21, #1
+    b     .Lfs_pix
+.Lfs_done:
+    str   w22, [x19]
+    str   w23, [x20]
+    ldp   x25, x30, [sp, #304]
+    ldp   x23, x24, [sp, #288]
+    ldp   x21, x22, [sp, #272]
+    ldp   x19, x20, [sp, #256]
+    add   sp, sp, #336
+    ret
+    .size compute_fb160_stats, .-compute_fb160_stats
+
+/* static void build_repair_prompt(const char *task, const char *broken_uasm,
+ *      const char *observation, char *dst, size_t cap, int patch_mode)  x86 :2698
+ * x0..x5 positionally.  x19 p, x20 dst, x21 cap, x22 pos, x23 ln, x24 task,
+ * x25 observation, x26 patch_mode, x27 ls, x28 llen.  The x86 spills observation,
+ * patch_mode and ln into its frame because it runs out of scratch; eleven callee
+ * saved registers cover them here. */
+    .globl build_repair_prompt
+    .type  build_repair_prompt, @function
+build_repair_prompt:
+    stp   x19, x20, [sp, #-96]!
+    stp   x21, x22, [sp, #16]
+    stp   x23, x24, [sp, #32]
+    stp   x25, x26, [sp, #48]
+    stp   x27, x28, [sp, #64]
+    str   x30, [sp, #80]
+    mov   x24, x0
+    mov   x19, x1
+    mov   x25, x2
+    mov   x20, x3
+    mov   x21, x4
+    mov   w26, w5
+
+    mov   x0, x20
+    mov   x1, x21
+    adrp  x2, str_rep_hdr_fmt
+    add   x2, x2, :lo12:str_rep_hdr_fmt
+    adrp  x3, SYSTEM_PROMPT_SHORT
+    add   x3, x3, :lo12:SYSTEM_PROMPT_SHORT
+    mov   x4, x24
+    bl    zapp_snprintf
+    sxtw  x22, w0                      /* pos, sign-extended as on x86 */
+    mov   x23, #1                      /* ln */
+.Lrp_loop:
+    ldrb  w8, [x19]
+    cbz   w8, .Lrp_done
+    add   x8, x22, #128                /* stop when the tail could not fit */
+    cmp   x8, x21
+    b.hs  .Lrp_done
+    mov   x27, x19                     /* ls */
+.Lrp_eol:
+    ldrb  w8, [x19]
+    cbz   w8, .Lrp_got
+    cmp   w8, #10
+    b.eq  .Lrp_got
+    add   x19, x19, #1
+    b     .Lrp_eol
+.Lrp_got:
+    sub   x28, x19, x27                /* llen */
+    ldrb  w8, [x19]
+    cmp   w8, #10
+    b.ne  .Lrp_chk_empty
+    add   x19, x19, #1
+.Lrp_chk_empty:
+    cbnz  x28, .Lrp_emit
+    ldrb  w8, [x19]
+    cbnz  w8, .Lrp_emit
+    b     .Lrp_done                    /* a trailing blank line ends the block */
+.Lrp_emit:
+    add   x0, x20, x22                 /* dst + pos */
+    mov   x1, x21
+    sub   x1, x1, x22                  /* cap - pos */
+    adrp  x2, str_rep_ln_fmt
+    add   x2, x2, :lo12:str_rep_ln_fmt
+    mov   w3, w23                      /* the pre-increment line number */
+    add   x23, x23, #1
+    bl    zapp_snprintf
+    sxtw  x8, w0
+    add   x22, x22, x8
+    add   x8, x22, x28
+    add   x8, x8, #2                   /* the line plus its newline and NUL */
+    cmp   x8, x21
+    b.hs  .Lrp_loop                    /* no room: counted but not copied */
+    add   x0, x20, x22
+    mov   x1, x27
+    mov   x2, x28
+    bl    zapp_memcpy
+    add   x22, x22, x28
+    add   x8, x20, x22
+    mov   w9, #10
+    strb  w9, [x8]
+    add   x22, x22, #1
+    strb  wzr, [x20, x22]
+    b     .Lrp_loop
+.Lrp_done:
+    add   x0, x20, x22
+    mov   x1, x21
+    sub   x1, x1, x22
+    cbnz  w26, .Lrp_patch
+    adrp  x2, str_rep_tail_full
+    add   x2, x2, :lo12:str_rep_tail_full
+    b     .Lrp_tail
+.Lrp_patch:
+    adrp  x2, str_rep_tail_patch
+    add   x2, x2, :lo12:str_rep_tail_patch
+.Lrp_tail:
+    mov   x3, x25
+    bl    zapp_snprintf
+    ldr   x30, [sp, #80]
+    ldp   x27, x28, [sp, #64]
+    ldp   x25, x26, [sp, #48]
+    ldp   x23, x24, [sp, #32]
+    ldp   x21, x22, [sp, #16]
+    ldp   x19, x20, [sp], #96
+    ret
+    .size build_repair_prompt, .-build_repair_prompt

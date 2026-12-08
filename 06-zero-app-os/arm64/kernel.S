@@ -3408,6 +3408,212 @@ full_resume:
     ret
 
 .Lui2_after:
+
+    /* m8p: zapp_ai batch B6 — the prompt builders and the fb160 forensics
+     * counters.  Every expectation is the byte string the C model wrote into
+     * ucase.inc (gp_cases / rp_cases / stats_cases), including the two results that
+     * are easy to get wrong by eye: the truncated small-capacity prompt, and case
+     * A of the statistics (82 non-background pixels in 4 colours, not the 80/2 a
+     * quick count suggests). */
+    stp     x19, x20, [sp, #-64]!
+    stp     x21, x22, [sp, #16]
+    stp     x23, x24, [sp, #32]
+    str     x30, [sp, #48]
+    sub     sp, sp, #3072
+    mov     x19, sp                          /* the prompt buffer */
+    adrp    x0, msg_prm_hdr
+    add     x0, x0, :lo12:msg_prm_hdr
+    bl      write_cstr
+
+    adrp    x8, uc_counts                    /* how many cases the model emitted */
+    add     x8, x8, :lo12:uc_counts
+    ldr     x22, [x8, #48]                   /* ngp */
+    ldr     x23, [x8, #56]                   /* nrp */
+    mov     x20, #0x67                   /* phase g */
+    adrp    x21, gp_cases
+    add     x21, x21, :lo12:gp_cases
+.Lprm_gp:
+    ldr     x0, [x21, #0]                    /* task */
+    mov     x1, x19
+    ldr     w2, [x21, #8]                    /* cap */
+    bl      build_generate_prompt
+    ldr     x2, [x21, #16]                   /* expected text */
+    mov     x3, x19
+    bl      .Lprm_streq
+    mov     x25, x0
+    cbnz    x0, .Lprm_fail
+    add     x21, x21, #24
+    subs    x22, x22, #1
+    b.ne    .Lprm_gp
+
+    mov     x20, #0x72                   /* phase r */
+    adrp    x24, rp_cases
+    add     x24, x24, :lo12:rp_cases
+.Lprm_rp:
+    ldr     x0, [x24, #0]                    /* task */
+    ldr     x1, [x24, #8]                    /* broken_uasm */
+    ldr     x2, [x24, #16]                   /* observation */
+    mov     x3, x19
+    ldr     w4, [x24, #24]                   /* cap */
+    ldr     w5, [x24, #32]                   /* patch_mode */
+    bl      build_repair_prompt
+    ldr     x2, [x24, #40]
+    mov     x3, x19
+    bl      .Lprm_streq
+    mov     x25, x0
+    cbnz    x0, .Lprm_fail
+    add     x24, x24, #48
+    subs    x23, x23, #1
+    b.ne    .Lprm_rp
+
+    mov     x20, #0x78                   /* phase x */
+    /* exc_name must hand back the very blob, so compare addresses not bytes */
+    mov     x0, xzr
+    bl      exc_name
+    adrp    x8, str_exc_de
+    add     x8, x8, :lo12:str_exc_de
+    cmp     x0, x8
+    b.ne    .Lprm_fail
+    mov     x0, #6
+    bl      exc_name
+    adrp    x8, str_exc_ud
+    add     x8, x8, :lo12:str_exc_ud
+    cmp     x0, x8
+    b.ne    .Lprm_fail
+    mov     x0, #13
+    bl      exc_name
+    adrp    x8, str_exc_gp
+    add     x8, x8, :lo12:str_exc_gp
+    cmp     x0, x8
+    b.ne    .Lprm_fail
+    mov     x0, #14
+    bl      exc_name
+    adrp    x8, str_exc_pf
+    add     x8, x8, :lo12:str_exc_pf
+    cmp     x0, x8
+    b.ne    .Lprm_fail
+    mov     x0, #7
+    bl      exc_name
+    adrp    x8, str_exc_other
+    add     x8, x8, :lo12:str_exc_other
+    cmp     x0, x8
+    b.ne    .Lprm_fail
+
+    /* compute_fb160_stats over the two patterns the model counted.  The n_colors
+     * arguments (2 and 70) mirror the model's two calls; the expectations
+     * themselves come from stats_cases, which is 4 quads:
+     * nonbg_A, colors_A, nonbg_B, colors_B. */
+    mov     x20, #0x73                   /* phase s */
+    adrp    x26, stats_cases
+    add     x26, x26, :lo12:stats_cases
+    mov     x25, #2
+    bl      .Lprm_mkpat
+    add     x0, x19, #3056
+    add     x1, x19, #3060
+    bl      compute_fb160_stats
+    ldr     w8, [x19, #3056]
+    ldr     x9, [x26, #0]
+    cmp     w8, w9
+    b.ne    .Lprm_fail
+    ldr     w8, [x19, #3060]
+    ldr     x9, [x26, #8]
+    cmp     w8, w9
+    b.ne    .Lprm_fail
+
+    mov     x25, #70
+    bl      .Lprm_mkpat
+    add     x0, x19, #3056
+    add     x1, x19, #3060
+    bl      compute_fb160_stats
+    ldr     w8, [x19, #3056]
+    ldr     x9, [x26, #16]
+    cmp     w8, w9
+    b.ne    .Lprm_fail
+    ldr     w8, [x19, #3060]
+    ldr     x9, [x26, #24]
+    cmp     w8, w9
+    b.ne    .Lprm_fail
+
+    adrp    x0, msg_prm_ok
+    add     x0, x0, :lo12:msg_prm_ok
+    bl      write_cstr
+    b       .Lprm_end
+.Lprm_fail:
+    mov     x0, x20
+    bl      uart_putc
+    mov     x0, x25                    /* the first differing offset + 1 */
+    bl      print_u64
+    adrp    x0, msg_prm_fail
+    add     x0, x0, :lo12:msg_prm_fail
+    bl      write_cstr
+.Lprm_end:
+    add     sp, sp, #3072
+    ldr     x30, [sp, #48]
+    ldp     x23, x24, [sp, #32]
+    ldp     x21, x22, [sp, #16]
+    ldp     x19, x20, [sp], #64
+    b       .Lprm_after
+
+/* .Lprm_streq: x2 = a, x3 = b -> x0 = 0 when the two C strings match, otherwise
+ * the offset of the first differing byte plus one, which the failure path prints
+ * in decimal: a byte offset locates a port divergence in one step, where a bare
+ * FAIL only says that something is wrong. */
+.Lprm_streq:
+    stp     x9, x30, [sp, #-32]!
+    str     x11, [sp, #16]
+    mov     x11, x2                    /* keep the start for the offset */
+1:  ldrb    w9, [x2], #1
+    ldrb    w10, [x3], #1
+    cmp     w9, w10
+    b.ne    2f
+    cbnz    w9, 1b
+    mov     w0, wzr
+    b       3f
+2:  sub     x0, x2, x11                /* bytes consumed, including this one */
+3:  ldr     x11, [sp, #16]
+    ldp     x9, x30, [sp], #32
+    ret
+
+/* .Lprm_mkpat: rebuild the fb160 pattern the model counted; x25 = the number of
+ * distinct extra colours.  The same loop runs on both sides, so no hand count is
+ * trusted: i<100 black, 100..149 0x111111, 150..179 0x222222, then n_colors
+ * distinct values from 0x300000, the rest black. */
+.Lprm_mkpat:
+    stp     x9, x10, [sp, #-48]!
+    stp     x11, x12, [sp, #16]
+    str     x30, [sp, #32]
+    adrp    x11, g_fb160_buf
+    add     x11, x11, :lo12:g_fb160_buf
+    mov     x12, xzr
+1:  cmp     x12, #100
+    b.lt    4f
+    cmp     x12, #150
+    b.lt    5f
+    cmp     x12, #180
+    b.lt    6f
+    sub     x9, x12, #180
+    cmp     x9, x25
+    b.ge    4f
+    ldr     w10, =0x300000
+    add     w10, w10, w9
+    str     w10, [x11, x12, lsl #2]
+    b       7f
+4:  str     wzr, [x11, x12, lsl #2]
+    b       7f
+5:  ldr     w10, =0x111111
+    str     w10, [x11, x12, lsl #2]
+    b       7f
+6:  ldr     w10, =0x222222
+    str     w10, [x11, x12, lsl #2]
+7:  add     x12, x12, #1
+    mov     x9, #19200
+    cmp     x12, x9
+    b.lt    1b
+    ldr     x30, [sp, #32]
+    ldp     x11, x12, [sp, #16]
+    ldp     x9, x10, [sp], #48
+    ret
+.Lprm_after:
     b       .m8_test                  /* m8: interactive shell (was halt) */
 .m7_asm_fail:
     adrp    x0, msg_m7_asm_fail
@@ -4858,6 +5064,7 @@ g_line_buf:
     .space 256                             /* m8 shell command line buffer */
 
 .align 12
+.globl g_fb160_buf                    /* compute_fb160_stats reads it from zapp_ai.o (fact #290, third hit) */
 g_fb160_buf:
     .space 76800                          /* app drawing FB 160x120x32bpp (m4b).
                                              m7: 4K-aligned — the user fb160 L3 page
@@ -5272,6 +5479,9 @@ str_ui_ab:      .asciz "AB"
 msg_ui2_hdr:    .asciz "[ui2] "
 msg_ui2_ok:     .asciz "split-screen OK\n"
 msg_ui2_fail:   .asciz "split-screen FAIL\n"
+msg_prm_hdr:    .asciz "[prm] "
+msg_prm_ok:     .asciz "prompts OK\n"
+msg_prm_fail:   .asciz "prompts FAIL\n"
 /* Batch B3 test vectors: 8 {raw, expected, cap, expected_ret} extraction cases
  * plus 9 {raw, expected} patch-detection cases, generated by /tmp/uasm_model.c
  * (a C transcription of the x86 SECTION 2 text layer). */
