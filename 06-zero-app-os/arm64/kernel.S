@@ -3601,24 +3601,27 @@ cmd_live_asm:
     add   x1, x1, :lo12:kw_END_lo
     bl    str_eq
     cbnz  w0, .cla_run
-    /* append line_buf + '\n' to asm_src_buf (x21/x22/x23 scratch, no calls) */
-    adrp  x21, g_line_buf
-    add   x21, x21, :lo12:g_line_buf
-    mov   w22, wzr                     /* src index */
+    /* append line_buf + '\n' to asm_src_buf.  x9/x10/x11 rather than x21-x23:
+     * this region makes no calls, but cmd_live_asm returns to the shell loop, so
+     * writing callee-saved registers here would break the AAPCS64 contract even
+     * though no symptom appears today (check_abi.py finding, wave 4k) */
+    adrp  x9, g_line_buf
+    add   x9, x9, :lo12:g_line_buf
+    mov   w10, wzr                     /* src index */
 .cla_cpy:
-    ldrb  w23, [x21, x22]
-    cbz   w23, .cla_nl
+    ldrb  w11, [x9, x10]
+    cbz   w11, .cla_nl
     cmp   x20, #16384                  /* ASM_SRC_MAX(16384) - 2 */
     b.hs  .cla_rd                      /* full -> discard this line */
-    strb  w23, [x19, x20]
+    strb  w11, [x19, x20]
     add   x20, x20, #1
-    add   x22, x22, #1
+    add   x10, x10, #1
     b     .cla_cpy
 .cla_nl:
     cmp   x20, #16384
     b.hs  .cla_rd
-    mov   w23, #10
-    strb  w23, [x19, x20]
+    mov   w11, #10
+    strb  w11, [x19, x20]
     add   x20, x20, #1
     b     .cla_rd
 .cla_run:
@@ -3928,6 +3931,7 @@ irq_handler:
 /* gic_init (02 :228) — GIC-400 dist + CPU interface for the EL1-virt timer
  * PPI 27, arm CNTV, unmask DAIF.I.  (02's uart RX SPI 33 deferred.) */
 gic_init:
+    stp     x19, x30, [sp, #-16]!          /* x19 is the GICD base; callee-saved */
     ldr     x19, =GICD
     mov     w0, #1
     str     w0, [x19, #GICD_CTLR]          /* enable distributor */
@@ -3955,6 +3959,7 @@ gic_init:
     mov     w0, #1
     msr     CNTV_CTL_EL0, x0               /* ENABLE, IMASK=0 */
     msr     DAIFClr, #2                    /* unmask IRQ */
+    ldp     x19, x30, [sp], #16
     ret
 
 /* fb_clear(x0=color) — clear the app drawing framebuffer (g_fb160_buf,
@@ -4011,18 +4016,18 @@ g_mb_info:
 /* print_u64 (02 :119 print_u64_raw) — decimal MSB-first via stack buffer. */
 print_u64:
     sub     sp, sp, #32
-    mov     x20, x0
+    mov     x5, x0
     mov     x1, #10
     mov     w8, #0
-1:  mov     x0, x20
+1:  mov     x0, x5
     udiv    x2, x0, x1
     mul     x3, x2, x1
-    sub     x3, x20, x3
+    sub     x3, x5, x3
     add     x4, sp, w8
     strb    w3, [x4]
     add     w8, w8, #1
-    mov     x20, x2
-    cmp     x20, #0
+    mov     x5, x2
+    cmp     x5, #0
     b.ne    1b
 2:  cmp     w8, #0
     b.eq    3f
