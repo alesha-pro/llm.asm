@@ -906,10 +906,15 @@ text_starts_with_patch:
     .globl parse_patch_header
     .type  parse_patch_header, @function
 parse_patch_header:
-    sub   sp, sp, #64
+    sub   sp, sp, #80
     stp   x19, x20, [sp, #16]
     stp   x21, x22, [sp, #32]
-    stp   x23, x30, [sp, #48]
+    stp   x23, x24, [sp, #48]
+    stp   x25, x30, [sp, #64]        /* w24/w25 are the s/e accumulators, so they
+                                     * are callee-saved here too: leaving them
+                                     * unrestored silently destroyed the caller's
+                                     * n_lines/n_blocks in apply_uasm_patches
+                                     * (RETRO #296) */
     mov   x19, x0
     mov   x20, x1
     mov   x21, x2
@@ -1025,10 +1030,11 @@ parse_patch_header:
 .Lpph_fail:
     mov   w0, wzr
 .Lpph_ret:
-    ldp   x23, x30, [sp, #48]
+    ldp   x25, x30, [sp, #64]
+    ldp   x23, x24, [sp, #48]
     ldp   x21, x22, [sp, #32]
     ldp   x19, x20, [sp, #16]
-    add   sp, sp, #64
+    add   sp, sp, #80
     ret
     .size parse_patch_header, .-parse_patch_header
 
@@ -1085,3 +1091,474 @@ emit_bytes:
     ldp   x19, x20, [sp], #48
     ret
     .size emit_bytes, .-emit_bytes
+
+/* strip leading blanks (the x86 .blk_trim_l / .body_trim_l loops: ' ', '\t',
+ * '\r' — note that '\n' is NOT stripped here, unlike the WSIP scanner) */
+    .macro TRL rls, rle
+8:  cmp   \rls, \rle
+    b.hs  7f
+    ldrb  w9, [\rls]
+    cmp   w9, #0x20
+    b.eq  6f
+    cmp   w9, #9
+    b.eq  6f
+    cmp   w9, #13
+    b.ne  7f
+6:  add   \rls, \rls, #1
+    b     8b
+7:
+    .endm
+
+/* strip trailing blanks (the x86 .blk_trim_r / .body_trim_r loops) */
+    .macro TRR rls, rle
+8:  cmp   \rle, \rls
+    b.ls  7f
+    ldrb  w9, [\rle, #-1]
+    cmp   w9, #0x20
+    b.eq  6f
+    cmp   w9, #9
+    b.eq  6f
+    cmp   w9, #13
+    b.ne  7f
+6:  sub   \rle, \rle, #1
+    b     8b
+7:
+    .endm
+
+/* ---------------------------------------------------------------------------
+ * int apply_uasm_patches(const char *src, const char *patch_text,
+ *                        char *dst, size_t dst_cap)          x86 :1185
+ * x0,x1,x2,x3 -> w0 (length or -1).
+ *
+ * The x86 keeps three tables in an 8336-byte frame.  A64 cannot address that
+ * frame the same way: LDP/STP carry only a +-512 byte immediate, so the callee
+ * saves sit at the bottom of an 8704-byte frame and each table is reached
+ * through a base register derived from sp:
+ *   sp+256   u32 src_offs[1024]    sp+4352  u16 src_lens[1024]
+ *   sp+6400  ZappPatchBlock blocks[64] (32B each: start dd, end dd, bs dq,
+ *                                     be dq, order dd — identical to PB_*)
+ *   x22 = sp+8448 scratch:  out +0, s +8, e +12, ds +16, de +20,
+ *                          cls +24, cle +32, unclosed +40,
+ *                          body_start +48, line_start +56, body_end +64
+ * (blocks = x22-2048, src_offs = x22-8192, which is what .Lap_emit_line uses)
+ * x19 src, x20 dst, x21 dst_cap, x22 &scratch, x23 p/bp cursor,
+ * x24 n_lines, x25 n_blocks, x26 cur, x27 i, x28 &blocks[i].
+ * 8384 is not encodable in an A64 add/sub immediate (not imm12 and not
+ * imm12<<12), so the frame is sized through a register.
+ * ------------------------------------------------------------------------- */
+    .set APOUT,  0
+    .set AP_S,   8
+    .set AP_E,   12
+    .set AP_DS,  16
+    .set AP_DE,  20
+    .set AP_CLS, 24
+    .set AP_CLE, 32
+    .set AP_UNC, 40
+    .set AP_BS,  48
+    .set AP_LS,  56
+    .set AP_BE,  64
+    .globl apply_uasm_patches
+    .type  apply_uasm_patches, @function
+apply_uasm_patches:
+    mov   x8, #8704
+    sub   sp, sp, x8
+    stp   x19, x20, [sp]              /* LDP/STP imm7 spans only +-512 bytes, so
+                                       * the saves sit at the bottom of the frame
+                                       * and every table is reached through a
+                                       * computed base register */
+    stp   x21, x22, [sp, #16]
+    stp   x23, x24, [sp, #32]
+    stp   x25, x26, [sp, #48]
+    stp   x27, x28, [sp, #64]
+    str   x30, [sp, #80]
+    mov   x19, x0                    /* src */
+    mov   x20, x2                    /* dst */
+    mov   x21, x3                    /* dst_cap */
+    mov   x8, #8448
+    add   x22, sp, x8                /* the scratch base */
+    cbz   x0, .Lap_fail
+    cbz   x1, .Lap_fail
+    cbz   x2, .Lap_fail
+    cbz   x3, .Lap_fail
+    strb  wzr, [x20]                 /* dst[0] = 0 */
+
+    /* 1. index the 1-based lines of src */
+    mov   x4, x19
+    mov   w24, wzr
+.Lap_src:
+    ldrb  w9, [x4]
+    cbz   w9, .Lap_src_done
+    mov   w10, #1024
+    cmp   w24, w10
+    b.ge  .Lap_fail
+    mov   x6, x4                     /* ls */
+.Lap_seol:
+    ldrb  w9, [x4]
+    cbz   w9, .Lap_sgot
+    cmp   w9, #10
+    b.eq  .Lap_sgot
+    add   x4, x4, #1
+    b     .Lap_seol
+.Lap_sgot:
+    sub   x7, x4, x6                 /* llen */
+    cbz   x7, .Lap_slen_ok
+    sub   x8, x7, #1
+    ldrb  w9, [x6, x8]
+    cmp   w9, #13
+    b.ne  .Lap_slen_ok
+    sub   x7, x7, #1
+.Lap_slen_ok:
+    mov   w10, #0xFFFF
+    cmp   x7, x10
+    b.hi  .Lap_fail
+    sub   x8, x6, x19                /* offset within src */
+    add   x11, sp, #256                /* src_offs */
+    str   w8, [x11, x24, lsl #2]
+    add   x11, x11, #4096              /* src_lens */
+    strh  w7, [x11, x24, lsl #1]
+    add   w24, w24, #1
+    ldrb  w9, [x4]
+    cmp   w9, #10
+    b.ne  .Lap_src
+    add   x4, x4, #1
+    b     .Lap_src
+.Lap_src_done:
+
+    /* 2. optional think block + opening fence; an unclosed one is fatal */
+    strb  wzr, [x22, #AP_UNC]
+    mov   x0, x1                     /* patch_text (x1 survives phase 1: no calls) */
+    add   x1, x22, #AP_UNC
+    bl    skip_think_and_fence
+    ldrb  w9, [x22, #AP_UNC]
+    cbnz  w9, .Lap_fail
+    mov   x23, x0
+
+    /* 3. PATCH <start> <end> ... END blocks */
+    mov   w25, wzr
+.Lap_blk:
+    ldrb  w9, [x23]
+    cbz   w9, .Lap_blk_done
+    mov   x5, x23                    /* ls */
+.Lap_keol:
+    ldrb  w9, [x23]
+    cbz   w9, .Lap_kgot
+    cmp   w9, #10
+    b.eq  .Lap_kgot
+    add   x23, x23, #1
+    b     .Lap_keol
+.Lap_kgot:
+    mov   x6, x23                    /* le */
+    ldrb  w9, [x23]
+    cmp   w9, #10
+    b.ne  .Lap_ktrim
+    add   x23, x23, #1
+.Lap_ktrim:
+    TRL   x5, x6
+    cmp   x5, x6
+    b.hs  .Lap_blk
+    TRR   x5, x6
+    cmp   x6, x5
+    b.ls  .Lap_blk
+    sub   x9, x6, x5                 /* a closing fence ends the block list */
+    cmp   x9, #3
+    b.lt  .Lap_khdr
+    ldrb  w10, [x5]
+    cmp   w10, #0x60
+    b.ne  .Lap_khdr
+    ldrb  w10, [x5, #1]
+    cmp   w10, #0x60
+    b.ne  .Lap_khdr
+    ldrb  w10, [x5, #2]
+    cmp   w10, #0x60
+    b.eq  .Lap_blk_done
+.Lap_khdr:
+    mov   x0, x5
+    mov   x1, x6
+    add   x2, x22, #AP_S
+    add   x3, x22, #AP_E
+    bl    parse_patch_header
+    cbz   w0, .Lap_fail
+    ldr   w7, [x22, #AP_S]
+    ldr   w8, [x22, #AP_E]
+    cbnz  w8, .Lap_krange
+    cmp   w7, #1                     /* insert: 1 <= s <= n_lines+1 */
+    b.lt  .Lap_fail
+    add   w9, w24, #1
+    cmp   w7, w9
+    b.gt  .Lap_fail
+    b     .Lap_kbody
+.Lap_krange:                         /* replace: 1 <= s <= e <= n_lines */
+    cmp   w7, #1
+    b.lt  .Lap_fail
+    cmp   w8, w7
+    b.lt  .Lap_fail
+    cmp   w8, w24
+    b.gt  .Lap_fail
+.Lap_kbody:
+    str   x23, [x22, #AP_BS]         /* body_start */
+    str   xzr, [x22, #AP_BE]         /* body_end = NULL */
+.Lap_blp:
+    ldrb  w9, [x23]
+    cbz   w9, .Lap_bdone
+    str   x23, [x22, #AP_LS]         /* line_start */
+    mov   x5, x23
+.Lap_bdeol:
+    ldrb  w9, [x23]
+    cbz   w9, .Lap_bdgot
+    cmp   w9, #10
+    b.eq  .Lap_bdgot
+    add   x23, x23, #1
+    b     .Lap_bdeol
+.Lap_bdgot:
+    mov   x6, x23
+    ldrb  w9, [x23]
+    cmp   w9, #10
+    b.ne  .Lap_bdtrim
+    add   x23, x23, #1
+.Lap_bdtrim:
+    TRL   x5, x6
+    TRR   x5, x6
+    sub   x9, x6, x5
+    cmp   x9, #3
+    b.ne  .Lap_bdfence
+    mov   x0, x5                     /* the bare "END" line terminates the body */
+    adrp  x1, str_end_kw
+    add   x1, x1, :lo12:str_end_kw
+    mov   x2, #3
+    bl    zapp_strncmp
+    cbnz  w0, .Lap_bdfence
+    ldr   x9, [x22, #AP_LS]
+    str   x9, [x22, #AP_BE]
+    b     .Lap_bdone
+.Lap_bdfence:
+    sub   x9, x6, x5
+    cmp   x9, #3
+    b.lt  .Lap_bdnest
+    ldrb  w10, [x5]
+    cmp   w10, #0x60
+    b.ne  .Lap_bdnest
+    ldrb  w10, [x5, #1]
+    cmp   w10, #0x60
+    b.ne  .Lap_bdnest
+    ldrb  w10, [x5, #2]
+    cmp   w10, #0x60
+    b.eq  .Lap_fail                  /* a fence inside a body is fatal */
+.Lap_bdnest:
+    mov   x0, x5
+    mov   x1, x6
+    add   x2, x22, #AP_DS
+    add   x3, x22, #AP_DE
+    bl    parse_patch_header
+    cbnz  w0, .Lap_fail              /* a nested header inside a body is fatal */
+    b     .Lap_blp
+.Lap_bdone:
+    ldr   x9, [x22, #AP_BE]
+    cbz   x9, .Lap_fail
+    mov   w10, #64                   /* ZAPP_PATCH_MAX_BLOCKS */
+    cmp   w25, w10
+    b.ge  .Lap_fail
+    lsl   x10, x25, #5
+    sub   x12, x22, #2048            /* blocks base */
+    add   x12, x12, x10
+    ldr   w9, [x22, #AP_S]
+    str   w9, [x12]
+    ldr   w9, [x22, #AP_E]
+    str   w9, [x12, #4]
+    ldr   x13, [x22, #AP_BS]
+    str   x13, [x12, #8]
+    ldr   x13, [x22, #AP_BE]
+    str   x13, [x12, #16]
+    str   w25, [x12, #24]
+    add   w25, w25, #1
+    b     .Lap_blk
+.Lap_blk_done:
+    cbz   w25, .Lap_fail
+
+    /* 4. insertion sort by (start, end, order); the cmp chain mirrors the x86
+     *    exactly — blocks[j] < key stops the scan WITHOUT rewinding j (a first
+     *    transcription that sent j to -1 inverted two independent blocks and
+     *    the overlap pass then rejected them). */
+    mov   w27, #1
+.Lap_sort_o:
+    cmp   w27, w25
+    b.ge  .Lap_sort_done
+    lsl   x9, x27, #5
+    sub   x6, x22, #2048
+    add   x6, x6, x9                 /* &blocks[i] */
+    ldr   w12, [x6]                  /* key: start */
+    ldr   w13, [x6, #4]              /*        end */
+    ldr   x14, [x6, #8]              /*        bs  */
+    ldr   x15, [x6, #16]             /*        be  */
+    ldr   w16, [x6, #24]             /*        order */
+    sub   w5, w27, #1                /* j */
+    sub   x6, x6, #32                /* &blocks[j] */
+.Lap_sort_i:
+    cmp   w5, #0
+    b.lt  .Lap_sort_ins
+    ldr   w9, [x6]
+    cmp   w9, w12
+    b.gt  .Lap_sort_sh
+    b.lt  .Lap_sort_ins
+    ldr   w9, [x6, #4]
+    cmp   w9, w13
+    b.gt  .Lap_sort_sh
+    b.lt  .Lap_sort_ins
+    ldr   w9, [x6, #24]
+    cmp   w9, w16
+    b.le  .Lap_sort_ins
+.Lap_sort_sh:
+    ldr   x17, [x6]
+    str   x17, [x6, #32]
+    ldr   x17, [x6, #8]
+    str   x17, [x6, #40]
+    ldr   x17, [x6, #16]
+    str   x17, [x6, #48]
+    ldr   x17, [x6, #24]
+    str   x17, [x6, #56]
+    sub   x6, x6, #32
+    sub   w5, w5, #1
+    b     .Lap_sort_i
+.Lap_sort_ins:
+    str   w12, [x6, #32]
+    str   w13, [x6, #36]
+    str   x14, [x6, #40]
+    str   x15, [x6, #48]
+    str   w16, [x6, #56]
+    add   w27, w27, #1
+    b     .Lap_sort_o
+.Lap_sort_done:
+
+    /* 5. reject overlapping replace ranges */
+    mov   w27, wzr
+.Lap_ovl:
+    add   w9, w27, #1
+    cmp   w9, w25
+    b.ge  .Lap_ovl_done
+    lsl   x9, x27, #5
+    sub   x6, x22, #2048
+    add   x6, x6, x9
+    ldr   w10, [x6, #4]
+    cmp   w10, #0
+    b.le  .Lap_ovl_next
+    ldr   w11, [x6, #32]
+    cmp   w11, w10
+    b.le  .Lap_fail
+.Lap_ovl_next:
+    add   w27, w27, #1
+    b     .Lap_ovl
+.Lap_ovl_done:
+
+    /* 6. emit: pre-lines, body, advance, then the tail */
+    str   xzr, [x22, #APOUT]
+    mov   w26, #1
+    mov   w27, wzr
+.Lap_eblk:
+    cmp   w27, w25
+    b.ge  .Lap_etail
+    lsl   x9, x27, #5
+    sub   x28, x22, #2048
+    add   x28, x28, x9               /* b = &blocks[i] */
+.Lap_epre:
+    ldr   w9, [x28]
+    cmp   w26, w9
+    b.ge  .Lap_ebody
+    bl    .Lap_emit_line
+    cbz   w0, .Lap_fail_clear
+    add   w26, w26, #1
+    b     .Lap_epre
+.Lap_ebody:
+    ldr   x23, [x28, #8]
+.Lap_eblp:
+    ldr   x9, [x28, #16]
+    cmp   x23, x9
+    b.hs  .Lap_ebdone
+    mov   x5, x23                    /* bls */
+.Lap_ebeol:
+    ldr   x9, [x28, #16]
+    cmp   x23, x9
+    b.hs  .Lap_ebgot
+    ldrb  w9, [x23]
+    cmp   w9, #10
+    b.eq  .Lap_ebgot
+    add   x23, x23, #1
+    b     .Lap_ebeol
+.Lap_ebgot:
+    mov   x6, x23                    /* ble */
+    ldr   x9, [x28, #16]
+    cmp   x23, x9
+    b.hs  .Lap_ebclean
+    ldrb  w9, [x23]
+    cmp   w9, #10
+    b.ne  .Lap_ebclean
+    add   x23, x23, #1
+.Lap_ebclean:
+    mov   x0, x5
+    mov   x1, x6
+    add   x2, x22, #AP_CLS
+    add   x3, x22, #AP_CLE
+    bl    clean_uasm_line
+    cbz   w0, .Lap_eblp
+    ldr   x3, [x22, #AP_CLS]
+    ldr   x4, [x22, #AP_CLE]
+    sub   x4, x4, x3
+    mov   x0, x20
+    mov   x1, x21
+    mov   x2, x22
+    mov   w5, #1
+    bl    emit_bytes
+    cbz   w0, .Lap_fail_clear
+    b     .Lap_eblp
+.Lap_ebdone:
+    ldr   w9, [x28, #4]
+    cmp   w9, #0
+    b.le  .Lap_ebnext
+    add   w26, w9, #1
+.Lap_ebnext:
+    add   w27, w27, #1
+    b     .Lap_eblk
+.Lap_etail:
+    cmp   w26, w24
+    b.gt  .Lap_finish
+    bl    .Lap_emit_line
+    cbz   w0, .Lap_fail_clear
+    add   w26, w26, #1
+    b     .Lap_etail
+.Lap_finish:
+    ldr   x9, [x22, #APOUT]
+    strb  wzr, [x20, x9]
+    mov   w0, w9
+    b     .Lap_ret
+.Lap_fail_clear:
+    strb  wzr, [x20]
+.Lap_fail:
+    mov   w0, #-1
+.Lap_ret:
+    ldp   x27, x28, [sp, #64]
+    ldp   x25, x26, [sp, #48]
+    ldp   x23, x24, [sp, #32]
+    ldp   x21, x22, [sp, #16]
+    ldp   x19, x20, [sp]
+    ldr   x30, [sp, #80]
+    mov   x8, #8704
+    add   sp, sp, x8
+    ret
+
+/* .Lap_emit_line: append src line (cur) plus a newline.  cur in w26, x19 src,
+ * x20 dst, x21 cap, x22 = the caller's sp + 8192 (so the tables live at
+ * x22-8192 and x22-4096); returns w0 from emit_bytes.  Reached with bl from
+ * inside apply_uasm_patches only. */
+.Lap_emit_line:
+    sub   x10, x26, #1                   /* cur - 1 */
+    sub   x11, x22, #8192                /* the caller's frame base */
+    ldr   w12, [x11, x10, lsl #2]        /* src_offs[cur-1] */
+    add   x13, x11, #4096                /* src_lens base */
+    ldrh  w4, [x13, x10, lsl #1]         /* len = src_lens[cur-1] */
+    mov   x3, x19
+    add   x3, x3, x12                    /* s = src + offset */
+    mov   x0, x20
+    mov   x1, x21
+    mov   x2, x22
+    mov   w5, #1                         /* always newline-terminated */
+    b     emit_bytes                     /* tail branch keeps the caller's frame */
+
+    .size apply_uasm_patches, .-apply_uasm_patches
