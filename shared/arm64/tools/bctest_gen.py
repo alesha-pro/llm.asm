@@ -21,7 +21,7 @@ DEFAULT_FNS = ["bpe_lookup_merge", "bpe_encode_chunk", "has_closing_fence",
                "z_is_letter_al", "z_is_space_al", "z_tolower_al",
                "zapp_llm_decode_piece", "llm_memcpy", "bpe_encode_nondigit_span",
                "bpe_encode_text", "llm_strlen", "llm_strncmp",
-               "apply_rope_head_avx2", "zapp_llm_tokenize_raw"]
+               "apply_rope_head_avx2", "zapp_llm_tokenize_raw", "hv_expf"]
 
 # name: (anchor, replacement, what is broken, expected number of anchor occurrences)
 MUTS = {
@@ -76,26 +76,42 @@ MUTS = {
                       "the BOS token is not counted in the return value", 1),
     "tz_ready":      ("    cbz     w8, .Ltz_zero", "    cbnz    w8, .Ltz_zero",
                       "the ready gate is inverted", 1),
+    "he_no_underflow": ("    b.mi    .Lhe_zero", "    nop",
+                      "the x < -88 gate is gone: a very negative x returns a subnormal "
+                      "instead of 0", 1),
+    "he_no_clamp_hi": ("    fmin    s0, s0, s2", "    nop",
+                      "the +88 clamp is gone: x = 100 overflows to infinity instead of "
+                      "saturating at e^88", 1),
+    "he_round":      ("    fcvtzs  w8, d1", "    fcvtas  w8, d1",
+                      "k is rounded instead of truncated: x = 0.4 picks the wrong "
+                      "exponent", 1),
+    "he_k_bias":     ("    add     x8, x8, #1023", "    add     x8, x8, #1024",
+                      "the biased exponent is off by one: every result is scaled by 2", 1),
+    "he_sign":       ("    b.ge    .Lhe_pos", "    b.lt    .Lhe_pos",
+                      "the sign test for the +-0.5 rounding nudge is inverted", 1),
+    "he_fcmp_const": ("    fcmp    s0, s1", "    fcmp    s0, s2",
+                      "the underflow gate compares against +88 instead of -88", 1),
 }
 
 lines = open(ASM).read().split("\n")
 
 def grab(label):
-    """label line .. its own .size, or (for functions that never declared one, e.g.
-    llm_memcpy) .. the next top-level label, whichever comes first."""
+    """label line .. the next top-level label (exclusive).
+
+    Bounding by the next function label rather than by the function's own .size keeps any
+    local data that follows the code: hv_expf reads its constants from a .L-prefixed pool
+    placed after .size, and an assembler-local label cannot be the target of a relocation
+    in a separately linked object ("undefined reference to .Lhe_one").  House rule #22 says
+    every in-function label carries the .L prefix, so nothing else can end the region."""
     start = next((i for i, l in enumerate(lines) if l == label + ":"), None)
     if start is None:
         sys.exit("grab %s: no top-level label line in %s -- not ported yet? (DEFAULT_FNS "
                  "lists functions that must exist in the module)" % (label, ASM))
-    ends = [i for i in range(start + 1, len(lines))
-            if lines[i].strip().startswith(".size") and label in lines[i]]
-    if ends:
-        return lines[start:ends[0] + 1]
     nxt = [i for i in range(start + 2, len(lines))
            if re.match(r"^[A-Za-z_][A-Za-z0-9_.]*:\s*$", lines[i])]
-    if not nxt:
-        sys.exit("grab %s: no .size and no following label -- cannot bound the region" % label)
-    return lines[start:nxt[0]]
+    # the last function in the module has no following label: its trailing pool runs to
+    # end of file, which is exactly the region we want
+    return lines[start:(nxt[0] if nxt else len(lines))]
 
 fns = os.environ.get("BC_FNS", "").split(",") if os.environ.get("BC_FNS") else DEFAULT_FNS
 fns = [f.strip() for f in fns if f.strip()]

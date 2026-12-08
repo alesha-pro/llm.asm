@@ -12,7 +12,7 @@
 set -u
 D="$(cd "$(dirname "$0")" && pwd)"
 T="$(mktemp -d)"; trap 'rm -rf "$T"' EXIT
-MUTS="signed_rank no_rescan clamp64 no_clamp fence_nowindow letter_narrow space_narrow dp_no_clamp nd_no_lastnl nd_cap61 nd_punct57 nd_apos3_len te_think_id te_digit_cap te_nd_terminator rope_even_odd rope_odd_src rope_stride tz_no_bos tz_no_count tz_ready"
+MUTS="signed_rank no_rescan clamp64 no_clamp fence_nowindow letter_narrow space_narrow dp_no_clamp nd_no_lastnl nd_cap61 nd_punct57 nd_apos3_len te_think_id te_digit_cap te_nd_terminator rope_even_odd rope_odd_src rope_stride tz_no_bos tz_no_count tz_ready he_no_underflow he_no_clamp_hi he_round he_k_bias he_sign he_fcmp_const"
 rc=0
 NCASE=0
 
@@ -20,7 +20,7 @@ for m in "" $MUTS; do
     if ! BC_MUT="$m" python3 "$D/bctest_gen.py" "$T/fn.S" >"$T/gen.log" 2>&1; then
         echo "[leaves] GEN FAILED ($m):"; cat "$T/gen.log"; exit 1
     fi
-    if ! gcc -O1 -ffp-contract=off -o "$T/t" "$D/bctest.c" "$T/fn.S" >"$T/cc.log" 2>&1; then
+    if ! gcc -O1 -ffp-contract=off -o "$T/t" "$D/bctest.c" "$T/fn.S" -lm >"$T/cc.log" 2>&1; then
         echo "[leaves] COMPILE FAILED ($m):"; cat "$T/cc.log"; exit 1
     fi
     timeout 20 "$T/t" >"$T/out.log" 2>&1; got=$?

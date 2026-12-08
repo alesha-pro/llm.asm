@@ -12,6 +12,7 @@
  */
 #include <stdio.h>
 #include <string.h>
+#include <math.h>
 #include <stdint.h>
 
 #define CAP 64u   /* the span cases need ~20 slots and the probe has no iteration cap: a full table would spin forever */
@@ -443,6 +444,48 @@ static void tok(const char *tag, const char *t, int max_ids)
     printf("\n");
 }
 
+/* ------------------------------------------------------------------ hv_expf ---- */
+extern float hv_expf(float x);
+static double INV_LN2 = 1.4426950408889634, LN2 = 0.6931471805599453;
+/* model of src/zapp_llm.asm:196, written from the same decimal literals */
+static float m_expf(float x)
+{
+    if (!(x >= -88.0f)) return 0.0f;          /* the asm's fcmp/b.mi: NaN lands here too */
+    if (x > 88.0f) x = 88.0f;                 /* fmin */
+    double dx = (double)x;
+    double t = dx * INV_LN2;
+    t += (dx >= 0.0) ? 0.5 : -0.5;
+    long k = (long)t;                         /* fcvtzs: toward zero */
+    double r = dx - (double)k * LN2;
+    double acc = 0.00138888888888888889;
+    acc = acc * r + 0.00833333333333333333;
+    acc = acc * r + 0.04166666666666666667;
+    acc = acc * r + 0.16666666666666666667;
+    acc = acc * r + 0.5;
+    acc = acc * r + 1.0;
+    acc = acc * r + 1.0;
+    uint64_t bits = (uint64_t)(k + 1023) << 52;
+    double scale; memcpy(&scale, &bits, sizeof scale);
+    return (float)(acc * scale);
+}
+static int expf_ulps(float a, float b)
+{
+    if (a == b) return 0;
+    int32_t ia, ib; memcpy(&ia, &a, 4); memcpy(&ib, &b, 4);
+    if ((ia < 0) != (ib < 0) && (ia | ib) != 0) return 1000000;
+    return (ia > ib) ? ia - ib : ib - ia;
+}
+static void ex(const char *tag, float x)
+{
+    float a = hv_expf(x), m = m_expf(x), lib = expf(x);
+    int ok = (a == m) || (isnan(a) && isnan(m));
+    cases++;
+    printf("  case %2d %-16s expf(% .6g) asm=%-14.6g model=%-14.6g libm=%-14.6g ulp(libm)=%d",
+           cases, tag, (double)x, (double)a, (double)m, (double)lib, expf_ulps(a, lib));
+    if (!ok) { fails++; printf("   MISMATCH asm != model"); }
+    printf("\n");
+}
+
 int main(void)
 {
     for (int i = 0; i < 256; i++) b2t[i] = (uint32_t)i + 100;   /* 'a'->197 ... */
@@ -571,6 +614,26 @@ int main(void)
       for (int k = 0; k < 60; k++) big[2 + k] = (char)('0' + (k % 10));
       big[62] = 0;
       text("digits-after-text", big, 200); }
+
+    /* --- hv_expf against its own model, with libm reported alongside --- */
+    ex("zero", 0.0f);
+    ex("one", 1.0f);
+    ex("neg-one", -1.0f);
+    ex("two", 2.0f);
+    ex("ten", 10.0f);
+    ex("neg-ten", -10.0f);
+    ex("eighty-seven", 87.0f);
+    ex("eighty-eight", 88.0f);
+    ex("eighty-nine", 89.0f);          /* clamped to 88 */
+    ex("hundred", 100.0f);
+    ex("neg-100", -100.0f);            /* underflows to 0 */
+    ex("neg-88", -88.0f);
+    ex("neg-89", -89.0f);
+    ex("tiny", 1e-30f);
+    ex("point-four", 0.4f);            /* trunc vs round differ here */
+    ex("point-six", 0.6f);
+    ex("nan", __builtin_nanf(""));
+    for (int i = -1000; i <= 1000; i += 7) ex("sweep", (float)i * 0.1f);
 
     /* --- RoPE: the interleaved form, several head widths including the tail --- */
     rope("rope-hd4", 4);

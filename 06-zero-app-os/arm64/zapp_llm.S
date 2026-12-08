@@ -3528,3 +3528,125 @@ zapp_llm_tokenize_raw:
     ldp     x29, x30, [sp], #16
     ret
     .size zapp_llm_tokenize_raw, .-zapp_llm_tokenize_raw
+
+    .text
+    .balign 4
+
+/* ============================================================================
+ * float hv_expf(float x s0)  ->  s0
+ * x86 src/zapp_llm.asm:196 -- the hyperbolic/tanh helper used by the activation paths.
+ * exp(x) clamped to [-88, +88] (below that the double polynomial underflows to 0),
+ * k = trunc(x/ln2), r = x - k*ln2, a 6-term Horner series for e^r, then a scale by 2^k
+ * built from the biased exponent field.
+ *
+ * Registers: v0..v7 only, no calls, so no frame.  The literal-pool constants live after
+ * the .size line; `ldr sN/dN, .Lhe_*` is the position-independent form and works with the
+ * assembler-local labels because the pool sits in the same section.
+ * ------------------------------------------------------------------------- */
+    .globl hv_expf
+hv_expf:
+    /* float hv_expf(float x s0) -> s0
+     * x86 src/zapp_llm.asm:196.  Clobbers rax and xmm0..xmm4 there; here v0..v7 only, and
+     * it calls nothing, so there is no frame and no callee-saved register is touched.
+     *
+     * Two porting notes that cost time:
+     *  - gas on this box resolves the mnemonic `fmadd`/`fnmla` to the four-operand scalar
+     *    form (encoding 0x1f42xxxx, listed as armv8.2-a+fp16 in the local cheat-sheet),
+     *    which is NOT in the armv8-a baseline this module builds for.  The baseline-legal
+     *    spelling of Vd = Vn*Vm + Vd is `fmla` on a Q register with a .2d qualifier (FMADD
+     *    and FMLA are one A64 encoding; gas keeps `fmadd` for the four-operand form).
+     *    Each Horner step is `ldr` + `fmla`, alternating which register holds the
+     *    accumulator, because fmla's destination is also its addend.
+     *  - r = x - k*ln2 is `fmls`, not `fnmadd`.
+     * The clamps are the source's, kept exactly: x < -88 (or unordered) returns 0, and x
+     * is then min()'d with +88 before the double conversion. */
+    ldr     s1, .Lhe_neg88
+    /* The source is `vcomiss xmm0, [c_f32_neg88]; jae .not_under`, i.e. an ORDERED >=: for
+     * NaN the flags leave CF=1, the branch is not taken, and the function returns 0.
+     * A64 `fcmp` does not reproduce that on its own -- measured on this A72, unordered
+     * leaves N=0 (the ARM ARM documents N=1), so `b.mi` alone misses NaN.  Two branches
+     * cover both readings and stay inside the flags domain:
+     *     b.mi  catches x < -88 (and NaN on an implementation that sets N)
+     *     b.vs  catches unordered on this A72 (V=1), i.e. NaN
+     * No mask register is involved: an FP scalar result cannot be read through an integer
+     * register without an explicit `fmov` -- X(n) and V(n) are NOT architecturally aliased,
+     * which is what `fcmge s2` + `tst w1` got wrong (measured: W1 held the caller's
+     * leftovers, so the gate's outcome depended on the caller). */
+    fcmp    s0, s1
+    b.mi    .Lhe_zero
+    b.vs    .Lhe_zero
+    ldr     s2, .Lhe_pos88
+    fmin    s0, s0, s2
+    fcvt    d0, s0                  /* (double)x */
+    ldr     d3, .Lhe_inv_ln2
+    ldr     d4, .Lhe_zero_d
+    fmul    d1, d0, d3
+    fcmp    d0, d4
+    b.ge    .Lhe_pos
+    ldr     d5, .Lhe_nhalf
+    fadd    d1, d1, d5
+    b       .Lhe_rnd
+.Lhe_pos:
+    ldr     d6, .Lhe_half
+    fadd    d1, d1, d6
+.Lhe_rnd:
+    fcvtzs  w8, d1                  /* k = trunc(x/ln2), a 32-bit result */
+    sxtw    x8, w8                  /* sign-extend BEFORE the convert: the x86 does
+                                     * vcvtsi2sd on eax, i.e. signed 32-bit.  Feeding the
+                                     * 64-bit x8 here would read the zero-extended 32-bit
+                                     * pattern as +4294967295 and every negative x would
+                                     * come back as infinity. */
+    scvtf   d2, x8
+    ldr     d3, .Lhe_ln2
+    fmls    v0.2d, v2.2d, v3.2d     /* r = x - k*ln2 */
+    /* Horner for e^r; the seed and each coefficient go into the register that receives
+     * the next accumulator value, so the accumulator ping-pongs between v4 and v5. */
+    ldr     d4, .Lhe_inv720
+    ldr     d5, .Lhe_inv120
+    fmla    v5.2d, v4.2d, v0.2d
+    ldr     d4, .Lhe_inv24
+    fmla    v4.2d, v5.2d, v0.2d
+    ldr     d5, .Lhe_inv6
+    fmla    v5.2d, v4.2d, v0.2d
+    ldr     d4, .Lhe_half
+    fmla    v4.2d, v5.2d, v0.2d
+    ldr     d5, .Lhe_one
+    fmla    v5.2d, v4.2d, v0.2d
+    ldr     d4, .Lhe_one
+    fmla    v4.2d, v5.2d, v0.2d     /* final accumulator in v4 */
+    add     x8, x8, #1023           /* x8 already holds the sign-extended k */
+    lsl     x8, x8, #52
+    fmov    d5, x8
+    fmul    v4.2d, v4.2d, v5.2d
+    fcvt    s0, d4
+    ret
+.Lhe_zero:
+    fmov    s0, wzr
+    ret
+    .size hv_expf, .-hv_expf
+
+    .balign 8
+.Lhe_neg88:
+    .float -88.0
+.Lhe_pos88:
+    .float 88.0
+.Lhe_zero_d:
+    .double 0.0
+.Lhe_half:
+    .double 0.5
+.Lhe_nhalf:
+    .double -0.5
+.Lhe_one:
+    .double 1.0
+.Lhe_inv_ln2:
+    .double 1.4426950408889634
+.Lhe_ln2:
+    .double 0.6931471805599453
+.Lhe_inv6:
+    .double 0.16666666666666666667
+.Lhe_inv24:
+    .double 0.04166666666666666667
+.Lhe_inv120:
+    .double 0.00833333333333333333
+.Lhe_inv720:
+    .double 0.00138888888888888889
