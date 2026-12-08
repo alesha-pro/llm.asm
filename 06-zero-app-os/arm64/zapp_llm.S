@@ -2534,6 +2534,15 @@ transpose8x8_store_strided:
 
 .section .bss
     .align 2
+    /* generate_raw's prompt staging and prefix KV-cache token store (x86 src:208/210,
+     * resd ZAPP_MAX_SEQ each, 64-byte aligned there).  .balign not .align: in gas A64
+     * .align takes a power of two, so .balign 64 says what it means (#285). */
+    .balign 64
+g_prompt_ids_buf:
+    .space ZAPP_MAX_SEQ * 4               /* tokenise_raw writes here */
+    .balign 64
+g_cached_tokens:
+    .space ZAPP_MAX_SEQ * 4               /* committed prefix tokens */
 g_cached_len:
     .space 4                              /* prefix KV-cache hit length (x86 resd) */
 g_last_kv_hits:
@@ -4993,3 +5002,745 @@ prefill_qkv_worker:
     ldp     x29, x30, [sp], #96
     ret
     .size prefill_qkv_worker, .-prefill_qkv_worker
+    .text
+    .globl zapp_llm_generate_raw
+    .type  zapp_llm_generate_raw, @function
+
+/* int zapp_llm_generate_raw(st x0, raw_prompt x1, out_text x2, max_out_bytes w3,
+ *                           max_new_tokens w4, stop_on_fence w5,
+ *                           prompt_toks_out x6, gen_toks_out x7,
+ *                           cb, prefill_cb, cb_ctx   <- args 9..11 on the caller stack)
+ *
+ * x86 src:4987 (662 lines).  The orchestrator: tokenize, reuse the longest common
+ * prefix of the KV cache, run the batched prefill (four workers per layer), then the
+ * autoregressive decode loop.  Every dependency is already ported -- this is pure
+ * orchestration, which is why it is 662 lines of control flow and no kernels.
+ *
+ * Frame mirrors the x86 layout offset for offset, so the job structs live at sp+0 and
+ * dispatch_run is handed sp exactly as x86 hands it rsp; the local slots keep their x86
+ * numbers too, which makes the translation mechanical instead of interpretive.  Five
+ * extra slots (256..288) hold what x86 reads straight off the caller's frame at
+ * [rbp+16..48]: the three stack arguments and the two output-count pointers.  They are
+ * copied in the prologue because x6..x11 do not survive the first call. */
+zapp_llm_generate_raw:
+    stp     x29, x30, [sp, #-96]!
+    mov     x29, sp
+    stp     x19, x20, [sp, #16]
+    stp     x21, x22, [sp, #32]
+    stp     x23, x24, [sp, #48]
+    stp     x25, x26, [sp, #64]
+    stp     x27, x28, [sp, #80]
+    sub     sp, sp, #304                  /* 16-byte multiple: sp stays aligned at bl */
+
+    /* the caller pushed args 9-11 below our frame; [sp+96/104/112] is where they are */
+    ldr     x9, [sp, #96]
+    str     x9, [sp, #256]                /* cb */
+    ldr     x9, [sp, #104]
+    str     x9, [sp, #264]                /* prefill_cb */
+    ldr     x9, [sp, #112]
+    str     x9, [sp, #272]                /* cb_ctx */
+    str     x6, [sp, #280]                /* prompt_toks_out */
+    str     x7, [sp, #288]                /* gen_toks_out */
+
+    mov     x19, x0                       /* st */
+    str     x2, [sp, #144]                /* out_text */
+    str     w3, [sp, #152]                /* max_out_bytes */
+    str     w4, [sp, #156]                /* max_new_tokens */
+    str     w5, [sp, #160]                /* stop_on_fence */
+
+    ldrb    w8, [x19, #ST_READY]
+    cbz     w8, .Lgr_ret_err
+
+    /* 1. Tokenize the prompt into g_prompt_ids_buf (x86 caps it at ZAPP_MAX_SEQ-64 so
+     *    the decode loop always has room to append). */
+    mov     x0, x19                       /* raw_prompt is already in x1 */
+    adrp    x2, g_prompt_ids_buf
+    add     x2, x2, :lo12:g_prompt_ids_buf
+    mov     w3, #(ZAPP_MAX_SEQ - 64)
+    bl      zapp_llm_tokenize_raw
+    cmp     w0, #0
+    ble     .Lgr_ret_err                  /* signed: <= 0 tokens means failure */
+    str     w0, [sp, #164]                /* n_prompt */
+
+    /* Clamp max_new_tokens so p0 + generated never runs past ZAPP_MAX_SEQ, with a
+     * floor of 32 tokens -- below that the caller asked for something unusable. */
+    ldr     w9, [sp, #156]
+    add     w10, w0, w9
+    cmp     w10, #ZAPP_MAX_SEQ
+    b.le    .Lgr_maxtok_ok
+    mov     w9, #ZAPP_MAX_SEQ
+    sub     w9, w9, w0
+    cmp     w9, #32
+    b.lt    .Lgr_ret_err
+    str     w9, [sp, #156]
+.Lgr_maxtok_ok:
+
+    ldr     x9, [sp, #280]
+    cbz     x9, .Lgr_no_ptok
+    str     w0, [x9]                      /* *prompt_toks_out = n_prompt */
+.Lgr_no_ptok:
+
+    /* 2. Honest Prefix KV-Cache: how many leading prompt tokens are already committed?
+     *    limit = min(n_prompt, cached_len), then walk both arrays until they differ. */
+    adrp    x9, g_cached_len
+    add     x9, x9, :lo12:g_cached_len
+    ldr     w10, [x9]
+    cmp     w10, w0
+    b.le    .Lgr_lcp_lim
+    mov     w10, w0
+.Lgr_lcp_lim:
+    mov     x11, xzr                      /* lcp: 64-bit, the LDR offset form needs Xn */
+    adrp    x8, g_prompt_ids_buf
+    add     x8, x8, :lo12:g_prompt_ids_buf
+    adrp    x9, g_cached_tokens
+    add     x9, x9, :lo12:g_cached_tokens
+.Lgr_lcp_lp:
+    cmp     x11, x10
+    b.ge    .Lgr_lcp_done
+    ldr     w12, [x8, x11, lsl #2]
+    ldr     w13, [x9, x11, lsl #2]
+    cmp     w12, w13
+    b.ne    .Lgr_lcp_done
+    add     x11, x11, #1
+    b       .Lgr_lcp_lp
+.Lgr_lcp_done:
+    /* start_pos = min(lcp, n_prompt - 1): always recompute at least one token, or a
+     * full-cache hit would leave nothing to run and the lm_head would read stale bx. */
+    sub     w12, w0, #1
+    cmp     w11, w12
+    b.le    .Lgr_sp_ok
+    mov     w11, w12
+.Lgr_sp_ok:
+    adrp    x9, g_last_kv_hits
+    add     x9, x9, :lo12:g_last_kv_hits
+    str     w11, [x9]
+    str     w11, [sp, #168]               /* p0 = start_pos */
+
+    /* prefill_cb(start_pos, n_prompt, cb_ctx); a non-zero return aborts the whole
+     * generation, and g_cached_len is clamped to start_pos so the cache stays honest */
+    ldr     x9, [sp, #264]
+    cbz     x9, .Lgr_no_init_pcb
+    mov     w0, w11
+    mov     w1, w0                        /* n_prompt -- reload below */
+    ldr     w1, [sp, #164]
+    ldr     x2, [sp, #272]
+    blr     x9
+    cmp     w0, #0
+    b.eq    .Lgr_no_init_pcb
+    ldr     w0, [sp, #168]
+    adrp    x9, g_cached_len
+    add     x9, x9, :lo12:g_cached_len
+    str     w0, [x9]
+    b       .Lgr_ret_abort
+.Lgr_no_init_pcb:
+
+    /* Overwriting KV at >= start_pos invalidates any stale tail beyond it */
+    ldr     w0, [sp, #168]
+    adrp    x9, g_cached_len
+    add     x9, x9, :lo12:g_cached_len
+    str     w0, [x9]
+
+    /* Cache the model dimensions.  nb_* are the block counts (dim >> 8) that the
+     * q8_0 GEMM tiles by; kv_dim is n_kv_heads * head_dim. */
+    ldr     x20, [x19, #ST_HDR]
+    ldr     w8, [x20, #HDR_DIM]
+    str     w8, [sp, #184]                /* dim */
+    lsr     w8, w8, #8
+    str     w8, [sp, #204]                /* nb_dim */
+    ldr     w8, [x20, #HDR_FFN_DIM]
+    str     w8, [sp, #188]                /* ffn_dim */
+    lsr     w8, w8, #8
+    str     w8, [sp, #208]                /* nb_ffn */
+    ldr     w8, [x20, #HDR_HEAD_DIM]
+    str     w8, [sp, #192]                /* hd */
+    ldr     w8, [x20, #HDR_N_KV_HEADS]
+    str     w8, [sp, #196]                /* n_kv */
+    ldr     w9, [x20, #HDR_HEAD_DIM]
+    mul     w8, w8, w9
+    str     w8, [sp, #200]                /* kv_dim */
+
+    /* inv_sqrt_hd = 1 / sqrt(hd), computed once because every attention layer uses it */
+    ldr     w8, [sp, #192]                /* hd */
+    scvtf   s0, w8
+    fsqrt   s0, s0
+    ldr     s1, .Lgr_one
+    fdiv    s0, s1, s0
+    str     s0, [sp, #212]
+
+    /* 3. Batched prefill.  Always the batched FP32 GEMM path, even for B=1 (which
+     *    pads to B_pad=8), so a warm KV-cache hit stays bit-exact with a cold prefill
+     *    instead of taking a different code path with different rounding. */
+.Lgr_pf_batch:
+    ldr     w8, [sp, #168]                /* p0 */
+    ldr     w9, [sp, #164]                /* n_prompt */
+    cmp     w8, w9
+    b.ge    .Lgr_decode_init
+
+    ldr     w9, [sp, #164]
+    sub     w9, w9, w8                    /* n_prompt - p0 */
+    cmp     w9, #PREFILL_B
+    b.le    .Lgr_b_ok
+    mov     w9, #PREFILL_B
+.Lgr_b_ok:
+    str     w9, [sp, #172]                /* B */
+
+    mov     w0, w9
+    bl      compute_b_pad
+    str     w0, [sp, #176]                /* B_pad */
+
+    /* Dequantize the B token embeddings into st->bx */
+    mov     w22, wzr                      /* b */
+.Lgr_pf_emb:
+    ldr     w8, [sp, #172]
+    cmp     w22, w8
+    b.ge    .Lgr_pf_layers_init
+    ldr     w9, [sp, #168]
+    add     w9, w9, w22                   /* p0 + b */
+    adrp    x8, g_prompt_ids_buf
+    add     x8, x8, :lo12:g_prompt_ids_buf
+    sxtw    x9, w9
+    ldr     w1, [x8, x9, lsl #2]          /* token id */
+    sxtw    x9, w22
+    ldr     w10, [sp, #184]
+    mul     x9, x9, x10                   /* b * dim */
+    lsl     x9, x9, #2
+    ldr     x10, [x19, #ST_BX]
+    add     x10, x10, x9
+    mov     x0, x19
+    ldr     w2, [sp, #184]                /* dim */
+    bl      dequant_emb_row
+    add     w22, w22, #1
+    b       .Lgr_pf_emb
+
+.Lgr_pf_layers_init:
+    str     wzr, [sp, #180]               /* l = 0 */
+.Lgr_pf_layer:
+    ldr     w8, [sp, #180]
+    ldr     w9, [x20, #HDR_N_LAYERS]
+    cmp     w8, w9
+    b.ge    .Lgr_pf_layers_done
+
+    /* td_base = st->tdescs + (l*9 + 3)*16 ; the +3 skips the embedding descriptors */
+    ldr     x9, [x19, #ST_TDESCS]
+    lsl     w10, w8, #3
+    add     w10, w10, w8                  /* l*8 + l == l*9 */
+    add     w10, w10, #3
+    lsl     x10, x10, #4
+    add     x21, x9, x10
+    str     x21, [sp, #240]               /* td_base */
+    ldr     x24, [x19, #ST_MODEL_BASE]    /* model_base (x20 is reloaded per layer) */
+
+    /* (1) Parallel attn RMSNorm + 8x8 pack */
+    ldr     x8, [x19, #ST_BX]
+    str     x8, [sp, #BRMS_IN]
+    ldr     x8, [x21, #TD_OFFSET]
+    add     x8, x24, x8
+    str     x8, [sp, #BRMS_W]
+    ldr     x8, [x19, #ST_BXB]
+    str     x8, [sp, #BRMS_OUT]
+    ldr     w8, [sp, #172]
+    str     w8, [sp, #BRMS_B]
+    ldr     w8, [sp, #184]
+    str     w8, [sp, #BRMS_DIM]
+    ldr     w8, [x20, #HDR_RMS_EPS]       /* hmm: eps comes from the header, not the layer */
+    str     w8, [sp, #BRMS_EPS]
+    mov     x0, x19
+    adrp    x1, batch_rmsnorm_worker
+    add     x1, x1, :lo12:batch_rmsnorm_worker
+    mov     x2, sp
+    bl      dispatch_run
+
+    mov     x0, x19
+    ldr     x1, [x19, #ST_BXB]
+    ldr     w2, [sp, #172]
+    ldr     w3, [sp, #176]
+    ldr     w4, [sp, #184]
+    bl      pack_x_run
+
+    /* (2) Fused Q+K+V prefill GEMM */
+    ldr     x8, [x21, #16]
+    add     x8, x24, x8
+    str     x8, [sp, #PQKV_WQ]
+    ldr     x8, [x21, #32]
+    add     x8, x24, x8
+    str     x8, [sp, #PQKV_WK]
+    ldr     x8, [x21, #48]
+    add     x8, x24, x8
+    str     x8, [sp, #PQKV_WV]
+    ldr     x8, [x19, #ST_X_PACK]
+    str     x8, [sp, #PQKV_X_PACK]
+    ldr     x8, [x19, #ST_BQ]
+    str     x8, [sp, #PQKV_BQ]
+    ldr     x8, [x19, #ST_BK]
+    str     x8, [sp, #PQKV_BK]
+    ldr     x8, [x19, #ST_BV]
+    str     x8, [sp, #PQKV_BV]
+    ldr     w8, [sp, #172]
+    str     w8, [sp, #PQKV_B]
+    ldr     w8, [sp, #176]
+    str     w8, [sp, #PQKV_B_PAD]
+    ldr     w8, [sp, #184]
+    str     w8, [sp, #PQKV_DIM]
+    ldr     w8, [sp, #200]
+    str     w8, [sp, #PQKV_KV_DIM]
+    ldr     w8, [sp, #204]
+    str     w8, [sp, #PQKV_NB]
+    mov     x0, x19
+    adrp    x1, prefill_qkv_worker
+    add     x1, x1, :lo12:prefill_qkv_worker
+    mov     x2, sp
+    bl      dispatch_run
+
+    /* (3) RoPE on K, then store K and V to the FP16 cache for every (b, kv head).
+     *     layer_off_bytes = l * kv_dim * ZAPP_MAX_SEQ * 2 (the cache is fp16). */
+    ldr     w8, [sp, #180]
+    ldr     w9, [sp, #200]
+    mul     w8, w8, w9
+    sxtw    x8, w8
+    mov     w9, #ZAPP_MAX_SEQ
+    mul     x8, x8, x9
+    lsl     x8, x8, #1                    /* fp16: two bytes per element */
+    str     x8, [sp, #232]
+
+    mov     w22, wzr                      /* b */
+.Lgr_pf_kv_b:
+    ldr     w8, [sp, #172]
+    cmp     w22, w8
+    b.ge    .Lgr_pf_attn
+    ldr     w9, [sp, #168]
+    add     w9, w9, w22                   /* pos = p0 + b */
+    str     w9, [sp, #228]                /* temp: pos */
+
+    mov     w23, wzr                      /* kvh */
+.Lgr_pf_kv_h:
+    ldr     w8, [sp, #196]
+    cmp     w23, w8
+    b.ge    .Lgr_pf_kv_b_next
+
+    /* bk[b * kv_dim + kvh * hd] */
+    sxtw    x8, w22
+    ldr     w9, [sp, #200]
+    mul     x8, x8, x9
+    sxtw    x9, w23
+    ldr     w10, [sp, #192]
+    mul     x9, x9, x10
+    add     x8, x8, x9
+    lsl     x8, x8, #2
+    str     x8, [sp, #248]                /* temp: the bk/bv byte offset */
+    ldr     x0, [x19, #ST_BK]
+    add     x0, x0, x8
+
+    ldr     w8, [sp, #228]
+    ldr     w9, [sp, #192]
+    mul     w8, w8, w9
+    sxtw    x8, w8
+    lsl     x8, x8, #2
+    /* rope cos/sin are POINTERS in the st struct (x86 mov rsi,[r12+ST_ROPE_COS]),
+     * not globals -- I had invented g_rope_cos_base and the link said so */
+    ldr     x1, [x19, #ST_ROPE_COS]
+    add     x1, x1, x8
+    ldr     x2, [x19, #ST_ROPE_SIN]
+    add     x2, x2, x8
+    ldr     w3, [sp, #192]
+    bl      apply_rope_head_avx2
+
+    /* off = layer_off + (kvh * ZAPP_MAX_SEQ + pos) * hd * 2 */
+    ldr     x8, [sp, #232]
+    sxtw    x9, w23
+    mov     w11, #ZAPP_MAX_SEQ
+    mul     x9, x9, x11
+    ldr     w10, [sp, #228]
+    add     x9, x9, x10
+    ldr     w11, [sp, #192]
+    mul     x9, x9, x11
+    lsl     x9, x9, #1
+    add     x9, x9, x8
+    str     x9, [sp, #240]                /* hmm: cache byte offset -- see below */
+
+    ldr     x0, [x19, #ST_K_CACHE]
+    add     x0, x0, x9
+    ldr     x8, [sp, #248]
+    ldr     x1, [x19, #ST_BK]
+    add     x1, x1, x8
+    ldr     w2, [sp, #192]
+    bl      store_f32_as_f16
+
+    ldr     x0, [x19, #ST_V_CACHE]
+    add     x0, x0, x9
+    ldr     x8, [sp, #248]
+    ldr     x1, [x19, #ST_BV]
+    add     x1, x1, x8
+    ldr     w2, [sp, #192]
+    bl      store_f32_as_f16
+
+    add     w23, w23, #1
+    b       .Lgr_pf_kv_h
+.Lgr_pf_kv_b_next:
+    add     w22, w22, #1
+    b       .Lgr_pf_kv_b
+
+    /* (4) Parallel causal flash attention */
+.Lgr_pf_attn:
+    ldr     x21, [sp, #240]               /* restore td_base */
+    ldr     x24, [x19, #ST_MODEL_BASE]    /* restore model_base */
+
+    ldr     x8, [x19, #ST_BQ]
+    str     x8, [sp, #PATT_BQ]
+    ldr     x8, [x19, #ST_BXB]
+    str     x8, [sp, #PATT_BXB]
+    ldr     x8, [x19, #ST_ROPE_COS]
+    str     x8, [sp, #PATT_ROPE_COS]
+    ldr     x8, [x19, #ST_ROPE_SIN]
+    str     x8, [sp, #PATT_ROPE_SIN]
+    ldr     x8, [x19, #ST_K_CACHE]
+    ldr     x9, [sp, #232]
+    add     x8, x8, x9
+    str     x8, [sp, #PATT_K_LAYER]
+    ldr     x8, [x19, #ST_V_CACHE]
+    add     x8, x8, x9
+    str     x8, [sp, #PATT_V_LAYER]
+    ldr     w8, [sp, #168]
+    str     w8, [sp, #PATT_P0]
+    ldr     w8, [sp, #172]
+    str     w8, [sp, #PATT_B]
+    ldr     w8, [sp, #184]
+    str     w8, [sp, #PATT_DIM]
+    ldr     s0, [sp, #212]
+    str     s0, [sp, #PATT_INV_SQRT]
+    mov     x0, x19
+    adrp    x1, prefill_attn_worker
+    add     x1, x1, :lo12:prefill_attn_worker
+    mov     x2, sp
+    bl      dispatch_run
+
+    /* (5) Pack + Wo GEMM + residual */
+    mov     x0, x19
+    ldr     x1, [x19, #ST_BXB]
+    ldr     w2, [sp, #172]
+    ldr     w3, [sp, #176]
+    ldr     w4, [sp, #184]
+    bl      pack_x_run
+
+    ldr     x8, [x21, #64]
+    add     x8, x24, x8
+    str     x8, [sp, #PMM_W]
+    ldr     x8, [x19, #ST_X_PACK]
+    str     x8, [sp, #PMM_X_PACK]
+    ldr     x8, [x19, #ST_BX]
+    str     x8, [sp, #PMM_OUT]
+    ldr     w8, [sp, #172]
+    str     w8, [sp, #PMM_B]
+    ldr     w8, [sp, #176]
+    str     w8, [sp, #PMM_B_PAD]
+    ldr     w8, [sp, #184]
+    str     w8, [sp, #PMM_ROWS]
+    ldr     w8, [sp, #204]
+    str     w8, [sp, #PMM_NB]
+    mov     w8, #1
+    str     w8, [sp, #PMM_ADD_RES]
+    mov     x0, x19
+    adrp    x1, prefill_matmul_worker
+    add     x1, x1, :lo12:prefill_matmul_worker
+    mov     x2, sp
+    bl      dispatch_run
+
+    /* (6) Parallel FFN RMSNorm + pack */
+    ldr     x8, [x19, #ST_BX]
+    str     x8, [sp, #BRMS_IN]
+    ldr     x8, [x21, #80]
+    add     x8, x24, x8
+    str     x8, [sp, #BRMS_W]
+    ldr     x8, [x19, #ST_BXB]
+    str     x8, [sp, #BRMS_OUT]
+    ldr     w8, [sp, #172]
+    str     w8, [sp, #BRMS_B]
+    ldr     w8, [sp, #184]
+    str     w8, [sp, #BRMS_DIM]
+    ldr     w8, [x20, #HDR_RMS_EPS]
+    str     w8, [sp, #BRMS_EPS]
+    mov     x0, x19
+    adrp    x1, batch_rmsnorm_worker
+    add     x1, x1, :lo12:batch_rmsnorm_worker
+    mov     x2, sp
+    bl      dispatch_run
+
+    mov     x0, x19
+    ldr     x1, [x19, #ST_BXB]
+    ldr     w2, [sp, #172]
+    ldr     w3, [sp, #176]
+    ldr     w4, [sp, #184]
+    bl      pack_x_run
+
+    /* (7) Fused Gate + Up + SwiGLU straight into st->bhb */
+    ldr     x8, [x21, #96]
+    add     x8, x24, x8
+    str     x8, [sp, #PGU_WGATE]
+    ldr     x8, [x21, #112]
+    add     x8, x24, x8
+    str     x8, [sp, #PGU_WUP]
+    ldr     x8, [x19, #ST_X_PACK]
+    str     x8, [sp, #PGU_X_PACK_IN]
+    ldr     x8, [x19, #ST_BHB]
+    str     x8, [sp, #PGU_X_PACK_OUT]
+    ldr     w8, [sp, #172]
+    str     w8, [sp, #PGU_B]
+    ldr     w8, [sp, #176]
+    str     w8, [sp, #PGU_B_PAD]
+    ldr     w8, [sp, #188]
+    str     w8, [sp, #PGU_FFN_DIM]
+    ldr     w8, [sp, #204]
+    str     w8, [sp, #PGU_NB]
+    mov     x0, x19
+    adrp    x1, prefill_gate_up_pack_worker
+    add     x1, x1, :lo12:prefill_gate_up_pack_worker
+    mov     x2, sp
+    bl      dispatch_run
+
+    /* (8) W_down GEMM out of st->bhb + residual into st->bx */
+    ldr     x8, [x21, #128]
+    add     x8, x24, x8
+    str     x8, [sp, #PMM_W]
+    ldr     x8, [x19, #ST_BHB]
+    str     x8, [sp, #PMM_X_PACK]
+    ldr     x8, [x19, #ST_BX]
+    str     x8, [sp, #PMM_OUT]
+    ldr     w8, [sp, #172]
+    str     w8, [sp, #PMM_B]
+    ldr     w8, [sp, #176]
+    str     w8, [sp, #PMM_B_PAD]
+    ldr     w8, [sp, #184]
+    str     w8, [sp, #PMM_ROWS]
+    ldr     w8, [sp, #208]
+    str     w8, [sp, #PMM_NB]
+    mov     w8, #1
+    str     w8, [sp, #PMM_ADD_RES]
+    mov     x0, x19
+    adrp    x1, prefill_matmul_worker
+    add     x1, x1, :lo12:prefill_matmul_worker
+    mov     x2, sp
+    bl      dispatch_run
+
+    ldr     w8, [sp, #180]
+    add     w8, w8, #1
+    str     w8, [sp, #180]
+    b       .Lgr_pf_layer
+
+.Lgr_pf_layers_done:
+    /* Commit the prompt tokens just processed, [p0 .. p0+B-1], into the prefix cache */
+    ldr     w8, [sp, #168]
+    sxtw    x8, w8
+    lsl     x8, x8, #2
+    adrp    x9, g_cached_tokens
+    add     x9, x9, :lo12:g_cached_tokens
+    add     x9, x9, x8
+    ldr     w10, [sp, #168]
+    sxtw    x10, w10
+    lsl     x10, x10, #2
+    adrp    x11, g_prompt_ids_buf
+    add     x11, x11, :lo12:g_prompt_ids_buf
+    add     x11, x11, x10
+    ldr     w12, [sp, #172]
+    lsl     w12, w12, #2
+    mov     x0, x9
+    mov     x1, x11
+    mov     x2, x12
+    bl      llm_memcpy
+
+    ldr     w8, [sp, #168]
+    ldr     w12, [sp, #172]               /* reload B: w12 above held B*4, not B */
+    add     w8, w8, w12                   /* done_toks = p0 + B */
+    adrp    x9, g_cached_len
+    add     x9, x9, :lo12:g_cached_len
+    str     w8, [x9]
+
+    ldr     x9, [sp, #264]
+    cbz     x9, .Lgr_pf_chk_last
+    mov     w0, w8
+    ldr     w1, [sp, #164]
+    ldr     x2, [sp, #272]
+    blr     x9
+    cmp     w0, #0
+    b.ne    .Lgr_ret_abort
+
+.Lgr_pf_chk_last:
+    ldr     w8, [sp, #168]
+    ldr     w12, [sp, #172]
+    add     w8, w8, w12
+    ldr     w9, [sp, #164]
+    cmp     w8, w9
+    b.ne    .Lgr_pf_next_batch
+
+    /* Last prompt token: argmax the lm_head over bx[B-1] so the decode loop has a
+     * first token to emit. */
+    ldr     w8, [sp, #172]
+    sub     w8, w8, #1
+    sxtw    x8, w8
+    ldr     w9, [sp, #184]
+    mul     x8, x8, x9
+    lsl     x8, x8, #2
+    ldr     x1, [x19, #ST_BX]
+    add     x1, x1, x8
+    mov     x0, x19
+    bl      compute_lmhead_best
+
+.Lgr_pf_next_batch:
+    ldr     w8, [sp, #168]
+    add     w8, w8, #PREFILL_B
+    str     w8, [sp, #168]
+    b       .Lgr_pf_batch
+
+    /* 4. Autoregressive decode */
+.Lgr_decode_init:
+    str     wzr, [sp, #216]               /* out_pos */
+    str     wzr, [sp, #220]               /* gen_cnt */
+    ldr     w8, [sp, #164]
+    str     w8, [sp, #224]                /* cur_pos = n_prompt */
+    str     wzr, [sp, #228]               /* step */
+
+.Lgr_dec_lp:
+    ldr     w8, [sp, #228]
+    ldr     w9, [sp, #156]
+    cmp     w8, w9
+    b.ge    .Lgr_dec_done
+    ldr     w8, [sp, #224]
+    cmp     w8, #ZAPP_MAX_SEQ
+    b.ge    .Lgr_dec_done
+
+    ldr     w8, [x19, #ST_BEST_TOKEN]
+    str     w8, [sp, #248]                /* best_id */
+    ldr     w9, [x20, #HDR_EOS_ID]
+    cmp     w8, w9
+    b.eq    .Lgr_dec_done
+    ldr     w9, [x20, #HDR_IM_END_ID]
+    cmp     w8, w9
+    b.eq    .Lgr_dec_done
+
+    mov     x0, x19
+    mov     w1, w8
+    add     x2, sp, #80                   /* piece[64] */
+    mov     w3, #64
+    bl      zapp_llm_decode_piece
+    sxtw    x8, w0                        /* plen */
+    str     x8, [sp, #240]                /* plen; td_base is dead in the decode loop */
+
+    cmp     x8, #0
+    b.le    .Lgr_after_copy
+    ldr     w9, [sp, #216]
+    add     w9, w9, w8
+    ldr     w10, [sp, #152]
+    cmp     w9, w10
+    b.ge    .Lgr_after_copy
+    ldr     x9, [sp, #144]
+    ldr     w10, [sp, #216]
+    add     x0, x9, x10                   /* out_text + out_pos */
+    add     x1, sp, #80
+    ldr     x2, [sp, #240]                /* plen */
+    bl      llm_memcpy
+    ldr     w9, [sp, #216]
+    add     w9, w9, w8
+    str     w9, [sp, #216]
+    ldr     x9, [sp, #144]
+    ldr     w10, [sp, #216]
+    strb    wzr, [x9, x10]
+.Lgr_after_copy:
+    ldr     w8, [sp, #220]
+    add     w8, w8, #1
+    str     w8, [sp, #220]                /* gen_cnt++ */
+
+    ldr     x9, [sp, #256]
+    cbz     x9, .Lgr_after_cb
+    add     x0, sp, #80
+    ldr     x1, [sp, #240]                /* plen (x8 does not survive llm_memcpy) */
+    ldr     w2, [sp, #228]
+    ldr     x3, [sp, #272]
+    blr     x9
+    cmp     w0, #0
+    b.eq    .Lgr_after_cb
+    /* ESC abort: report how many tokens were produced, keep g_cached_len honest */
+    ldr     x9, [sp, #288]
+    cbz     x9, .Lgr_ret_abort
+    ldr     w10, [sp, #220]
+    str     w10, [x9]
+    b       .Lgr_ret_abort
+
+.Lgr_after_cb:
+    ldr     w8, [sp, #160]
+    cbz     w8, .Lgr_do_fwd
+    ldr     x0, [sp, #144]
+    ldr     w1, [sp, #216]
+    bl      has_closing_fence
+    cmp     w0, #0
+    b.ne    .Lgr_dec_done
+
+.Lgr_do_fwd:
+    mov     x0, x19
+    ldr     w1, [sp, #248]
+    ldr     w2, [sp, #224]
+    mov     w3, #1
+    bl      transformer_forward
+
+    ldr     w8, [sp, #224]
+    sxtw    x8, w8
+    ldr     w9, [sp, #248]
+    adrp    x10, g_cached_tokens
+    add     x10, x10, :lo12:g_cached_tokens
+    str     w9, [x10, x8, lsl #2]
+    add     w8, w8, #1
+    str     w8, [sp, #224]
+    adrp    x9, g_cached_len
+    add     x9, x9, :lo12:g_cached_len
+    str     w8, [x9]
+
+    ldr     w8, [sp, #228]
+    add     w8, w8, #1
+    str     w8, [sp, #228]
+    b       .Lgr_dec_lp
+
+.Lgr_dec_done:
+    ldr     w8, [sp, #216]
+    ldr     w9, [sp, #152]
+    cmp     w8, w9
+    b.ge    .Lgr_no_nul
+    ldr     x9, [sp, #144]
+    strb    wzr, [x9, x8]
+.Lgr_no_nul:
+    ldr     x9, [sp, #288]
+    cbz     x9, .Lgr_ret_ok
+    ldr     w10, [sp, #220]
+    str     w10, [x9]
+.Lgr_ret_ok:
+    mov     w0, w8                        /* hmm: return out_pos */
+    add     sp, sp, #304
+    ldp     x27, x28, [sp, #80]
+    ldp     x25, x26, [sp, #64]
+    ldp     x23, x24, [sp, #48]
+    ldp     x21, x22, [sp, #32]
+    ldp     x19, x20, [sp, #16]
+    ldp     x29, x30, [sp], #96
+    ret
+
+.Lgr_ret_err:
+    mov     w0, #-1
+    add     sp, sp, #304
+    ldp     x27, x28, [sp, #80]
+    ldp     x25, x26, [sp, #64]
+    ldp     x23, x24, [sp, #48]
+    ldp     x21, x22, [sp, #32]
+    ldp     x19, x20, [sp, #16]
+    ldp     x29, x30, [sp], #96
+    ret
+
+.Lgr_ret_abort:
+    mov     w0, #-2
+    add     sp, sp, #304
+    ldp     x27, x28, [sp, #80]
+    ldp     x25, x26, [sp, #64]
+    ldp     x23, x24, [sp, #48]
+    ldp     x21, x22, [sp, #32]
+    ldp     x19, x20, [sp, #16]
+    ldp     x29, x30, [sp], #96
+    ret
+
+.Lgr_one:
+    .float  1.0
+    .size   zapp_llm_generate_raw, .-zapp_llm_generate_raw
