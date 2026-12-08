@@ -3273,3 +3273,168 @@ bpe_encode_nondigit_span:
     add     sp, sp, #ND_FRAME
     ret
     .size bpe_encode_nondigit_span, .-bpe_encode_nondigit_span
+
+    .text
+    .balign 4
+
+/* ============================================================================
+ * int bpe_encode_text(const ZappLlmStream *st x0, const char *text x1, uint32 *out x2,
+ *                     int max_out w3)  ->  w0 = tokens written
+ * x86 src/zapp_llm.asm:1840.  The dispatcher: "<think>" is a special token, a digit run
+ * of at most three digits goes to bpe_encode_chunk, everything else goes to
+ * bpe_encode_nondigit_span.
+ *
+ * Frame 80 bytes: x29/x30 + x19..x23 and len/max_out/total in the frame.
+ * Three details a "tidier" translation would break:
+ *   * the "<think>" test needs all seven bytes to be in range (i+7 <= len), and it is
+ *     tried at the top of the loop *and* again as a span terminator;
+ *   * the non-digit span is not terminated by spaces or newlines -- those belong to
+ *     bpe_encode_nondigit_span's own space-run rule.  Only a digit or a complete
+ *     "<think>" closes it;
+ *   * the digit run cap is 3, and a longer digit string is therefore emitted as several
+ *     chunks, which is observable in the token stream.
+ * str_think comes from strpool.inc as emitted by zapp_ai.o; the same .globl symbol is
+ * resolved at link time, so no local copy is needed (and must not be made).
+ * Verified natively on this machine's A72 by shared/arm64/tools/bctest.sh.
+ * ------------------------------------------------------------------------- */
+.set TXT_FRAME, 80
+.set TXT_LEN,    56
+.set TXT_MAXOUT, 60
+.set TXT_TOTAL,  64
+    .globl bpe_encode_text
+bpe_encode_text:
+    sub     sp, sp, #TXT_FRAME
+    stp     x29, x30, [sp, #0]
+    mov     x29, sp
+    stp     x19, x20, [sp, #16]
+    stp     x21, x22, [sp, #32]
+    str     x23, [sp, #48]
+    mov     x19, x0                   /* st */
+    mov     x20, x1                   /* s */
+    mov     x21, x2                   /* out */
+    str     w3, [sp, #TXT_MAXOUT]
+    str     wzr, [sp, #TXT_TOTAL]
+    mov     w22, wzr                  /* i = 0 */
+    mov     x0, x20
+    bl      llm_strlen                /* w0 = byte length (llm_strlen clobbers x0/x1/x2) */
+    str     w0, [sp, #TXT_LEN]
+.Lte_loop:
+    ldr     w7, [sp, #TXT_LEN]
+    cmp     w22, w7                   /* signed, as the source's cmp/jge */
+    b.ge    .Lte_done
+    ldr     w7, [sp, #TXT_TOTAL]
+    ldr     w8, [sp, #TXT_MAXOUT]
+    cmp     w7, w8
+    b.ge    .Lte_done
+
+    /* "<think>" is a special token, not text */
+    add     w6, w22, #7
+    ldr     w7, [sp, #TXT_LEN]
+    cmp     w6, w7
+    b.gt    .Lte_digit                /* needs all seven bytes to be in range */
+    mov     x0, x20
+    add     x0, x0, w22, uxtw
+    adrp    x1, str_think
+    add     x1, x1, :lo12:str_think
+    mov     x2, #7
+    bl      llm_strncmp
+    cbnz    w0, .Lte_digit
+    ldr     x8, [x19, #ST_HDR]
+    ldr     w8, [x8, #HDR_THINK_START_ID]
+    ldr     w9, [sp, #TXT_TOTAL]
+    str     w8, [x21, w9, uxtw #2]
+    add     w9, w9, #1
+    str     w9, [sp, #TXT_TOTAL]
+    add     w22, w22, #7
+    b       .Lte_loop
+
+    /* digit run: at most three digits, then straight to bpe_encode_chunk */
+.Lte_digit:
+    ldrb    w0, [x20, w22, uxtw]
+    cmp     w0, #0x30
+    b.lo    .Lte_nondigit
+    cmp     w0, #0x39
+    b.hi    .Lte_nondigit
+    mov     w23, w22                  /* start = i */
+.Lte_dig_lp:
+    ldr     w7, [sp, #TXT_LEN]
+    cmp     w22, w7
+    b.ge    .Lte_dig_emit
+    mov     w7, w22
+    sub     w7, w7, w23
+    cmp     w7, #3
+    b.ge    .Lte_dig_emit
+    ldrb    w0, [x20, w22, uxtw]
+    cmp     w0, #0x30
+    b.lo    .Lte_dig_emit
+    cmp     w0, #0x39
+    b.hi    .Lte_dig_emit
+    add     w22, w22, #1
+    b       .Lte_dig_lp
+.Lte_dig_emit:
+    ldr     w7, [sp, #TXT_TOTAL]
+    ldr     w8, [sp, #TXT_MAXOUT]
+    sub     w8, w8, w7
+    mov     x0, x19
+    add     x1, x20, w23, uxtw
+    mov     w2, w22
+    sub     w2, w2, w23
+    add     x3, x21, w7, uxtw #2
+    mov     w4, w8
+    bl      bpe_encode_chunk
+    ldr     w7, [sp, #TXT_TOTAL]
+    add     w7, w7, w0
+    str     w7, [sp, #TXT_TOTAL]
+    b       .Lte_loop
+
+    /* non-digit run: ends at a digit or at a "<think>" that fits, never at a space */
+.Lte_nondigit:
+    mov     w23, w22                  /* start = i */
+.Lte_nd_lp:
+    ldr     w7, [sp, #TXT_LEN]
+    cmp     w22, w7
+    b.ge    .Lte_nd_emit
+    ldrb    w0, [x20, w22, uxtw]
+    cmp     w0, #0x30
+    b.lo    .Lte_nd_think
+    cmp     w0, #0x39
+    b.ls    .Lte_nd_emit              /* a digit closes the span */
+.Lte_nd_think:
+    add     w6, w22, #7
+    ldr     w7, [sp, #TXT_LEN]
+    cmp     w6, w7
+    b.gt    .Lte_nd_inc
+    mov     x0, x20
+    add     x0, x0, w22, uxtw
+    adrp    x1, str_think
+    add     x1, x1, :lo12:str_think
+    mov     x2, #7
+    bl      llm_strncmp
+    cbz     w0, .Lte_nd_emit
+.Lte_nd_inc:
+    add     w22, w22, #1
+    b       .Lte_nd_lp
+.Lte_nd_emit:
+    ldr     w7, [sp, #TXT_TOTAL]
+    ldr     w8, [sp, #TXT_MAXOUT]
+    sub     w8, w8, w7
+    mov     x0, x19
+    add     x1, x20, w23, uxtw
+    mov     w2, w22
+    sub     w2, w2, w23
+    add     x3, x21, w7, uxtw #2
+    mov     w4, w8
+    bl      bpe_encode_nondigit_span
+    ldr     w7, [sp, #TXT_TOTAL]
+    add     w7, w7, w0
+    str     w7, [sp, #TXT_TOTAL]
+    b       .Lte_loop
+.Lte_done:
+    ldr     w0, [sp, #TXT_TOTAL]
+    ldr     x23, [sp, #48]
+    ldp     x21, x22, [sp, #32]
+    ldp     x19, x20, [sp, #16]
+    ldp     x29, x30, [sp, #0]
+    add     sp, sp, #TXT_FRAME
+    ret
+    .size bpe_encode_text, .-bpe_encode_text

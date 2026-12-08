@@ -19,7 +19,8 @@ ASM = os.path.join(ROOT, "06-zero-app-os", "arm64", "zapp_llm.S")
 
 DEFAULT_FNS = ["bpe_lookup_merge", "bpe_encode_chunk", "has_closing_fence",
                "z_is_letter_al", "z_is_space_al", "z_tolower_al",
-               "zapp_llm_decode_piece", "llm_memcpy", "bpe_encode_nondigit_span"]
+               "zapp_llm_decode_piece", "llm_memcpy", "bpe_encode_nondigit_span",
+               "bpe_encode_text", "llm_strlen", "llm_strncmp"]
 
 # name: (anchor, replacement, what is broken, expected number of anchor occurrences)
 MUTS = {
@@ -54,6 +55,12 @@ MUTS = {
     "nd_apos3_len":  ("    add     w22, w22, #3", "    add     w22, w22, #2",
                       "'re/'ve/'ll advanced by two instead of three: the merged chunk would "
                       "be split in the middle", 1),
+    "te_think_id":   ("    ldr     w8, [x8, #HDR_THINK_START_ID]", "    mov     w8, wzr",
+                      "the special token id is read from the wrong place", 1),
+    "te_digit_cap":  ("    cmp     w7, #3", "    cmp     w7, #4",
+                      "the digit run cap is 4 instead of 3: 1234 collapses into one chunk", 1),
+    "te_nd_terminator": ("    b.ls    .Lte_nd_emit", "    b.ls    .Lte_nd_inc",
+                      "a digit no longer closes the non-digit span", 1),
 }
 
 lines = open(ASM).read().split("\n")
@@ -61,7 +68,10 @@ lines = open(ASM).read().split("\n")
 def grab(label):
     """label line .. its own .size, or (for functions that never declared one, e.g.
     llm_memcpy) .. the next top-level label, whichever comes first."""
-    start = next(i for i, l in enumerate(lines) if l == label + ":")
+    start = next((i for i, l in enumerate(lines) if l == label + ":"), None)
+    if start is None:
+        sys.exit("grab %s: no top-level label line in %s -- not ported yet? (DEFAULT_FNS "
+                 "lists functions that must exist in the module)" % (label, ASM))
     ends = [i for i in range(start + 1, len(lines))
             if lines[i].strip().startswith(".size") and label in lines[i]]
     if ends:
@@ -75,7 +85,13 @@ def grab(label):
 fns = os.environ.get("BC_FNS", "").split(",") if os.environ.get("BC_FNS") else DEFAULT_FNS
 fns = [f.strip() for f in fns if f.strip()]
 
-sets = [l for l in lines if re.match(r"\.set [A-Z][A-Z0-9]*_", l)]
+NUMCONST = re.compile(r"^\s*\.(equ|set)\s+([A-Z][A-Z0-9_]*)\s*,\s*(0x[0-9a-fA-F]+|[0-9]+)\s*$")
+seen, sets = set(), []
+for l in lines:                                   # both .set blocks (per-function) and the module's .equ constant table
+    m = NUMCONST.match(l)
+    if m and m.group(2) not in seen:              # first definition wins: gas will not
+        seen.add(m.group(2))                      # silently rebind a name
+        sets.append(l)
 body = []
 for f in fns:
     body += grab(f) + [""]
@@ -103,6 +119,14 @@ if mut:
                  "or the anchor is stale" % (mut, n, want_n))
     body = txt.replace(old, new).split("\n")
     print("MUTATION %s applied: %s" % (mut, why))
+
+src_txt = "\n".join(lines)
+# bpe_encode_text branches to str_think, which in the kernel lives in zapp_ai.o's
+# strpool.inc.  The test links fn.S alone, so supply the same bytes -- but only when the
+# module does not already define them, or the link would see two definitions.
+if "bpe_encode_text" in fns and not re.search(r"^str_think:", src_txt, re.M):
+    body += ["    .globl str_think", "str_think:",
+             "    .byte 0x3c, 0x74, 0x68, 0x69, 0x6e, 0x6b, 0x3e", "    .byte 0x00", ""]
 
 fn = (["    .text", "    .balign 4", ".equ ST_BYTE_TO_TOK, 0x018"] + sets
       + ["    .globl " + f for f in fns] + body)

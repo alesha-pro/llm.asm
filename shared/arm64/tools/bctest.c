@@ -176,9 +176,11 @@ static void chars(unsigned b)
 #define OFF_VLEN 40
 #define OFF_VPOOL 48
 #define HDR_VOCAB 32
+#define HDR_THINK 64                 /* HDR_THINK_START_ID = 0x40 */
 extern int zapp_llm_decode_piece(const void *st, unsigned piece, int max_len, char *out);
 extern int bpe_encode_nondigit_span(const void *st, const unsigned char *s, int len,
                                    uint32_t *out, int max_out);
+extern int bpe_encode_text(const void *st, const char *text, uint32_t *out, int max_out);
 
 /* merges shared by the span cases.  b2t maps a byte to byte+100, so the pairs below are
  * the token ids of the byte pairs written in the comments.  Several of them exist only so
@@ -216,6 +218,7 @@ static void ht_std(void)
 }
 
 static int m_span(const unsigned char *s, int len, uint32_t *out, int max_out);
+static int m_text(const char *t, uint32_t *out, int max_out);
 static void span(const char *tag, const unsigned char *s, int max_out)
 {
     uint32_t a[1024], m[1024];
@@ -322,6 +325,59 @@ static void dec(const char *tag, unsigned piece, int max_len)
     printf("\n");
 }
 
+/* ----------------------------------------------------------- text dispatcher ---- */
+static uint32_t think_id = 321;
+static int llm_strncmp_c(const char *a, const char *b, unsigned n)
+{
+    for (unsigned k = 0; k < n; k++)
+        if ((unsigned char)a[k] != (unsigned char)b[k])
+            return (unsigned char)a[k] - (unsigned char)b[k];
+    return 0;
+}
+/* model of src/zapp_llm.asm:1840: "<think>" is a token, <=3 digits are a chunk, and
+ * anything else is one non-digit span (spaces and newlines are that span's business) */
+static int m_text(const char *t, uint32_t *out, int max_out)
+{
+    int len = (int)strlen(t), i = 0, total = 0, guard = 0;
+    while (i < len && total < max_out) {
+        if (++guard > 100000) { printf("MODEL HANG\n"); break; }
+        if (i + 7 <= len && llm_strncmp_c(t + i, "<think>", 7) == 0) {
+            out[total++] = think_id; i += 7; continue;
+        }
+        if (t[i] >= '0' && t[i] <= '9') {
+            int start = i;
+            while (i < len && (i - start) < 3 && t[i] >= '0' && t[i] <= '9') i++;
+            total += model((const unsigned char *)t + start, i - start, out + total, max_out - total);
+            continue;
+        }
+        int start = i;
+        while (i < len) {
+            if (t[i] >= '0' && t[i] <= '9') break;
+            if (i + 7 <= len && llm_strncmp_c(t + i, "<think>", 7) == 0) break;
+            i++;
+        }
+        total += m_span((const unsigned char *)t + start, i - start, out + total, max_out - total);
+    }
+    return total;
+}
+static void text(const char *tag, const char *t, int max_out)
+{
+    uint32_t a[1024], m[1024];
+    memset(a, 0xAB, sizeof a); memset(m, 0xAB, sizeof m);
+    int ra = bpe_encode_text(st, t, a, max_out);
+    int rm = m_text(t, m, max_out);
+    int ok = (ra == rm) && !memcmp(a, m, (size_t)(rm > 0 ? rm : 1) * 4);
+    cases++;
+    printf("  case %2d %-18s text asm ret=%3d model ret=%3d", cases, tag, ra, rm);
+    if (!ok) {
+        fails++;
+        printf("   MISMATCH");
+        for (int k = 0; k < (rm > 0 ? rm : 1); k++)
+            if (a[k] != m[k]) { printf(" first diff [%d]=%08x vs %08x", k, a[k], m[k]); break; }
+    }
+    printf("\n");
+}
+
 int main(void)
 {
     for (int i = 0; i < 256; i++) b2t[i] = (uint32_t)i + 100;   /* 'a'->197 ... */
@@ -337,6 +393,7 @@ int main(void)
     voffs[3] = 13; vlens[3] = 3;                    /* "ABC" */
     voffs[4] = 16; vlens[4] = 0;                    /* the empty token: 0 bytes, NUL only */
     hdr[HDR_VOCAB / 4] = vsz;
+    hdr[HDR_THINK / 4] = think_id;            /* the dispatcher reads this token id */
     pp = voffs; memcpy(st + OFF_VOFF, &pp, sizeof pp);
     pp = vlens; memcpy(st + OFF_VLEN, &pp, sizeof pp);
     pp = vpool; memcpy(st + OFF_VPOOL, &pp, sizeof pp);
@@ -419,6 +476,34 @@ int main(void)
     span("budget-1",      (const unsigned char *)"hello, world", 1);
     span("budget-3",      (const unsigned char *)"it's fine", 3);
     span("budget-0",      (const unsigned char *)"hello", 0);
+
+    /* --- the text dispatcher: special token, 3-digit cap, span termination --- */
+    ht_std();
+    ht_add_c('1', '2', 900, 1);                /* digit chunks must not straddle the cap */
+    ht_add_c('3', '4', 901, 1);
+    text("plain", (const char *)"hello", 200);
+    text("digits", (const char *)"123", 200);
+    text("digits-cap", (const char *)"1234", 200);
+    text("digits-long", (const char *)"12345678", 200);
+    text("digit-letter", (const char *)"3a", 200);
+    text("think-head", (const char *)"<think>hello", 200);
+    text("think-only", (const char *)"<think>", 200);
+    text("think-short", (const char *)"<thin", 200);
+    text("think-mid", (const char *)"ab<think>cd", 200);
+    text("think-mid-tail", (const char *)"ab<think>", 200);
+    text("think-two", (const char *)"<think><think>", 200);
+    text("space-run", (const char *)"a b", 200);
+    text("budget-1", (const char *)"hello, world", 1);
+    text("budget-0", (const char *)"hello", 0);
+    text("empty", (const char *)"", 200);
+    text("nl-split", (const char *)"ab\ncd", 200);
+    /* the digit terminator's real job is routing: digits left inside the span would be
+     * eaten by the punctuation run (cap 56) instead of the digit path (cap 3), so a long
+     * digit tail makes the two disagree */
+    { char big[128]; memset(big, 'a', 2);
+      for (int k = 0; k < 60; k++) big[2 + k] = (char)('0' + (k % 10));
+      big[62] = 0;
+      text("digits-after-text", big, 200); }
 
     /* --- vocab piece decoding: range gate, max_len gate, truncation, NUL --- */
     dec("full", 0, 64);
