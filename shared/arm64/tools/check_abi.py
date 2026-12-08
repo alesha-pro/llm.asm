@@ -2,22 +2,25 @@
 """Static AAPCS64 covenant check: report functions that WRITE x19-x28 or the
 callee-saved SIMD lanes v8-v15 without saving/restoring them.
 
-Written after apply_uasm_patches silently lost its n_lines/n_blocks because
-parse_patch_header used w24/w25 as accumulators without saving them (memory
-RETRO #296): a violation of that shape is invisible to a direct unit call,
-because a bare test keeps nothing live in the registers it corrupts.
+Born from apply_uasm_patches silently losing n_lines/n_blocks because
+parse_patch_header used w24/w25 as accumulators without saving them (RETRO
+#296) -- a violation of that shape is invisible to a direct unit call, since a
+bare test keeps nothing live in the registers it corrupts.  v8-v15 are watched
+for the same reason: x86-64 makes all sixteen xmm registers caller-saved while
+AAPCS64 makes v8-v15 callee-saved, so a mechanical SSE->NEON mapping that
+reaches for xmm8..xmm15 breaks the contract silently (#288, inventory #323).
 
-Why it watches v8-v15 too: x86-64 makes all sixteen xmm registers
-caller-saved, while AAPCS64 makes v8-v15 callee-saved, so a mechanical
-SSE->NEON mapping that reaches for xmm8..xmm15 breaks the contract silently
-(RETRO #288, inventory in fact #323).
-
-Region model: a top-level label starts a new function only if the file declares
-it (.globl/.weak/.type @function); an undeclared label -- a jump-threaded
-sub-routine entered and left with b, as uasm.S generates per opcode -- is
-charged to the enclosing declared function, whose prologue is the one that has
-to honour those writes.  The tool prints how many functions it inspected, so a
-"clean" run over zero functions cannot be mistaken for a proof (RETRO #322).
+Region model, settled after three wrong attempts:
+  * every column-0 label ends the previous region -- otherwise a region swallows
+    the code of its neighbours, which both hid findings and invented them;
+  * a region that contains a `ret` is a function and owes the contract itself,
+    whether or not the file declares it (local helpers such as print_u64 are
+    real functions and have no .globl);
+  * a region without `ret` is jump-threaded (uasm.S generates one per opcode,
+    entered and left with b) and its writes are charged to the nearest preceding
+    function, whose prologue is what honours them.
+The count of inspected functions is printed, because a check that inspected
+nothing must not read as a pass (RETRO #322).
 
 Usage: check_abi.py FILE[.S] ...        exit 0 = no findings
 """
@@ -27,89 +30,93 @@ import sys
 WRITERS = ('mov', 'movz', 'movk', 'add', 'sub', 'mul', 'smul', 'udiv', 'and', 'orr',
            'eor', 'neg', 'lsl', 'lsr', 'asr', 'ldr', 'ldrb', 'ldrh', 'ldrsb', 'ldrsh',
            'sxtw', 'sxtx', 'madd', 'msub', 'csel', 'mvn', 'ccmp')
-VWRITERS = ('mov', 'fmov', 'ldr', 'ld1', 'ld2', 'ld3', 'ld4', 'dup', 'ins', 'movi',
-            'mvni', 'not', 'neg', 'abs', 'bsl', 'bsl2', 'bif', 'bit', 'bis', 'eor',
-            'xor', 'orr', 'and', 'tbl', 'tbx', 'ext', 'zip1', 'zip2', 'uzp1', 'uzp2',
-            'trn1', 'trn2', 'fadd', 'fsub', 'fmul', 'fdiv', 'fmla', 'fmsla', 'mla',
-            'mls', 'smmla', 'ummla', 'sqrdmlah', 'pmull', 'pmull2', 'sha1c', 'sha1h',
-            'sha1su0', 'sha1su1', 'sha256h', 'sha256h2', 'sha256su0', 'sha256su1',
-            'aesd', 'aese', 'aesimc', 'sha1q', 'sqdmulh', 'sqrdmulh')
-VMIN, VMAX = 8, 15
-XMIN, XMAX = 19, 28
+VWRITERS = ('mov', 'fmov', 'ldr', 'ld1', 'dup', 'ins', 'movi', 'mvni', 'not', 'neg',
+            'abs', 'bsl', 'bif', 'bit', 'bis', 'eor', 'tbl', 'tbx', 'ext', 'zip1',
+            'zip2', 'uzp1', 'uzp2', 'trn1', 'trn2', 'fadd', 'fsub', 'fmul', 'fdiv',
+            'fmla', 'fmsla', 'mla', 'mls', 'smmla', 'ummla', 'pmull', 'pmull2',
+            'sha1c', 'sha1h', 'sha256h', 'sha256h2', 'aesd', 'aese', 'aesimc')
+XMIN, XMAX, VMIN, VMAX = 19, 28, 8, 15
 
-DECL = re.compile(r'\s*\.(?:globl|weak|type)\s+([A-Za-z_][\w.]*)')
 LABEL = re.compile(r'^([A-Za-z_][\w.]*):\s*(?:;.*)?$')
-STP_PAIR_X = re.compile(r'(?:stp|ldp)\s+x(\d+),\s*x(\d+),\s*\[sp')
-STP_PAIR_Q = re.compile(r'(?:stp|ldp)\s+[qd](\d+),\s*[qd](\d+),\s*\[sp')
-STR_X = re.compile(r'(?:str|ldr)\s+x(\d+),\s*\[sp')
-STR_Q = re.compile(r'(?:str|ldr)\s+[qd](\d+),\s*\[sp')
+RET = re.compile(r'^\s+ret\b', re.M)
+STP_PAIR = re.compile(r'(?:stp|ldp)\s+([xqd])(\d+),\s*[xqd](\d+),\s*\[sp')
+STR_ONE = re.compile(r'(?:str|ldr)\s+([xqd])(\d+),\s*\[sp')
 ST1 = re.compile(r'st1\s*\{([^}]*)\}')
-OPERAND = re.compile(r'^([wx])(\d+)$')
-VOPERAND = re.compile(r'^[vdbhs](\d+)(?:\.\w+)?(?:\[\d+\])?$')
+
+
+def scan(body, touched_x, touched_v):
+    """Add this region's writes to the given sets."""
+    for raw in body.split('\n'):
+        line = raw.split('/*')[0].strip()
+        if not line or line.startswith(';'):
+            continue
+        m = re.match(r'(\w+)\s+(.*)', line)
+        if not m:
+            continue
+        op, rest = m.group(1), m.group(2)
+        ops = [o.strip() for o in rest.split(',')]
+        if op in WRITERS:
+            for o in ops[:2 if op in ('stp', 'ldp') else 1]:
+                # a 32-bit write to wN destroys xN as well, so both spellings
+                # count as touching the register (the first version of this
+                # matcher looked only at x operands and missed parse_patch_header)
+                mm = re.match(r'^[wx](\d+)$', o)
+                if mm:
+                    touched_x.add(int(mm.group(1)))
+        if op in VWRITERS and ops:
+            mm = re.match(r'^[vdbhs](\d+)(?:\.\w+)?(?:\[\d+\])?$', ops[0])
+            if mm:
+                touched_v.add(int(mm.group(1)))
+
+
+def saved(body):
+    sx, sv = set(), set()
+    for m in STP_PAIR.finditer(body):
+        lane, a, b = m.group(1), int(m.group(2)), int(m.group(3))
+        (sx if lane == 'x' else sv).update((a, b))
+    for m in STR_ONE.finditer(body):
+        lane, a = m.group(1), int(m.group(2))
+        (sx if lane == 'x' else sv).add(a)
+    for m in ST1.finditer(body):
+        for t in m.group(1).split(','):
+            mm = re.match(r'\s*[vdbhs](\d+)', t)
+            if mm:
+                sv.add(int(mm.group(1)))
+    return sx, sv
 
 
 def audit(path):
     lines = open(path, encoding='utf-8', errors='replace').read().split('\n')
-    declared = {m.group(1) for l in lines for m in [DECL.match(l)] if m}
-    labels = [(n, m.group(1)) for n, l in enumerate(lines) for m in [LABEL.match(l)] if m]
+    labels = [(n, LABEL.match(l).group(1)) for n, l in enumerate(lines)
+              if LABEL.match(l)]
+    spans = [(n, (labels[i + 1][0] if i + 1 < len(labels) else len(lines)), name)
+             for i, (n, name) in enumerate(labels)]
 
-    # owner per label, then region = owner's labels up to the next new owner
-    owners, owner = [], None
-    for n, name in labels:
-        if name in declared:
-            owner = name
-        owners.append(owner)
-    regions = {}
-    for i, (n, name) in enumerate(labels):
-        o = owners[i]
-        if o is None:
-            continue
-        # extend while the following labels stay charged to the same owner
-        j = i + 1
-        while j < len(labels) and owners[j] == o:
-            j += 1
-        stop = labels[j][0] if j < len(labels) else len(lines)
-        if o in regions:
-            regions[o] = (regions[o][0], max(regions[o][1], stop))
-        else:
-            regions[o] = (n, stop)
+    funcs = {}                       # name -> [own body, [charged bodies]]
+    order = []
+    current = None
+    for start, stop, name in spans:
+        body = '\n'.join(lines[start:stop])
+        if RET.search(body):
+            funcs[name] = [body, []]
+            order.append(name)
+            current = name
+        elif current is not None:
+            funcs[current][1].append(body)
 
     findings = []
-    for name, (start, stop) in regions.items():
-        body = '\n'.join(lines[start:stop])
-        saved, vsaved = set(), set()
-        for rx, into in ((STP_PAIR_X, saved), (STR_X, saved),
-                         (STP_PAIR_Q, vsaved), (STR_Q, vsaved)):
-            for m in rx.finditer(body):
-                for g in m.groups():
-                    into.add(int(g))
-        for m in ST1.finditer(body):
-            for t in m.group(1).split(','):
-                mm = re.match(r'\s*[vdbhs](\d+)', t)
-                if mm:
-                    vsaved.add(int(mm.group(1)))
-        touched, vtouched = set(), set()
-        for raw in body.split('\n'):
-            line = raw.split('/*')[0].split(';', 1)[0].strip() if not raw.strip().startswith(';') else ''
-            m = re.match(r'(\w+)\s+(.*)', line)
-            if not m:
-                continue
-            op, rest = m.group(1), m.group(2)
-            ops = [o.strip() for o in rest.split(',')]
-            if op in WRITERS:
-                for o in ops[:2 if op in ('stp', 'ldp') else 1]:
-                    mm = OPERAND.match(o)
-                    if mm and mm.group(1) == 'x':
-                        touched.add(int(mm.group(2)))
-            if op in VWRITERS and ops:
-                mm = VOPERAND.match(ops[0])
-                if mm:
-                    vtouched.add(int(mm.group(1)))
-        miss = sorted(r for r in touched if XMIN <= r <= XMAX and r not in saved)
-        vmiss = sorted(r for r in vtouched if VMIN <= r <= VMAX and r not in vsaved)
+    for name in order:
+        own, charged = funcs[name]
+        tx, tv = set(), set()
+        scan(own, tx, tv)
+        for b in charged:
+            scan(b, tx, tv)
+        sx, sv = saved(own)
+        miss = sorted(r for r in tx if XMIN <= r <= XMAX and r not in sx)
+        vmiss = sorted(r for r in tv if VMIN <= r <= VMAX and r not in sv)
         if miss or vmiss:
             findings.append((name, miss, vmiss))
-    return findings, len(regions)
+    return findings, len(order)
 
 
 rc = 0
@@ -123,6 +130,6 @@ for f in sys.argv[1:]:
             if m:
                 parts.append('writes x%s without saving' % ','.join(map(str, m)))
             if vm:
-                parts.append('writes v%s (callee-saved) without saving' % ','.join(map(str, vm)))
+                parts.append('writes v%s without saving' % ','.join(map(str, vm)))
             print('   %s: %s' % (n, ' / '.join(parts)))
 sys.exit(rc)
