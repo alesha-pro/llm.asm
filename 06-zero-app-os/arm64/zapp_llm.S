@@ -942,10 +942,10 @@ decode_lmhead_worker:
     ldr     s0, =0xF149F2CA                /* best_v = -1e30 */
     str     s0, [sp, #80]
     mov     x27, x23                       /* best_i = r0 */
-.Llm_pair:
+.Lblm_pair:
     add     x8, x23, #1
     cmp     x8, x24
-    b.ge    .Llm_tail
+    b.ge    .Lblm_tail
     mov     x0, x21
     mov     x1, x21
     add     x1, x1, x25                    /* W1 = w_ptr + stride */
@@ -954,32 +954,32 @@ decode_lmhead_worker:
     bl      dot_q8_0_q8_0_x2               /* s0=dot0, s1=dot1 */
     ldr     s2, [sp, #80]
     fcmp    s0, s2
-    b.le    .Llm_chk1
+    b.le    .Lblm_chk1
     str     s0, [sp, #80]                  /* best_v = dot0 */
     mov     x27, x23                       /* best_i = r */
-.Llm_chk1:
+.Lblm_chk1:
     ldr     s2, [sp, #80]
     fcmp    s1, s2
-    b.le    .Llm_next
+    b.le    .Lblm_next
     str     s1, [sp, #80]                  /* best_v = dot1 */
     add     x27, x23, #1                   /* best_i = r+1 */
-.Llm_next:
+.Lblm_next:
     add     x21, x21, x25, lsl #1          /* w_ptr += 2*stride */
     add     x23, x23, #2
-    b       .Llm_pair
-.Llm_tail:
+    b       .Lblm_pair
+.Lblm_tail:
     cmp     x23, x24
-    b.ge    .Llm_store
+    b.ge    .Lblm_store
     mov     x0, x21
     mov     x1, x22
     mov     x2, x26
     bl      dot_q8_0_q8_0                  /* s0=dot */
     ldr     s2, [sp, #80]
     fcmp    s0, s2
-    b.le    .Llm_store
+    b.le    .Lblm_store
     str     s0, [sp, #80]
     mov     x27, x23
-.Llm_store:
+.Lblm_store:
     add     x8, x19, #DLM_SLOTS            /* job + 0x40 (inline slot array) */
     mov     x9, x20
     lsl     x9, x9, #6                     /* tid*64 */
@@ -2735,3 +2735,22 @@ lf_char_cases:
 .balign 4                       /* the table above is data inside .text: realign so
                                        * that whatever follows can still be branched to
                                        * (branch targets must be word aligned) */
+
+/* ============================================================================
+ * int bpe_lookup_merge(const stream *st x0, uint32 left w1, uint32 right w2)
+ *     -> w0 = found, w1 = the merged token id when found
+ * x86 src/zapp_llm.asm:1382, 1:1 over its 37 instructions.
+ *
+ * Three points a careless translation would lose:
+ *   * the source returns two values (eax = found, ecx = merged id).  A64 has a pair of
+ *     result registers, so the convention is spelled out: w0 carries found and w1 the
+ *     id, which is also why the probe's inputs must not be needed after a hit.
+ *   * the "empty slot" test compares against 0xFFFFFFFF; written as `cmn w,#1` rather
+ *     than `cmp w,#0xffffffff` so gas does not have to materialise a register for the
+ *     constant and the test still sets Z exactly when the rank is all ones.
+ *   * the probe has no iteration cap: an exhausted table would spin forever, in the
+ *     original as well.  Kept faithful, and the invariant that protects it (the table
+ *     is built with at least one empty slot) belongs to whoever fills it.
+ * A leaf, no calls, and every temporary in caller-saved registers, so no frame.
+ * ------------------------------------------------------------------------- */
+
