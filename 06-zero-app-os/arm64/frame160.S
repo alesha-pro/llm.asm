@@ -12,6 +12,10 @@
  * eval160_command (330 lines) and the fb160_* statistics helpers are NOT on that
  * path -- dep_census does not list them as dependencies of run160_program -- so
  * they stay behind for the sandbox full-app batch.
+ *
+ * `mem gates <this file>` now also prints the reference closure for every function
+ * defined here (mem need), which reads operands instead of walking call edges --
+ * the question dep_census has been answering narrowly nine times running (#458).
  * ==========================================================================*/
 
     .include "macros.inc"
