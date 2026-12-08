@@ -1154,12 +1154,30 @@ decode_gate_up_worker:
  * x26=tile_base x27=k_abs x28=g.  Scratch x8-x13 recomputed per iteration. */
     .globl pack_x_worker
 pack_x_worker:
-    stp     x19, x20, [sp, #-96]!
+    /* Frame 224: x19-x28 + x30 (96 bytes) THEN v8-v15 (128 bytes).
+     *
+     * The v8-v15 half was missing until round 108 and check_abi had been reporting
+     * it since round 59 (fact #323 listed 13 NEON contract hazards, 8 fixed, these
+     * 5 left).  The comment above this function already said the transpose clobbers
+     * v0-v23 -- so the author knew the registers were destroyed and saved only the
+     * integer half.  Under AAPCS64 v8-v15 are CALLEE-SAVED, which the x86 original
+     * got for free because ymm8-ymm15 are not preserved across a call either but
+     * x86's callers here happened to keep their accumulators in ymm0-ymm7.  This is
+     * the same latent shape as the zapp_vsnprintf x28 collision that hid for five
+     * waves: correct today, wrong the moment a caller holds a value there.
+     *
+     * 224 is inside the stp pre-index window (fact #413 allows +-512), and
+     * .Lpkx_done below is the function's only exit. */
+    stp     x19, x20, [sp, #-224]!
     stp     x21, x22, [sp, #16]
     stp     x23, x24, [sp, #32]
     stp     x25, x26, [sp, #48]
     stp     x27, x28, [sp, #64]
     str     x30, [sp, #80]
+    stp     q8, q9, [sp, #96]
+    stp     q10, q11, [sp, #112]
+    stp     q12, q13, [sp, #128]
+    stp     q14, q15, [sp, #144]
     mov     x19, x2
     ldr     w8, [x19, #PKX_COLS]
     lsr     w8, w8, #3
@@ -1284,12 +1302,16 @@ pack_x_worker:
     add     x20, x20, #1
     b       .Lpkx_k8
 .Lpkx_done:
+    ldp     q14, q15, [sp, #144]
+    ldp     q12, q13, [sp, #128]
+    ldp     q10, q11, [sp, #112]
+    ldp     q8, q9, [sp, #96]
     ldr     x30, [sp, #80]
     ldp     x27, x28, [sp, #64]
     ldp     x25, x26, [sp, #48]
     ldp     x23, x24, [sp, #32]
     ldp     x21, x22, [sp, #16]
-    ldp     x19, x20, [sp], #96
+    ldp     x19, x20, [sp], #224
     ret
 
 
@@ -2275,6 +2297,12 @@ decode_attn_splitk_worker:
  * s0 [sp+192], s1 [sp+196], gmax [sp+200], gsum [sp+204]. */
     .globl decode_attn_run
 decode_attn_run:
+    /* Frame 352: x19-x29 + x30 (96) + scratch (256).  The v8-v11 saves were added
+     * in round 108; check_abi had flagged v8 and v10 since round 59 (fact #323).
+     * The new slots sit ABOVE the pre-existing 224-byte scratch area, because every
+     * [sp, #N] access below is an absolute offset from sp and growing the frame
+     * in place would shift all of them.  224 and 256 are the old and new scratch
+     * sizes; the two must stay in step with the add at .Ldar_done. */
     stp     x19, x20, [sp, #-96]!
     stp     x21, x22, [sp, #16]
     stp     x23, x24, [sp, #32]
