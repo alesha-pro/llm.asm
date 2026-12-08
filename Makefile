@@ -5,15 +5,15 @@ UNAME_S := $(shell uname -s)
 UNAME_M := $(shell uname -m)
 
 #Default to using kvm if we are running on Linux and the architecture is x86_64.
-QEMU_ACCEL := "-enable-kvm -cpu host"
+QEMU_ACCEL := -enable-kvm -cpu host
 
 #For macOS, we use TCG or HVF depending on the architecture.
 ifeq ($(UNAME_S),Darwin)
 	ifeq ($(UNAME_M),arm64)
-  		QEMU_ACCEL := --accel tcg,thread=multi -cpu max
+  		QEMU_ACCEL := -accel tcg,thread=multi -cpu max
 	endif
 	ifeq ($(UNAME_M),x86_64)
-  		QEMU_ACCEL := --accel hvf -cpu host
+  		QEMU_ACCEL := -accel hvf -cpu host
 	endif
 endif
 
