@@ -226,6 +226,60 @@ def test_partial_local_initializers():
     print("PASS omitted local elements (int/byte/pointer/string, large array, loop, callbacks)")
 
 
+def test_nested_initializer_rows():
+    cases = [
+        ("{{1}, {2}}", [1, 0, 0, 2, 0, 0]),
+        ("{{1, 2}, {3, 4}}", [1, 2, 0, 3, 4, 0]),
+        ("{{1, 2, 3}, {4, 5, 6}}", [1, 2, 3, 4, 5, 6]),
+        ("{{}, {2}, {}}", [0, 0, 0, 2, 0, 0, 0, 0, 0]),
+        ("{{1,}, {2,},}", [1, 0, 0, 2, 0, 0]),
+        ("{1, 2, 3, 4}", [1, 2, 3, 4, 0, 0]),
+        ("{{1}, 2, 3, 4, {5}}", [1, 0, 0, 2, 3, 4, 5, 0, 0]),
+        ("{1, {2}, 3, {4}}", [1, 2, 3, 4, 0, 0]),
+        ("{{/* row */ (1 + 2)}, /* next */ {4}}", [3, 0, 0, 4, 0, 0]),
+    ]
+    for init, expected in cases:
+        for ctype, width in (("int", 4), ("unsigned char", 1)):
+            for inferred in (False, True):
+                rows = "" if inferred else str(len(expected) // 3)
+                declaration = f"{ctype} a[{rows}][3] = {init};"
+                checks = [f"a[{i // 3}][{i % 3}] != {value}"
+                          for i, value in enumerate(expected)]
+                checks.append(f"sizeof(a) != {len(expected) * width}")
+                result = " || ".join(checks)
+                for local in (False, True):
+                    code = f"""
+                    {'' if local else declaration}
+                    int dirty() {{ char data[256]; memset(data, 85, 256); return 0; }}
+                    int check() {{ {declaration if local else ''} return {result}; }}
+                    int main() {{ dirty(); return check(); }}
+                    """
+                    rc, out, err = run_c(code)
+                    assert rc == 0 and main_ret(out) == 0, (declaration, local, rc, out, err)
+
+    code = """
+    int total = 0;
+    int calls = 0;
+    void on_tick() {
+        int a[][3] = {{++calls}, {++calls}};
+        total += a[0][0] + a[1][0] + a[0][2] + a[1][2];
+        a[0][2] = 100;
+        a[1][2] = 100;
+    }
+    void on_draw() { num(10, 10, total, 0x4ade80); }
+    """
+    rc, out, err = run_c(code, ticks=3)
+    assert rc == 0 and "DRAW num(10,10,21,0x4ade80)" in out, (rc, out, err)
+
+    # Too many values in an inner brace must not spill into the next row.
+    for local in (False, True):
+        decl = "int a[2][3] = {{1,2,3,4}, {5}};"
+        code = f"{'' if local else decl} int main() {{ {decl if local else ''} return 0; }}"
+        rc, out, err = run_c(code)
+        assert rc == 2 and "COMPILE_ERR" in out, (local, rc, out, err)
+    print("PASS nested initializer rows (72 layouts, callback reuse, excess row diagnostics)")
+
+
 def test_interactive_calculator():
     code = r"""
     #include <os.h>
@@ -404,6 +458,7 @@ if __name__ == "__main__":
     test_recursion_and_forward_calls()
     test_arrays_pointers_strings()
     test_partial_local_initializers()
+    test_nested_initializer_rows()
     test_interactive_calculator()
     test_snake_game()
     test_diagnostics()
