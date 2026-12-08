@@ -410,6 +410,14 @@ rmsnorm_avx2:
     stp     x19, x20, [sp, #-64]!
     stp     x21, x29, [sp, #16]
     str     x30, [sp, #32]
+    /* v8 carries eps for the whole function (`fmov s8, s0` below, read back at
+     * `fmov s0, s8`), and s8 IS the low half of v8 -- so the callee-saved v8 is
+     * written before anything preserves it.  check_abi has flagged this since
+     * round 59 and it is real: the caller's v8 arrives destroyed.  16 bytes at
+     * [sp, #48] fit inside the existing 64-byte frame (48 + 16 = 64 exactly), so
+     * the frame does not grow.  A `str`/`ldr` pair rather than `stp`/`ldp` because
+     * only one register needs saving. */
+    str     q8, [sp, #48]
     mov     x19, x0                         /* out */
     mov     x20, x1                         /* x */
     mov     x21, x2                         /* w */
@@ -470,6 +478,7 @@ rmsnorm_avx2:
     str     q3, [x5], #16
     b       .Lrn_sc
 .Lrn_done:
+    ldr     q8, [sp, #48]
     ldr     x30, [sp, #32]
     ldp     x21, x29, [sp, #16]
     ldp     x19, x20, [sp], #64
