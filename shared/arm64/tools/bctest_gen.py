@@ -18,7 +18,8 @@ ROOT = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
 ASM = os.path.join(ROOT, "06-zero-app-os", "arm64", "zapp_llm.S")
 
 DEFAULT_FNS = ["bpe_lookup_merge", "bpe_encode_chunk", "has_closing_fence",
-               "z_is_letter_al", "z_is_space_al", "z_tolower_al"]
+               "z_is_letter_al", "z_is_space_al", "z_tolower_al",
+               "zapp_llm_decode_piece", "llm_memcpy"]
 
 MUTS = {
     "signed_rank":   ("    b.hs    .Lbc_scan_next", "    b.ge    .Lbc_scan_next",
@@ -36,6 +37,9 @@ MUTS = {
                        "    cmp     w0, #0x80",
                        "byte predicate stops narrowing w0: the source compares al, "
                        "so caller garbage in the upper bits must be ignored"),
+    "dp_no_clamp":   ("    csel    w13, w2, w13, gt", "    mov     w13, w13",
+                      "vocab copy is not clamped to max_len-1: the truncation case "
+                      "and the caller's buffer both notice"),
     "space_narrow":   ("    and     w0, w0, #0xff\n    cmp     w0, #0x20",
                        "    cmp     w0, #0x20",
                        "space predicate stops narrowing: 0x120 must still read as space"),
@@ -44,10 +48,18 @@ MUTS = {
 lines = open(ASM).read().split("\n")
 
 def grab(label):
+    """label line .. its own .size, or (for functions that never declared one, e.g.
+    llm_memcpy) .. the next top-level label, whichever comes first."""
     start = next(i for i, l in enumerate(lines) if l == label + ":")
-    end = next(i for i in range(start, len(lines))
-               if lines[i].strip().startswith(".size") and label in lines[i])
-    return lines[start:end + 1]
+    ends = [i for i in range(start + 1, len(lines))
+            if lines[i].strip().startswith(".size") and label in lines[i]]
+    if ends:
+        return lines[start:ends[0] + 1]
+    nxt = [i for i in range(start + 2, len(lines))
+           if re.match(r"^[A-Za-z_][A-Za-z0-9_.]*:\s*$", lines[i])]
+    if not nxt:
+        sys.exit("grab %s: no .size and no following label -- cannot bound the region" % label)
+    return lines[start:nxt[0]]
 
 fns = os.environ.get("BC_FNS", "").split(",") if os.environ.get("BC_FNS") else DEFAULT_FNS
 fns = [f.strip() for f in fns if f.strip()]

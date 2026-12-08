@@ -25,7 +25,7 @@ struct slot { uint32_t left, right, merged, rank; };
 
 static struct slot ht[CAP];
 static uint32_t b2t[256];
-static uint32_t hdr[CAP];                 /* only [HDR_CAP/4] matters */
+static uint32_t hdr[32];   /* two fields matter: [HDR_CAP/4] and [HDR_VOCAB/4] */
 static char st[64];
 static uint32_t out_asm[256], out_model[256];
 
@@ -171,6 +171,42 @@ static void chars(unsigned b)
     printf("\n");
 }
 
+/* ----------------------------------------------------------- vocab decoding ---- */
+#define OFF_VOFF 32
+#define OFF_VLEN 40
+#define OFF_VPOOL 48
+#define HDR_VOCAB 32
+extern int zapp_llm_decode_piece(const void *st, unsigned piece, int max_len, char *out);
+
+static uint32_t voffs[5];
+static uint16_t vlens[5];
+static char vpool[] = "HelloWorld!!!ABC.";
+static uint32_t vsz = 5;
+
+static int m_decode(unsigned piece, int max_len, char *out)
+{
+    if (piece >= vsz) return 0;                     /* the source compares unsigned */
+    if (max_len <= 1) return 0;                     /* no room for the NUL */
+    unsigned n = vlens[piece];
+    if (n > (unsigned)(max_len - 1)) n = (unsigned)(max_len - 1);
+    memcpy(out, vpool + voffs[piece], n);
+    out[n] = 0;
+    return (int)n;
+}
+static void dec(const char *tag, unsigned piece, int max_len)
+{
+    char a[64], m[64];
+    memset(a, 0xAB, sizeof a); memset(m, 0xAB, sizeof m);
+    int ra = zapp_llm_decode_piece(st, piece, max_len, a);
+    int rm = m_decode(piece, max_len, m);
+    int ok = (ra == rm) && !memcmp(a, m, sizeof a);
+    cases++;
+    printf("  case %2d %-18s dec piece=%u max=%4d asm=%2d[\"%s\"] model=%2d[\"%s\"]",
+           cases, tag, piece, max_len, ra, ra ? a : "", rm, rm ? m : "");
+    if (!ok) { fails++; printf("   MISMATCH"); }
+    printf("\n");
+}
+
 int main(void)
 {
     for (int i = 0; i < 256; i++) b2t[i] = (uint32_t)i + 100;   /* 'a'->197 ... */
@@ -180,6 +216,15 @@ int main(void)
     pp = hdr; memcpy(st + OFF_HDR, &pp, sizeof pp);
     pp = b2t; memcpy(st + OFF_B2T, &pp, sizeof pp);
     pp = ht;  memcpy(st + OFF_HT, &pp, sizeof pp);
+    voffs[0] = 0;  vlens[0] = 5;                    /* "Hello" */
+    voffs[1] = 5;  vlens[1] = 5;                    /* "World" */
+    voffs[2] = 10; vlens[2] = 3;                    /* "!!!" */
+    voffs[3] = 13; vlens[3] = 3;                    /* "ABC" */
+    voffs[4] = 16; vlens[4] = 0;                    /* the empty token: 0 bytes, NUL only */
+    hdr[HDR_VOCAB / 4] = vsz;
+    pp = voffs; memcpy(st + OFF_VOFF, &pp, sizeof pp);
+    pp = vlens; memcpy(st + OFF_VLEN, &pp, sizeof pp);
+    pp = vpool; memcpy(st + OFF_VPOOL, &pp, sizeof pp);
 
     /* --- degenerate lengths (the source's signed test) --- */
     ht_clear();
@@ -224,6 +269,17 @@ int main(void)
     probe("hit-second", 199, 200);
     probe("miss", 197, 200);
     probe("miss-sentinel", 197, 199);
+
+    /* --- vocab piece decoding: range gate, max_len gate, truncation, NUL --- */
+    dec("full", 0, 64);
+    dec("exact-fit", 1, 6);                          /* n == max_len-1 */
+    dec("clamped", 1, 4);                            /* n > max_len-1 -> "Wor" */
+    dec("empty-token", 4, 64);                       /* 0 bytes, still NUL-terminated */
+    dec("tok-last", 3, 64);
+    dec("piece-oob", 5, 64);                         /* == vocab_size: the gate is >= */
+    dec("piece-huge", 0xffffffffu, 64);
+    dec("max-1", 0, 1);                              /* no room for NUL -> nothing */
+    dec("max-neg", 0, -2);
 
     /* --- closing-fence detector: min length, window, tail boundary --- */
     fence("fence-len3", 3, 0);            /* below the 12-byte gate */
