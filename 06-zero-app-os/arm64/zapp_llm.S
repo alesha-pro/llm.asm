@@ -2717,7 +2717,7 @@ z_tolower_al:
     .size z_tolower_al, .-z_tolower_al
 
 .balign 4
-.globl lf_char_cases   /* kernel.o reads it; cross-module data needs this (#290 fifth hit)
+.globl lf_char_cases   /* kernel.o reads it; cross-module data needs this (#290 fifth hit) */
 lf_char_cases:
     .byte 0x00, 0, 0, 0x00          /* non-ascii */
     .byte 0x09, 0, 1, 0x09          /* tab */
@@ -2762,7 +2762,8 @@ lf_char_cases:
  *
  * Three points a careless translation would lose:
  *   * the source returns two values (eax = found, ecx = merged id).  A64 has a pair of
- *     result registers, so the convention is spelled out: w0 found, w1 the id.
+ *     result registers, so the convention is spelled out: w0 found, w1 the id, w2 the
+ *     rank (the source's ecx and r8d).
  *   * the empty-slot test compares against 0xFFFFFFFF; written as cmn w,#1 so gas does
  *     not have to materialise a register and Z is still set exactly when rank is all
  *     ones.
@@ -2803,12 +2804,16 @@ bpe_lookup_merge:
     ldr     w14, [x13, #BMZ_MS_RANK]
     cmn     w14, #1
     b.eq    .Lbmz_no
-    ldr     w14, [x13, #BMZ_MS_LEFT]
-    cmp     w14, w1
+    ldr     w15, [x13, #BMZ_MS_LEFT]
+    cmp     w15, w1
     b.ne    .Lbmz_next
-    ldr     w14, [x13, #BMZ_MS_RIGHT]
-    cmp     w14, w2
+    ldr     w15, [x13, #BMZ_MS_RIGHT]
+    cmp     w15, w2
     b.ne    .Lbmz_next
+    mov     w2, w14                   /* w2 = rank, the source's r8d.  Added when
+                                       * bpe_encode_chunk was ported: it merges the
+                                       * *lowest-rank* pair, so "found + id" alone
+                                       * cannot drive that loop. */
     ldr     w1, [x13, #BMZ_MS_MERGED]
     mov     w0, #1
     ret
@@ -2820,3 +2825,155 @@ bpe_lookup_merge:
     mov     w0, wzr
     ret
     .size bpe_lookup_merge, .-bpe_lookup_merge
+
+    .text
+    .balign 4
+
+/* ============================================================================
+ * int bpe_encode_chunk(const ZappLlmStream *st x0, const uint8 *bytes x1, int len w2,
+ *                      uint32 *out x3, int max_out w4)  ->  w0 = tokens emitted
+ * x86 src/zapp_llm.asm:1419, 1:1 over its instruction sequence.
+ *
+ * Frame: 608 bytes = x29/x30 + x19..x26 (sp+16..79) + four scalars (sp+80..95)
+ *        + buf[128] u32 (sp+96..607).  The pre/post-index stp form reaches only
+ *          +-512 bytes, so the frame is allocated with an explicit `sub sp` -- the
+ *        first time this file needed a frame over that bound.
+ * Behaviour a careless translation would lose:
+ *   * n is clamped to 128 *before* the byte->token copy, and the emitted count is
+ *     min(n_after_merges, max_out): both bounds are the source's, neither is mine.
+ *   * the merge candidate test compares ranks UNSIGNED, because 0xFFFFFFFF is the
+ *     empty-slot sentinel; a signed compare would pick an empty slot as the best.
+ *   * best_pos starts at -1 and the exit test is signed (b.mi == the source's js):
+ *     the loop terminates on "no candidate", not on "candidate 0".
+ *   * after a merge the buffer shifts left and the scan restarts from scratch, so a
+ *     single pass over the pairs is not the same function.
+ * Only external call: bpe_lookup_merge (w0 found / w1 id / w2 rank).
+ * ------------------------------------------------------------------------- */
+.set BC_FRAME, 608
+.set BC_BEST_MERGED, 80
+.set BC_BEST_POS,    84
+.set BC_LIMIT,       88
+.set BC_SCAN_I,      92
+.set BC_BUF,         96
+    .globl bpe_encode_chunk
+bpe_encode_chunk:
+    cmp     w2, #0
+    b.le    .Lbc_zero                 /* the source's test/jle pair is signed */
+    sub     sp, sp, #BC_FRAME         /* pre/post-index stp reaches only +-512 bytes,
+                                       * so a 608-byte frame needs an explicit alloc */
+    stp     x29, x30, [sp, #0]
+    mov     x29, sp
+    stp     x19, x20, [sp, #16]
+    stp     x21, x22, [sp, #32]
+    stp     x23, x24, [sp, #48]
+    stp     x25, x26, [sp, #64]
+
+    mov     x19, x0                   /* st */
+    mov     x20, x3                   /* out */
+    mov     w21, w4                   /* max_out */
+    mov     w22, w2                   /* n = len */
+    mov     x24, x1                   /* bytes */
+    cmp     w22, #128
+    b.le    .Lbc_cap_ok
+    mov     w22, #128                 /* buf holds exactly 128 entries */
+.Lbc_cap_ok:
+    add     x25, sp, #BC_BUF          /* indexed access to buf; sp-relative would need
+                                       * a two-instruction address per hit past imm12 */
+    ldr     x26, [x19, #ST_BYTE_TO_TOK]
+    mov     w6, wzr                   /* i */
+.Lbc_init_lp:
+    cmp     w6, w22
+    b.ge    .Lbc_outer
+    ldrb    w7, [x24, w6, uxtw]
+    ldr     w7, [x26, w7, uxtw #2]
+    str     w7, [x25, w6, uxtw #2]
+    add     w6, w6, #1
+    b       .Lbc_init_lp
+
+    /* greedy merge loop: collapse the lowest-rank adjacent pair, repeat */
+.Lbc_outer:
+    cmp     w22, #2
+    b.lt    .Lbc_emit
+    mov     w23, #0xFFFFFFFF          /* best_rank; the empty-slot sentinel is +inf */
+    str     wzr, [sp, #BC_BEST_MERGED]
+    mov     w7, #-1
+    str     w7, [sp, #BC_BEST_POS]    /* signed -1: the only way out of the merge loop */
+    sub     w7, w22, #1
+    str     w7, [sp, #BC_LIMIT]       /* limit = n - 1 */
+    str     wzr, [sp, #BC_SCAN_I]
+.Lbc_scan_lp:
+    ldr     w7, [sp, #BC_SCAN_I]
+    ldr     w8, [sp, #BC_LIMIT]
+    cmp     w7, w8
+    b.ge    .Lbc_apply
+    ldr     w9, [x25, w7, uxtw #2]    /* left  = buf[i] */
+    add     w10, w7, #1
+    ldr     w2, [x25, w10, uxtw #2]   /* right = buf[i+1], straight into the arg slot */
+    mov     x0, x19
+    mov     w1, w9
+    bl      bpe_lookup_merge          /* w0 found, w1 merged id, w2 rank */
+    cbz     w0, .Lbc_scan_next
+    ldr     w7, [sp, #BC_SCAN_I]      /* reload: w0-w2 were the call's own slots */
+    cmp     w2, w23                   /* UNSIGNED: signed would rank 0xFFFFFFFF lowest */
+    b.hs    .Lbc_scan_next
+    mov     w23, w2
+    str     w1, [sp, #BC_BEST_MERGED]
+    str     w7, [sp, #BC_BEST_POS]
+.Lbc_scan_next:
+    ldr     w7, [sp, #BC_SCAN_I]
+    add     w7, w7, #1
+    str     w7, [sp, #BC_SCAN_I]
+    b       .Lbc_scan_lp
+.Lbc_apply:
+    ldr     w7, [sp, #BC_BEST_POS]
+    tst     w7, w7                    /* the source's `js`: a negative position means stop */
+    b.mi    .Lbc_emit
+    ldr     w8, [sp, #BC_BEST_MERGED]
+    str     w8, [x25, w7, uxtw #2]
+    add     w9, w7, #1                /* j = pos + 1 */
+    sub     w10, w22, #1              /* shift bound = n - 1 */
+.Lbc_shift_lp:
+    cmp     w9, w10
+    b.ge    .Lbc_shift_done
+    add     w11, w9, #1
+    ldr     w12, [x25, w11, uxtw #2]
+    str     w12, [x25, w9, uxtw #2]
+    add     w9, w9, #1
+    b       .Lbc_shift_lp
+.Lbc_shift_done:
+    sub     w22, w22, #1              /* one token shorter, then rescan from scratch */
+    b       .Lbc_outer
+
+.Lbc_emit:
+    mov     w7, w22                   /* emitted = min(n, max_out), and it may be 0 */
+    cmp     w7, w21
+    b.le    .Lbc_cnt_ok
+    mov     w7, w21
+.Lbc_cnt_ok:
+    cmp     w7, #0
+    b.le    .Lbc_done_zero
+    mov     w6, wzr
+.Lbc_emit_lp:
+    cmp     w6, w7
+    b.ge    .Lbc_done
+    ldr     w9, [x25, w6, uxtw #2]
+    str     w9, [x20, w6, uxtw #2]
+    add     w6, w6, #1
+    b       .Lbc_emit_lp
+.Lbc_done:
+    mov     w0, w7
+    b       .Lbc_epilogue
+.Lbc_done_zero:
+    mov     w0, wzr
+.Lbc_epilogue:
+    ldp     x25, x26, [sp, #64]
+    ldp     x23, x24, [sp, #48]
+    ldp     x21, x22, [sp, #32]
+    ldp     x19, x20, [sp, #16]
+    ldp     x29, x30, [sp, #0]
+    add     sp, sp, #BC_FRAME
+    ret
+.Lbc_zero:
+    mov     w0, wzr
+    ret
+    .size bpe_encode_chunk, .-bpe_encode_chunk
