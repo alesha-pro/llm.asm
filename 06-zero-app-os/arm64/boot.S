@@ -231,14 +231,25 @@ _start:
      * 21 milestones.  A trap here is not a wrong answer, it is an exception, so the
      * symptom was a panic rather than a mismatch: nothing upstream of the fault could
      * see it, because the SVE path is only assembled when ISA_SVE=1 and 06 defaults
-     * to v80.  0x700000 keeps FPEN=0b11 for the NEON path and adds ZEN for SVE. */
-    mov  x0, #(7 << 20)
+     * to v80.  0x700000 keeps FPEN=0b11 for the NEON path and adds ZEN for SVE.
+     *
+     * Restored after an editing pass deleted these three instructions and left the
+     * `isb` behind: with no write at all CPACR_EL1 read back 0 in every variant, and
+     * since ZEN was never set the v88 SVE probe trapped on its first instruction.  The
+     * stray isb is what gave it away -- a barrier with nothing to order. */
+    mov  x0, #(7 << 20)              /* FPEN=0b11 (NEON) | ZEN=0b11 (SVE) */
     msr  CPACR_EL1, x0
     isb
-    /* EL1 vector base */
+
+    /* EL1 vector base.  Restored here after the SVE-probe edit accidentally removed
+     * it: without VBAR_EL1 there is no handler at all, so the probe's fault went
+     * nowhere and the log simply stopped -- which reads like "the kernel hung" rather
+     * than like "the handler was never installed".  It must precede any instruction
+     * that can fault, the SVE probe included. */
     adrp x0, vector_table
     add  x0, x0, :lo12:vector_table
     msr  VBAR_EL1, x0
+    isb
 
     /* hand off to the kernel (kernel.S kernel_main, milestone 2) */
     bl   kernel_main
