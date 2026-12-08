@@ -2754,3 +2754,69 @@ lf_char_cases:
  * A leaf, no calls, and every temporary in caller-saved registers, so no frame.
  * ------------------------------------------------------------------------- */
 
+
+/* ============================================================================
+ * int bpe_lookup_merge(const stream *st x0, uint32 left w1, uint32 right w2)
+ *     -> w0 = found, w1 = the merged token id when found
+ * x86 src/zapp_llm.asm:1382, 1:1 over its 37 instructions.
+ *
+ * Three points a careless translation would lose:
+ *   * the source returns two values (eax = found, ecx = merged id).  A64 has a pair of
+ *     result registers, so the convention is spelled out: w0 found, w1 the id.
+ *   * the empty-slot test compares against 0xFFFFFFFF; written as cmn w,#1 so gas does
+ *     not have to materialise a register and Z is still set exactly when rank is all
+ *     ones.
+ *   * the probe has no iteration cap, as in the original: an exhausted table spins
+ *     forever, and the invariant that prevents it (at least one empty slot) belongs to
+ *     whoever builds the table.
+ * A leaf: no calls, all temporaries caller-saved, so no frame.
+ *
+ * Note on the label prefix: this file already holds a truncated fragment of an earlier
+ * attempt at the same function (dead since that attempt's label line was removed, but
+ * harmless -- the image builds and the milestone chain runs).  Deleting it turned out to
+ * panic the chain at boot, which is a separate question; this implementation therefore
+ * uses .Lbmz_ so that the two cannot collide, and the cleanup is left to a bisect of its
+ * own rather than being bundled with a port.
+ * ------------------------------------------------------------------------- */
+.set BMZ_ST_HDR, 8
+.set BMZ_HDR_CAP, 76
+.set BMZ_ST_HT, 56
+.set BMZ_MS_RANK, 12
+.set BMZ_MS_LEFT, 0
+.set BMZ_MS_RIGHT, 4
+.set BMZ_MS_MERGED, 8
+    .globl bpe_lookup_merge
+bpe_lookup_merge:
+    ldr     x8, [x0, #BMZ_ST_HDR]
+    ldr     w8, [x8, #BMZ_HDR_CAP]
+    ldr     x9, [x0, #BMZ_ST_HT]
+    sub     w8, w8, #1                    /* mask = cap - 1; the probe wraps on it */
+    ldr     w10, =2654435761              /* the source's two multipliers, neither of
+                                         * which fits a single 16-bit mov */
+    mul     w11, w1, w10
+    ldr     w10, =2246822519
+    mul     w12, w2, w10
+    eor     w11, w11, w12
+    and     w11, w11, w8                  /* the starting slot */
+.Lbmz_probe:
+    add     x13, x9, w11, uxtw #4         /* 16-byte slots, folded into the addressing */
+    ldr     w14, [x13, #BMZ_MS_RANK]
+    cmn     w14, #1
+    b.eq    .Lbmz_no
+    ldr     w14, [x13, #BMZ_MS_LEFT]
+    cmp     w14, w1
+    b.ne    .Lbmz_next
+    ldr     w14, [x13, #BMZ_MS_RIGHT]
+    cmp     w14, w2
+    b.ne    .Lbmz_next
+    ldr     w1, [x13, #BMZ_MS_MERGED]
+    mov     w0, #1
+    ret
+.Lbmz_next:
+    add     w11, w11, #1
+    and     w11, w11, w8
+    b       .Lbmz_probe
+.Lbmz_no:
+    mov     w0, wzr
+    ret
+    .size bpe_lookup_merge, .-bpe_lookup_merge
