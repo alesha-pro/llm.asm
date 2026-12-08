@@ -53,6 +53,11 @@
     .set SBR_RSI, 104
     .set SBR_RDI, 112
     .set SBR_SIZE, 120
+    .set BSP_STACK_SIZE, 65536
+    .set TRAP_STACK_SIZE, 32768
+    .set DF_STACK_SIZE, 16384
+    .set CMDLINE_BUF_SIZE, 1024
+    .set LINE_BUF_SIZE, 512
     .set FB160_WIDTH, 160
     .set FB160_HEIGHT, 120
     .set FB160_STRIDE, 640
@@ -74,6 +79,7 @@
     .set SPLIT_CLEAR_X, 6
     .set SPLIT_CLEAR_W, 352
     .set FB160_PIXELS, 19200
+    .set ZLLM_SIZE, 304
     .set VIEW_X, 374
     .set VIEW_Y, 72
     .set VIEW_W, 640
@@ -113,3 +119,8 @@
     .set RO_OBS, 56
     .set RO_SHORT_HUD, 312
     .set RO_SIZE, 496
+    .set PROMPT_BUF_SIZE, 49152
+    .set GEN_RAW_BUF_SIZE, 32768
+    .set UASM_BUF_SIZE, 32768
+    .set PATCHED_BUF_SIZE, 32768
+    .set HUD_LINE_SIZE, 256

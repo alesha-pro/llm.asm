@@ -1963,12 +1963,38 @@ ui_init_split_screen:
  * state plus the model byte count the controls card prints in MiB. */
     .section .bss
     .balign 8
+    .globl g_patch_mode
     .globl g_llm
     .globl g_model_size
+    .globl g_prompt_buf
+    .globl g_gen_raw_buf
+    .globl g_uasm_buf
+    .globl g_patched_buf
+    .globl g_hud_line
+/* x86 src:175-183, same order.  g_patch_mode is the byte run_ai_pipeline tests to
+ * choose between patching and rewriting; the buffers are the pipeline's staging
+ * area.  Sizes come from consts.inc, not typed here: extract_rodata.py only
+ * emitted a name-prefix whitelist, so PROMPT_BUF_SIZE / UASM_BUF_SIZE /
+ * HUD_LINE_SIZE never made it into the generated file and this block would have
+ * had to hand-type 49152 / 32768 / 256 -- the literal the generator exists to
+ * prevent.  The *_SIZE rule added this round is what makes that possible. */
+g_patch_mode:
+    .space 1
+    .balign 16
 g_llm:
-    .space 304                           /* ZappLlmState, ZLLM_SIZE */
+    .space ZLLM_SIZE                      /* ZappLlmState */
 g_model_size:
     .space 8
+g_prompt_buf:
+    .space PROMPT_BUF_SIZE
+g_gen_raw_buf:
+    .space GEN_RAW_BUF_SIZE
+g_uasm_buf:
+    .space UASM_BUF_SIZE
+g_patched_buf:
+    .space PATCHED_BUF_SIZE
+g_hud_line:
+    .space HUD_LINE_SIZE
     .text
 
 /* ============================================================================
@@ -2617,3 +2643,282 @@ run160_monitored:
     add   sp, sp, #224
     ret
     .size run160_monitored, .-run160_monitored
+/* gas's `mov rd, #imm` is a single-instruction alias and only covers an immediate
+ * that fits one MOVZ/MOVN field.  The HUD palette entries are 24-bit and the
+ * nanosecond divisor is 10^6, so both need MOVZ+MOVK.  One macro keeps the eight
+ * call sites readable instead of spelling out the halves. */
+.macro  LOAD_IMM32 rd, val
+    movz  \rd, #(\val & 0xFFFF)
+    movk  \rd, #((\val >> 16) & 0xFFFF), lsl #16
+.endm
+
+/* ============================================================================
+ * batch B6 tail: the two StreamCtx callbacks run_ai_pipeline hands to
+ * zapp_llm_generate_raw.  They are reached only through lea (the callback
+ * pointers are stored into the job/StreamCtx), so dep_census never sees them --
+ * fact #458 again, and mem verify is what caught them.
+ * ==========================================================================*/
+
+/* static int ai_prefill_cb(int done_toks, int total_toks, StreamCtx *sc)
+ *                                        x86 :2466, 106 source lines
+ * x0=done_toks, x1=total_toks, x2=sc -> w0 (1 = abort, 0 = continue)
+ *
+ * x86 role map: r12->x19 done_toks, r13->x20 total_toks, r14->x21 sc,
+ *               rbx->x22 el_ms, r15->x23 pct
+ *
+ * The x86 parks three values on the stack for zapp_snprintf's 7th, 8th and 9th
+ * arguments because x86-64 has six integer argument registers.  AArch64 has
+ * eight, so the first two of those become x6/x7 and only the last still needs a
+ * stack slot.  Same positional remap as r8/r9 -> x4/x5 in the GEMM workers
+ * (#291), just pointing the other way.  x6/x7 are caller-saved, so the two
+ * fractions live in frame slots and are reloaded before every call. */
+    .globl ai_prefill_cb
+    .type  ai_prefill_cb, @function
+ai_prefill_cb:
+    sub   sp, sp, #176
+    stp   x19, x20, [sp, #96]
+    stp   x21, x22, [sp, #112]
+    stp   x23, x24, [sp, #128]
+    stp   x29, x30, [sp, #144]
+    mov   x29, sp
+    mov   w19, w0                      /* done_toks */
+    mov   w20, w1                      /* total_toks */
+    mov   x21, x2                      /* sc */
+    str   w20, [x21, #SC_PROMPT_TOKS]
+
+    bl    ps2_poll_all
+    adrp  x8, g_esc_pressed
+    add   x8, x8, :lo12:g_esc_pressed
+    ldrb  w8, [x8]
+    cbnz  w8, .Lpc_abort
+
+    bl    timer_ns
+    ldr   x9, [x21, #SC_T_START_NS]
+    mov   w22, #1                      /* el_ms floors at 1: the tps division
+                                        * below divides by it, and a zero
+                                        * elapsed time would divide by zero */
+    cmp   x0, x9
+    b.le  .Lpc_el_ok
+    sub   x0, x0, x9
+    LOAD_IMM32 w9, 1000000
+    udiv  x0, x0, x9
+    cbz   x0, .Lpc_el_ok
+    mov   x22, x0
+.Lpc_el_ok:
+    /* pct = total_toks > 0 ? done_toks * 100 / total_toks : 0 */
+    mov   x23, xzr
+    cmp   w20, #0
+    b.le  .Lpc_pct_ok
+    sxtw  x0, w19
+    mov   w9, #100
+    mul   x0, x0, x9
+    sxtw  x9, w20
+    udiv  x0, x0, x9
+    mov   x23, x0
+.Lpc_pct_ok:
+    /* tps_x10 = done_toks > 0 ? done_toks * 10000 / el_ms : 0 */
+    mov   x0, xzr
+    cmp   w19, #0
+    b.le  .Lpc_tps_ok
+    sxtw  x0, w19
+    mov   w9, #10000
+    mul   x0, x0, x9
+    udiv  x0, x0, x22
+.Lpc_tps_ok:
+    mov   w9, #10
+    udiv  x10, x0, x9                  /* tps/10  */
+    msub  x0, x10, x9, x0              /* tps%10  */
+    str   x10, [sp]                    /* 7th argument */
+    str   x0, [sp, #8]                 /* 8th argument */
+
+    bl    zapp_smp_active_cpus
+    str   x0, [sp, #16]                /* 9th argument -- the only stack one */
+
+    adrp  x0, g_hud_line
+    add   x0, x0, :lo12:g_hud_line
+    mov   w1, #HUD_LINE_SIZE
+    adrp  x2, str_prefill_hud
+    add   x2, x2, :lo12:str_prefill_hud
+    mov   w3, w19
+    mov   w4, w20
+    mov   x5, x23
+    ldr   x6, [sp]
+    ldr   x7, [sp, #8]
+    bl    zapp_snprintf
+
+    ldr   w0, [x21, #SC_HUD_BG]
+    ldr   w1, [x21, #SC_HUD_FG]
+    adrp  x2, g_hud_line
+    add   x2, x2, :lo12:g_hud_line
+    bl    fb_draw_hud_bar
+
+    add   x0, sp, #32                  /* badge[36] */
+    mov   w1, #36
+    adrp  x2, str_prefill_badge
+    add   x2, x2, :lo12:str_prefill_badge
+    mov   w3, w19
+    mov   w4, w20
+    mov   x5, x23
+    ldr   x6, [sp]
+    ldr   x7, [sp, #8]
+    bl    zapp_snprintf
+
+    /* The red viewport border means "a repair is pending"; the badge keeps its
+     * normal colour either way.  0x009B111E does not fit a CMP immediate (12
+     * bits), so it goes through a register. */
+    add   x0, sp, #32
+    ldr   w2, [x21, #SC_HUD_BG]
+    ldr   w3, [x21, #SC_HUD_FG]
+    LOAD_IMM32 w1, 0x004CC9F0
+    LOAD_IMM32 w8, 0x009B111E
+    cmp   w2, w8
+    b.ne  .Lpc_border_ok
+    LOAD_IMM32 w1, 0x00FF3355
+.Lpc_border_ok:
+    bl    ui_set_viewport_state
+    mov   w0, #0
+    b     .Lpc_ret
+.Lpc_abort:
+    mov   w0, #1
+.Lpc_ret:
+    ldp   x29, x30, [sp, #144]
+    ldp   x23, x24, [sp, #128]
+    ldp   x21, x22, [sp, #112]
+    ldp   x19, x20, [sp, #96]
+    add   sp, sp, #176
+    ret
+    .size ai_prefill_cb, .-ai_prefill_cb
+
+/* static int ai_stream_cb(const char *piece, int plen, int step, void *sc)
+ *                                        x86 :2572, 114 source lines
+ * x0=piece, x1=plen, x2=step, x3=sc -> w0 (1 = abort, 0 = continue)
+ *
+ * x86 role map: r12->x19 piece, r13->x20 plen, r14->x21 step, r15->x22 sc,
+ *               rbx->x23 the putc index, then rbx->x24 dec_ms and r12->x25 tps/10
+ *
+ * Its zapp_snprintf call has exactly eight arguments, so on AArch64 all eight
+ * live in x0-x7 and the frame needs no stack-argument area at all -- unlike
+ * ai_prefill_cb's nine.  The two callbacks therefore differ in frame shape for a
+ * reason that is invisible in the x86 source. */
+    .globl ai_stream_cb
+    .type  ai_stream_cb, @function
+ai_stream_cb:
+    sub   sp, sp, #176
+    stp   x19, x20, [sp, #96]
+    stp   x21, x22, [sp, #112]
+    stp   x23, x24, [sp, #128]
+    stp   x29, x30, [sp, #144]
+    mov   x29, sp
+    mov   x19, x0                      /* piece */
+    mov   w20, w1                      /* plen */
+    mov   w21, w2                      /* step */
+    mov   x22, x3                      /* sc */
+
+    bl    timer_ns
+    str   x0, [sp, #16]                /* now */
+    cbnz  w21, .Lsc_not_first
+    str   x0, [x22, #SC_T_FIRST_TOK_NS]
+    ldr   w2, [x22, #SC_HUD_BG]
+    ldr   w3, [x22, #SC_HUD_FG]
+    LOAD_IMM32 w1, 0x004CC9F0
+    LOAD_IMM32 w8, 0x009B111E
+    cmp   w2, w8
+    b.ne  .Lsc_sb_ok
+    LOAD_IMM32 w1, 0x00FF3355
+.Lsc_sb_ok:
+    adrp  x0, str_stream_badge
+    add   x0, x0, :lo12:str_stream_badge
+    bl    ui_set_viewport_state
+
+.Lsc_not_first:
+    add   w9, w21, #1
+    str   w9, [x22, #SC_GEN_TOKS]
+
+    /* The index stays 64-bit: gas rejects a 32-bit index register in the LDR
+     * register-offset form (#505), and ldrsb is in that encoding family. */
+    mov   x23, xzr                     /* i */
+.Lsc_putc:
+    cmp   x23, x20
+    b.ge  .Lsc_putc_done
+    ldrsb w0, [x19, x23]
+    bl    console_putc
+    add   x23, x23, #1
+    b     .Lsc_putc
+.Lsc_putc_done:
+    tst   w21, #3                      /* poll every 4 tokens */
+    b.ne  .Lsc_chk_hud
+    bl    ps2_poll_all
+    adrp  x8, g_esc_pressed
+    add   x8, x8, :lo12:g_esc_pressed
+    ldrb  w8, [x8]
+    cbnz  w8, .Lsc_abort
+
+.Lsc_chk_hud:
+    tst   w21, #7
+    b.eq  .Lsc_do_hud
+    cmp   w21, #1
+    b.ne  .Lsc_cont
+
+.Lsc_do_hud:
+    ldr   x0, [sp, #16]                /* now */
+    ldr   x9, [x22, #SC_T_FIRST_TOK_NS]
+    mov   w24, #1                      /* dec_ms floors at 1, same reason */
+    cmp   x0, x9
+    b.le  .Lsc_dec_ok
+    sub   x0, x0, x9
+    LOAD_IMM32 w9, 1000000
+    udiv  x0, x0, x9
+    cbz   x0, .Lsc_dec_ok
+    mov   x24, x0
+.Lsc_dec_ok:
+    add   w9, w21, #1
+    sxtw  x0, w9
+    mov   w9, #10000
+    mul   x0, x0, x9
+    udiv  x0, x0, x24                  /* tps_x10 */
+    mov   w9, #10
+    udiv  x10, x0, x9                  /* tps/10 */
+    msub  x0, x10, x9, x0              /* tps%10 */
+    /* x24 (dec_ms) is dead past the udiv above, so tps/10 reuses it -- the same
+     * reuse the x86 makes when it overwrites r12 (piece) with rax at this point.
+     * Writing x25 here instead was caught by check_abi: "writes x25 without
+     * saving", and the frame only saves x19-x24. */
+    mov   x24, x10                     /* tps/10 */
+    str   x0, [sp]                     /* tps%10 -- x0 does not survive the call */
+
+    bl    zapp_smp_active_cpus
+    str   x0, [sp, #8]                 /* active_cpus, ditto */
+
+    /* Eight arguments, so x0-x7 and no stack slots: the x86 needed [rsp] and
+     * [rsp+8] for the last two and this one does not. */
+    adrp  x0, g_hud_line
+    add   x0, x0, :lo12:g_hud_line
+    mov   w1, #HUD_LINE_SIZE
+    adrp  x2, str_stream_hud
+    add   x2, x2, :lo12:str_stream_hud
+    ldr   x3, [x22, #SC_MODE_LABEL]
+    add   w4, w21, #1
+    mov   x5, x24
+    ldr   x6, [sp]
+    ldr   x7, [sp, #8]
+    bl    zapp_snprintf
+
+    ldr   w0, [x22, #SC_HUD_BG]
+    ldr   w1, [x22, #SC_HUD_FG]
+    adrp  x2, g_hud_line
+    add   x2, x2, :lo12:g_hud_line
+    bl    fb_draw_hud_bar
+
+.Lsc_cont:
+    mov   w0, #0
+    b     .Lsc_ret
+.Lsc_abort:
+    mov   w0, #1
+.Lsc_ret:
+    ldp   x29, x30, [sp, #144]
+    ldp   x23, x24, [sp, #128]
+    ldp   x21, x22, [sp, #112]
+    ldp   x19, x20, [sp, #96]
+    add   sp, sp, #176
+    ret
+    .size ai_stream_cb, .-ai_stream_cb
