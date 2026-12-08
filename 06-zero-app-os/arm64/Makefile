@@ -27,7 +27,13 @@ math.o: $(SHARED_DIR)/math.S $(SHARED_DIR)/constants.inc
 matmul.o: $(SHARED_DIR)/matmul.S $(SHARED_DIR)/constants.inc
 	$(AS) $(ASFLAGS) $< -o $@
 
-kernel.elf: boot.o kernel.o zapp_llm.o uasm.o zapp_smp.o zapp_ai.o drivers.o math.o matmul.o
+# frame160 port: print_eval_fault / print_eval_timeout, then run160_program.
+# The x86 module is 908 lines; only the three functions run_ai_pipeline's caller
+# needs are ported so far (see the header of frame160.S for what is left behind).
+frame160.o: frame160.S macros.inc consts.inc linker.ld
+	$(AS) $(ASFLAGS) $< -o $@
+
+kernel.elf: boot.o kernel.o zapp_llm.o uasm.o zapp_smp.o zapp_ai.o drivers.o frame160.o math.o matmul.o
 	$(LD) -T linker.ld -o $@ $^
 
 qemu-run: kernel.elf
@@ -41,7 +47,6 @@ clean:
 # header dependencies (data files included by the .S sources)
 kernel.o: ucase.inc
 zapp_ai.o: tok.inc
-zapp_ai.o: strpool.inc consts.inc
+zapp_ai.o: strpool.inc consts.inc macros.inc
 kernel.o: consts.inc
-zapp_ai.o: strpool.inc consts.inc
-kernel.o: consts.inc
+frame160.o: consts.inc macros.inc

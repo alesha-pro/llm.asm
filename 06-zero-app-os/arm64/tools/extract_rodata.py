@@ -159,7 +159,19 @@ strings, sorder = {}, []
 # indexes.  It was already in the constant list below, which made the omission
 # easy to miss: a file can be scanned for %define and still never be scanned for
 # db, and the two lists grew independently.
-for srcname in ('zapp_ai.asm', 'zapp_llm.asm', 'zapp_demos_broken.inc', 'drivers.asm'):
+# Every source file that can contribute a db string, not just the ones someone
+# happened to remember.  The list grew one file at a time and each omission was
+# silent: hex_digits (drivers.asm) and the eight s_ev_* labels (frame160.asm) were
+# both missing for rounds before anything complained, because a missing string only
+# surfaces as an undefined reference at link time -- and only if the function that
+# uses it has already been ported.  `have` below removes whatever the arm64 tree
+# already defines, so scanning everything is safe; the four original names stay
+# first so that a name defined in two sources still resolves to the same one it
+# resolved to before.
+_PREFER = ('zapp_ai.asm', 'zapp_llm.asm', 'zapp_demos_broken.inc', 'drivers.asm')
+_rest = sorted(f for f in os.listdir(SRC) if f.endswith(('.asm', '.inc')))
+SRC_LIST = list(_PREFER) + [f for f in _rest if f not in _PREFER]
+for srcname in SRC_LIST:
     st, so = extract_strings(os.path.join(SRC, srcname))
     for n in so:
         if n not in strings:
