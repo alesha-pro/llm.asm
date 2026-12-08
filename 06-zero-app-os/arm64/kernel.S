@@ -3678,7 +3678,22 @@ full_resume:
     ldr     w8, [x19, #RO_FRAMES]
     cmp     w8, #1
     b.ne    .Lmon_fail
-                         /* No pixel assertion here, deliberately, and the reason is
+    ldr     w8, [x19, #RO_NONBG]         /* >= 1: the store through the contract fb
+                                          * pointer really landed (round 71). */
+    cmp     w8, #1
+    b.lo    .Lmon_fail
+    ldr     w9, [x19, #RO_COLORS]        /* exactly one distinct colour: only pixel
+                                          * (0,0) was painted, so the scan and the
+                                          * uniqueness table have to agree. */
+    cmp     w9, #1
+    b.ne    .Lmon_fail
+                         /* History, kept because the hunt is the useful part: this
+                          * assertion was withdrawn while g_fb160_buf had lost its
+                          * 4KiB alignment (see the .balign note at the buffer -- a
+                          * page descriptor's output address starts at bit 12, so an
+                          * unaligned buffer slides every entry and an EL0 paint
+                          * neither faults nor shows).  The note written then ended
+                          * thus: the reason is
                           * measured rather than assumed (INDEX #19).  This case does
                           * prove the whole run160_monitored contract: the record is
                           * zeroed, the text assembles, the runner is invoked, the
