@@ -29,3 +29,5 @@ e2e_t*_err.txt
 # personal Pi deployment (hard-coded IP / home paths)
 01-qwen3-inference/arm64/sync_pi.sh
 01-qwen3-inference/arm64/LLM-ARM64.desktop
+.claude/
+dsh-hooks/
