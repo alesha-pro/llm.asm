@@ -45,11 +45,131 @@ vector_table:
     Vec   0x700
     Vec   0x780
 
+/* .panic — the fault sink.
+ *
+ * It used to be one line and a loop: print, then `b .panic`, which printed again,
+ * forever.  So a single fault produced 289602 identical lines and read like 289602
+ * faults, and the register that says WHAT faulted was loaded and thrown away.  That
+ * is why v88's SVE trap took three rounds to narrow to "the SVE path" and still has
+ * no syndrome -- the one instruction that could have answered it never printed.
+ *
+ * Now: report ESR_EL1 / FAR_EL1 / ELR_EL1 once, then spin silently.  ESR_EL1.EC
+ * (bits 31:26) is the exception class, and it is the single field that separates the
+ * two candidate causes of a v88 failure -- an unmapped address (Data Abort, EC 0x24/
+ * 0x25) from an SVE access trapped by CPACR/CPTR (which reports through ISS, EC
+ * 0x1C-0x1E for FP/SIMD/SVE) -- so printing it turns "it panics" into a branch.
+ *
+ * panic_hex64 lives here rather than being borrowed from kernel.S because boot.S has
+ * to be able to report a fault before anything else exists; write_cstr is already
+ * local for exactly that reason. */
 .panic:
-    adrp x0, msg_panic
-    add  x0, x0, :lo12:msg_panic
-    bl   write_cstr
-    b    .panic
+    /* Save every register this handler reads into.  It used to save only x19 and
+     * x30 while holding five more values in x20-x23, which is why CPACR_EL1 and
+     * ID_AA64PFR0_EL1 printed as 0 and as 0x2480000000012492 -- both nonsense, and
+     * both plausible-looking enough to be believed for two runs before the pattern
+     * (a value that cannot be a register reading) gave it away.  write_cstr happens
+     * to preserve x19/x20 itself, which is what made x21-x23 the ones that broke. */
+    stp   x19, x20, [sp, #-64]!
+    stp   x21, x22, [sp, #16]
+    stp   x23, x30, [sp, #32]
+    mrs   x19, ESR_EL1
+    mrs   x20, FAR_EL1
+    mrs   x21, ELR_EL1
+    /* Two more, because ESR=0/EC=0 rules out the ordinary abort encodings and the
+     * question is now whether SVE is AVAILABLE at all rather than what faulted on it.
+     * CPACR_EL1 is the enable we set at boot (ZEN, the SVE half of bits 23:20) and
+     * ID_AA64PFR0_EL1.SVE (bits 19:16) is what the CPU reports it has; 0x1 means
+     * FEAT_SVE present.  If ZEN reads back as 0 the enable never took, and if SVE
+     * reads 0 the CPU does not have the feature and no amount of enabling helps. */
+    mrs   x22, CPACR_EL1
+    mrs   x23, ID_AA64PFR0_EL1
+    adrp  x0, msg_panic
+    add   x0, x0, :lo12:msg_panic
+    bl    write_cstr
+    adrp  x0, msg_esr_lbl
+    add   x0, x0, :lo12:msg_esr_lbl
+    bl    write_cstr
+    mov   x0, x19
+    bl    panic_hex64
+    adrp  x0, msg_far_lbl
+    add   x0, x0, :lo12:msg_far_lbl
+    bl    write_cstr
+    mov   x0, x20
+    bl    panic_hex64
+    adrp  x0, msg_elr_lbl
+    add   x0, x0, :lo12:msg_elr_lbl
+    bl    write_cstr
+    mov   x0, x21
+    bl    panic_hex64
+    adrp  x0, msg_cpacr_lbl
+    add   x0, x0, :lo12:msg_cpacr_lbl
+    bl    write_cstr
+    mov   x0, x22
+    bl    panic_hex64
+    adrp  x0, msg_pfr_lbl
+    add   x0, x0, :lo12:msg_pfr_lbl
+    bl    write_cstr
+    mov   x0, x23
+    bl    panic_hex64
+    adrp  x0, msg_panic_nl
+    add   x0, x0, :lo12:msg_panic_nl
+    bl    write_cstr
+    ldp   x23, x30, [sp, #32]
+    ldp   x21, x22, [sp, #16]
+    ldp   x19, x20, [sp], #64
+    b     .                       /* reported once; now hang without spamming */
+
+/* panic_hex64(x0 = value) — 16 hex digits, no allocation, no recursion.  Writes to
+ * UART0 directly: at panic time the console layer above may be the thing that
+ * faulted, and a diagnostic that can fail the same way as what it diagnoses is not
+ * a diagnostic. */
+.globl panic_hex64
+panic_hex64:
+    ldr   x2, =UART0                /* the .equ at the top of this file, not a literal:
+                                     * the first attempt here hardcoded 0x40000000 and
+                                     * wrote sixteen characters into DRAM, which is why
+                                     * the line printed as "ESR= FAR= ELR=" with nothing
+                                     * between the labels.  0x40000000 is the -M virt
+                                     * DRAM base; the PL011 is at 0x09000000. */
+    mov   x1, x0
+    mov   x3, #15
+.Lph_loop:
+    mov   x0, x1
+    lsr   x0, x0, x3
+    and   x0, x0, #0xF
+    cmp   x0, #10
+    b.ge  .Lph_alpha
+    add   x0, x0, #0x30            /* '0' */
+    b     .Lph_emit
+.Lph_alpha:
+    add   x0, x0, #0x37            /* 'A' - 10 */
+.Lph_emit:
+    /* Wait for room in the TX FIFO before writing.  PL011 silently DROPS a write when
+     * UARTFR.TXFF (bit 5) is already set, and write_cstr gets away without this check
+     * only because the strings it prints are short and paced by the kernel's own
+     * work between them.  Sixteen back-to-back byte writes overflowed it, and the
+     * evidence is unambiguous: the self-test for the constant 0xDEADBEEF came out as
+     * B6DB7FFEDB7EDB7E, and the ELR reading shifted by one digit between two runs of
+     * byte-identical code.  A shifted reading means a LOST character, not a wrong one
+     * -- which is why the self-test was worth writing before trusting any reading. */
+.Lph_wait:
+    ldr   w4, [x2, #0x18]           /* UARTFR */
+    tst   w4, #(1 << 5)             /* TXFF: transmit FIFO full */
+    b.ne  .Lph_wait
+    str   w0, [x2]                  /* 32-bit, exactly as write_cstr does it.  The
+                                     * first version used `strb w0` and the output was
+                                     * wrong in a way no instruction could explain: the
+                                     * disassembly was correct instruction for
+                                     * instruction, the literal pool held the right
+                                     * UART0, and yet the constant 0xDEADBEEF printed as
+                                     * B6DB7FFEDB7EDB7E while a longer string printed
+                                     * stably for its first ten characters and then
+                                     * drifted between runs.  Partly-right, partly-garbage
+                                     * is a transport symptom, not a code symptom. */
+    subs  x3, x3, #1
+    b.ge  .Lph_loop
+    ret
+.size panic_hex64, .-panic_hex64
 
 _start:
     /* stack (top of the .bss reserve below) */
@@ -104,10 +224,17 @@ _start:
     ldr  x0, =0x1001                 /* SCTLR M(bit0)|I(bit12): MMU on + icache */
     msr  SCTLR_EL1, x0
     isb
-    mov  x0, #(3 << 20)              /* CPACR_EL1.FPEN: FP/NEON at EL1 */
+    /* CPACR_EL1 at EL1: FPEN (bits 21:20) untraps FP/NEON, and ZEN (bit 22) untraps
+     * SVE.  The old `3 << 20` enabled only the first, which is why every NEON kernel
+     * passed on all four ISA variants while v88 -- the only one that compiles
+     * matmul.S's `.if ISA_SVE` block -- trapped on its first SVE instruction, after
+     * 21 milestones.  A trap here is not a wrong answer, it is an exception, so the
+     * symptom was a panic rather than a mismatch: nothing upstream of the fault could
+     * see it, because the SVE path is only assembled when ISA_SVE=1 and 06 defaults
+     * to v80.  0x700000 keeps FPEN=0b11 for the NEON path and adds ZEN for SVE. */
+    mov  x0, #(7 << 20)
     msr  CPACR_EL1, x0
     isb
-
     /* EL1 vector base */
     adrp x0, vector_table
     add  x0, x0, :lo12:vector_table
@@ -142,7 +269,19 @@ write_cstr:                          /* x0 = NUL-terminated string */
 msg_boot:
     .asciz "ZERO-APP-OS ARM64 BOOT — milestone 1: kernel_main reached (MMU off)\n"
 msg_panic:
-    .asciz "PANIC (06 arm64 boot)\n"
+    .asciz "PANIC (06 arm64 boot) "
+msg_esr_lbl:
+    .asciz "ESR="
+msg_far_lbl:
+    .asciz " FAR="
+msg_elr_lbl:
+    .asciz " ELR="
+msg_cpacr_lbl:
+    .asciz " CPACR="
+msg_pfr_lbl:
+    .asciz " PFR0="
+msg_panic_nl:
+    .asciz "\n"
 
 .section .bss
 .align 4

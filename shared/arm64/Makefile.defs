@@ -4,7 +4,17 @@
 #   v80  armv8-a                 - baseline, Cortex-A72 / Raspberry Pi 4 (default)
 #   v82  armv8.2-a+dotprod       - Cortex-A76+ / Graviton3 / Apple M1
 #   v86  armv8.6-a+dotprod+i8mm  - Cortex-A715 / Apple M4-class
-#   v88  armv8.8-a+sve+dotprod+i8mm - SVE target (SVE path not yet wired; same kernels as v82)
+#   v88  armv8.8-a+sve+dotprod+i8mm - SVE target.  matmul.S DOES carry an SVE path
+#         (`.if ISA_SVE`, wave-10: VL-agnostic chunk loop, verified against a scalar
+#         reference at qemu VL=256/128/512), so this is no longer "same kernels as
+#         v82".  In 06-zero-app-os it faults at milestone 21 of 40, in the
+#         transformer_forward -> matmul path, while v80/v82/v86 all complete on their
+#         matching qemu CPUs -- and v82 on neoverse-v1 completes, which rules the CPU
+#         out and leaves the SVE path itself.  Not yet localised: the panic handler
+#         reports ESR=0/EC=0, which is not an ordinary abort encoding, and CPACR_EL1
+#         reads back 0 on the variants that work as well as the one that does not, so
+#         qemu does not appear to model its read-back and the enable cannot be checked
+#         that way.  Verified-good as of round 105: v80, v82, v86.
 
 ISA ?= v80
 # ISA_I8MM / ISA_SVE are ALWAYS defined (0/1) so kernels can .if-test them
