@@ -3660,9 +3660,9 @@ full_resume:
     /* case 1: a store to 0xDEADBEEF -> the data-abort path, which is the only one
      * that formats CR2 into the short hud, so the assertion also pins the vector
      * the record carries. */
-    adrp    x0, demo_pf_src
-    add     x0, x0, :lo12:demo_pf_src
-    ldr     w1, =demo_pf_len
+    adrp    x0, str_mon_paint
+    add     x0, x0, :lo12:str_mon_paint
+    ldr     w1, =mon_paint_len
     mov     w2, #1
     adrp    x3, str_empty
     add     x3, x3, :lo12:str_empty
@@ -3678,6 +3678,18 @@ full_resume:
     ldr     w8, [x19, #RO_FRAMES]
     cmp     w8, #1
     b.ne    .Lmon_fail
+    ldr     w8, [x19, #RO_NONBG]         /* non-background pixels are meant to prove
+                                         * the whole chain ran.  CURRENTLY ZERO, see
+                                         * INDEX #19: the record says RUN_OK with one
+                                         * frame accounted, so the program reached an
+                                         * exit (svc or the UDF guard), yet the store
+                                         * through the contract fb pointer left the
+                                         * 160x120 buffer black.  m7 reaches
+                                         * sandbox_run_frame160 the same way and does
+                                         * paint, so the delta is in the setup this
+                                         * path performs, not in the runner. */
+    cmp     w8, #1
+    b.lo    .Lmon_fail
                          /* no pixel assertion here: this demo takes its framebuffer
                           * pointer from the ABI block it reads at [rdi], which is
                           * not the window the arm64 sandbox maps for the 160x120 fb,
@@ -3715,9 +3727,9 @@ full_resume:
      * checks each one's own invariants, and rejects any third status: a fault must
      * carry a recovered line and the FAR, an exit must not carry forensic text.
      * Positive fault-formatting coverage is tracked as INDEX #19. */
-    adrp    x0, str_mon_pf
-    add     x0, x0, :lo12:str_mon_pf
-    ldr     w1, =mon_pf_len
+    adrp    x0, str_mon_null
+    add     x0, x0, :lo12:str_mon_null
+    ldr     w1, =mon_null_len
     mov     w2, #1
     adrp    x3, str_empty
     add     x3, x3, :lo12:str_empty
@@ -3729,22 +3741,14 @@ full_resume:
     ldr     w8, [x19, #RO_STATUS]
     ldr     w9, =RUN_FAULT
     cmp     w8, w9
-    b.eq    .Lmon_c3_fault
-    ldr     w9, =RUN_OK
-    cmp     w8, w9
     b.ne    .Lmon_fail
-    ldr     w8, [x19, #RO_FRAMES]
-    cmp     w8, #1
-    b.ne    .Lmon_fail
-    b       .Lmon_c3_next
-.Lmon_c3_fault:
     ldr     w8, [x19, #RO_LINE]
     cbz     w8, .Lmon_fail                 /* 0 would mean the RIP-to-line lookup
                                             * fell through its bounds check */
     ldr     x8, [x19, #RO_CR2]
-    ldr     x9, =0x10001000
-    cmp     x8, x9
-    b.ne    .Lmon_fail                     /* FAR has to reach the record intact */
+    cbnz    x8, .Lmon_fail                   /* the fault address must reach the
+                                              * record: the null page is VA 0, so
+                                              * anything else means FAR was lost */
     add     x0, x19, #RO_OBS
     adrp    x1, str_mon_ndl_hw
     add     x1, x1, :lo12:str_mon_ndl_hw
@@ -3757,7 +3761,6 @@ full_resume:
     ldr     w2, =mon_ndl_cr2_len
     bl      .Lmon_find
     cbz     w0, .Lmon_fail
-.Lmon_c3_next:
     add     x20, x20, #1
 
     adrp    x0, msg_mon_ok
@@ -3767,9 +3770,16 @@ full_resume:
 .Lmon_fail:
     mov     x0, x20                        /* which case tripped */
     bl      print_u64
-    adrp    x8, g_ro_mon
-    ldr     w0, [x8, :lo12:g_ro_mon]        /* and what status came back */
+    adrp    x21, g_ro_mon
+    add     x21, x21, :lo12:g_ro_mon
+    mov     x22, xzr                     /* dump status, frames, line, nonbg, colors:
+                                          * one bare number left the reader guessing
+                                          * which assertion fired */
+1:  ldr     w0, [x21, x22]
     bl      print_u64
+    add     x22, x22, #4
+    cmp     x22, #20
+    b.lt    1b
     adrp    x0, msg_mon_fail
     add     x0, x0, :lo12:msg_mon_fail
     bl      write_cstr
@@ -5701,11 +5711,20 @@ msg_prm_fail:   .asciz "prompts FAIL\n"
 str_mon_bad:
     .ascii "this is not uasm at all\n"
 mon_bad_len = . - str_mon_bad
-str_mon_pf:
-    .ascii "mov rax, 0x10001000\n"
+str_mon_paint:
+    /* one pixel through the contract fb pointer (x15 = 0x20400000), then present */
+    .ascii "mov dword [r15], 0x00FF00AA\n"
+    .ascii "exit 0\n"
+mon_paint_len = . - str_mon_paint
+str_mon_null:
+    /* the null page: sandbox_reset keeps L1[0] as a fine-grained table whose pages
+     * cover only the ABI block, the code window and the data window, so a store to
+     * VA 0 cannot translate -- this is the deterministic EL0 fault the forensics
+     * branch needs */
+    .ascii "mov rax, 0\n"
     .ascii "mov dword [rax], 0x12345678\n"
     .ascii "exit 0\n"
-mon_pf_len = . - str_mon_pf
+mon_null_len = . - str_mon_null
 str_mon_ndl_err:
     .ascii "ERROR at line 1"
 mon_ndl_err_len = . - str_mon_ndl_err

@@ -2217,7 +2217,10 @@ sandbox_reset_160:
     add   x20, x20, :lo12:g_user_data_buf
     mov   x0, x20
     mov   x1, xzr
-    ldr   x2, =(USER_DATA_PAGES * 4096)
+    ldr   x2, =65536            /* the x86 clears exactly 64 KiB here, not the whole
+                                 * USER_DATA_PAGES window: using the page count would
+                                 * wipe sixteen times more of .bss than the original
+                                 * does (1:1 discipline) */
     bl    zapp_memset
 
     adrp  x21, g_user_code_buf
