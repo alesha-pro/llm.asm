@@ -210,6 +210,10 @@ if "bpe_encode_text" in fns and not re.search(r"^str_think:", src_txt, re.M):
 
 fn = (["    .text", "    .balign 4", ".equ ST_BYTE_TO_TOK, 0x018"] + sets
       + ["    .globl " + f for f in fns] + body)
-OUT = sys.argv[1] if len(sys.argv) > 1 else os.path.join(HERE, "fn.S")
-open(OUT, "w").write("\n".join(fn) + "\n")
-print("extracted %d asm lines, %d constants, fns=%d" % (len(body), len(sets), len(fns)))
+if __name__ == "__main__":
+    # Guarded so bctest.sh can `import bctest_gen` and read MUTS -- the mutation list
+    # used to be duplicated in both files, and adding a mutation to only one of them
+    # silently ran 40 instead of 46 (round 96, retro #465).
+    OUT = sys.argv[1] if len(sys.argv) > 1 else os.path.join(HERE, "fn.S")
+    open(OUT, "w").write("\n".join(fn) + "\n")
+    print("extracted %d asm lines, %d constants, fns=%d" % (len(body), len(sets), len(fns)))
