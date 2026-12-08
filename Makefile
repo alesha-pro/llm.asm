@@ -31,9 +31,7 @@ ifeq ($(UNAME_S),Darwin)
   LLD_BIN := $(firstword \
 	$(wildcard /opt/homebrew/opt/lld/bin/ld.lld) \
 	$(wildcard /usr/local/opt/lld/bin/ld.lld) \
-	$(wildcard /usr/local/bin/ld.lld) \
-	$(wildcard /opt/local/libexec/lld-devel/bin/ld.lld) \
-    $(wildcard $(LLVM_BIN)/ld.lld ) \
+    $(wildcard $(LLVM_BIN)/ld.lld) \
     $(patsubst %/,%,$(dir $(shell command -v ld.lld 2>/dev/null))) \
   )
   OS_LD   := $(if $(shell command -v ld.lld 2>/dev/null),ld.lld,ld.lld)
@@ -43,13 +41,6 @@ else
   LD      := ld
   OBJCOPY := objcopy
   OS_LD   := ld
-endif
-
-ifeq ($(LLVM_BIN),)
-$(error llvm compiler not found)
-endif
-ifeq ($(LLD_BIN),)
-$(error $(LLD_BIN)linker ld.lld not found)
 endif
 
 NASM := nasm
