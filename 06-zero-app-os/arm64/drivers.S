@@ -1158,3 +1158,109 @@ pit_wait_ticks:
     ldp     x29, x30, [sp], #16
     ret
     .size pit_wait_ticks, .-pit_wait_ticks
+/* ============================================================================
+ * batch B8: the serial text helpers (x86 src/drivers.asm:116-175, 65 lines).
+ *
+ * These three are the base of the run160_program chain: print_eval_fault and
+ * print_eval_timeout format through them, and run160_program formats through
+ * those.  They are small, but each one makes a real call inside a loop, so each
+ * needs x30 saved -- and two of them also keep a live value across that call in a
+ * callee-saved register, which is the #296 rule in its plainest form.
+ * ==========================================================================*/
+
+/* void serial_write_cstr(const char *s)   x86 drivers.asm:116
+ *
+ * rbx is the walk cursor and has to survive serial_putc, so it becomes x19.  The
+ * loop body is one call per byte, which is why x30 cannot be left alone. */
+    .globl serial_write_cstr
+    .type  serial_write_cstr, @function
+serial_write_cstr:
+    stp   x29, x30, [sp, #-16]!
+    mov   x29, sp
+    stp   x19, x20, [sp, #-16]!
+    mov   x19, x0                     /* the cursor */
+.Lswc_lp:
+    ldrb  w9, [x19]
+    cbz   w9, .Lswc_done
+    mov   w0, w9
+    bl    serial_putc
+    add   x19, x19, #1
+    b     .Lswc_lp
+.Lswc_done:
+    ldp   x19, x20, [sp], #16
+    ldp   x29, x30, [sp], #16
+    ret
+    .size serial_write_cstr, .-serial_write_cstr
+
+/* void serial_write_hex64(uint64 v)   x86 drivers.asm:130
+ *
+ * Emits all sixteen nibbles, most significant first.  The x86 walks the shift
+ * down from 60 with `sub ebx,4` / `jns`, i.e. signed, and 60..0 never leaves the
+ * positive half so the polarity is unobservable here -- kept signed anyway,
+ * because the reference is explicit and a future wider value would diverge
+ * otherwise (retro #525). */
+    .globl serial_write_hex64
+    .type  serial_write_hex64, @function
+serial_write_hex64:
+    stp   x29, x30, [sp, #-16]!
+    stp   x19, x20, [sp, #-16]!
+    mov   x29, sp
+    mov   x20, x0                     /* the value */
+    mov   w19, #60                    /* the shift */
+.Lswh_lp:
+    mov   x9, x20
+    lsr   x9, x9, x19                 /* variable shift: LSRV */
+    and   w9, w9, #0x0F               /* the 32-bit and zero-extends the top half */
+    adrp  x10, hex_digits
+    add   x10, x10, :lo12:hex_digits
+    ldrb  w0, [x10, x9]               /* fact #505: LDR's register offset rejects a 32-bit index */
+    bl    serial_putc
+    sub   w19, w19, #4
+    b.ge  .Lswh_lp                    /* jns: loop while the shift stays >= 0 */
+    ldp   x19, x20, [sp], #16
+    ldp   x29, x30, [sp], #16
+    ret
+    .size serial_write_hex64, .-serial_write_hex64
+
+/* void serial_write_dec(uint64 v)   x86 drivers.asm:149
+ *
+ * Digits come out of a divide least-significant first, so the x86 writes them
+ * backwards into a buffer and hands the buffer to serial_write_cstr.  A64 has no
+ * div instruction that leaves the remainder in a register of its own: udiv gives
+ * the quotient and msub recovers the remainder, which is the same two-step the
+ * x86's rdx implies.  The zero case is special-cased in the source because the
+ * loop below would emit nothing at all for v == 0. */
+    .globl serial_write_dec
+    .type  serial_write_dec, @function
+serial_write_dec:
+    sub   sp, sp, #64
+    stp   x29, x30, [sp]
+    stp   x19, x20, [sp, #16]
+    mov   x29, sp
+    /* the buffer is [sp,#32..63]; the saves occupy [sp,#0..31] */
+    mov   x19, x0                     /* the remaining value */
+    add   x20, sp, #63                /* the write cursor */
+    strb  wzr, [x20]
+    cbnz  x19, .Lswd_div
+    sub   x20, x20, #1
+    mov   w9, #'0'
+    strb  w9, [x20]
+    b     .Lswd_emit
+.Lswd_div:
+    cbz   x19, .Lswd_emit
+    mov   w10, #10
+    udiv  x9, x19, x10
+    msub  x11, x9, x10, x19           /* the remainder */
+    add   w11, w11, #'0'
+    sub   x20, x20, #1
+    strb  w11, [x20]
+    mov   x19, x9
+    b     .Lswd_div
+.Lswd_emit:
+    mov   x0, x20
+    bl    serial_write_cstr
+    ldp   x19, x20, [sp, #16]
+    ldp   x29, x30, [sp]
+    add   sp, sp, #64
+    ret
+    .size serial_write_dec, .-serial_write_dec

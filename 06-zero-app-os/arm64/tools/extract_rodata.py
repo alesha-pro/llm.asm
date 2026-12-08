@@ -36,7 +36,15 @@ def strip_comment(line):
 
 
 def unescape(s):
-    return s.encode('latin1').decode('unicode_escape').encode('latin1')
+    try:
+        return s.encode('latin1').decode('unicode_escape').encode('latin1')
+    except UnicodeDecodeError:
+        # A literal backslash in a single-quoted NASM char list -- drivers.asm:1494
+        # has db ..., '\', 'z', ... -- arrives here as a trailing 0x5c with nothing
+        # after it to escape, and unicode_escape refuses an incomplete escape.
+        # Appending one more backslash turns it into the complete escape for a
+        # literal backslash, which decodes to exactly the byte the source meant.
+        return (s + '\\').encode('latin1').decode('unicode_escape').encode('latin1')
 
 def split_ops(rhs):
     """Split a db/dw operand list on top-level commas, keeping quoted strings
@@ -143,7 +151,15 @@ def extract_defines(files):
     return vals, order
 
 strings, sorder = {}, []
-for srcname in ('zapp_ai.asm', 'zapp_llm.asm'):
+# zapp_demos_broken.inc holds the demo prompt/uasm blobs the menu hands to
+# run_ai_pipeline (x86 src:4126, 4262, 4355 lea them).  It is a separate file with
+# its own labels, so scanning zapp_ai.asm alone never saw DEMO_PF_OCEAN_PROMPT and
+# the port would have had to hand-transcribe 385 lines of string data.
+# drivers.asm contributes hex_digits, the 16-byte nibble table serial_write_hex64
+# indexes.  It was already in the constant list below, which made the omission
+# easy to miss: a file can be scanned for %define and still never be scanned for
+# db, and the two lists grew independently.
+for srcname in ('zapp_ai.asm', 'zapp_llm.asm', 'zapp_demos_broken.inc', 'drivers.asm'):
     st, so = extract_strings(os.path.join(SRC, srcname))
     for n in so:
         if n not in strings:

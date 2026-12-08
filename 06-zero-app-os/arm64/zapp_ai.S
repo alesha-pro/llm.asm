@@ -4373,3 +4373,85 @@ zapp_ai_init:
     add   sp, sp, #96
     ret
     .size zapp_ai_init, .-zapp_ai_init
+/* ============================================================================
+ * batch B7: the menu commands (SECTION 4 tail, x86 src:4110-4150).
+ *
+ * These are the four entry points the shell reaches for, and the reason
+ * run_ai_pipeline was unreachable: nothing called it.  Two of the three below are
+ * one-liners whose whole job is to fill in run_ai_pipeline's five arguments, so
+ * they need no frame at all -- the tail-call form keeps x30 pointing at the real
+ * caller, which is the one thing a tail call must not disturb.
+ * ==========================================================================*/
+
+/* const char *mandelbrot_preset_prompt(void)   x86 :4110
+ *
+ * A leaf with no calls, so it stays entirely in the caller-saved window: no frame,
+ * no saves, and check_abi is satisfied because no x19-x28 is touched.  The x86
+ * tests the ZAPP_MODEL_PATCH bit of the model header to decide whether the patch
+ * mode can use the v2 prompt. */
+    .globl mandelbrot_preset_prompt
+    .type  mandelbrot_preset_prompt, @function
+mandelbrot_preset_prompt:
+    adrp  x8, g_ai_ready
+    add   x8, x8, :lo12:g_ai_ready
+    ldrb  w8, [x8]
+    cbz   w8, .Lmp_v1
+    adrp  x8, g_llm
+    add   x8, x8, :lo12:g_llm
+    ldr   x8, [x8, #ZLLM_HDR]
+    ldr   w8, [x8, #ZMH_FLAGS]
+    tst   w8, #ZAPP_MODEL_PATCH
+    b.eq  .Lmp_v1
+    adrp  x0, str_mandel_v2
+    add   x0, x0, :lo12:str_mandel_v2
+    ret
+.Lmp_v1:
+    adrp  x0, str_mandel_v1
+    add   x0, x0, :lo12:str_mandel_v1
+    ret
+    .size mandelbrot_preset_prompt, .-mandelbrot_preset_prompt
+
+/* void zapp_ai_cmd_repairtest(void)   x86 :4125
+ *
+ * A pure tail call.  run_ai_pipeline's ret therefore returns to *this* function's
+ * caller, exactly as the x86's jmp does -- which only works because there is no
+ * bl anywhere in the body and so nothing ever overwrites x30. */
+    .globl zapp_ai_cmd_repairtest
+    .type  zapp_ai_cmd_repairtest, @function
+zapp_ai_cmd_repairtest:
+    adrp  x0, DEMO_PF_OCEAN_PROMPT
+    add   x0, x0, :lo12:DEMO_PF_OCEAN_PROMPT
+    adrp  x1, DEMO_PF_OCEAN_UASM
+    add   x1, x1, :lo12:DEMO_PF_OCEAN_UASM
+    mov   w2, #60                     /* max_frames */
+    mov   w3, #3                      /* max_repairs */
+    adrp  x4, str_tag_repair
+    add   x4, x4, :lo12:str_tag_repair
+    b     run_ai_pipeline
+    .size zapp_ai_cmd_repairtest, .-zapp_ai_cmd_repairtest
+
+/* void zapp_ai_cmd_gentest(const char *opt_prompt)   x86 :4137
+ *
+ * One bl, then a tail call -- the awkward combination.  x30 has to survive the bl
+ * (so a frame) and then be restored before the b (so the tail call still returns
+ * to the right place).  Restoring after the branch would leave the frame on the
+ * stack forever and return into it. */
+    .globl zapp_ai_cmd_gentest
+    .type  zapp_ai_cmd_gentest, @function
+zapp_ai_cmd_gentest:
+    stp   x29, x30, [sp, #-16]!
+    mov   x29, sp
+    cbz   x0, .Lgt_preset             /* NULL, or an empty string */
+    ldrb  w9, [x0]
+    cbnz  w9, .Lgt_launch
+.Lgt_preset:
+    bl    mandelbrot_preset_prompt    /* x0 already holds the chosen prompt */
+.Lgt_launch:
+    mov   x1, xzr                     /* no initial broken program */
+    mov   w2, #60
+    mov   w3, #3
+    adrp  x4, str_tag_gen
+    add   x4, x4, :lo12:str_tag_gen
+    ldp   x29, x30, [sp], #16
+    b     run_ai_pipeline
+    .size zapp_ai_cmd_gentest, .-zapp_ai_cmd_gentest
