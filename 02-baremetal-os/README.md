@@ -230,7 +230,7 @@ Pass via QEMU `-append "..."`, `make os-run CMDLINE='...'`, or `make os-iso CMDL
 
 ## Network (`NET=1`)
 
-`make os NET=1` (output `build/asm-llm-os-net.elf`, its own object directory) adds polled network drivers from `shared/net/` and the `/net` command. It is off by default; without it the kernel has none of its code or hooks, and the default kernel is unchanged (68,920 bytes). With `NET=1` the kernel file is 77,320 bytes (the stack, DHCP, one driver, and the card DMA rings and buffers in `.bss`). Nothing starts at boot, so boot is not slower: `/net start` brings the card and the stack up.
+`make os NET=1` (output `build/asm-llm-os-net.elf`, its own object directory) adds polled network drivers from `shared/net/` and the `/net` command. It is off by default; without it the kernel has none of its code or hooks, and the default kernel is unchanged (68,920 bytes). With `NET=1` the kernel file is 77,512 bytes (the stack, DHCP, one driver, and the card DMA rings and buffers in `.bss`). Nothing starts at boot, so boot is not slower: `/net start` brings the card and the stack up.
 
 Supported PCI cards: virtio-net (legacy and modern, QEMU). The first card found is used; other cards and chip revisions are refused with a message. The address is fixed or from DHCP. Fixed: boot with `ip=192.168.1.200 gw=192.168.1.1`, or type `/net ip=192.168.1.200 gw=192.168.1.1` and then `/net start`. DHCP: boot with `ip=dhcp` or type `/net ip=dhcp`; address, mask and gateway then come from the server. The lease is renewed when something next uses the network, not in the background, and 02 does not answer ARP or ping while it is busy with something else.
 

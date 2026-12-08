@@ -53,6 +53,8 @@ section .text
 ; ---------------------------------------------------------------------------
 vn_qlayout:
     push    rbx
+    mov     dword [rel tx_busy], 0      ; (the transmit queue's bookkeeping starts again with the queues)
+    mov     dword [rel tx_lused], 0
     mov     ebx, edi
     lea     r11, [rel q_n]
     mov     [r11 + rbx*4], esi
@@ -170,6 +172,12 @@ vnet_init:
     lea     eax, [rsi - 1]
     test    eax, esi                    ; power of two?
     jnz     .fail
+    mov     eax, RXK                    ; and at least as many entries as buffers posted
+    mov     ecx, TXK
+    test    ebx, ebx
+    cmovnz  eax, ecx
+    cmp     esi, eax
+    jb      .fail
     mov     edi, ebx
     call    vn_qlayout
     lea     rax, [rel q_desc]
@@ -251,11 +259,21 @@ vnet_init:
     pop     rdx
     test    rax, rax
     jz      .nextcap
-    mov     eax, eax                    ; (keep rax: base)
-    mov     rax, rax
     mov     ecx, edx
     mov     rdi, rax
-    add     rdi, rcx                    ; physical address of the region
+    add     rdi, rcx                    ; physical address of the region (64 bits)
+    push    rdi
+    lea     esi, [r12 + 12]             ; length of the region
+    mov     edi, r15d
+    call    pci_cfg_rd
+    mov     [rel g_caplen], eax
+    pop     rdi
+    mov     ecx, edi
+    and     ecx, 0x1FFFFF
+    add     ecx, eax
+    jc      .nextcap
+    cmp     ecx, 0x200000               ; nic_map maps one 2 MiB page: the region must lie in it
+    ja      .nextcap
     call    nic_map
     test    rax, rax
     jz      .nextcap
@@ -266,6 +284,8 @@ vnet_init:
 .c2:cmp     r14d, 2
     jne     .c4
     mov     [rel g_nt], rax
+    mov     eax, [rel g_caplen]
+    mov     [rel g_ntlen], eax
     lea     esi, [r12 + 16]             ; notify_off_multiplier
     mov     edi, r15d
     call    pci_cfg_rd
@@ -324,6 +344,12 @@ vnet_init:
     lea     eax, [rsi - 1]
     test    eax, esi
     jnz     .fail
+    mov     eax, RXK                    ; and at least as many entries as buffers posted
+    mov     ecx, TXK
+    test    r13d, r13d
+    cmovnz  eax, ecx
+    cmp     esi, eax
+    jb      .fail
     mov     edi, r13d
     call    vn_qlayout
     lea     rax, [rel q_desc]
@@ -336,7 +362,12 @@ vnet_init:
     mov     rax, [rax + r13*8]
     mov     [rbx + 0x30], rax           ; queue_device
     movzx   eax, word [rbx + 0x1E]      ; queue_notify_off
-    imul    eax, [rel g_ntmul]
+    mov     ecx, [rel g_ntmul]
+    imul    rax, rcx                    ; 64-bit: offset * multiplier
+    lea     rcx, [rax + 2]
+    mov     edx, [rel g_ntlen]
+    cmp     rcx, rdx                    ; the 2-byte notify register must be inside the region
+    ja      .fail
     mov     rdx, [rel g_nt]
     add     rdx, rax
     lea     r11, [rel q_notify]
@@ -428,14 +459,28 @@ vnet_send:
     mov     r10d, esi
     mov     r9, [rel q_used + 8]
     movzx   eax, word [r9 + 2]          ; used.idx
-    mov     ecx, [rel q_aidx + 4]
-    sub     ecx, eax
-    and     ecx, 0xFFFF                 ; in flight
-    cmp     ecx, TXK
+.reclaim:                               ; free the buffers the device says it is done with
+    mov     ecx, [rel tx_lused]
+    cmp     ecx, eax
+    je      .reclaimed
+    mov     edx, [rel q_n + 4]
+    dec     edx
+    and     edx, ecx                    ; used.ring slot
+    mov     edx, [r9 + 4 + rdx*8]       ; id of the completed descriptor
+    and     edx, TXK - 1
+    btr     dword [rel tx_busy], edx
+    inc     ecx
+    and     ecx, 0xFFFF
+    mov     [rel tx_lused], ecx
+    jmp     .reclaim
+.reclaimed:
+    mov     ecx, [rel tx_busy]
+    not     ecx
+    bsf     r11d, ecx                   ; a free descriptor / buffer id
+    jz      .bad
+    cmp     r11d, TXK
     jae     .bad
-    mov     ecx, [rel q_aidx + 4]
-    mov     r11d, ecx
-    and     r11d, TXK - 1               ; descriptor / buffer id
+    bts     dword [rel tx_busy], r11d
     mov     eax, r11d
     imul    eax, BUFSZ
     lea     r8, [rel tx_buf]
@@ -567,10 +612,14 @@ q_notify:       resq 2
 q_n:            resd 2
 q_aidx:         resd 2
 q_lused:        resd 2
+tx_busy:        resd 1                  ; bit i set: transmit buffer i is with the device
+tx_lused:       resd 1                  ; transmit used.idx already reclaimed
 g_cc:           resq 1
 g_nt:           resq 1
 g_dev:          resq 1
 g_ntmul:        resd 1
+g_ntlen:        resd 1
+g_caplen:       resd 1
 g_feat:         resd 1
 g_hdr:          resd 1
 g_io:           resw 1
