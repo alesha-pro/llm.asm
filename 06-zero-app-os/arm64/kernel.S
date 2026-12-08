@@ -4628,6 +4628,7 @@ g_mb_info:
     .text
 
 /* print_u64 (02 :119 print_u64_raw) — decimal MSB-first via stack buffer. */
+.globl print_u64                    /* zapp_ai.o wants it too now (temp probes and the [ap] trace) */
 print_u64:
     sub     sp, sp, #32
     mov     x5, x0
