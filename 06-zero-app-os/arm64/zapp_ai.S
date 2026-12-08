@@ -1612,3 +1612,356 @@ ui_draw_text:
     ldp   x19, x20, [sp], #64
     ret
     .size ui_draw_text, .-ui_draw_text
+
+/* ============================================================================
+ * batch B5b: the remaining SECTION 3 chrome.
+ *
+ * The x86 passes colours as 32-bit immediates no MOVZ can encode, so each is
+ * materialised with "ldr wN, =0x00RRGGBB" (gas emits a literal pool entry).  That
+ * keeps the constant visible at the call site, which matters when a pixel
+ * assertion fails and the reader needs to know which rect painted what.
+ * ==========================================================================*/
+
+/* static void ui_set_viewport_state(const char *badge, uint32_t border_color,
+ *                                   uint32_t badge_bg, uint32_t badge_fg)
+ *                                                                 x86 :1779 */
+    .globl ui_set_viewport_state
+    .type  ui_set_viewport_state, @function
+ui_set_viewport_state:
+    adrp  x8, g_split_mode
+    ldr   w8, [x8, :lo12:g_split_mode]
+    cbz   w8, .Lusv_ret                  /* the x86 checks before any push */
+    stp   x19, x20, [sp, #-48]!
+    stp   x21, x22, [sp, #16]
+    str   x30, [sp, #32]
+    mov   x19, x0                        /* badge */
+    mov   w20, w1                        /* border_color */
+    mov   w21, w2                        /* badge_bg */
+    mov   w22, w3                        /* badge_fg */
+
+    mov   w0, #372                       /* the right viewport header bar */
+    mov   w1, #36
+    mov   w2, #644
+    mov   w3, #22
+    ldr   w4, =0x00132033
+    bl    fb_fill_rect
+
+    mov   w0, #380
+    mov   w1, #39
+    adrp  x2, str_ui_sandbox_hdr
+    add   x2, x2, :lo12:str_ui_sandbox_hdr
+    ldr   w3, =0x008BB8E8
+    ldr   w4, =0x00132033
+    mov   w5, #38
+    bl    ui_draw_text
+
+    mov   w0, #760                       /* the status badge plate */
+    mov   w1, #38
+    mov   w2, #252
+    mov   w3, #18
+    mov   w4, w21
+    bl    fb_fill_rect
+
+    mov   w0, #768
+    mov   w1, #39
+    mov   x2, x19
+    mov   w3, w22
+    mov   w4, w21
+    mov   w5, #30
+    bl    ui_draw_text
+
+    mov   w0, #(VIEW_X - 2)              /* the 2px border, four rects */
+    mov   w1, #(VIEW_Y - 2)
+    mov   w2, #(VIEW_W + 4)
+    mov   w3, #2
+    mov   w4, w20
+    bl    fb_fill_rect
+
+    mov   w0, #(VIEW_X - 2)
+    mov   w1, #(VIEW_Y + VIEW_H)
+    mov   w2, #(VIEW_W + 4)
+    mov   w3, #2
+    mov   w4, w20
+    bl    fb_fill_rect
+
+    mov   w0, #(VIEW_X - 2)
+    mov   w1, #VIEW_Y
+    mov   w2, #2
+    mov   w3, #VIEW_H
+    mov   w4, w20
+    bl    fb_fill_rect
+
+    mov   w0, #(VIEW_X + VIEW_W)
+    mov   w1, #VIEW_Y
+    mov   w2, #2
+    mov   w3, #VIEW_H
+    mov   w4, w20
+    bl    fb_fill_rect
+
+    ldr   x30, [sp, #32]
+    ldp   x21, x22, [sp, #16]
+    ldp   x19, x20, [sp], #48
+.Lusv_ret:
+    ret
+    .size ui_set_viewport_state, .-ui_set_viewport_state
+
+/* static void ui_draw_controls_card(const char *telemetry_line)   x86 :1866
+ * Frame: +0..95 = the info buffer for the default line, +96.. = callee saves.
+ * The x86 passes the total cpu count as a 7th (stack) argument; A64 has eight
+ * argument registers so it goes in x6 and no stack slot is needed -- the four
+ * varargs land in x3..x6, inside the window zapp_snprintf seeds at offset 24.
+ * The total-online count comes from zapp_smp's g_ctrl_num_cpus, the arm64
+ * counterpart of the x86 zapp_ai-local g_smp_cpus (src :167). */
+    .globl ui_draw_controls_card
+    .type  ui_draw_controls_card, @function
+ui_draw_controls_card:
+    adrp  x8, g_split_mode
+    ldr   w8, [x8, :lo12:g_split_mode]
+    cbz   w8, .Lucc_ret
+    sub   sp, sp, #176
+    stp   x19, x20, [sp, #96]
+    stp   x21, x22, [sp, #112]
+    stp   x23, x24, [sp, #128]
+    stp   x25, x30, [sp, #144]
+    mov   x19, x0                        /* telemetry_line */
+
+    mov   w0, #372                       /* the card plate */
+    mov   w1, #566
+    mov   w2, #644
+    mov   w3, #188
+    ldr   w4, =0x000F1826
+    bl    fb_fill_rect
+
+    mov   w0, #372                       /* and its 1px border, four rects */
+    mov   w1, #566
+    mov   w2, #644
+    mov   w3, #1
+    ldr   w4, =0x00243A56
+    bl    fb_fill_rect
+
+    mov   w0, #372
+    mov   w1, #(566 + 187)
+    mov   w2, #644
+    mov   w3, #1
+    ldr   w4, =0x00243A56
+    bl    fb_fill_rect
+
+    mov   w0, #372
+    mov   w1, #566
+    mov   w2, #1
+    mov   w3, #188
+    ldr   w4, =0x00243A56
+    bl    fb_fill_rect
+
+    mov   w0, #(372 + 643)
+    mov   w1, #566
+    mov   w2, #1
+    mov   w3, #188
+    ldr   w4, =0x00243A56
+    bl    fb_fill_rect
+
+    mov   w0, #384                       /* the six caption lines, as spelled out
+                                          * on x86: distinct y and fg each */
+    mov   w1, #574
+    adrp  x2, str_ui_ctrl_0
+    add   x2, x2, :lo12:str_ui_ctrl_0
+    ldr   w3, =0x0055FFAA
+    ldr   w4, =0x000F1826
+    mov   w5, #77
+    bl    ui_draw_text
+
+    mov   w0, #384
+    mov   w1, #596
+    adrp  x2, str_ui_ctrl_1
+    add   x2, x2, :lo12:str_ui_ctrl_1
+    ldr   w3, =0x00FFD166
+    ldr   w4, =0x000F1826
+    mov   w5, #77
+    bl    ui_draw_text
+
+    mov   w0, #384
+    mov   w1, #614
+    adrp  x2, str_ui_ctrl_2
+    add   x2, x2, :lo12:str_ui_ctrl_2
+    ldr   w3, =0x00E8EEF8
+    ldr   w4, =0x000F1826
+    mov   w5, #77
+    bl    ui_draw_text
+
+    mov   w0, #384
+    mov   w1, #632
+    adrp  x2, str_ui_ctrl_3
+    add   x2, x2, :lo12:str_ui_ctrl_3
+    ldr   w3, =0x00E8EEF8
+    ldr   w4, =0x000F1826
+    mov   w5, #77
+    bl    ui_draw_text
+
+    mov   w0, #384
+    mov   w1, #650
+    adrp  x2, str_ui_ctrl_4
+    add   x2, x2, :lo12:str_ui_ctrl_4
+    ldr   w3, =0x00A8DADC
+    ldr   w4, =0x000F1826
+    mov   w5, #77
+    bl    ui_draw_text
+
+    mov   w0, #384
+    mov   w1, #668
+    adrp  x2, str_ui_ctrl_5
+    add   x2, x2, :lo12:str_ui_ctrl_5
+    ldr   w3, =0x00A8DADC
+    ldr   w4, =0x000F1826
+    mov   w5, #77
+    bl    ui_draw_text
+
+    mov   w0, #382                       /* the divider */
+    mov   w1, #692
+    mov   w2, #624
+    mov   w3, #1
+    ldr   w4, =0x00243A56
+    bl    fb_fill_rect
+
+    cbz   x19, .Lucc_default             /* telemetry NULL or "" -> build one */
+    ldrb  w8, [x19]
+    cbz   w8, .Lucc_default
+    mov   x2, x19
+    b     .Lucc_draw
+
+.Lucc_default:
+    adrp  x0, g_llm
+    add   x0, x0, :lo12:g_llm
+    bl    zapp_llm_quant_name
+    mov   x23, x0                        /* quant_name */
+    bl    zapp_smp_active_cpus
+    mov   w24, w0                        /* active_cpus */
+    adrp  x8, g_ctrl_num_cpus
+    ldr   w25, [x8, :lo12:g_ctrl_num_cpus]
+    mov   x0, sp                         /* info[96] */
+    mov   w1, #96
+    adrp  x2, str_ui_ctrl_info
+    add   x2, x2, :lo12:str_ui_ctrl_info
+    mov   x3, x23
+    adrp  x4, g_model_size
+    ldr   x4, [x4, :lo12:g_model_size]
+    lsr   x4, x4, #20                    /* MiB, as on x86: shr r8, 20 */
+    mov   w5, w24
+    mov   w6, w25
+    bl    zapp_snprintf
+    mov   x2, sp
+
+.Lucc_draw:
+    mov   w0, #384
+    mov   w1, #702
+    ldr   w3, =0x0066CCFF
+    ldr   w4, =0x000F1826
+    mov   w5, #77
+    bl    ui_draw_text
+
+    mov   w0, #384
+    mov   w1, #724
+    adrp  x2, str_ui_ctrl_tip
+    add   x2, x2, :lo12:str_ui_ctrl_tip
+    ldr   w3, =0x008899AA
+    ldr   w4, =0x000F1826
+    mov   w5, #77
+    bl    ui_draw_text
+
+    ldp   x25, x30, [sp, #144]
+    ldp   x23, x24, [sp, #128]
+    ldp   x21, x22, [sp, #112]
+    ldp   x19, x20, [sp, #96]
+    add   sp, sp, #176
+.Lucc_ret:
+    ret
+    .size ui_draw_controls_card, .-ui_draw_controls_card
+
+/* static void ui_init_split_screen(void)                            x86 :2022 */
+    .globl ui_init_split_screen
+    .type  ui_init_split_screen, @function
+ui_init_split_screen:
+    /* It calls, so it must keep x30: the x86 original needed no push because
+     * `call` puts the return address on the stack while `bl` overwrites x30 --
+     * without this the final ret jumped at itself (RETRO #281, third bite). */
+    stp   x29, x30, [sp, #-16]!
+    adrp  x8, g_split_mode
+    mov   w9, #1
+    str   w9, [x8, :lo12:g_split_mode]   /* the x86 sets the flag first: every
+                                          * callee below is gated on it */
+    ldr   w0, =0x000A0F18
+    bl    fb_clear_app
+
+    mov   w0, #362                       /* the vertical divider */
+    mov   w1, #32
+    mov   w2, #2
+    mov   w3, #736
+    ldr   w4, =0x00243A56
+    bl    fb_fill_rect
+
+    mov   w0, #6                         /* the left panel header */
+    mov   w1, #36
+    mov   w2, #352
+    mov   w3, #22
+    ldr   w4, =0x00132033
+    bl    fb_fill_rect
+
+    mov   w0, #14
+    mov   w1, #39
+    adrp  x2, str_ui_left_hdr
+    add   x2, x2, :lo12:str_ui_left_hdr
+    ldr   w3, =0x0066CCFF
+    ldr   w4, =0x00132033
+    mov   w5, #42
+    bl    ui_draw_text
+
+    bl    fb_console_clear
+
+    mov   w0, #VIEW_X                    /* the viewport placeholder */
+    mov   w1, #VIEW_Y
+    mov   w2, #VIEW_W
+    mov   w3, #VIEW_H
+    ldr   w4, =0x00070B12
+    bl    fb_fill_rect
+
+    adrp  x0, str_ui_ready_badge
+    add   x0, x0, :lo12:str_ui_ready_badge
+    ldr   w1, =0x002A486B
+    ldr   w2, =0x001B2B44
+    ldr   w3, =0x00AADDFF
+    bl    ui_set_viewport_state
+
+    mov   w0, #(VIEW_X + 136)
+    mov   w1, #(VIEW_Y + 210)
+    adrp  x2, str_ui_splash_1
+    add   x2, x2, :lo12:str_ui_splash_1
+    ldr   w3, =0x0055FFAA
+    ldr   w4, =0x00070B12
+    mov   w5, #46
+    bl    ui_draw_text
+
+    mov   w0, #(VIEW_X + 116)
+    mov   w1, #(VIEW_Y + 238)
+    adrp  x2, str_ui_splash_2
+    add   x2, x2, :lo12:str_ui_splash_2
+    ldr   w3, =0x0088AACC
+    ldr   w4, =0x00070B12
+    mov   w5, #50
+    bl    ui_draw_text
+
+    mov   x0, xzr
+    bl    ui_draw_controls_card
+    ldp   x29, x30, [sp], #16
+    ret
+    .size ui_init_split_screen, .-ui_init_split_screen
+
+/* The state block the pipeline will own, as on x86 (src :171-177): the LLM
+ * state plus the model byte count the controls card prints in MiB. */
+    .section .bss
+    .balign 8
+    .globl g_llm
+    .globl g_model_size
+g_llm:
+    .space 304                           /* ZappLlmState, ZLLM_SIZE */
+g_model_size:
+    .space 8
+    .text

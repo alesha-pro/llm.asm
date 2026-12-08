@@ -3205,8 +3205,209 @@ full_resume:
     ldp     x21, x22, [sp, #16]
     ldp     x19, x20, [sp], #64
     ret
+    /* the generated constant set (VIEW_X/Y/W/H among them) so the assertions below
+     * name the same symbols the paint code uses instead of re-typing numbers.
+     * Only directives: .asciz data here would sit between instructions without a
+     * 4-byte alignment and gas rejects a branch target that is not word aligned. */
+    .include "consts.inc"
 .Lui_after:
 
+    /* m8o: zapp_ai batch B5b — the rest of the split-screen chrome.  ui_init_split
+     * _screen paints six regions with five distinct colours, so the assertions
+     * name each rect; then ui_set_viewport_state is called again with a different
+     * border colour to prove the border is a parameter and not a constant, and
+     * finally the g_split_mode gate is checked by clearing the flag and verifying
+     * that nothing is repainted. */
+    stp     x19, x20, [sp, #-48]!
+    stp     x21, x22, [sp, #16]
+    str     x30, [sp, #32]
+    adrp    x0, msg_ui2_hdr
+    add     x0, x0, :lo12:msg_ui2_hdr
+    bl      write_cstr
+    bl      ui_init_split_screen
+
+    adrp    x8, g_split_mode                 /* the init sets the flag first */
+    ldr     w9, [x8, :lo12:g_split_mode]
+    cmp     w9, #1
+    b.ne    .Lui2_fail
+
+    mov     x0, #363                         /* the vertical divider */
+    mov     x1, #400
+    ldr     w2, =0x00243A56
+    bl      .Lui_chk
+    cbz     w0, .Lui2_fail
+
+    mov     x0, #300                         /* the left header bar, below the */
+    mov     x1, #55                          /* glyphs (rows 39..54) */
+    ldr     w2, =0x00132033
+    bl      .Lui_chk
+    cbz     w0, .Lui2_fail
+
+    mov     x0, #(VIEW_X + 300)              /* the viewport placeholder */
+    mov     x1, #(VIEW_Y + 5)
+    ldr     w2, =0x00070B12
+    bl      .Lui_chk
+    cbz     w0, .Lui2_fail
+
+    mov     x0, #761                         /* the badge plate, left of its text */
+    mov     x1, #54
+    ldr     w2, =0x001B2B44
+    bl      .Lui_chk
+    cbz     w0, .Lui2_fail
+
+    mov     x0, #(VIEW_X - 2)                /* the border, still the ready-badge */
+    mov     x1, #(VIEW_Y + 10)               /* colour handed in by the init */
+    ldr     w2, =0x002A486B
+    bl      .Lui_chk
+    cbz     w0, .Lui2_fail
+
+    mov     x0, #700                         /* the controls card plate */
+    mov     x1, #570
+    ldr     w2, =0x000F1826
+    bl      .Lui_chk
+    cbz     w0, .Lui2_fail
+
+    mov     x0, #384                         /* the default telemetry line: built */
+    mov     x1, #702                         /* by zapp_snprintf from quant_name, */
+    mov     x2, #192                         /* g_model_size>>20 and the cpu pair, */
+    mov     x3, #16                          /* so the row must not be uniform */
+    ldr     w4, =0x000F1826
+    bl      .Lui_band
+    cbz     x0, .Lui2_fail
+    mov     x20, x0
+
+    mov     x0, #384                         /* the tip line */
+    mov     x1, #724
+    mov     x2, #192
+    mov     x3, #16
+    ldr     w4, =0x000F1826
+    bl      .Lui_band
+    cbz     x0, .Lui2_fail
+
+    /* the border colour is a parameter */
+    adrp    x0, str_ui_ready_badge
+    add     x0, x0, :lo12:str_ui_ready_badge
+    ldr     w1, =0x00FF0000
+    ldr     w2, =0x001B2B44
+    ldr     w3, =0x00AADDFF
+    bl      ui_set_viewport_state
+    mov     x0, #(VIEW_X - 2)
+    mov     x1, #(VIEW_Y + 10)
+    ldr     w2, =0x00FF0000
+    bl      .Lui_chk
+    cbz     w0, .Lui2_fail
+    mov     x0, #(VIEW_X + 300)                  /* the TOP border too: the first
+                                                 * mutation of the border colour
+                                                 * slipped through because only
+                                                 * the left rect was sampled */
+    mov     x1, #(VIEW_Y - 2)
+    ldr     w2, =0x00FF0000
+    bl      .Lui_chk
+    cbz     w0, .Lui2_fail
+    mov     x0, #(VIEW_X + 300)                  /* and the BOTTOM one */
+    mov     x1, #(VIEW_Y + VIEW_H)
+    ldr     w2, =0x00FF0000
+    bl      .Lui_chk
+    cbz     w0, .Lui2_fail
+
+    /* and with g_split_mode cleared the whole chrome refuses to paint */
+    adrp    x8, g_split_mode
+    str     wzr, [x8, :lo12:g_split_mode]
+    adrp    x0, str_ui_ready_badge
+    add     x0, x0, :lo12:str_ui_ready_badge
+    ldr     w1, =0x0000FF00
+    ldr     w2, =0x001B2B44
+    ldr     w3, =0x00AADDFF
+    bl      ui_set_viewport_state
+    mov     x0, #(VIEW_X - 2)
+    mov     x1, #(VIEW_Y + 10)
+    ldr     w2, =0x00FF0000                  /* unchanged: the gate short-circuits */
+    bl      .Lui_chk
+    cbz     w0, .Lui2_fail
+    adrp    x8, g_split_mode                 /* the gate must not touch the flag */
+    ldr     w9, [x8, :lo12:g_split_mode]
+    cbnz    w9, .Lui2_fail
+    mov     w9, #1                           /* restore it for the later stages */
+    str     w9, [x8, :lo12:g_split_mode]
+
+    cmp     x20, #40                         /* a real sentence, not one glyph */
+    b.lt    .Lui2_fail
+    adrp    x0, msg_ui2_ok
+    add     x0, x0, :lo12:msg_ui2_ok
+    bl      write_cstr
+    b       .Lui2_end
+.Lui2_fail:
+    adrp    x0, msg_ui2_fail
+    add     x0, x0, :lo12:msg_ui2_fail
+    bl      write_cstr
+.Lui2_end:
+    /* g_split_mode is deliberately left set: that is the state the product runs in
+     * after ui_init_split_screen, and every milestone after this one then prints
+     * through the console's split-screen clip path, which nothing on arm64 had ever
+     * exercised.  Measured: restoring the flag here changes nothing in the chain, so
+     * keeping it costs nothing and buys coverage. */
+    ldr     x30, [sp, #32]
+    ldp     x21, x22, [sp, #16]
+    ldp     x19, x20, [sp], #48
+    b       .Lui2_after                  /* skip the two helpers below: falling
+                                          * into .Lui_chk would run a `ret` with
+                                          * the x30 left over from write_cstr,
+                                          * which is what sprayed PANIC here */
+
+/* .Lui_chk: x=x0, y=x1, expected=w2 -> w0 = 1 when the pixel matches */
+.Lui_chk:
+    stp     x9, x30, [sp, #-16]!
+    adrp    x9, g_fb1024_buf
+    add     x9, x9, :lo12:g_fb1024_buf
+    lsl     x1, x1, #12
+    add     x9, x9, x1
+    add     x9, x9, x0, lsl #2
+    ldr     w0, [x9]
+    cmp     w0, w2
+    cset    w0, eq
+    ldp     x9, x30, [sp], #16
+    ret
+
+/* .Lui_band: x=x0, y=x1, width=x2, height=x3, colour=w4 -> x0 = pixels differing
+ * from colour inside that band.  Used to prove a text row is not uniform without
+ * depending on the font bitmap. */
+.Lui_band:
+    stp     x9, x10, [sp, #-48]!
+    stp     x11, x12, [sp, #16]
+    stp     x13, x30, [sp, #32]
+    mov     x9, x0
+    mov     x10, x1
+    mov     x11, xzr
+    adrp    x12, g_fb1024_buf
+    add     x12, x12, :lo12:g_fb1024_buf
+    add     x13, x1, x3
+.Luib_row:
+    cmp     x10, x13
+    b.hs    .Luib_done
+    mov     x0, x10
+    lsl     x0, x0, #12
+    add     x0, x12, x0
+    add     x0, x0, x9, lsl #2
+    mov     x1, xzr
+.Luib_px:
+    ldr     w5, [x0, x1, lsl #2]
+    cmp     w5, w4
+    b.eq    .Luib_nx
+    add     x11, x11, #1
+.Luib_nx:
+    add     x1, x1, #1
+    cmp     x1, x2
+    b.lt    .Luib_px
+    add     x10, x10, #1
+    b     .Luib_row
+.Luib_done:
+    mov     x0, x11
+    ldp     x13, x30, [sp, #32]
+    ldp     x11, x12, [sp, #16]
+    ldp     x9, x10, [sp], #48
+    ret
+
+.Lui2_after:
     b       .m8_test                  /* m8: interactive shell (was halt) */
 .m7_asm_fail:
     adrp    x0, msg_m7_asm_fail
@@ -5068,6 +5269,9 @@ msg_ui_hdr:     .asciz "[ui] "
 msg_ui_ok:      .asciz "ui-text OK\n"
 msg_ui_fail:    .asciz "ui-text FAIL\n"
 str_ui_ab:      .asciz "AB"
+msg_ui2_hdr:    .asciz "[ui2] "
+msg_ui2_ok:     .asciz "split-screen OK\n"
+msg_ui2_fail:   .asciz "split-screen FAIL\n"
 /* Batch B3 test vectors: 8 {raw, expected, cap, expected_ret} extraction cases
  * plus 9 {raw, expected} patch-detection cases, generated by /tmp/uasm_model.c
  * (a C transcription of the x86 SECTION 2 text layer). */

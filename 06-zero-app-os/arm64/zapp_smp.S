@@ -38,6 +38,7 @@ g_ctrl:
 g_ctrl_sleep_flag:  .word 1            /* +0x00: 1 = idle wfe, 0 = active spin */
 g_ctrl_active_cpus: .word 1            /* +0x04: active worker count (incl BSP) */
 g_ctrl_online_mask: .quad 1            /* +0x08: online CPU bitmask (bit0 = BSP) */
+    .globl g_ctrl_num_cpus           /* ui_draw_controls_card reads it (fact #290) */
 g_ctrl_num_cpus:    .word 1            /* +0x10: total online CPUs */
                     .space 44          /* pad g_ctrl line to 64B */
 

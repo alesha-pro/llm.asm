@@ -67,7 +67,13 @@ def extract_defines(files):
             vals[name] = v
     return vals, order
 
-strings, sorder = extract_strings(os.path.join(SRC, 'zapp_ai.asm'))
+strings, sorder = {}, []
+for srcname in ('zapp_ai.asm', 'zapp_llm.asm'):
+    st, so = extract_strings(os.path.join(SRC, srcname))
+    for n in so:
+        if n not in strings:
+            strings[n] = st[n]
+            sorder.append(n)
 
 # Names the port already defines by hand (the digit tables, the "(null)" and ""
 # placeholders) or through tok.inc must not be emitted twice, otherwise the link

@@ -114,8 +114,18 @@ def audit(path):
         sx, sv = saved(own)
         miss = sorted(r for r in tx if XMIN <= r <= XMAX and r not in sx)
         vmiss = sorted(r for r in tv if VMIN <= r <= VMAX and r not in sv)
-        if miss or vmiss:
-            findings.append((name, miss, vmiss))
+        # x30 is not callee-saved by contract: a function that CALLS must park its
+        # own return address.  x86-64 needs no bookkeeping because `call` pushes it,
+        # so "the x86 original pushed nothing" is precisely the shape of this bug
+        # (RETRO #281, which bit a third time in ui_init_split_screen).
+        whole = own + '\n' + '\n'.join(charged)
+        calls = re.search(r'^\s+bl\b|^\s+blr\b', whole, re.M)
+        keeps = re.search(r'(?:stp|ldp|str)\s+x\d+,\s*x30,\s*\[sp', whole) or \
+                re.search(r'(?:stp|ldp|str)\s+x30,\s*x\d+,\s*\[sp', whole) or \
+                re.search(r'(?:str|ldr)\s+x30,\s*\[sp', whole)
+        notes = [] if (not calls or keeps) else ['calls without saving x30']
+        if miss or vmiss or notes:
+            findings.append((name, miss, vmiss, notes))
     return findings, len(order)
 
 
@@ -125,8 +135,8 @@ for f in sys.argv[1:]:
     print('%s: %d functions inspected%s' % (f, nf, '' if not bad else ', FINDINGS:'))
     if bad:
         rc = 1
-        for n, m, vm in bad:
-            parts = []
+        for n, m, vm, ex in bad:
+            parts = list(ex)
             if m:
                 parts.append('writes x%s without saving' % ','.join(map(str, m)))
             if vm:

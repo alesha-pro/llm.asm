@@ -2485,3 +2485,57 @@ g_last_kv_hits:
     .align 3
 g_rope_inv_freq:
     .space 2048                           /* inv_freq[head_dim/2] f64; head_dim<=512 (m4k) */
+
+    .text
+/* ----------------------------------------------------------------------------
+ * const char *zapp_llm_quant_name(const ZappLlmState *st)          x86 :417
+ * x0 -> x0.  A leaf: it touches no callee-saved register.  The name comes from
+ * the dtype of the 5th tensor descriptor when the file has more than four
+ * tensors (the embedding row is a poor signal), otherwise from tensor 0.  The
+ * descriptor stride is 16 bytes, hence the 4*16 displacement.  The five name
+ * blobs come from strpool.inc, generated from this same source file.
+ * ------------------------------------------------------------------------- */
+    .globl zapp_llm_quant_name
+    .type  zapp_llm_quant_name, @function
+zapp_llm_quant_name:
+    cbz   x0, .Lqn_none
+    ldrb  w8, [x0, #ST_READY]
+    cbz   w8, .Lqn_none
+    ldr   x8, [x0, #ST_TDESCS]
+    cbz   x8, .Lqn_none
+    ldr   x9, [x0, #ST_HDR]
+    cbz   x9, .Lqn_none
+    ldr   w10, [x9, #HDR_N_TENSORS]
+    cmp   w10, #4
+    b.ls  .Lqn_t0
+    ldr   w0, [x8, #(4*16 + TD_DTYPE)]
+    b     .Lqn_dt
+.Lqn_t0:
+    ldr   w0, [x8, #TD_DTYPE]
+.Lqn_dt:
+    cmp   w0, #ZAPP_DTYPE_Q8_0
+    b.eq  .Lqn_q8
+    cmp   w0, #ZAPP_DTYPE_Q4K
+    b.eq  .Lqn_q4k
+    cmp   w0, #ZAPP_DTYPE_Q6K
+    b.eq  .Lqn_q6k
+    adrp  x0, str_f32
+    add   x0, x0, :lo12:str_f32
+    ret
+.Lqn_q8:
+    adrp  x0, str_q8_0
+    add   x0, x0, :lo12:str_q8_0
+    ret
+.Lqn_q4k:
+    adrp  x0, str_q4_k_m
+    add   x0, x0, :lo12:str_q4_k_m
+    ret
+.Lqn_q6k:
+    adrp  x0, str_q6_k
+    add   x0, x0, :lo12:str_q6_k
+    ret
+.Lqn_none:
+    adrp  x0, str_none
+    add   x0, x0, :lo12:str_none
+    ret
+    .size zapp_llm_quant_name, .-zapp_llm_quant_name
