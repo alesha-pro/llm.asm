@@ -16,7 +16,6 @@ CMDLINE="${4:-}"
 # Optional second GRUB entry (e.g. KERNEL2=build/asm-llm-os-qwen35.elf MODEL2=models/qwen35-2b-q8_0-v3.asmbin): shows a 5 s menu.
 KERNEL2="${KERNEL2:-}"
 MODEL2="${MODEL2:-}"
-UNAME_S="$(uname -s)"
 
 if [[ ! -f "$KERNEL_ELF" ]]; then
     echo "error: kernel not found: $KERNEL_ELF" >&2
@@ -100,6 +99,10 @@ EOF
 
 # Create standalone GRUB EFI binary with embedded grub.cfg
 GRUB_MKSTANDALONE="$(command -v grub-mkstandalone || command -v x86_64-elf-grub-mkstandalone || true)"
+if [[ ! -f "$GRUB_MKSTANDALONE" ]]; then
+    echo "error: grub_mkstandalone not found: $GRUB_MKSTANDALONE" >&2
+    exit 1
+fi
 "$GRUB_MKSTANDALONE" \
     -O x86_64-efi \
     -o "$WORK_DIR/efi_tree/EFI/BOOT/BOOTX64.EFI" \
