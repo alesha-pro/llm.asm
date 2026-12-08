@@ -563,3 +563,332 @@ ai_printf:
     add   sp, sp, #1120
     ret
     .size ai_printf, .-ai_printf
+
+/* ===========================================================================
+ * BATCH B3 — SECTION 2 text layer (src/zapp_ai.asm:658-981)
+ *   skip_think_and_fence, clean_uasm_line, extract_uasm_clean,
+ *   text_starts_with_patch
+ *
+ * These are `static` on x86; they are .globl here only so the kernel test
+ * harness can drive them directly.  Intermediate labels from the source are
+ * reproduced rather than merged away: RETRO #306 (batch B2) was exactly a
+ * dropped intermediate label silently skipping required setup.
+ *
+ * The marker strings come from tok.inc, auto-extracted from the x86 .rodata,
+ * because a hand-typed "<|im_start|>" in the first draft of these tests was
+ * actually 12 bytes and silently turned every think-block case into a no-op.
+ * ========================================================================= */
+
+    .section .rodata
+    .include "tok.inc"
+    .text
+
+/* skip ' ', '\t', '\r', '\n' — the x86 four-cmp chain, fall-through on miss
+ * so back-to-back expansions never reference a stale numeric label. */
+    .macro WSIP r
+9:  ldrb  w9, [\r]
+    cmp   w9, #0x20
+    b.eq  8f
+    cmp   w9, #9
+    b.eq  8f
+    cmp   w9, #13
+    b.eq  8f
+    cmp   w9, #10
+    b.ne  7f
+8:  add   \r, \r, #1
+    b     9b
+7:
+    .endm
+
+/* ---------------------------------------------------------------------------
+ * const char *skip_think_and_fence(const char *raw, bool *unclosed)
+ * x86 :670.  rdi,rsi -> x0,x1 ; rax -> x0.
+ * Role map: r12->x19 p, r13->x20 unclosed, rbx->x21 scan.
+ * ------------------------------------------------------------------------- */
+    .globl skip_think_and_fence
+    .type  skip_think_and_fence, @function
+skip_think_and_fence:
+    stp   x19, x20, [sp, #-16]!
+    stp   x21, x30, [sp, #-16]!
+    mov   x19, x0
+    mov   x20, x1
+    cbz   x20, .Lstf_noclr
+    strb  wzr, [x20]                   /* *unclosed = false */
+.Lstf_noclr:
+    cbnz  x19, .Lstf_ws1
+    adrp  x0, str_empty                /* NULL input: the x86 returns the empty
+                                        * literal, not NULL */
+    add   x0, x0, :lo12:str_empty
+    b     .Lstf_ret
+.Lstf_ws1:
+    WSIP  x19
+    mov   x0, x19                      /* the x86 reloads rdi: w0 holds a byte
+                                        * from the whitespace scan */
+    adrp  x1, str_think_open
+    add   x1, x1, :lo12:str_think_open
+    mov   x2, #7
+    bl    zapp_strncmp
+    cbnz  w0, .Lstf_ws2
+    add   x21, x19, #7                 /* end = p + 7 */
+.Lstf_find:
+    ldrb  w0, [x21]
+    cbz   w0, .Lstf_unclosed
+    mov   x0, x21                      /* the x86 `mov rdi, rbx` */
+    adrp  x1, str_think_close
+    add   x1, x1, :lo12:str_think_close
+    mov   x2, #8
+    bl    zapp_strncmp
+    cbz   w0, .Lstf_found
+    add   x21, x21, #1
+    b     .Lstf_find
+.Lstf_found:
+    add   x19, x21, #8                 /* p = end + 8 */
+    b     .Lstf_ws2
+.Lstf_unclosed:
+    cbz   x20, .Lstf_retp
+    mov   w0, #1
+    strb  w0, [x20]
+    b     .Lstf_retp                   /* returns p, NOT the scan end */
+.Lstf_ws2:
+    WSIP  x19
+.Lstf_fence:
+    ldrb  w0, [x19]
+    cmp   w0, #0x60                    /* '`' */
+    b.ne  .Lstf_retp
+    ldrb  w0, [x19, #1]
+    cmp   w0, #0x60
+    b.ne  .Lstf_retp
+    ldrb  w0, [x19, #2]
+    cmp   w0, #0x60
+    b.ne  .Lstf_retp
+.Lstf_feol:
+    ldrb  w0, [x19]
+    cbz   w0, .Lstf_retp
+    cmp   w0, #10
+    b.eq  .Lstf_fnl
+    add   x19, x19, #1
+    b     .Lstf_feol
+.Lstf_fnl:
+    add   x19, x19, #1
+.Lstf_retp:
+    mov   x0, x19
+.Lstf_ret:
+    ldp   x21, x30, [sp], #16
+    ldp   x19, x20, [sp], #16
+    ret
+    .size skip_think_and_fence, .-skip_think_and_fence
+
+/* ---------------------------------------------------------------------------
+ * bool clean_uasm_line(const char *ls, const char *le,
+ *                      const char **out_ls, const char **out_le)
+ * x86 :774.  rdi,rsi,rdx,rcx -> x0,x1,x2,x3 ; eax -> w0.
+ * Leaf: only scratch registers, nothing to preserve.
+ * ------------------------------------------------------------------------- */
+    .globl clean_uasm_line
+    .type  clean_uasm_line, @function
+clean_uasm_line:
+    mov   x8, x0                       /* q = ls */
+.Lcul_semi:
+    cmp   x8, x1
+    b.hs  .Lcul_left
+    ldrb  w9, [x8]
+    cmp   w9, #0x3b                    /* ';' */
+    b.eq  .Lcul_found
+    add   x8, x8, #1
+    b     .Lcul_semi
+.Lcul_found:
+    mov   x1, x8                       /* le = q */
+.Lcul_left:
+    cmp   x0, x1
+    b.hs  .Lcul_false
+    ldrb  w9, [x0]
+    cmp   w9, #0x20
+    b.eq  .Lcul_tl
+    cmp   w9, #9
+    b.eq  .Lcul_tl
+    cmp   w9, #13                      /* '\r' */
+    b.ne  .Lcul_right
+.Lcul_tl:
+    add   x0, x0, #1
+    b     .Lcul_left
+.Lcul_right:
+    cmp   x1, x0
+    b.ls  .Lcul_false
+    ldrb  w9, [x1, #-1]
+    cmp   w9, #0x20
+    b.eq  .Lcul_tr
+    cmp   w9, #9
+    b.eq  .Lcul_tr
+    cmp   w9, #13
+    b.ne  .Lcul_comment
+.Lcul_tr:
+    sub   x1, x1, #1
+    b     .Lcul_right
+.Lcul_comment:
+    cmp   x0, x1
+    b.hs  .Lcul_false
+    ldrb  w9, [x0]
+    cmp   w9, #0x23                    /* '#' */
+    b.eq  .Lcul_false
+    cmp   w9, #0x2f                    /* '/' */
+    b.ne  .Lcul_ok
+    add   x8, x0, #1
+    cmp   x8, x1
+    b.hs  .Lcul_ok
+    ldrb  w9, [x0, #1]
+    cmp   w9, #0x2f
+    b.eq  .Lcul_false
+.Lcul_ok:
+    str   x0, [x2]
+    str   x1, [x3]
+    mov   w0, #1
+    ret
+.Lcul_false:
+    mov   w0, wzr
+    ret
+    .size clean_uasm_line, .-clean_uasm_line
+
+/* ---------------------------------------------------------------------------
+ * int extract_uasm_clean(const char *raw, char *dst, int cap)
+ * x86 :842.  rdi,rsi,edx -> x0,x1,w2 ; eax -> w0.
+ * r12->x23 dst, r13d->w24 cap, r14->x19 p, r15d->w20 out,
+ * [rsp]=cls->[sp], [rsp+8]=cle->[sp,#8] (held in x21/x22 after the call),
+ * rdi=ls->x25, rsi=le->x26, rbx=llen->w25.
+ * ------------------------------------------------------------------------- */
+    .globl extract_uasm_clean
+    .type  extract_uasm_clean, @function
+extract_uasm_clean:
+    sub   sp, sp, #96
+    stp   x19, x20, [sp, #16]
+    stp   x21, x22, [sp, #32]
+    stp   x23, x24, [sp, #48]
+    stp   x25, x26, [sp, #64]
+    str   x30, [sp, #80]
+    mov   x23, x1                      /* dst */
+    mov   w24, w2                      /* cap */
+    mov   x1, xzr                      /* unclosed = NULL */
+    bl    skip_think_and_fence
+    mov   x19, x0                      /* p */
+    mov   w20, wzr                     /* out = 0 */
+.Lxc_loop:
+    ldrb  w0, [x19]
+    cbz   w0, .Lxc_done
+    add   w0, w20, #2
+    cmp   w0, w24
+    b.ge  .Lxc_done                    /* signed, as the x86 jge */
+    ldrb  w0, [x19]
+    cmp   w0, #0x60
+    b.ne  .Lxc_eol
+    ldrb  w0, [x19, #1]
+    cmp   w0, #0x60
+    b.ne  .Lxc_eol
+    ldrb  w0, [x19, #2]
+    cmp   w0, #0x60
+    b.eq  .Lxc_done
+.Lxc_eol:
+    mov   x25, x19                     /* ls = p */
+.Lxc_eolp:
+    ldrb  w0, [x19]
+    cbz   w0, .Lxc_got
+    cmp   w0, #10
+    b.eq  .Lxc_got
+    add   x19, x19, #1
+    b     .Lxc_eolp
+.Lxc_got:
+    mov   x26, x19                     /* le = p */
+    ldrb  w0, [x19]
+    cmp   w0, #10
+    b.ne  .Lxc_clean
+    add   x19, x19, #1
+.Lxc_clean:
+    mov   x0, x25
+    mov   x1, x26
+    mov   x2, sp
+    add   x3, sp, #8
+    bl    clean_uasm_line
+    cbz   w0, .Lxc_loop
+    ldp   x21, x22, [sp]               /* cls, cle */
+    add   x4, x21, #2                  /* closing fence? */
+    cmp   x4, x22
+    b.hs  .Lxc_copy
+    ldrb  w0, [x21]
+    cmp   w0, #0x60
+    b.ne  .Lxc_copy
+    ldrb  w0, [x21, #1]
+    cmp   w0, #0x60
+    b.ne  .Lxc_copy
+    ldrb  w0, [x21, #2]
+    cmp   w0, #0x60
+    b.ne  .Lxc_copy
+    b     .Lxc_done
+.Lxc_copy:
+    sub   x4, x22, x21
+    mov   w25, w4                      /* llen */
+    add   w0, w20, w25
+    add   w0, w0, #2
+    cmp   w0, w24
+    b.ge  .Lxc_done
+    add   x0, x23, x20
+    mov   x1, x21
+    mov   x2, x4
+    bl    zapp_memcpy
+    add   w20, w20, w25
+    mov   w0, #10
+    strb  w0, [x23, x20]
+    add   w20, w20, #1
+    b     .Lxc_loop
+.Lxc_done:
+    mov   w0, wzr
+    strb  w0, [x23, x20]
+    mov   w0, w20
+    ldr   x30, [sp, #80]
+    ldp   x25, x26, [sp, #64]
+    ldp   x23, x24, [sp, #48]
+    ldp   x21, x22, [sp, #32]
+    ldp   x19, x20, [sp, #16]
+    add   sp, sp, #96
+    ret
+    .size extract_uasm_clean, .-extract_uasm_clean
+
+/* ---------------------------------------------------------------------------
+ * bool text_starts_with_patch(const char *raw)     x86 :938
+ * rdi -> x0 ; eax -> w0
+ * ------------------------------------------------------------------------- */
+    .globl text_starts_with_patch
+    .type  text_starts_with_patch, @function
+text_starts_with_patch:
+    sub   sp, sp, #32
+    str   x19, [sp, #16]
+    str   x30, [sp, #24]
+    strb  wzr, [sp]                    /* local bool unclosed */
+    mov   x1, sp
+    bl    skip_think_and_fence
+    mov   x19, x0                      /* park the pointer first: unlike the
+                                        * x86 `cmp byte [rsp],0`, loading the
+                                        * flag on A64 goes through a register
+                                        * and would kill the return value */
+    ldrb  w0, [sp]
+    cbnz  w0, .Ltsp_false
+    WSIP  x19
+    mov   x0, x19                      /* the x86 reloads rdi */
+    adrp  x1, str_patch_kw
+    add   x1, x1, :lo12:str_patch_kw
+    mov   x2, #5
+    bl    zapp_strncmp
+    cbnz  w0, .Ltsp_false
+    ldrb  w0, [x19, #5]
+    cmp   w0, #0x20
+    b.eq  .Ltsp_true
+    cmp   w0, #9
+    b.eq  .Ltsp_true
+.Ltsp_false:
+    mov   w0, wzr
+    b     .Ltsp_ret
+.Ltsp_true:
+    mov   w0, #1
+.Ltsp_ret:
+    ldr   x19, [sp, #16]
+    ldr   x30, [sp, #24]
+    add   sp, sp, #32
+    ret
+    .size text_starts_with_patch, .-text_starts_with_patch

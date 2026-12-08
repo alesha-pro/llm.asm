@@ -37,3 +37,7 @@ run: qemu-run
 
 clean:
 	rm -f *.o kernel.elf
+
+# header dependencies (data files included by the .S sources)
+kernel.o: ucase.inc
+zapp_ai.o: tok.inc
