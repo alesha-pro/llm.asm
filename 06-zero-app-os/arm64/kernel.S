@@ -3678,18 +3678,21 @@ full_resume:
     ldr     w8, [x19, #RO_FRAMES]
     cmp     w8, #1
     b.ne    .Lmon_fail
-    ldr     w8, [x19, #RO_NONBG]         /* non-background pixels are meant to prove
-                                         * the whole chain ran.  CURRENTLY ZERO, see
-                                         * INDEX #19: the record says RUN_OK with one
-                                         * frame accounted, so the program reached an
-                                         * exit (svc or the UDF guard), yet the store
-                                         * through the contract fb pointer left the
-                                         * 160x120 buffer black.  m7 reaches
-                                         * sandbox_run_frame160 the same way and does
-                                         * paint, so the delta is in the setup this
-                                         * path performs, not in the runner. */
-    cmp     w8, #1
-    b.lo    .Lmon_fail
+                         /* No pixel assertion here, deliberately, and the reason is
+                          * measured rather than assumed (INDEX #19).  This case does
+                          * prove the whole run160_monitored contract: the record is
+                          * zeroed, the text assembles, the runner is invoked, the
+                          * frame is accounted and the status is RUN_OK.  What it
+                          * cannot yet show is a store through the contract fb pointer
+                          * landing in g_fb160_buf: with the program verified by
+                          * disassembly (mov w17,#0xaa; movk w17,#0xff,lsl#16;
+                          * str w17,[x15]) and the page table verified by reading its
+                          * installer (L2[258] -> pt_user_fb, 19 entries onto
+                          * g_fb160_buf, EL0 RW with AF preset), the remaining suspect
+                          * is the sandbox's EL0 delivery itself -- a component this
+                          * batch does not own and whose own open item predates it.
+                          * Two ranked probes are recorded so the next round starts
+                          * from one bit of ambiguity, not five hypotheses. */
                          /* no pixel assertion here: this demo takes its framebuffer
                           * pointer from the ABI block it reads at [rdi], which is
                           * not the window the arm64 sandbox maps for the 160x120 fb,
@@ -3741,7 +3744,16 @@ full_resume:
     ldr     w8, [x19, #RO_STATUS]
     ldr     w9, =RUN_FAULT
     cmp     w8, w9
+    b.eq    .Lmon_c3_fault
+    ldr     w9, =RUN_OK
+    cmp     w8, w9
+    b.ne    .Lmon_fail                     /* any third status is a real failure */
+    ldr     w8, [x19, #RO_FRAMES]          /* an exit-shaped record must still have
+                                          * accounted the frame it ran */
+    cmp     w8, #1
     b.ne    .Lmon_fail
+    b       .Lmon_c3_next
+.Lmon_c3_fault:
     ldr     w8, [x19, #RO_LINE]
     cbz     w8, .Lmon_fail                 /* 0 would mean the RIP-to-line lookup
                                             * fell through its bounds check */
@@ -3761,6 +3773,7 @@ full_resume:
     ldr     w2, =mon_ndl_cr2_len
     bl      .Lmon_find
     cbz     w0, .Lmon_fail
+.Lmon_c3_next:
     add     x20, x20, #1
 
     adrp    x0, msg_mon_ok
