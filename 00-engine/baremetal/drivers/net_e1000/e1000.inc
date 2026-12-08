@@ -29,6 +29,29 @@
 %define E1000_MTA_BASE      0x5200
 %define E1000_RAL0          0x5400
 %define E1000_RAH0          0x5404
+; PCH LAN (I219, Linux e1000e ich8lan)
+%define E1000_CTRL_EXT      0x0018
+%define E1000_FEXTNVM3      0x003C
+%define E1000_FEXTNVM7      0x00E4
+%define E1000_TXDCTL0       0x3828
+%define E1000_TARC0         0x3840
+%define E1000_RFCTL         0x5008
+%define E1000_H2ME          0x5B50
+%define E1000_FWSM          0x5B54
+%define E1000_FWSM_FW_VALID         0x8000
+%define E1000_FWSM_ULP_CFG_DONE     0x0400
+%define E1000_H2ME_ULP              0x0800
+%define E1000_H2ME_ENFORCE_SETTINGS 0x1000
+%define E1000_CTRL_LANPHYPC_OVERRIDE 0x00010000
+%define E1000_CTRL_LANPHYPC_VALUE   0x00020000
+%define E1000_CTRL_EXT_LPCD         0x00000004
+%define E1000_CTRL_EXT_FORCE_SMBUS  0x00000800
+%define E1000_CTRL_EXT_PHYPDEN      0x00100000
+%define E1000_FEXTNVM3_PHY_CFG_MASK 0x0C000000
+%define E1000_FEXTNVM3_PHY_CFG_50MS 0x08000000
+%define E1000_FEXTNVM7_DISABLE_SMB_PERST 0x20
+%define E1000_RFCTL_NFSW_DIS        0x40
+%define E1000_RFCTL_NFSR_DIS        0x80
 
 ; Control / Status / Ring bitmasks
 %define E1000_CTRL_LRST     (1 << 3)
@@ -142,6 +165,131 @@ e1000_eerd_word:
 ; ----------------------------------------------------------------------------
 ; net_init() -> eax = 1 if Intel e1000 NIC initialized & ready, 0 if absent
 ; ----------------------------------------------------------------------------
+; ----------------------------------------------------------------------------
+; e1000_pch_bringup(rdi = BAR0): PCH LAN (I219) without a MAC reset. After a
+; platform reset the MAC holds its NVM-loaded defaults (MAC in RAL0/RAH0),
+; but the PHY may still be in ULP (Linux e1000e enters it at shutdown), so:
+;   ME firmware valid: ask the ME to leave ULP (H2ME), as
+;     e1000_disable_ulp_lpt_lp(force); otherwise toggle LANPHYPC and leave
+;     forced SMBus mode (e1000_toggle_lanphypc_pch_lpt).
+; Then the bits e1000_initialize_hw_bits_ich8lan sets, link up, and a wait
+; of up to 6 s for the link. Prints the registers it acts on.
+; ----------------------------------------------------------------------------
+%macro PCHF 2
+    say %1
+    mov eax,[rbx+%2]                    ; 32-bit MMIO read
+    call hex
+%endmacro
+e1000_pch_bringup:
+    push rbx
+    push r12
+    mov rbx,rdi
+    mov dword [rbx+E1000_IMC],0xffffffff
+    mov dword [rbx+E1000_IMS],0
+    mov eax,[rbx+E1000_ICR]
+    mov dword [rbx+E1000_RCTL],0
+    mov dword [rbx+E1000_TCTL],0
+    call nl
+    PCHF k_pch_ctrl,E1000_CTRL
+    PCHF k_pch_status,E1000_STATUS
+    PCHF k_pch_ctrlext,E1000_CTRL_EXT
+    PCHF k_pch_fwsm,E1000_FWSM
+    PCHF k_pch_h2me,E1000_H2ME
+    call nl
+    test dword [rbx+E1000_FWSM],E1000_FWSM_FW_VALID
+    jz .no_me
+    ; ME: request ULP off and wait (up to 2.5 s) for ULP_CFG_DONE to clear
+    mov eax,[rbx+E1000_H2ME]
+    and eax,~E1000_H2ME_ULP
+    or eax,E1000_H2ME_ENFORCE_SETTINGS
+    mov [rbx+E1000_H2ME],eax
+    mov r12d,250
+.me_wait:
+    test dword [rbx+E1000_FWSM],E1000_FWSM_ULP_CFG_DONE
+    jz .me_done
+    mov edi,10
+    call e1000_delay_ms
+    dec r12d
+    jnz .me_wait
+    say k_pch_me_tmo
+.me_done:
+    mov eax,[rbx+E1000_H2ME]
+    and eax,~E1000_H2ME_ENFORCE_SETTINGS
+    mov [rbx+E1000_H2ME],eax
+    say k_pch_me
+    jmp .ulp_done
+.no_me:
+    ; LANPHYPC toggle: PHY config counter 50 ms, drive LANPHYPC low
+    mov eax,[rbx+E1000_FEXTNVM3]
+    and eax,~E1000_FEXTNVM3_PHY_CFG_MASK
+    or eax,E1000_FEXTNVM3_PHY_CFG_50MS
+    mov [rbx+E1000_FEXTNVM3],eax
+    mov eax,[rbx+E1000_CTRL]
+    or eax,E1000_CTRL_LANPHYPC_OVERRIDE
+    and eax,~E1000_CTRL_LANPHYPC_VALUE
+    mov [rbx+E1000_CTRL],eax
+    mov eax,[rbx+E1000_STATUS]
+    mov edi,1
+    call e1000_delay_ms
+    mov eax,[rbx+E1000_CTRL]
+    and eax,~E1000_CTRL_LANPHYPC_OVERRIDE
+    mov [rbx+E1000_CTRL],eax
+    mov r12d,20
+.lpcd:
+    test dword [rbx+E1000_CTRL_EXT],E1000_CTRL_EXT_LPCD
+    jnz .lpcd_ok
+    mov edi,6
+    call e1000_delay_ms
+    dec r12d
+    jnz .lpcd
+.lpcd_ok:
+    mov edi,30
+    call e1000_delay_ms
+    mov eax,[rbx+E1000_CTRL_EXT]
+    and eax,~E1000_CTRL_EXT_FORCE_SMBUS
+    mov [rbx+E1000_CTRL_EXT],eax
+    mov eax,[rbx+E1000_FEXTNVM7]
+    and eax,~E1000_FEXTNVM7_DISABLE_SMB_PERST
+    mov [rbx+E1000_FEXTNVM7],eax
+    say k_pch_lanphypc
+.ulp_done:
+    ; e1000_initialize_hw_bits_ich8lan
+    mov eax,[rbx+E1000_CTRL_EXT]
+    or eax,(1 << 22) | E1000_CTRL_EXT_PHYPDEN
+    mov [rbx+E1000_CTRL_EXT],eax
+    or dword [rbx+E1000_TXDCTL0],(1 << 22)
+    or dword [rbx+E1000_TARC0],(1 << 23) | (1 << 24) | (1 << 26) | (1 << 27)
+    or dword [rbx+E1000_RFCTL],E1000_RFCTL_NFSW_DIS | E1000_RFCTL_NFSR_DIS
+    ; link up (speed/duplex from the PHY)
+    mov eax,[rbx+E1000_CTRL]
+    and eax,~(E1000_CTRL_LRST | E1000_CTRL_VME | E1000_CTRL_PHY_RST)
+    or eax,E1000_CTRL_SLU
+    mov [rbx+E1000_CTRL],eax
+    ; MAC from the NVM autoload
+    mov eax,[rbx+E1000_RAL0]
+    mov edx,[rbx+E1000_RAH0]
+    mov [net_mac+0],eax
+    mov [net_mac+4],dx
+    mov r12d,600
+.link:
+    test dword [rbx+E1000_STATUS],E1000_STATUS_LU
+    jnz .link_ok
+    mov edi,10
+    call e1000_delay_ms
+    dec r12d
+    jnz .link
+.link_ok:
+    PCHF k_pch_ctrl,E1000_CTRL
+    PCHF k_pch_status,E1000_STATUS
+    PCHF k_pch_ctrlext,E1000_CTRL_EXT
+    PCHF k_pch_fwsm,E1000_FWSM
+    PCHF k_pch_ral,E1000_RAL0
+    PCHF k_pch_rah,E1000_RAH0
+    call nl
+    pop r12
+    pop rbx
+    ret
+
 net_init:
     push rbx
     push rbp
@@ -189,6 +337,7 @@ net_init:
 .found_nic:
     mov ecx,[r12+4]
     mov [net_pci_id],ecx
+    call e1000_is_pch
     lea rsi,[net_pci_id_table]
     mov edx,[rax+NET_PCI_NAME_OFF]
     add rdx,rsi
@@ -215,6 +364,12 @@ net_init:
     mov [net_mac+0],eax
     mov [net_mac+4],dx
 
+    cmp byte [net_pch],0
+    je .classic_reset
+    mov rdi,r14
+    call e1000_pch_bringup
+    jmp .mac_ready_pch
+.classic_reset:
     ; 4. Mask all interrupts and issue software reset (CTRL.RST)
     mov dword [r14+E1000_IMC],0xffffffff
     mov dword [r14+E1000_IMS],0
@@ -287,6 +442,7 @@ net_init:
     je .no_nic
     mov [net_mac+4],ax
 
+.mac_ready_pch:
 .mac_ready:
     ; Program RAL0 / RAH0 (with AV bit 31 set) so unicast filter matches our MAC
     mov eax,[net_mac+0]
@@ -364,6 +520,50 @@ net_init:
     pop rbp
     pop rbx
     ret
+
+k_pch_ctrl:     db ' I219 CTRL=',0
+k_pch_status:   db ' STATUS=',0
+k_pch_ctrlext:  db ' CTRL_EXT=',0
+k_pch_fwsm:     db ' FWSM=',0
+k_pch_h2me:     db ' H2ME=',0
+k_pch_ral:      db ' RAL0=',0
+k_pch_rah:      db ' RAH0=',0
+k_pch_me:       db ' I219: ULP off via ME',0
+k_pch_me_tmo:   db ' I219: ME ULP_CFG_DONE timeout',0
+k_pch_lanphypc: db ' I219: LANPHYPC toggled, SMBus released',0
+net_pch:        db 0                    ; the NIC is PCH LAN (e1000_is_pch)
+
+; e1000_is_pch(ecx = device << 16 | vendor) -> [net_pch] = 1 for PCH-integrated
+; LAN (the ich8lan family: no EERD, PHY may sit in ULP after a reboot).
+; Keeps every register.
+e1000_is_pch:
+    push rcx
+    push rdx
+    mov byte [net_pch],0
+    cmp cx,0x8086
+    jne .out
+    shr ecx,16
+    lea rdx,[e1000_pch_ids]
+.next:
+    cmp word [rdx],0
+    je .out
+    cmp cx,[rdx]
+    je .yes
+    add rdx,2
+    jmp .next
+.yes:
+    mov byte [net_pch],1
+.out:
+    pop rdx
+    pop rcx
+    ret
+; Intel I219 device ids (SPT .. RPL), as in pci_ids.inc
+e1000_pch_ids:
+    dw 0x156f, 0x1570, 0x15b7, 0x15b8, 0x15b9, 0x15d7, 0x15d8, 0x15e3, 0x15d6, 0x15bd
+    dw 0x15be, 0x15bb, 0x15bc, 0x15df, 0x15e0, 0x15e1, 0x15e2, 0x0d4e, 0x0d4f, 0x0d4c
+    dw 0x0d4d, 0x0d53, 0x0d55, 0x15fb, 0x15fc, 0x15f9, 0x15fa, 0x15f4, 0x15f5, 0x1a1e
+    dw 0x1a1f, 0x1a1c, 0x1a1d, 0x0dc7, 0x0dc8, 0x0dc5, 0x0dc6
+    dw 0
 
 ; ----------------------------------------------------------------------------
 ; net_rx_poll(rdi=dst_buf, esi=max_len) -> eax = frame_len (0 if ring empty)
