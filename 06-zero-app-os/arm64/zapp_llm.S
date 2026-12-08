@@ -2601,3 +2601,51 @@ zapp_llm_decode_piece:
     ldp     x29, x30, [sp], #32
     ret
     .size zapp_llm_decode_piece, .-zapp_llm_decode_piece
+
+/* ============================================================================
+ * bool has_closing_fence(const char *buf x0, uint32 len w1) -> w0
+ * x86 src/zapp_llm.asm:2027, 1:1 over its 25 instructions.  A leaf with no calls and
+ * no callee-saved registers touched, so it needs no frame at all.
+ *
+ * It looks for three backticks within the last 32 bytes of the buffer, which is how
+ * the streaming decoder decides a code block has been closed.  Two points where a
+ * "cleaner" translation would have changed behaviour:
+ *   * the scan window starts at len-32 for long buffers and at 0 for shorter ones,
+ *     and the loop leaves with 0 rather than wrapping when it reaches the end -- the
+ *     source's own exit target is .no_fence, not .next.
+ *   * x86 keeps the index in eax and the pointer in rdi, which are independent; in
+ *     A64 w0 is the low half of x0, so the index lives in w3 and only the result
+ *     lands in w0.  Reusing w0 for the index would silently truncate the pointer.
+ */
+    .globl has_closing_fence
+has_closing_fence:
+    cmp     w1, #12                     /* too short to hold a fence plus context */
+    b.lt    .Lhf_no
+    mov     w3, wzr                     /* scan start */
+    cmp     w1, #32
+    b.le    .Lhf_lp
+    sub     w3, w1, #32                 /* long buffer: only the tail matters */
+.Lhf_lp:
+    add     w2, w3, #2
+    cmp     w2, w1
+    b.hs    .Lhf_no                     /* three bytes would not fit: give up, as the
+                                         * source does -- see the note above */
+    add     x2, x0, w3, uxtw
+    ldrb    w4, [x2]                    /* in bounds: start+2 <= len-1 */
+    cmp     w4, #0x60                   /* backtick */
+    b.ne    .Lhf_next
+    ldrb    w4, [x2, #1]
+    cmp     w4, #0x60
+    b.ne    .Lhf_next
+    ldrb    w4, [x2, #2]
+    cmp     w4, #0x60
+    b.ne    .Lhf_next
+    mov     w0, #1
+    ret
+.Lhf_next:
+    add     w3, w3, #1
+    b       .Lhf_lp
+.Lhf_no:
+    mov     w0, wzr
+    ret
+    .size has_closing_fence, .-has_closing_fence
