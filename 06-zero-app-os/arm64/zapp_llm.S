@@ -2309,7 +2309,32 @@ decode_attn_run:
     stp     x25, x26, [sp, #48]
     stp     x27, x28, [sp, #64]
     stp     x29, x30, [sp, #80]
-    sub     sp, sp, #224
+    /* Frame 416: x19-x29 + x30 (96) + scratch (320).
+     *
+     * v8-v11 are saved because check_abi has flagged this function writing v8 and
+     * v10 without preserving them since round 59 (fact #323).  AAPCS64 makes
+     * v8-v15 callee-saved; the x86 original got away with it because ymm8-ymm15
+     * are not preserved across a call either and nothing here held a live value
+     * across the call on that side.
+     *
+     * THE SECOND PAIR MUST FIT INSIDE THE FRAME.  An STP of two Q registers writes
+     * 32 bytes, so a slot at offset N needs N + 32 <= frame_size.  The first attempt
+     * used a 256-byte frame with slots at 224 and 240 -- 240 + 32 = 272, sixteen
+     * bytes past the end -- and a later probe used 288 with the second pair at 272,
+     * which is 304.  Both ran 22/40 with a panic.  Because the arithmetic looked
+     * right and the frame was the stated size, reading the code said the fix was
+     * correct every time; only the run disagreed.
+     *
+     * An intermediate theory blamed 32-byte alignment, on the evidence that 256
+     * worked and 272 did not.  That was wrong, and pack_x_worker is the counterexample
+     * that should have killed it: its slots are at 96, 112, 128 and 144, so two of
+     * the four are 16-mod-32 and all four run fine, because 144 + 32 = 176 fits in
+     * its 224-byte frame.  The variable was never alignment; it was whether the
+     * store stayed inside the allocation.  288 + 32 = 320 is exactly the frame, so
+     * this fits with no margin. */
+    sub     sp, sp, #320
+    stp     q8, q9, [sp, #256]
+    stp     q10, q11, [sp, #288]
     mov     x19, x0                     /* st */
     mov     w20, w1                     /* layer */
     mov     w21, w2                     /* pos */
@@ -2483,7 +2508,9 @@ decode_attn_run:
     cmp     x23, #2
     b.lt    .Ldar_kvh
 .Ldar_done:
-    add     sp, sp, #224
+    ldp     q10, q11, [sp, #288]
+    ldp     q8, q9, [sp, #256]
+    add     sp, sp, #320
     ldp     x29, x30, [sp, #80]
     ldp     x27, x28, [sp, #64]
     ldp     x25, x26, [sp, #48]
