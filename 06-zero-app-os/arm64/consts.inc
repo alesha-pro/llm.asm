@@ -55,7 +55,13 @@
     .set VBE_DISPI_DISABLED, 0
     .set VBE_DISPI_ENABLED, 1
     .set VBE_DISPI_LFB_ENABLED, 64
+    .set FB_WIDTH, 1024
+    .set FB_HEIGHT, 768
     .set FB_BPP, 32
+    .set FB_STRIDE, 4096
+    .set HUD_ROWS, 32
+    .set APP_FB_WIDTH, 1024
+    .set APP_FB_HEIGHT, 736
     .set APP_FB_PAGES, 736
     .set USER_ABI_VA, 268435456
     .set USER_INPUT_VA, 268435520
@@ -82,6 +88,15 @@
     .set ABI_INPUT_PTR, 24
     .set ABI_FB_WIDTH, 32
     .set ABI_FB_HEIGHT, 36
+    .set INP_MOUSE_X, 0
+    .set INP_MOUSE_Y, 4
+    .set INP_MOUSE_DX, 8
+    .set INP_MOUSE_DY, 12
+    .set INP_MOUSE_BUTTONS, 16
+    .set INP_LAST_KEY, 20
+    .set INP_LAST_SCANCODE, 24
+    .set INP_KEY_SEQ, 28
+    .set INP_KEYS, 32
     .set SB_REASON_EXIT, 0
     .set SB_REASON_FAULT, 1
     .set SB_REASON_TIMEOUT, 2
@@ -108,12 +123,28 @@
     .set CMDLINE_BUF_SIZE, 1024
     .set LINE_BUF_SIZE, 512
     .set ASM_SRC_MAX, 32768
+    .set FB160_WIDTH, 160
+    .set FB160_HEIGHT, 120
+    .set FB160_STRIDE, 640
     .set FB160_BYTES, 76800
     .set FB160_PAGES, 19
     .set FB160_SCALE, 6
+    .set FB160_OFF_X, 32
+    .set FB160_OFF_Y, 40
     .set USER_FB160_VA, 541065216
     .set USER_TRAMP160_VA, 268566544
+    .set FBC_COLS, 124
+    .set FBC_ROWS, 44
+    .set FBC_ORIGIN_X, 12
+    .set FBC_ORIGIN_Y, 40
+    .set SPLIT_COLS, 43
+    .set SPLIT_ROWS, 43
+    .set SPLIT_ORIGIN_X, 8
+    .set SPLIT_ORIGIN_Y, 60
+    .set SPLIT_CLEAR_X, 6
+    .set SPLIT_CLEAR_W, 352
     .set FB160_PIXELS, 19200
+    .set ZAPP_MAX_CPUS, 32
     .set ZAPP_MODEL_PATCH, 1
     .set ZMH_MAGIC, 0
     .set ZMH_TOTAL_USED, 136

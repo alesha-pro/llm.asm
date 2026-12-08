@@ -1961,24 +1961,42 @@ ui_init_split_screen:
 
 /* The state block the pipeline will own, as on x86 (src :171-177): the LLM
  * state plus the model byte count the controls card prints in MiB. */
+    .section .rodata
+    .balign 8
+/* nvdimm_probes (x86 src:1676): five candidate physical addresses for the model,
+ * tried in order when there is no multiboot handoff.  dep_census cannot see this
+ * one -- it is reached by lea, not by call, which is the fourth instance of
+ * fact #458 in this port. */
+    .globl nvdimm_probes
+nvdimm_probes:
+    .quad 0x100000000, 0x140000000, 0x180000000, 0x1C0000000, 0x200000000
+
     .section .bss
     .balign 8
+    .globl g_model_phys
+    .globl g_arena_phys
     .globl g_ai_ready
     .globl g_patch_mode
     .globl g_llm
     .globl g_model_size
+    .globl g_smp_cpus
     .globl g_prompt_buf
     .globl g_gen_raw_buf
     .globl g_uasm_buf
     .globl g_patched_buf
     .globl g_hud_line
-/* x86 src:175-183, same order.  g_patch_mode is the byte run_ai_pipeline tests to
- * choose between patching and rewriting; the buffers are the pipeline's staging
- * area.  Sizes come from consts.inc, not typed here: extract_rodata.py only
- * emitted a name-prefix whitelist, so PROMPT_BUF_SIZE / UASM_BUF_SIZE /
- * HUD_LINE_SIZE never made it into the generated file and this block would have
- * had to hand-type 49152 / 32768 / 256 -- the literal the generator exists to
- * prevent.  The *_SIZE rule added this round is what makes that possible. */
+/* x86 src:172-183, same order.  g_model_phys / g_arena_phys are what zapp_ai_init
+ * records for the model and the arena it picked; g_patch_mode is the byte
+ * run_ai_pipeline tests to choose between patching and rewriting; g_smp_cpus is
+ * the pool size zapp_smp_init returned.  The buffers are the pipeline's staging
+ * area.  Sizes come from consts.inc, not typed here -- extract_rodata.py now emits
+ * every constant the sources define minus the names this tree already claims, so
+ * PROMPT_BUF_SIZE / UASM_BUF_SIZE / HUD_LINE_SIZE arrive on their own instead of
+ * being hand-typed as 49152 / 32768 / 256. */
+g_model_phys:
+    .space 8
+g_arena_phys:
+    .space 8
 g_ai_ready:
     .space 1
 g_patch_mode:
@@ -1988,6 +2006,8 @@ g_llm:
     .space ZLLM_SIZE                      /* ZappLlmState */
 g_model_size:
     .space 8
+g_smp_cpus:
+    .space 4
 g_prompt_buf:
     .space PROMPT_BUF_SIZE
 g_gen_raw_buf:
@@ -4029,3 +4049,327 @@ zapp_ai_print_menu:
     ldp   x29, x30, [sp], #16
     ret
     .size zapp_ai_print_menu, .-zapp_ai_print_menu
+/* ============================================================================
+ * void zapp_ai_init(void)  -- x86 src:2212, 218 source lines
+ *
+ * The last missing dependency of run_ai_pipeline, and the reason kernel.asm calls
+ * it: this is what sets g_ai_ready and g_patch_mode, so without it the pipeline
+ * would take its "AI not loaded" early-out forever.
+ *
+ * x86 role map: r12->x19 found_pa, r13->x20 found_sz, r14->x21 src_tag,
+ *               rbx->x22 i (later active_cpus/quant_name), r15->x23 mods_cnt
+ *               (later the nvdimm_probes pointer).
+ *
+ * Argument counts come from the format strings, per retro #518.  All six
+ * printf-family calls fit inside x0-x7:
+ *   str_ai_found      3 conv -> 4 args      str_ai_hud_ready 4 conv -> 7 args
+ *   str_ai_arena      3 conv -> 5 args      str_ai_ready_msg 2 conv -> 4 args
+ *   str_ai_cores_msg  2 conv -> 4 args      str_ai_patch_msg 0 conv -> 1 arg
+ * so unlike run_ai_pipeline nothing needs a stack argument, and the x86's
+ * `sub rsp, 16` -- which existed only to park the seventh argument -- vanishes.
+ *
+ * PHYS_DIRECT_BASE is 0x80_00000000, over 32 bits, so LOAD_IMM32 would silently
+ * yield zero (fact #524); and it must survive calls while all five callee-saved
+ * registers are already spoken for.  It lives in a frame slot and is reloaded at
+ * each of its four uses.
+ * ==========================================================================*/
+    .globl zapp_ai_init
+    .type  zapp_ai_init, @function
+zapp_ai_init:
+    sub   sp, sp, #96
+    stp   x19, x20, [sp]
+    stp   x21, x22, [sp, #16]
+    stp   x23, x24, [sp, #32]
+    stp   x29, x30, [sp, #48]
+    mov   x29, sp
+
+    movz  x9, #0x0000
+    movk  x9, #0x0080, lsl #32       /* PHYS_DIRECT_BASE = 512 GiB */
+    str   x9, [sp, #72]
+
+    bl    enable_avx2_cpu
+
+    mov   x19, xzr                   /* found_pa */
+    mov   x20, xzr                   /* found_sz */
+    adrp  x21, str_src_none
+    add   x21, x21, :lo12:str_src_none
+
+    /* --- 1. multiboot1 modules --------------------------------------------- */
+    adrp  x8, g_mb_magic
+    add   x8, x8, :lo12:g_mb_magic
+    ldr   w8, [x8]
+    LOAD_IMM32 w9, MB_BOOTLOADER_MAGIC
+    cmp   w8, w9
+    b.ne  .Lai_probe_nvdimm
+    adrp  x8, g_mb_info
+    add   x8, x8, :lo12:g_mb_info
+    ldr   x8, [x8]
+    cbz   x8, .Lai_probe_nvdimm
+    ldr   w9, [x8]
+    tst   w9, #(1 << 3)              /* bit 3: a module list is present */
+    b.eq  .Lai_probe_nvdimm
+
+    ldr   w23, [x8, #20]             /* mods_cnt = mbi[5] */
+    ldr   x22, [x8, #24]             /* mods   = mbi[6], zero-extended */
+    str   wzr, [sp, #64]             /* i */
+
+.Lai_mb_loop:
+    ldr   w9, [sp, #64]
+    cmp   w9, w23
+    b.hs  .Lai_probe_nvdimm
+    lsl   x9, x9, #4                 /* i * 16: Mb1Module is 16 bytes */
+    ldr   w10, [x22, x9]             /* s */
+    /* LDR's register-offset form has no immediate slot, so the +4 goes into the
+     * base rather than the offset */
+    add   x13, x22, x9
+    ldr   w11, [x13, #4]             /* e */
+    add   x12, x10, #4096
+    cmp   x11, x12
+    b.hs  .Lai_mb_next               /* e <= s + 4096 */
+    movz  x12, #0x0000
+    movk  x12, #0x0003, lsl #32      /* MAX_MAPPED_PA = 12 GiB */
+    cmp   x11, x12
+    b.hi  .Lai_mb_next
+
+    ldr   x9, [sp, #72]
+    add   x0, x9, x10
+    adrp  x1, str_zapp_magic
+    add   x1, x1, :lo12:str_zapp_magic
+    mov   w2, #8
+    bl    zapp_strncmp
+    cmp   w0, #0
+    b.ne  .Lai_mb_next
+
+    mov   x19, x10                   /* found_pa = s */
+    sub   x20, x11, x10              /* found_sz = e - s */
+    adrp  x21, str_src_mb
+    add   x21, x21, :lo12:str_src_mb
+    b     .Lai_have_model
+
+.Lai_mb_next:
+    ldr   w9, [sp, #64]
+    add   w9, w9, #1
+    str   w9, [sp, #64]
+    b     .Lai_mb_loop
+
+    /* --- 2. NVDIMM probes --------------------------------------------------- */
+.Lai_probe_nvdimm:
+    cbnz  x19, .Lai_have_model
+    mov   x22, xzr                   /* i */
+    adrp  x23, nvdimm_probes
+    add   x23, x23, :lo12:nvdimm_probes
+
+.Lai_nv_loop:
+    cmp   x22, #5
+    b.ge  .Lai_have_model
+    ldr   x9, [sp, #72]
+    ldr   x10, [x23, x22, lsl #3]
+    add   x0, x9, x10                /* PHYS_DIRECT_BASE + probe */
+    adrp  x1, str_zapp_magic
+    add   x1, x1, :lo12:str_zapp_magic
+    mov   w2, #8
+    bl    zapp_strncmp
+    cmp   w0, #0
+    b.ne  .Lai_nv_next
+
+    ldr   x9, [sp, #72]
+    ldr   x10, [x23, x22, lsl #3]
+    add   x9, x9, x10
+    ldr   x9, [x9, #ZMH_TOTAL_USED]
+    LOAD_IMM32 x10, 1000000
+    cmp   x9, x10
+    b.ls  .Lai_nv_next               /* a header that small is not a model */
+
+    ldr   x10, [x23, x22, lsl #3]
+    mov   x19, x10                   /* found_pa = the probe address */
+    mov   x20, x9                    /* found_sz = total_used */
+    adrp  x21, str_src_nvdimm
+    add   x21, x21, :lo12:str_src_nvdimm
+    b     .Lai_have_model
+.Lai_nv_next:
+    add   x22, x22, #1
+    b     .Lai_nv_loop
+
+    /* --- 3. no model at all ------------------------------------------------- */
+.Lai_have_model:
+    cbnz  x19, .Lai_store
+
+    LOAD_IMM32 w0, 0x00AABBCC
+    bl    fb_console_set_fg
+    adrp  x0, str_ai_no_model
+    add   x0, x0, :lo12:str_ai_no_model
+    bl    ai_printf
+    b     .Lai_ret
+
+.Lai_store:
+    adrp  x8, g_model_phys
+    add   x8, x8, :lo12:g_model_phys
+    str   x19, [x8]
+    adrp  x8, g_model_size
+    add   x8, x8, :lo12:g_model_size
+    str   x20, [x8]
+
+    mov   x0, x19
+    add   x1, x19, x20
+    bl    find_safe_arena_512mb
+    adrp  x8, g_arena_phys
+    add   x8, x8, :lo12:g_arena_phys
+    str   x0, [x8]
+
+    /* zapp_smp_init(PHYS_DIRECT_BASE + arena + AP_STACKS_OFF, ZAPP_MAX_CPUS) */
+    ldr   x9, [sp, #72]
+    ldr   x0, [x8]
+    add   x0, x9, x0
+    LOAD_IMM32 x9, AP_STACKS_OFF     /* 534773760, far past ADD's 12 bits */
+    add   x0, x0, x9
+    mov   w1, #ZAPP_MAX_CPUS
+    bl    zapp_smp_init
+    adrp  x8, g_smp_cpus
+    add   x8, x8, :lo12:g_smp_cpus
+    str   w0, [x8]
+
+    LOAD_IMM32 w0, 0x0055FFAA
+    bl    fb_console_set_fg
+
+    /* str_ai_found: fmt, src_tag, model_phys, model MiB -- four arguments */
+    adrp  x0, str_ai_found
+    add   x0, x0, :lo12:str_ai_found
+    mov   x1, x21
+    adrp  x8, g_model_phys
+    add   x8, x8, :lo12:g_model_phys
+    ldr   x2, [x8]
+    adrp  x8, g_model_size
+    add   x8, x8, :lo12:g_model_size
+    ldr   x3, [x8]
+    lsr   x3, x3, #20
+    bl    ai_printf
+
+    bl    zapp_smp_active_cpus
+    mov   x22, x0                    /* active_cpus: the next adrp pair clobbers x0 */
+    adrp  x0, str_ai_arena
+    add   x0, x0, :lo12:str_ai_arena
+    adrp  x8, g_arena_phys
+    add   x8, x8, :lo12:g_arena_phys
+    ldr   x1, [x8]
+    mov   w2, w22
+    adrp  x8, g_smp_cpus
+    add   x8, x8, :lo12:g_smp_cpus
+    ldr   w3, [x8]
+    bl    ai_printf
+
+    /* zapp_llm_init(&g_llm, PA_TO_DIRECT(model), PA_TO_DIRECT(arena), dispatch) */
+    adrp  x0, g_llm
+    add   x0, x0, :lo12:g_llm
+    ldr   x9, [sp, #72]
+    adrp  x8, g_model_phys
+    add   x8, x8, :lo12:g_model_phys
+    ldr   x10, [x8]
+    add   x1, x9, x10
+    adrp  x8, g_arena_phys
+    add   x8, x8, :lo12:g_arena_phys
+    ldr   x10, [x8]
+    add   x2, x9, x10
+    adrp  x3, zapp_smp_dispatch
+    add   x3, x3, :lo12:zapp_smp_dispatch
+    bl    zapp_llm_init
+    cbz   w0, .Lai_init_fail
+
+.Lai_llm_ok:
+    /* g_patch_mode = (hdr->flags & ZAPP_MODEL_PATCH) != 0 */
+    adrp  x8, g_llm
+    add   x8, x8, :lo12:g_llm
+    ldr   x9, [x8, #ZLLM_HDR]
+    ldr   w9, [x9, #ZMH_FLAGS]
+    and   w9, w9, #ZAPP_MODEL_PATCH
+    cset  w9, ne
+    adrp  x8, g_patch_mode
+    add   x8, x8, :lo12:g_patch_mode
+    strb  w9, [x8]
+
+    adrp  x8, g_ai_ready
+    add   x8, x8, :lo12:g_ai_ready
+    strb  wzr, [x8]
+    mov   w9, #1
+    strb  w9, [x8]
+
+    bl    ui_init_split_screen
+
+    adrp  x0, g_llm
+    add   x0, x0, :lo12:g_llm
+    bl    zapp_llm_quant_name
+    mov   x22, x0                    /* quant_name */
+    bl    zapp_smp_active_cpus
+    mov   x23, x0                    /* active_cpus */
+
+    /* str_ai_hud_ready has four conversions and zapp_snprintf already takes three
+     * fixed arguments: seven in all, which is exactly x0-x6. */
+    adrp  x0, g_hud_line
+    add   x0, x0, :lo12:g_hud_line
+    LOAD_IMM32 w1, HUD_LINE_SIZE
+    adrp  x2, str_ai_hud_ready
+    add   x2, x2, :lo12:str_ai_hud_ready
+    mov   x3, x22
+    mov   w4, w23
+    adrp  x8, g_smp_cpus
+    add   x8, x8, :lo12:g_smp_cpus
+    ldr   w5, [x8]
+    adrp  x8, g_model_size
+    add   x8, x8, :lo12:g_model_size
+    ldr   x6, [x8]
+    lsr   x6, x6, #20
+    bl    zapp_snprintf
+
+    LOAD_IMM32 w0, 0x00123828
+    LOAD_IMM32 w1, 0x0055FFAA
+    adrp  x2, g_hud_line
+    add   x2, x2, :lo12:g_hud_line
+    bl    fb_draw_hud_bar
+
+    LOAD_IMM32 w0, 0x0055FFAA
+    bl    fb_console_set_fg
+
+    adrp  x0, str_ai_ready_msg
+    add   x0, x0, :lo12:str_ai_ready_msg
+    mov   x1, x22
+    adrp  x8, g_model_size
+    add   x8, x8, :lo12:g_model_size
+    ldr   x2, [x8]
+    lsr   x2, x2, #20
+    bl    ai_printf
+
+    adrp  x8, g_patch_mode
+    add   x8, x8, :lo12:g_patch_mode
+    ldrb  w8, [x8]
+    cbz   w8, .Lai_no_patch_banner
+    adrp  x0, str_ai_patch_msg
+    add   x0, x0, :lo12:str_ai_patch_msg
+    bl    ai_printf
+.Lai_no_patch_banner:
+    bl    zapp_smp_active_cpus
+    mov   x22, x0
+    adrp  x0, str_ai_cores_msg
+    add   x0, x0, :lo12:str_ai_cores_msg
+    mov   w1, w22
+    adrp  x8, g_smp_cpus
+    add   x8, x8, :lo12:g_smp_cpus
+    ldr   w2, [x8]
+    bl    ai_printf
+
+    bl    zapp_ai_print_menu
+    b     .Lai_ret
+
+.Lai_init_fail:
+    LOAD_IMM32 w0, 0x00FF5566
+    bl    fb_console_set_fg
+    adrp  x0, str_ai_init_fail
+    add   x0, x0, :lo12:str_ai_init_fail
+    bl    ai_printf
+
+.Lai_ret:
+    ldp   x29, x30, [sp, #48]
+    ldp   x23, x24, [sp, #32]
+    ldp   x21, x22, [sp, #16]
+    ldp   x19, x20, [sp]
+    add   sp, sp, #96
+    ret
+    .size zapp_ai_init, .-zapp_ai_init

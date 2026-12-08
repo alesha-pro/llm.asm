@@ -164,10 +164,15 @@ for root in (OUT, os.path.join(OUT, '..', '..', 'shared', 'arm64')):
                 m = re.match(r'^([A-Za-z_][\w]*):', line)
                 if m:
                     have.add(m.group(1))
-                # a hand-written .set/.equ in the port collides with a generated
-                # .set of the same name, so those names count as taken too
+                # A hand-written .set/.equ only collides with a generated one if
+                # the two end up in the SAME assembly unit.  A .set in a sibling
+                # .S file is unit-local and never conflicts at link time, so
+                # counting it would suppress a constant the port genuinely needs:
+                # ZAPP_MAX_CPUS lives in zapp_smp.S and zapp_ai.S cannot see it,
+                # yet the first version of this filter dropped it (round 102).
+                # .inc files are textually included, so theirs do count.
                 m2 = re.match(r'\s*\.(?:set|equ)\s+([A-Za-z_]\w*)', line)
-                if m2:
+                if m2 and fn.endswith('.inc'):
                     have.add(m2.group(1))
 skipped = [n for n in sorder if n in have]
 sorder = [n for n in sorder if n not in have]
