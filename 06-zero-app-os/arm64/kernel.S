@@ -5301,6 +5301,14 @@ g_line_buf:
 g_ro_mon:
     .space 512
 
+/* Load-bearing, not tidiness: the sandbox maps this buffer with 19 page descriptors
+ * built as `sym + i*4096 | 0x443`, and a page descriptor's output address starts at
+ * bit 12 -- the low 12 bits are flags.  When the 512-byte [mon] test record was
+ * inserted between the alignment directive and this label, the buffer slid to ...b200
+ * and every entry silently lost the offset, so an EL0 paint landed hundreds of bytes
+ * before the buffer without faulting.  Spelled .balign 4096 rather than .align 12,
+ * whose unit is arch-dependent. */
+.balign 4096
 .globl g_fb160_buf                    /* compute_fb160_stats reads it from zapp_ai.o (fact #290, third hit) */
 g_fb160_buf:
     .space 76800                          /* app drawing FB 160x120x32bpp (m4b).
