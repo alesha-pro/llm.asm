@@ -892,3 +892,196 @@ text_starts_with_patch:
     add   sp, sp, #32
     ret
     .size text_starts_with_patch, .-text_starts_with_patch
+
+/* ---------------------------------------------------------------------------
+ * bool parse_patch_header(const char *ls, const char *le,
+ *                         int *out_start, int *out_end)   x86 :987
+ * rdi,rsi,rdx,rcx -> x0,x1,x2,x3 ; eax -> w0
+ * r12->x19 ls, r13->x20 le, r14->x21 out_start, r15->x22 out_end,
+ * rbx->x23 q, r8d->w24 s, r9d->w25 e.
+ * The magnitude guard is checked BEFORE the multiply, exactly as the x86 does,
+ * which is what lets "PATCH  1000001 5" through while "PATCH 9999999 5" fails
+ * (established by running the C model, not by reasoning about it).
+ * ------------------------------------------------------------------------- */
+    .globl parse_patch_header
+    .type  parse_patch_header, @function
+parse_patch_header:
+    sub   sp, sp, #64
+    stp   x19, x20, [sp, #16]
+    stp   x21, x22, [sp, #32]
+    stp   x23, x30, [sp, #48]
+    mov   x19, x0
+    mov   x20, x1
+    mov   x21, x2
+    mov   x22, x3
+    sub   x4, x20, x19
+    cmp   x4, #6
+    b.lt  .Lpph_fail                 /* signed, as the x86 jl */
+    mov   x0, x19
+    adrp  x1, str_patch_kw
+    add   x1, x1, :lo12:str_patch_kw
+    mov   x2, #5
+    bl    zapp_strncmp
+    cbnz  w0, .Lpph_fail
+    ldrb  w0, [x19, #5]
+    cmp   w0, #0x20
+    b.eq  .Lpph_ws1
+    cmp   w0, #9
+    b.ne  .Lpph_fail
+.Lpph_ws1:
+    add   x23, x19, #5               /* q = ls + 5 */
+.Lpph_w1lp:
+    cmp   x23, x20
+    b.hs  .Lpph_fail
+    ldrb  w0, [x23]
+    cmp   w0, #0x20
+    b.eq  .Lpph_w1inc
+    cmp   w0, #9
+    b.ne  .Lpph_ps
+.Lpph_w1inc:
+    add   x23, x23, #1
+    b     .Lpph_w1lp
+.Lpph_ps:
+    sub   w0, w0, #0x30
+    cmp   w0, #9
+    b.hi  .Lpph_fail
+    mov   w2, #0x86A0
+    movk  w2, #0x1, lsl #16          /* the guard constant 100000 */
+    mov   w24, wzr                   /* s = 0 */
+.Lpph_slp:
+    cmp   x23, x20
+    b.hs  .Lpph_after_s
+    ldrb  w0, [x23]
+    sub   w0, w0, #0x30
+    cmp   w0, #9
+    b.hi  .Lpph_after_s
+    cmp   w24, w2
+    b.gt  .Lpph_fail
+    mov   w1, #10
+    mul   w24, w24, w1
+    add   w24, w24, w0
+    add   x23, x23, #1
+    b     .Lpph_slp
+.Lpph_after_s:
+    cmp   x23, x20
+    b.hs  .Lpph_fail
+    ldrb  w0, [x23]
+    cmp   w0, #0x20
+    b.eq  .Lpph_w2lp
+    cmp   w0, #9
+    b.ne  .Lpph_fail
+.Lpph_w2lp:
+    cmp   x23, x20
+    b.hs  .Lpph_fail
+    ldrb  w0, [x23]
+    cmp   w0, #0x20
+    b.eq  .Lpph_w2inc
+    cmp   w0, #9
+    b.ne  .Lpph_pe
+.Lpph_w2inc:
+    add   x23, x23, #1
+    b     .Lpph_w2lp
+.Lpph_pe:
+    sub   w0, w0, #0x30
+    cmp   w0, #9
+    b.hi  .Lpph_fail
+    mov   w2, #0x86A0
+    movk  w2, #0x1, lsl #16          /* the guard constant 100000 */
+    mov   w25, wzr                   /* e = 0 */
+.Lpph_elp:
+    cmp   x23, x20
+    b.hs  .Lpph_ws3
+    ldrb  w0, [x23]
+    sub   w0, w0, #0x30
+    cmp   w0, #9
+    b.hi  .Lpph_ws3
+    cmp   w25, w2
+    b.gt  .Lpph_fail
+    mov   w1, #10
+    mul   w25, w25, w1
+    add   w25, w25, w0
+    add   x23, x23, #1
+    b     .Lpph_elp
+.Lpph_ws3:                           /* .after_e falls into .ws3_loop */
+    cmp   x23, x20
+    b.hs  .Lpph_chk
+    ldrb  w0, [x23]
+    cmp   w0, #0x20
+    b.eq  .Lpph_w3inc
+    cmp   w0, #9
+    b.eq  .Lpph_w3inc
+    cmp   w0, #13
+    b.ne  .Lpph_fail
+.Lpph_w3inc:
+    add   x23, x23, #1
+    b     .Lpph_ws3
+.Lpph_chk:
+    cmp   x23, x20
+    b.ne  .Lpph_fail
+    str   w24, [x21]
+    str   w25, [x22]
+    mov   w0, #1
+    b     .Lpph_ret
+.Lpph_fail:
+    mov   w0, wzr
+.Lpph_ret:
+    ldp   x23, x30, [sp, #48]
+    ldp   x21, x22, [sp, #32]
+    ldp   x19, x20, [sp, #16]
+    add   sp, sp, #64
+    ret
+    .size parse_patch_header, .-parse_patch_header
+
+/* ---------------------------------------------------------------------------
+ * bool emit_bytes(char *dst, size_t cap, size_t *out_ptr, const char *s,
+ *                 size_t len, int add_nl)                     x86 :1128
+ * rdi,rsi,rdx,rcx,r8,r9d -> x0,x1,x2,x3,x4,w5 ; eax -> w0
+ * rbx->x20 out_ptr, r12->x19 dst, r13d->w22 add_nl, r14->x21 len,
+ * and the cap moves to x23 because it must survive the memcpy call.
+ * ------------------------------------------------------------------------- */
+    .globl emit_bytes
+    .type  emit_bytes, @function
+emit_bytes:
+    stp   x19, x20, [sp, #-48]!
+    stp   x21, x22, [sp, #16]
+    stp   x23, x30, [sp, #32]
+    mov   x19, x0
+    mov   x23, x1
+    mov   x20, x2
+    mov   x21, x4
+    mov   w22, w5
+    mov   x6, x21                    /* need = len */
+    cbz   w22, .Leb_need
+    add   x6, x6, #1                 /* + the newline */
+.Leb_need:
+    add   x6, x6, #1                 /* + the NUL the caller will append */
+    ldr   x7, [x20]                  /* cur = *out_ptr */
+    add   x6, x6, x7
+    cmp   x6, x23
+    b.hi  .Leb_fail                  /* unsigned, as the x86 ja */
+    cbz   x21, .Leb_nl
+    add   x0, x19, x7
+    mov   x1, x3
+    mov   x2, x21
+    bl    zapp_memcpy
+    ldr   x7, [x20]
+    add   x7, x7, x21
+    str   x7, [x20]
+.Leb_nl:
+    cbz   w22, .Leb_ok
+    ldr   x7, [x20]
+    mov   w8, #10
+    strb  w8, [x19, x7]
+    add   x7, x7, #1
+    str   x7, [x20]
+.Leb_ok:
+    mov   w0, #1
+    b     .Leb_ret
+.Leb_fail:
+    mov   w0, wzr
+.Leb_ret:
+    ldp   x23, x30, [sp, #32]
+    ldp   x21, x22, [sp, #16]
+    ldp   x19, x20, [sp], #48
+    ret
+    .size emit_bytes, .-emit_bytes
