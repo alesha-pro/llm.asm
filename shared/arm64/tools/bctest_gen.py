@@ -21,7 +21,7 @@ DEFAULT_FNS = ["bpe_lookup_merge", "bpe_encode_chunk", "has_closing_fence",
                "z_is_letter_al", "z_is_space_al", "z_tolower_al",
                "zapp_llm_decode_piece", "llm_memcpy", "bpe_encode_nondigit_span",
                "bpe_encode_text", "llm_strlen", "llm_strncmp",
-               "apply_rope_head_avx2", "zapp_llm_tokenize_raw", "hv_expf", "rmsnorm", "micro_4x24", "micro_4x16", "micro_4x8", "gemm_4rows_blk", "dequant_8blocks_q8_0_avx2"]
+               "apply_rope_head_avx2", "zapp_llm_tokenize_raw", "hv_expf", "rmsnorm", "micro_4x24", "micro_4x16", "micro_4x8", "gemm_4rows_blk", "dequant_8blocks_q8_0_avx2", "prefill_attn_worker"]
 
 # name: (anchor, replacement, what is broken, expected number of anchor occurrences)
 MUTS = {
@@ -140,6 +140,18 @@ MUTS = {
                       "the per-column X stride is 4x too large", 1),
     "g4_cbuf_shift": ("    lsl     x2, x21, #2", "    lsl     x2, x21, #4",
                       "the tile pointer advances 4x too fast across columns", 1),
+    "paw_idx_stride":("    add     x20, x20, x21", "    add     x20, x20, #1",
+                      "the worker walks every slot instead of striding by nthreads", 1),
+    "paw_kvh_swap":  ("    lsr     w24, w20, #1", "    and     w24, w20, #1",
+                      "b and kvh are decoded from the wrong bit of the slot index", 1),
+    "paw_t1":        ("    add     w4, w23, #1", "    mov     w4, w23",
+                      "the causal attention window ends at pos instead of pos+1", 1),
+    "paw_rope_count":("    cmp     x3, #8", "    cmp     x3, #4",
+                      "only half the query heads of a KV group get RoPE", 1),
+    "paw_koff":      ("    lsl     x8, x8, #8", "    lsl     x8, x8, #9",
+                      "the per-KV-head byte stride is doubled", 1),
+    "paw_slot":      ("    mov     x5, sp", "    mov     x5, x26",
+                      "flash attention is handed the q_group as its partial slot", 1),
 }
 
 lines = open(ASM).read().split("\n")
@@ -165,7 +177,10 @@ def grab(label):
 fns = os.environ.get("BC_FNS", "").split(",") if os.environ.get("BC_FNS") else DEFAULT_FNS
 fns = [f.strip() for f in fns if f.strip()]
 
-NUMCONST = re.compile(r"^\s*\.(equ|set)\s+([A-Z][A-Z0-9_]*)\s*,\s*(0x[0-9a-fA-F]+|[0-9]+)\s*$")
+# An optional trailing comment is allowed: ATTN_SLOT_SIZE carries the slot layout in a
+# comment and the old anchored regex silently skipped it, so the extracted fn.S failed
+# to assemble with "undefined symbol ATTN_SLOT_SIZE used as an immediate value".
+NUMCONST = re.compile(r"^\s*\.(equ|set)\s+([A-Z][A-Z0-9_]*)\s*,\s*(0x[0-9a-fA-F]+|[0-9]+)\s*(?:/\*.*\*/\s*)?$")
 seen, sets = set(), []
 for l in lines:                                   # both .set blocks (per-function) and the module's .equ constant table
     m = NUMCONST.match(l)

@@ -120,6 +120,19 @@
     .equ BRMS_EPS,        0x20
     .equ BRMS_SIZE,       0x28
 
+/* ---- PrefillAttnJob (prefill attention worker job, 64 bytes) — round 97 ---- */
+    .equ PATT_BQ,         0x00
+    .equ PATT_BXB,        0x08
+    .equ PATT_ROPE_COS,   0x10
+    .equ PATT_ROPE_SIN,   0x18
+    .equ PATT_K_LAYER,    0x20
+    .equ PATT_V_LAYER,    0x28
+    .equ PATT_P0,         0x30
+    .equ PATT_B,          0x34
+    .equ PATT_DIM,        0x38
+    .equ PATT_INV_SQRT,   0x3C
+    .equ PATT_SIZE,       0x40
+
 /* ---- DecodeMatvecJob (matvec-worker job, 40 bytes) - m4o ---- */
     .equ DMV_W,          0x00
     .equ DMV_QX0,        0x08
@@ -4152,3 +4165,131 @@ gemm_4rows_blk:
     ldp     x29, x30, [sp], #64
     ret
     .size gemm_4rows_blk, .-gemm_4rows_blk
+
+    .text
+    .balign 4
+
+/* ============================================================================
+ * prefill_attn_worker (x86 src/zapp_llm.asm:4397) -- the prefill attention worker.
+ * Strided loop over the B*2 slots (slot = b*2 + kvh): RoPE the 8 query heads of one
+ * KV group, causal flash attention over [0, pos+1), normalise the partial slot into
+ * bxb.  Calls three helpers, so the frame is mandatory, and it needs ten values to
+ * survive a call -- exactly x19..x28.
+ * ------------------------------------------------------------------------- */
+    .globl prefill_attn_worker
+prefill_attn_worker:
+    /* void prefill_attn_worker(int tid w0, int nthreads w1, PrefillAttnJob *j x2)
+     * x86 src/zapp_llm.asm:4397.  Strided loop over the B*2 prefill-attention slots
+     * (slot = b*2 + kvh): RoPE the 8 query heads of one KV group, run causal flash
+     * attention over [0, pos+1), then normalise the partial slot into bxb.
+     *
+     * It calls, so the frame is mandatory (retro #438), and it needs ten values to
+     * survive a call -- j, idx, nthreads, total, pos, b, kvh, q_group, rcos, rsin --
+     * which is exactly x19..x28.  The x86 parks pos/b/q_group/rcos/rsin in stack slots
+     * below its AttnPartialSlot; keeping them in callee-saved registers is the same
+     * information with no reload per iteration.
+     *
+     * The 4160-byte AttnPartialSlot (m[8]@0, l[8]@32, o[8][128]@64) is allocated below
+     * the register frame and passed as the slot pointer, exactly as the x86 passes rsp.
+     * 4160 is a multiple of 16 so sp stays 16-byte aligned (AAPCS64 needs 16 for NEON;
+     * the x86's extra 32-byte alignment was an AVX requirement with no A64 counterpart). */
+    stp     x29, x30, [sp, #-96]!
+    stp     x19, x20, [sp, #16]
+    stp     x21, x22, [sp, #32]
+    stp     x23, x24, [sp, #48]
+    stp     x25, x26, [sp, #64]
+    stp     x27, x28, [sp, #80]
+    /* ATTN_SLOT_SIZE is 4160, above the 12-bit immediate ceiling (4095) of SUB/ADD,
+     * so the allocation goes through a register -- the x86 gets away with `sub rsp, 4224`
+     * only because its immediate field is 32 bits wide. */
+    mov     w8, #ATTN_SLOT_SIZE
+    sub     sp, sp, x8
+    mov     x19, x2                          /* j */
+    mov     w20, w0                          /* idx = tid, zero-extended */
+    mov     w21, w1                          /* nthreads */
+    ldr     w22, [x19, #PATT_B]
+    lsl     w22, w22, #1                     /* total = B * 2 */
+.Lpaw_lp:
+    cmp     x20, x22
+    b.ge    .Lpaw_done
+    lsr     w24, w20, #1                     /* b = idx >> 1 */
+    and     w25, w20, #1                     /* kvh = idx & 1 */
+    ldr     w23, [x19, #PATT_P0]
+    add     w23, w23, w24                    /* pos = p0 + b */
+    /* q_group = BQ + (b * DIM + kvh * 1024) * 4 */
+    ldr     w8, [x19, #PATT_DIM]
+    mul     w8, w24, w8
+    lsl     w9, w25, #10
+    add     w8, w8, w9
+    lsl     x8, x8, #2
+    ldr     x26, [x19, #PATT_BQ]
+    add     x26, x26, x8
+    /* rcos / rsin = ROPE_{COS,SIN} + pos * 512 bytes */
+    lsl     x9, x23, #9
+    ldr     x27, [x19, #PATT_ROPE_COS]
+    add     x27, x27, x9
+    ldr     x28, [x19, #PATT_ROPE_SIN]
+    add     x28, x28, x9
+    /* RoPE the 8 query heads of this KV group, head_dim = 128.
+     *
+     * The head counter cannot live in w3: w3 must carry hd=128 into the call, so a
+     * first draft that used x3 for both had the counter destroyed by its own argument
+     * setup and the loop ran exactly once (the stub test showed heads 1..7 left at their
+     * pre-fill values).  The x86 has the same collision -- ecx is both the counter and
+     * the hd argument -- and solves it by saving ecx across the call.  Here the counter
+     * is parked in the AttnPartialSlot's m[]/l[] head, which flash_attn_8heads_range
+     * does not write until after this loop, so no extra frame slot is needed. */
+    mov     x3, xzr
+    str     x3, [sp]
+.Lpaw_rope:
+    lsl     x8, x3, #9                       /* h * 512 bytes */
+    add     x0, x26, x8
+    mov     x1, x27
+    mov     x2, x28
+    mov     w3, #128
+    bl      apply_rope_head_avx2
+    ldr     x3, [sp]
+    add     x3, x3, #1
+    str     x3, [sp]
+    cmp     x3, #8
+    b.lt    .Lpaw_rope
+    /* causal flash attention over [0, pos+1) for 8 heads sharing one KV head */
+    mov     w8, #ZAPP_MAX_SEQ
+    lsl     x8, x8, #8                       /* * 128 * 2 = the per-KV-head byte stride */
+    mul     x8, x25, x8
+    /* q_group goes in x0 FIRST and is not touched afterwards: the K/V loads below write
+     * x1/x2 directly, so routing them through x0 (as a first draft did) leaves q_group
+     * overwritten by the V base -- the stub test caught exactly that. */
+    mov     x0, x26                          /* q_group */
+    ldr     x1, [x19, #PATT_K_LAYER]
+    add     x1, x1, x8
+    ldr     x2, [x19, #PATT_V_LAYER]
+    add     x2, x2, x8
+    mov     w3, #0                           /* t0 */
+    add     w4, w23, #1                      /* t1 = pos + 1 */
+    mov     x5, sp                           /* the local AttnPartialSlot */
+    ldr     s0, [x19, #PATT_INV_SQRT]
+    bl      flash_attn_8heads_range
+    /* normalize_slot_to_out(slot, BXB + (b * DIM + kvh * 1024) * 4) */
+    ldr     w8, [x19, #PATT_DIM]
+    mul     w8, w24, w8
+    lsl     w9, w25, #10
+    add     w8, w8, w9
+    lsl     x8, x8, #2
+    ldr     x1, [x19, #PATT_BXB]
+    add     x1, x1, x8
+    mov     x0, sp
+    bl      normalize_slot_to_out
+    add     x20, x20, x21
+    b       .Lpaw_lp
+.Lpaw_done:
+    mov     w8, #ATTN_SLOT_SIZE
+    add     sp, sp, x8
+    ldp     x27, x28, [sp, #80]
+    ldp     x25, x26, [sp, #64]
+    ldp     x23, x24, [sp, #48]
+    ldp     x21, x22, [sp, #32]
+    ldp     x19, x20, [sp, #16]
+    ldp     x29, x30, [sp], #96
+    ret
+    .size prefill_attn_worker, .-prefill_attn_worker

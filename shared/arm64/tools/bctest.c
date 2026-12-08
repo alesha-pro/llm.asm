@@ -675,6 +675,105 @@ static void g4_case(const char *tag, int bpad, long stride, float lo, float hi)
     printf("\n");
 }
 
+/* -------------------------------------------- prefill_attn_worker (stubbed) --
+ * The worker is an orchestrator: it computes slot -> (b, kvh, pos, q_group, rcos,
+ * rsin) and calls three already-ported helpers.  Testing the orchestration against
+ * the REAL helpers would drag dot_f32_avx2 / saxpy_f32_avx2 / fast_expf_scalar (all in
+ * shared/arm64/math.S) into a harness that only extracts from zapp_llm.S, and it would
+ * re-test math that m4s/m4r already certified.  So the three callees are stubs whose
+ * signatures are copied from the ported functions' own contract comments -- the C
+ * compiler then enforces the register assignment, which is exactly what the positional
+ * mapping rule (#291) is about. */
+extern void prefill_attn_worker(int tid, int nthreads, const void *job);
+typedef struct { float *bq, *bxb, *rcos, *rsin, *k, *v;
+                 int p0, b, dim; float inv_sqrt; } PAttJob;   /* PATT_SIZE = 0x40 */
+typedef struct { const void *a0, *a1, *a2; long a3, a4; float f6; } PawRec;
+static PawRec g_rope[512], g_fa[512], g_nz[512];
+static int g_nrope, g_nfa, g_nnz;
+static float g_slot_o[8 * 128];
+/* apply_rope_head_avx2 is NOT stubbed: the real port is already extracted (the rope_*
+ * mutations anchor inside it), so a stub would be a multiple definition.  Instead the
+ * model calls the SAME real helper on a copy of the q buffer, which isolates the
+ * worker's pointer arithmetic (q_group base, h*512 head stride, pos*512 rope row)
+ * without re-modelling the permute. */
+extern void apply_rope_head_avx2(float *vec, const float *cos2, const float *sin2, int hd);
+void flash_attn_8heads_range(float *q, float *k, float *v, int t0, int t1,
+                             void *slot, float inv_sqrt)
+{
+    g_fa[g_nfa++] = (PawRec){q, k, v, t0, t1, inv_sqrt};
+    float *o = (float *)((char *)slot + 64);          /* AttnPartialSlot.o @64 */
+    for (int i = 0; i < 8 * 128; i++) o[i] = g_slot_o[i] + (float)t1;
+}
+void normalize_slot_to_out(void *slot, float *dst)
+{
+    g_nz[g_nnz++] = (PawRec){slot, dst, 0, 0, 0, 0};
+    const float *o = (const float *)((char *)slot + 64);
+    for (int i = 0; i < 8 * 128; i++) dst[i] = o[i];
+}
+#define KVH_STRIDE_FLOATS (3584 * 128 * 2 / 4)   /* ZAPP_MAX_SEQ*128*2 bytes / 4 */
+static float g_bq[3 * 2048], g_bq2[3 * 2048], g_bxb[3 * 2048];
+static float g_rcos[1024], g_rsin[1024];
+static float g_kbuf[KVH_STRIDE_FLOATS + 512], g_vbuf[KVH_STRIDE_FLOATS + 512];
+static PAttJob g_paj;
+static void paw_model(int tid, int nthreads)
+{
+    int total = g_paj.b * 2;
+    for (int idx = tid; idx < total; idx += nthreads) {
+        int b = idx >> 1, kvh = idx & 1, pos = g_paj.p0 + b;
+        long off = (long)b * g_paj.dim + (long)kvh * 1024;
+        /* the worker's q_group points into g_bq (that is what it passes to the stub);
+         * the RoPE side-effect check runs on the g_bq2 copy, so the two pointers must
+         * not be confused -- sharing one variable made every fa record differ by the
+         * buffer distance. */
+        float *qg = g_bq + off, *qm = g_bq2 + off;
+        float *rc = g_paj.rcos + pos * 128, *rs = g_paj.rsin + pos * 128;
+        for (int h = 0; h < 8; h++)
+            apply_rope_head_avx2(qm + h * 128, rc, rs, 128);
+        g_fa[g_nfa++] = (PawRec){qg, g_kbuf + kvh * KVH_STRIDE_FLOATS,
+                                 g_vbuf + kvh * KVH_STRIDE_FLOATS, 0, pos + 1,
+                                 g_paj.inv_sqrt};
+        g_nz[g_nnz++] = (PawRec){0, g_paj.bxb + off, 0, 0, 0, 0};
+    }
+}
+static void paw_case(const char *tag, int tid, int nthreads)
+{
+    g_nrope = g_nfa = g_nnz = 0;
+    g_paj.bq = g_bq; g_paj.bxb = g_bxb; g_paj.rcos = g_rcos; g_paj.rsin = g_rsin;
+    g_paj.k = g_kbuf; g_paj.v = g_vbuf;
+    g_paj.p0 = 5; g_paj.b = 3; g_paj.dim = 2048; g_paj.inv_sqrt = 0.0883883f;
+    for (int i = 0; i < 8 * 128; i++) g_slot_o[i] = (float)i;
+    for (int i = 0; i < 3 * 2048; i++) {
+        float v = 0.25f * (float)((i % 97) - 48);
+        g_bq[i] = g_bq2[i] = v;
+    }
+    /* cos/sin vary by position so a wrong pos shows up as wrong values */
+    for (int p = 0; p < 8; p++)
+        for (int i = 0; i < 128; i++) {
+            g_rcos[p * 128 + i] = 1.0f + 0.001f * (float)p;
+            g_rsin[p * 128 + i] = 0.5f + 0.002f * (float)p;
+        }
+    prefill_attn_worker(tid, nthreads, &g_paj);
+    paw_model(tid, nthreads);
+    int bad = 0, first = -1;
+    if (g_nrope != 0) { /* rope recorded below via pointer compare */ }
+    int nf = g_nfa, nn = g_nnz;
+    int half_f = nf / 2, half_n = nn / 2;
+    for (int i = 0; i < 3 * 2048; i++)          /* the RoPE'd q buffers must match */
+        if (g_bq[i] != g_bq2[i]) { if (first < 0) first = 3000 + i; bad++; }
+    for (int i = 0; i < half_f; i++)
+        if (g_fa[i].a0 != g_fa[half_f + i].a0 || g_fa[i].a1 != g_fa[half_f + i].a1 ||
+            g_fa[i].a2 != g_fa[half_f + i].a2 || g_fa[i].a3 != g_fa[half_f + i].a3 ||
+            g_fa[i].a4 != g_fa[half_f + i].a4 || g_fa[i].f6 != g_fa[half_f + i].f6) {
+            if (first < 0) first = 1000 + i; bad++; }
+    for (int i = 0; i < half_n; i++)
+        if (g_nz[i].a1 != g_nz[half_n + i].a1) { if (first < 0) first = 2000 + i; bad++; }
+    cases++;
+    printf("  case %2d %-14s tid=%d nthr=%d -> fa=%d nz=%d %s",
+           cases, tag, tid, nthreads, half_f, half_n, bad ? "MISMATCH" : "ok");
+    if (bad) { fails++; printf("  (%d bad, first at %d)", bad, first); }
+    printf("\n");
+}
+
 int main(void)
 {
     for (int i = 0; i < 256; i++) b2t[i] = (uint32_t)i + 100;   /* 'a'->197 ... */
@@ -823,6 +922,12 @@ int main(void)
     g4_case("g4-pad48",   48, 288, -0.5f, 0.5f);   /* 24 + 24 */
     g4_case("g4-wide",    48, 320, -1e3f, 1e3f);
     g4_case("g4-stride",  24, 512, -0.5f, 0.5f);
+
+    /* --- prefill_attn_worker: orchestration against stubbed helpers --- */
+    paw_case("paw-t0-1", 0, 1);
+    paw_case("paw-t1-2", 1, 2);
+    paw_case("paw-t0-3", 0, 3);
+    paw_case("paw-t2-3", 2, 3);
 
     /* --- rmsnorm: bit-exact against the model of the x86 accumulator split --- */
     rn_case("dim-32",    32,   1e-6f,  1.0f, 1.0f);
