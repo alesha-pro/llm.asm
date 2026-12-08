@@ -2544,7 +2544,10 @@ g_prompt_ids_buf:
 g_cached_tokens:
     .space ZAPP_MAX_SEQ * 4               /* committed prefix tokens */
 g_cached_len:
-    .space 4                              /* prefix KV-cache hit length (x86 resd) */
+    .space 4                              /* committed prefix tokens; generate_raw
+                                           * clamps this to start_pos when prefill_cb
+                                           * aborts, so a partial batch never leaves a
+                                           * longer cache than the tokens behind it */
 g_last_kv_hits:
     .space 4                              /* last call's KV hits */
 
