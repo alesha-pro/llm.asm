@@ -2539,3 +2539,65 @@ zapp_llm_quant_name:
     add   x0, x0, :lo12:str_none
     ret
     .size zapp_llm_quant_name, .-zapp_llm_quant_name
+
+/* ============================================================================
+ * zapp_llm_decode_piece -- x86 src/zapp_llm.asm:4987, 1:1.
+ *
+ *   bool zapp_llm_decode_piece(m x0, int piece w1, int max_len w2, char *out x3)
+ *
+ * Copies the vocabulary entry `piece` into out, clamped to max_len-1 bytes, NUL
+ * terminates it and returns the byte count, or 0 when the piece index is out of
+ * range or there is no room for a terminator.
+ *
+ * Two deliberate differences from the source, both forced by this port rather than
+ * by style:
+ *   1. the x86 version relies on llm_memcpy leaving rdi advanced past the copy (it is
+ *      a rep movsb), and writes the terminator at [rdi]; llm_memcpy here is declared
+ *      void llm_memcpy(void *dst, const void *src, size_t n) and clobbers nothing the
+ *      caller can read back, so the end pointer is computed explicitly.
+ *   2. the vocabulary length table holds 16-bit entries, so the load is a zero-extend
+ *      of a halfword -- an ldrh, not an ldr w.
+ *
+ * The offsets below are read straight out of the x86 source by the tool that wrote
+ * this comment block; tools/extract_rodata.py does not yet emit these five, so they
+ * are set locally and INDEX carries that as a follow-up.
+ */
+.set DECODE_ST_HDR, 8
+.set DECODE_ST_VOCAB_OFFS, 32
+.set DECODE_ST_VOCAB_LENS, 40
+.set DECODE_ST_VOCAB_POOL, 48
+.set DECODE_HDR_VOCAB_SIZE, 32
+    .globl zapp_llm_decode_piece
+zapp_llm_decode_piece:
+    stp     x29, x30, [sp, #-32]!           /* the call to llm_memcpy needs x30 */
+    stp     x19, x20, [sp, #16]
+    mov     x29, sp
+    mov     x19, x3                         /* out, kept across the call */
+    mov     w20, wzr                        /* the answer, zero on every early path */
+    ldr     x8, [x0, #DECODE_ST_HDR]
+    ldr     w9, [x8, #DECODE_HDR_VOCAB_SIZE]
+    cmp     w1, w9
+    b.hs    .Ldp_ret                        /* piece >= vocab_size */
+    cmp     w2, #1
+    b.le    .Ldp_ret                        /* max_len <= 1: no room for NUL */
+    ldr     x10, [x0, #DECODE_ST_VOCAB_OFFS]
+    ldr     x11, [x0, #DECODE_ST_VOCAB_LENS]
+    ldr     w12, [x10, x1, lsl #2]          /* offsets: u32 */
+    ldrh    w13, [x11, x1, lsl #1]          /* lengths:   u16 */
+    sub     w2, w2, #1                      /* max_len - 1 */
+    cmp     w13, w2
+    csel    w13, w2, w13, gt                /* clamp */
+    ldr     x14, [x0, #DECODE_ST_VOCAB_POOL]
+    add     x1, x14, x12                    /* src = pool + off */
+    mov     x0, x19                         /* dst = out */
+    mov     x2, x13                         /* n */
+    mov     w20, w13                        /* return the byte count */
+    bl      llm_memcpy
+    add     x8, x19, x20
+    strb    wzr, [x8]                       /* terminate: see note 1 above */
+.Ldp_ret:
+    mov     w0, w20
+    ldp     x19, x20, [sp, #16]
+    ldp     x29, x30, [sp], #32
+    ret
+    .size zapp_llm_decode_piece, .-zapp_llm_decode_piece
