@@ -377,7 +377,10 @@ dhcp_acquire:
     cmp     eax, [rel g_server]
     jne     .no_ack
 .srv_ok:
-    cmp     dword [rel r_ip], 0
+    mov     eax, [rel r_ip]             ; same test as for the offer
+    test    eax, eax
+    jz      .no_ack
+    cmp     eax, -1
     je      .no_ack
     call    bind_lease
     call    net_announce
