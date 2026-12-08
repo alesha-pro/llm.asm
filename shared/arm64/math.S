@@ -335,6 +335,12 @@ compute_rope_cs:
     stp     x21, x22, [sp, #16]
     stp     x23, x29, [sp, #32]
     str     x30, [sp, #48]
+    /* d10 holds (double)pos for the loop and is read back at `fmov d0, d10`.
+     * d10 IS the low 64 bits of v10, which AAPCS64 makes callee-saved, and the
+     * comment a few lines down already says "callee-saved d8..d15 survive" -- the
+     * function knew the rule and did not follow it.  8 bytes at [sp, #56] are the
+     * last bytes of the existing 64-byte frame (56 + 8 = 64), so nothing moves. */
+    str     d10, [sp, #56]
     mov     x19, x0                         /* cos_out */
     mov     x20, x1                         /* sin_out */
     mov     x21, x2                         /* inv_freq */
@@ -364,6 +370,7 @@ compute_rope_cs:
     add     x23, x23, #1
     b       .Lcr_lp
 .Lcr_done:
+    ldr     d10, [sp, #56]
     ldr     x30, [sp, #48]
     ldp     x23, x29, [sp, #32]
     ldp     x21, x22, [sp, #16]
@@ -488,10 +495,16 @@ rmsnorm_avx2:
  * void softmax_avx2(float *x x0, uint64 n x1)
  * =================================================================== */
 softmax_avx2:
-    stp     x19, x20, [sp, #-80]!
+    stp     x19, x20, [sp, #-96]!
     stp     x21, x22, [sp, #16]
     stp     x29, x30, [sp, #32]
     stp     q8, q9, [sp, #48]               /* max bcast / accum (full 128b) */
+    /* s10 is written by `mov s10, v9.s[1]` in the horizontal-add step and read
+     * back there too, so v10's low half is live across the whole function.  The
+     * frame was full at 80 bytes with q8/q9 at 48..79, so it grows to 96 and the
+     * new slot goes ABOVE everything existing -- every [sp, #N] below keeps its
+     * meaning, which is the only way to widen a frame without touching the body. */
+    str     q10, [sp, #80]
     mov     x19, x0                         /* x */
     mov     x20, x1                         /* n */
     /* pass 1: max (scalar) */
@@ -558,10 +571,11 @@ softmax_avx2:
     add     x2, x2, #1
     b       .Lsm_n1
 .Lsm_done:
+    ldr     q10, [sp, #80]
     ldp     q8, q9, [sp, #48]
     ldp     x29, x30, [sp, #32]
     ldp     x21, x22, [sp, #16]
-    ldp     x19, x20, [sp], #80
+    ldp     x19, x20, [sp], #96
     ret
 
 /* ===================================================================
@@ -654,6 +668,10 @@ sample_top_p:
     stp     x21, x22, [sp, #16]
     stp     x29, x30, [sp, #32]
     str     s1, [sp, #48]                   /* topp */
+    /* s8 is reloaded twice in the top-p cutoff loop (`mov s8, v6.s[0]`, then
+     * `fcmp s8, s0`), and s8 is the low half of callee-saved v8.  16 bytes at
+     * [sp, #56] sit inside the existing 112-byte frame with room to spare. */
+    str     q8, [sp, #56]
     mov     x19, x0                         /* logits */
     mov     x20, x1                         /* probs */
     mov     x21, x2                         /* vocab */
@@ -762,6 +780,7 @@ sample_top_p:
     sub     x4, x21, #1
 .Lsp_retx:
     mov     x0, x4
+    ldr     q8, [sp, #56]
     ldp     x29, x30, [sp, #32]
     ldp     x21, x22, [sp, #16]
     ldp     x19, x20, [sp], #112
