@@ -954,6 +954,31 @@ static void pgu_model(int tid, int nthreads)
         }
     }
 }
+/* Anchor the ported exp against libm BEFORE it is used as a reference.  Round 99's first
+ * port had the polynomial tail backwards (poly*(r+1)+r*r instead of poly*r*r+(r+1)), and
+ * the asm-vs-model comparison could not see it: both sides were written from the same
+ * misreading, so they agreed with each other and disagreed with the machine.  Measured
+ * worst relative error over [-88,88] is 1.19e-07 with the denormal-tolerant denominator
+ * below (the bit trick cannot produce denormals, and neither can the x86), so 1e-5 is a
+ * ~80x margin -- tight enough that a misreading, which errs by ~100%, cannot slip past. */
+static void pgu_exp_selfcheck(void)
+{
+    int bad = 0;
+    double worst = 0;
+    for (int i = -8800; i <= 8800; i++) {
+        float x = (float)i * 0.01f;
+        float got = pgu_exp(x), want = expf(x);
+        double denom = fabs((double)want) > 1e-30 ? fabs((double)want) : 1e-30;
+        double rel = fabs((double)got - (double)want) / denom;
+        if (rel > worst) worst = rel;
+        if (!(rel < 1e-5)) bad++;
+    }
+    cases++;
+    printf("  case %2d %-13s pgu_exp vs expf: worst rel %.3g, %d out of range -> %s\n",
+           cases, "pgu-expchk", worst, bad, bad ? "MISMATCH" : "ok");
+    if (bad) fails++;
+}
+
 static void pgu_case(const char *tag, int tid, int nthreads,
                      int ffn, int nb, int bpad, int b)
 {
@@ -1141,6 +1166,7 @@ int main(void)
     pmw_case("pmw-t0-2", 0, 2, 1);
 
     /* --- prefill_gate_up_pack_worker: fused SwiGLU against the C model --- */
+    pgu_exp_selfcheck();
     pgu_case("pgu-t0-1", 0, 1, 16, 2, 24, 20);
     pgu_case("pgu-t1-2", 1, 2, 16, 2, 24, 20);
     pgu_case("pgu-t0-2", 0, 2, 16, 2, 24, 20);
