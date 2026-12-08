@@ -155,6 +155,23 @@
     .equ PGU_NB,         0x2C
     .equ PGU_SIZE,       0x30
 
+/* ---- PrefillQKVJob (fused Q+K+V prefill GEMM, 0x50 bytes) - x86 src:3549 ----
+ * Q/K/V are one concatenated output; the worker cuts it into 8-row groups and
+ * picks the tensor by which segment the group falls in. */
+    .equ PQKV_WQ,         0x00
+    .equ PQKV_WK,         0x08
+    .equ PQKV_WV,         0x10
+    .equ PQKV_X_PACK,     0x18
+    .equ PQKV_BQ,         0x20
+    .equ PQKV_BK,         0x28
+    .equ PQKV_BV,         0x30
+    .equ PQKV_B,          0x38
+    .equ PQKV_B_PAD,      0x3C
+    .equ PQKV_DIM,        0x40
+    .equ PQKV_KV_DIM,     0x44
+    .equ PQKV_NB,         0x48
+    .equ PQKV_SIZE,       0x50
+
 /* CBUF_ROW_BYTES = PREFILL_B * 4 = 384, the row stride of every cbuf tile in the
  * prefill workers.  Written as a literal, not as `PREFILL_B * 4`, because the harness
  * constant extractor matches numeric immediates only. */
@@ -4776,3 +4793,203 @@ prefill_gate_up_pack_worker:
 .Lpgu_c1:     .float 5.0000001201e-1
 .Lpgu_iota:   .long 0, 1, 2, 3
     .size prefill_gate_up_pack_worker, .-prefill_gate_up_pack_worker
+    .text
+    .globl prefill_qkv_worker
+    .type  prefill_qkv_worker, @function
+
+/* Worker: prefill_qkv_worker(int tid x0, int nthreads x1, PrefillQKVJob *j x2)
+ * x86 src:3844 (172 lines).  Fused Q+K+V prefill GEMM.  The output rows of the
+ * concatenated [Q | K | V] projection are cut into 8-row groups; for each group
+ * the code picks which weight tensor (WQ/WK/WV), which output base (BQ/BK/BV),
+ * and the row offset inside that tensor (r_local), accumulates through
+ * gemm_4rows_blk into a scratch cbuf, then scatters the 8 accumulated rows to
+ * out[b * out_stride + r_local + i] for b = 0..B-1.
+ *
+ * Sole dependency: gemm_4rows_blk (already ported).
+ *
+ * Frame mirrors prefill_gate_up_pack_worker: 96 bytes of saved registers, then
+ * 7168 bytes of scratch -- wbuf[4][256] at sp+0, cbuf[8][96] at sp+4096.  Both
+ * halves exceed the 12-bit immediate ceiling (fact #471), so sp is moved through
+ * a register; the cbuf[4] offset (4096 + 4*384 = 5632) is built as two adds for
+ * the same reason. */
+prefill_qkv_worker:
+    stp     x29, x30, [sp, #-96]!
+    mov     x29, sp
+    stp     x19, x20, [sp, #16]
+    stp     x21, x22, [sp, #32]
+    stp     x23, x24, [sp, #48]
+    stp     x25, x26, [sp, #64]
+    stp     x27, x28, [sp, #80]
+    mov     w8, #7168
+    sub     sp, sp, x8                    /* wbuf + cbuf */
+
+    /* The job pointer has to live in a callee-saved register, not in x2: x2 is
+     * gemm_4rows_blk's third argument (the x-pack pointer), so keeping the job in
+     * x2 means every job-field read after the first `mov x2, x27` reads through the
+     * wrong pointer.  x86 gets away with r12 because it never reuses it as an
+     * argument; AArch64 has no such spare.  r_local is folded into out_base right
+     * after the segment choice so x26 is free for the job. */
+    mov     x26, x2                       /* j */
+
+    /* total_g8 = (dim + 2*kv_dim) >> 3, then split across threads.  The macro
+     * writes x9/x11/x10, so kv_dim is re-read from the job when needed. */
+    ldr     w8, [x26, #PQKV_DIM]
+    ldr     w9, [x26, #PQKV_KV_DIM]
+    add     w8, w8, w9, lsl #1
+    lsr     w8, w8, #3
+    COMPUTE_RANGE x8, x0, x1, x9, x11, x10
+    mov     x19, x9                       /* g   = g0 */
+    mov     x20, x11                      /* g1       */
+
+    /* row_stride = nb * 8 * BLOCK_Q8_0_SIZE ; xpack_blk_stride = B_PAD << 10 */
+    ldr     w8, [x26, #PQKV_NB]
+    mov     w9, #(8 * BLOCK_Q8_0_SIZE)
+    mul     x21, x8, x9
+    ldr     w8, [x26, #PQKV_B_PAD]
+    lsl     x22, x8, #10
+
+.Lpq_g_lp:
+    cmp     x19, x20
+    b.ge    .Lpq_done
+
+    /* gr = g << 3 ; which segment does it fall in? */
+    lsl     w8, w19, #3
+    ldr     w9, [x26, #PQKV_DIM]
+    ldr     w10, [x26, #PQKV_KV_DIM]
+    cmp     w8, w9
+    b.ge    .Lpq_chk_k
+    ldr     x23, [x26, #PQKV_WQ]           /* Q */
+    ldr     x24, [x26, #PQKV_BQ]
+    mov     w25, w9                       /* rows = dim      */
+    mov     w12, w8                       /* r_local = gr    */
+    b       .Lpq_sel_ok
+.Lpq_chk_k:
+    add     w11, w9, w10
+    cmp     w8, w11
+    b.ge    .Lpq_sel_v
+    ldr     x23, [x26, #PQKV_WK]           /* K */
+    ldr     x24, [x26, #PQKV_BK]
+    mov     w25, w10                      /* rows = kv_dim        */
+    sub     w12, w8, w9                   /* r_local = gr - dim   */
+    b       .Lpq_sel_ok
+.Lpq_sel_v:
+    ldr     x23, [x26, #PQKV_WV]           /* V */
+    ldr     x24, [x26, #PQKV_BV]
+    mov     w25, w10
+    sub     w12, w8, w11                  /* r_local = gr - dim - kv_dim */
+.Lpq_sel_ok:
+    lsl     x25, x25, #2                  /* out_stride = rows * 4 */
+    /* Fold r_local into BOTH bases here, while w12 is live and before any call:
+     * x23 becomes the group's first weight row and x24 becomes the out[0][r_local]
+     * column pointer.  That retires r_local, which is what frees x26 for the job
+     * pointer -- the two uses of r_local are adjacent, so nothing is lost. */
+    mul     x8, x12, x21
+    add     x23, x23, x8
+    add     x24, x24, x12, lsl #2
+
+    /* Zero cbuf[0..7][0..B_PAD-1].  B_PAD*4 is always a multiple of 16 here
+     * (B_PAD in {8,24,96}), so 16-byte stores land exactly on the bound. */
+    movi    v0.16b, #0
+    ldr     w8, [x26, #PQKV_B_PAD]
+    lsl     w8, w8, #2
+    add     x9, sp, #4096
+    mov     w10, #8
+.Lpq_zc_r:
+    mov     x11, xzr
+.Lpq_zc_b:
+    str     q0, [x9, x11]
+    add     x11, x11, #16
+    cmp     x11, x8
+    b.lo    .Lpq_zc_b
+    add     x9, x9, #CBUF_ROW_BYTES
+    subs    w10, w10, #1
+    b.ne    .Lpq_zc_r
+
+    mov     x27, xzr                      /* blk */
+    ldr     x28, [x26, #PQKV_X_PACK]
+.Lpq_blk_lp:
+    ldr     w8, [x26, #PQKV_NB]
+    cmp     x27, x8
+    b.ge    .Lpq_store_out
+
+    mov     x0, x23                       /* rows 0..3 */
+    mov     x1, x21
+    mov     x2, x28
+    ldr     w3, [x26, #PQKV_B_PAD]
+    /* x86 passes wbuf/cbuf in r8/r9; AArch64's 5th and 6th argument registers are
+     * x4/x5, NOT x8/x9 -- the names rhyme but the positions do not (#291).  Reading
+     * the wbuf pointer out of x8 here made gemm_4rows_blk dereference whatever was
+     * left in x4/x5 and fault inside micro_4x24. */
+    mov     x4, sp                        /* wbuf   (5th arg) */
+    add     x5, sp, #4096                 /* cbuf[0] (6th arg) */
+    bl      gemm_4rows_blk
+
+    mov     x0, x23
+    add     x0, x0, x21, lsl #2           /* rows 4..7: w + row_stride*4 */
+    mov     x1, x21
+    mov     x2, x28
+    ldr     w3, [x26, #PQKV_B_PAD]
+    mov     x4, sp
+    add     x5, sp, #4096
+    add     x5, x5, #(4 * CBUF_ROW_BYTES) /* cbuf[4] = 5632, two adds (#471) */
+    bl      gemm_4rows_blk
+
+    add     x23, x23, #(8 * BLOCK_Q8_0_SIZE)
+    add     x28, x28, x22
+    add     x27, x27, #1
+    b       .Lpq_blk_lp
+
+.Lpq_store_out:
+    /* Scatter cbuf[0..7][b] -> out[b*out_stride + r_local + i].  x24 already points
+     * at out[0][r_local] because r_local was folded into it above, so the loop only
+     * walks out_stride per b.  The eight source floats are CBUF_ROW_BYTES apart while
+     * the destination eight are contiguous, so the row bases are hoisted out of the b
+     * loop and the column index uses the shifted-register load form. */
+    ldr     w8, [x26, #PQKV_B]
+    mov     x9, xzr                       /* b */
+    add     x10, sp, #4096
+    add     x11, x10, #CBUF_ROW_BYTES
+    add     x12, x10, #(2 * CBUF_ROW_BYTES)
+    add     x13, x10, #(3 * CBUF_ROW_BYTES)
+    add     x14, x10, #(4 * CBUF_ROW_BYTES)
+    add     x15, x10, #(5 * CBUF_ROW_BYTES)
+    add     x16, x10, #(6 * CBUF_ROW_BYTES)
+    add     x17, x10, #(7 * CBUF_ROW_BYTES)
+.Lpq_st_b:
+    cmp     x9, x8
+    b.ge    .Lpq_g_next
+    ldr     w3, [x10, x9, lsl #2]
+    str     w3, [x24, #0]
+    ldr     w3, [x11, x9, lsl #2]
+    str     w3, [x24, #4]
+    ldr     w3, [x12, x9, lsl #2]
+    str     w3, [x24, #8]
+    ldr     w3, [x13, x9, lsl #2]
+    str     w3, [x24, #12]
+    ldr     w3, [x14, x9, lsl #2]
+    str     w3, [x24, #16]
+    ldr     w3, [x15, x9, lsl #2]
+    str     w3, [x24, #20]
+    ldr     w3, [x16, x9, lsl #2]
+    str     w3, [x24, #24]
+    ldr     w3, [x17, x9, lsl #2]
+    str     w3, [x24, #28]
+    add     x24, x24, x25
+    add     x9, x9, #1
+    b       .Lpq_st_b
+
+.Lpq_g_next:
+    add     x19, x19, #1
+    b       .Lpq_g_lp
+
+.Lpq_done:
+    mov     w8, #7168
+    add     sp, sp, x8
+    ldp     x27, x28, [sp, #80]
+    ldp     x25, x26, [sp, #64]
+    ldp     x23, x24, [sp, #48]
+    ldp     x21, x22, [sp, #32]
+    ldp     x19, x20, [sp, #16]
+    ldp     x29, x30, [sp], #96
+    ret
+    .size prefill_qkv_worker, .-prefill_qkv_worker
