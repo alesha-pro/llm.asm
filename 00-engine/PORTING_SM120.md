@@ -30,7 +30,7 @@ A build for one ISA refuses to run on the other. `nvrm.asm` is shared by every L
 
 ## 2. SASS Encoding Delta (`-DSASS_SM120`)
 
-Every macro keeps its SM86 operands, so no kernel source changes for encoding. `nvdisasm -b SM120` decodes the whole pack (16,864 slots, 269,824 B) with 0 errors.
+Every macro keeps its SM86 operands, so no kernel source changes for encoding. `nvdisasm -b SM120` decodes the whole pack (20,800 slots, 332,800 B) with 0 errors.
 
 | Instruction / field | SM86 | SM120 |
 |---|---|---|
