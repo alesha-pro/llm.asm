@@ -266,17 +266,17 @@ zapp_llm_init:
     mov     x21, x2                       /* arena base       */
     mov     x22, x3                       /* dispatch         */
 
-    /* zero *st (304B) + reset Prefix KV-Cache counters */
+    /* zero *st (304B), then reset the Prefix KV-Cache counters.  The reset is a
+     * call into zapp_llm_reset_kv rather than six inlined instructions: it is the
+     * same capability as the public API below, and AGENTS.md allows one copy of a
+     * capability in the tree, not a private simplification beside it.  Safe
+     * because x30 is already saved at [sp, #48] and this site follows an existing
+     * bl llm_memset, so the calling convention here is already established. */
     mov     x0, x19
     mov     w1, wzr
-    mov     x2, #ST_SIZE
+    mov     w2, #ST_SIZE
     bl      llm_memset
-    adrp    x8, g_cached_len
-    add     x8, x8, :lo12:g_cached_len
-    str     wzr, [x8]
-    adrp    x8, g_last_kv_hits
-    add     x8, x8, :lo12:g_last_kv_hits
-    str     wzr, [x8]
+    bl      zapp_llm_reset_kv
 
     /* validate magic == "ZAPP5M01" (little-endian) */
     ldr     x8, [x20, #HDR_MAGIC]
@@ -2556,6 +2556,39 @@ g_rope_inv_freq:
     .space 2048                           /* inv_freq[head_dim/2] f64; head_dim<=512 (m4k) */
 
     .text
+/* ---------------------------------------------------------------------------
+ * Public KV-Cache prefix-reuse API.  x86 exposes the same pair (zapp_llm.asm
+ * :405 and :412), immediately before zapp_llm_quant_name, and the x86 tree does
+ * not call either one either: they are API surface rather than internal helpers,
+ * which is exactly why they were absent here without breaking the link.
+ *
+ * Both counters are 4-byte .bss fields defined above, so the accesses use w
+ * registers -- a 32-bit store writes precisely what x86's `mov dword` writes,
+ * and loading into w0 zero-extends the way `mov eax, [rel ...]` does.  Neither
+ * function touches x19-x28 and neither calls anything, so there is nothing to
+ * save: x8 is a scratch (IP1) register and the adrp/add pair is the in-module
+ * form already used for these two symbols at the reset site in zapp_llm_init. */
+    .globl zapp_llm_last_kv_hits
+    .type   zapp_llm_last_kv_hits, @function
+zapp_llm_last_kv_hits:                                /* int zapp_llm_last_kv_hits(void) */
+    adrp    x8, g_last_kv_hits
+    add     x8, x8, :lo12:g_last_kv_hits
+    ldr     w0, [x8]
+    ret
+    .size   zapp_llm_last_kv_hits, .-zapp_llm_last_kv_hits
+
+    .globl zapp_llm_reset_kv
+    .type   zapp_llm_reset_kv, @function
+zapp_llm_reset_kv:                                    /* void zapp_llm_reset_kv(void) */
+    adrp    x8, g_cached_len
+    add     x8, x8, :lo12:g_cached_len
+    str     wzr, [x8]
+    adrp    x8, g_last_kv_hits
+    add     x8, x8, :lo12:g_last_kv_hits
+    str     wzr, [x8]
+    ret
+    .size   zapp_llm_reset_kv, .-zapp_llm_reset_kv
+
 /* ----------------------------------------------------------------------------
  * const char *zapp_llm_quant_name(const ZappLlmState *st)          x86 :417
  * x0 -> x0.  A leaf: it touches no callee-saved register.  The name comes from
