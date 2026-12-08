@@ -4452,3 +4452,474 @@ zapp_ai_cmd_gentest:
     ldp   x29, x30, [sp], #16
     b     run_ai_pipeline
     .size zapp_ai_cmd_gentest, .-zapp_ai_cmd_gentest
+/* ============================================================================
+ * The three demo blobs zapp_ai_handle_line hands to run_ai_pipeline /
+ * run160_program.  They live in x86 src/demos.asm, which is a module of its own
+ * that nothing has ported yet, and they are built with incbin rather than db --
+ * so extract_rodata.py, which scans for quoted strings, can never reach them.
+ * gas has .incbin, so the port points at the very same source files instead of
+ * transcribing binary data.
+ *
+ * The canary blob is a splice, not a copy: it replaces the guard-page address on
+ * the first line of flappy_bird.uasm so the arena initializer faults.  The x86
+ * computes the length with %strlen; the numbers below came from a program, not
+ * from counting characters by hand:
+ *
+ *   "mov rbp,0x10100000"  18 bytes   <- the line being replaced
+ *   "mov rbp,0x102FF000"  18 bytes   <- equal length, so this is an in-place swap
+ *   incbin skip           19         <- 18 + the trailing 10
+ * ==========================================================================*/
+    .section .rodata
+    .balign 8
+    .globl demo160_arkanoid_src
+demo160_arkanoid_src:
+    .incbin "../apps160/arkanoid.uasm"
+demo160_arkanoid_len = . - demo160_arkanoid_src
+
+    .globl demo160_canary_broken_src
+    .set canary_arena_init_len, 18
+demo160_canary_broken_src:
+    .ascii "mov rbp,0x102FF000"
+    .byte 10
+    .incbin "../apps160/flappy_bird.uasm", canary_arena_init_len + 1
+    .byte 0
+
+    .text
+
+/* int zapp_ai_handle_line(const char *line)   x86 src:4156, 354 source lines
+ * x0=line -> w0 (1 handled, 0 not)
+ *
+ * x86 role map: rbx->x19 the line pointer, r12->x20 the saved g_patch_mode.
+ *
+ * A twenty-branch command dispatcher.  Every branch is the same three steps --
+ * compare the line against a command string, do the thing, jump to .handled --
+ * so the whole function is repetition rather than logic, and the only places
+ * worth reading closely are the ones that are not repetition: the whitespace
+ * skip, the decimal parse in the threads branch, and the patchtest save/restore.
+ *
+ * Branch polarity is copied from the x86 (retro #525): the digit test uses ja so
+ * it is unsigned, the threads count uses jl so it is signed. */
+    .globl zapp_ai_handle_line
+    .type  zapp_ai_handle_line, @function
+zapp_ai_handle_line:
+    sub   sp, sp, #48
+    stp   x29, x30, [sp]
+    stp   x19, x20, [sp, #16]
+    mov   x29, sp
+    mov   x19, x0
+
+    /* Skip spaces and tabs, then treat an empty line as handled. */
+.Lhl_skip_ws:
+    ldrb  w9, [x19]
+    cmp   w9, #' '
+    b.eq  .Lhl_ws_inc
+    cmp   w9, #9
+    b.ne  .Lhl_chk_empty
+.Lhl_ws_inc:
+    add   x19, x19, #1
+    b     .Lhl_skip_ws
+.Lhl_chk_empty:
+    cbz   w9, .Lhl_handled
+
+    /* menu */
+    mov   x0, x19
+    adrp  x1, str_cmd_menu
+    add   x1, x1, :lo12:str_cmd_menu
+    bl    zapp_strcmp
+    cmp   w0, #0
+    b.ne  .Lhl_chk_threads
+    bl    zapp_ai_print_menu
+    b     .Lhl_handled
+
+    /* threads [n] -- the only branch that parses a number */
+.Lhl_chk_threads:
+    mov   x0, x19
+    adrp  x1, str_cmd_threads
+    add   x1, x1, :lo12:str_cmd_threads
+    mov   w2, #8
+    bl    zapp_strncmp
+    cmp   w0, #0
+    b.ne  .Lhl_chk_pm
+    mov   w20, wzr                    /* the accumulated count */
+    add   x9, x19, #8
+.Lhl_thr_loop:
+    ldrb  w10, [x9]
+    sub   w10, w10, #'0'
+    cmp   w10, #9
+    b.hi  .Lhl_thr_done               /* ja: not a digit, the number ends here */
+    mov   w11, #10
+    mul   w20, w20, w11
+    add   w20, w20, w10
+    add   x9, x9, #1
+    b     .Lhl_thr_loop
+.Lhl_thr_done:
+    cmp   w20, #1
+    b.lt  .Lhl_handled                /* jl: fewer than one worker is a no-op */
+    mov   w0, w20
+    bl    zapp_smp_set_active_cpus
+    mov   w0, wzr
+    bl    ui_draw_controls_card
+    bl    zapp_smp_active_cpus
+    mov   w20, w0
+    adrp  x0, str_smp_workers
+    add   x0, x0, :lo12:str_smp_workers
+    mov   w1, w20
+    adrp  x8, g_smp_cpus
+    add   x8, x8, :lo12:g_smp_cpus
+    ldr   w2, [x8]
+    bl    ai_printf
+    b     .Lhl_handled
+
+    /* patchmode -- report which mode is active */
+.Lhl_chk_pm:
+    mov   x0, x19
+    adrp  x1, str_cmd_patchmode
+    add   x1, x1, :lo12:str_cmd_patchmode
+    bl    zapp_strcmp
+    cmp   w0, #0
+    b.ne  .Lhl_chk_pm_on
+    adrp  x1, str_pm_full_desc
+    add   x1, x1, :lo12:str_pm_full_desc
+    adrp  x8, g_patch_mode
+    add   x8, x8, :lo12:g_patch_mode
+    ldrb  w8, [x8]
+    cbz   w8, .Lhl_pm_pr
+    adrp  x1, str_pm_patch_desc
+    add   x1, x1, :lo12:str_pm_patch_desc
+.Lhl_pm_pr:
+    adrp  x0, str_pm_status
+    add   x0, x0, :lo12:str_pm_status
+    bl    ai_printf
+    b     .Lhl_handled
+
+.Lhl_chk_pm_on:
+    mov   x0, x19
+    adrp  x1, str_cmd_patchmode_on
+    add   x1, x1, :lo12:str_cmd_patchmode_on
+    bl    zapp_strcmp
+    cmp   w0, #0
+    b.ne  .Lhl_chk_pm_off
+    adrp  x8, g_patch_mode
+    add   x8, x8, :lo12:g_patch_mode
+    mov   w9, #1
+    strb  w9, [x8]
+    adrp  x0, str_pm_set_on
+    add   x0, x0, :lo12:str_pm_set_on
+    bl    ai_printf
+    b     .Lhl_handled
+
+.Lhl_chk_pm_off:
+    mov   x0, x19
+    adrp  x1, str_cmd_patchmode_off
+    add   x1, x1, :lo12:str_cmd_patchmode_off
+    bl    zapp_strcmp
+    cmp   w0, #0
+    b.ne  .Lhl_chk_patchtest
+    adrp  x8, g_patch_mode
+    add   x8, x8, :lo12:g_patch_mode
+    strb  wzr, [x8]
+    adrp  x0, str_pm_set_off
+    add   x0, x0, :lo12:str_pm_set_off
+    bl    ai_printf
+    b     .Lhl_handled
+
+    /* patchtest -- force patch mode on for one pipeline run, then put it back */
+.Lhl_chk_patchtest:
+    mov   x0, x19
+    adrp  x1, str_cmd_patchtest
+    add   x1, x1, :lo12:str_cmd_patchtest
+    bl    zapp_strcmp
+    cmp   w0, #0
+    b.ne  .Lhl_chk_rt1
+    adrp  x8, g_patch_mode
+    add   x8, x8, :lo12:g_patch_mode
+    ldrb  w20, [x8]                   /* save the caller's mode */
+    mov   w9, #1
+    strb  w9, [x8]
+    adrp  x0, DEMO_PF_OCEAN_PROMPT
+    add   x0, x0, :lo12:DEMO_PF_OCEAN_PROMPT
+    adrp  x1, DEMO_PF_OCEAN_UASM
+    add   x1, x1, :lo12:DEMO_PF_OCEAN_UASM
+    mov   w2, #60
+    mov   w3, #6
+    adrp  x4, str_tag_patch
+    add   x4, x4, :lo12:str_tag_patch
+    bl    run_ai_pipeline
+    ldrb  w9, [x8]                    /* x8 still addresses g_patch_mode */
+    strb  w20, [x8]
+    b     .Lhl_handled
+
+.Lhl_chk_rt1:
+    mov   x0, x19
+    adrp  x1, str_cmd_repairtest
+    add   x1, x1, :lo12:str_cmd_repairtest
+    bl    zapp_strcmp
+    cmp   w0, #0
+    b.ne  .Lhl_chk_rt2
+    bl    zapp_ai_cmd_repairtest
+    b     .Lhl_handled
+
+.Lhl_chk_rt2:
+    mov   x0, x19
+    adrp  x1, str_cmd_repairtest2
+    add   x1, x1, :lo12:str_cmd_repairtest2
+    bl    zapp_strcmp
+    cmp   w0, #0
+    b.ne  .Lhl_chk_rt3
+    adrp  x0, DEMO_PF_MANDEL_PROMPT
+    add   x0, x0, :lo12:DEMO_PF_MANDEL_PROMPT
+    adrp  x1, DEMO_PF_MANDEL_UASM
+    add   x1, x1, :lo12:DEMO_PF_MANDEL_UASM
+    mov   w2, #60
+    mov   w3, #3
+    adrp  x4, str_tag_repair
+    add   x4, x4, :lo12:str_tag_repair
+    bl    run_ai_pipeline
+    b     .Lhl_handled
+
+.Lhl_chk_rt3:
+    mov   x0, x19
+    adrp  x1, str_cmd_repairtest3
+    add   x1, x1, :lo12:str_cmd_repairtest3
+    bl    zapp_strcmp
+    cmp   w0, #0
+    b.ne  .Lhl_chk_rt5
+    adrp  x0, DEMO_UD_MATRIX_PROMPT
+    add   x0, x0, :lo12:DEMO_UD_MATRIX_PROMPT
+    adrp  x1, DEMO_UD_MATRIX_UASM
+    add   x1, x1, :lo12:DEMO_UD_MATRIX_UASM
+    mov   w2, #60
+    mov   w3, #3
+    adrp  x4, str_tag_repair
+    add   x4, x4, :lo12:str_tag_repair
+    bl    run_ai_pipeline
+    b     .Lhl_handled
+
+.Lhl_chk_rt5:
+    mov   x0, x19
+    adrp  x1, str_cmd_repairtest5
+    add   x1, x1, :lo12:str_cmd_repairtest5
+    bl    zapp_strcmp
+    cmp   w0, #0
+    b.ne  .Lhl_chk_gt
+    adrp  x0, DEMO_PF_CANARY_PROMPT
+    add   x0, x0, :lo12:DEMO_PF_CANARY_PROMPT
+    adrp  x1, demo160_canary_broken_src
+    add   x1, x1, :lo12:demo160_canary_broken_src
+    mov   w2, #60
+    mov   w3, #3
+    adrp  x4, str_tag_repair
+    add   x4, x4, :lo12:str_tag_repair
+    bl    run_ai_pipeline
+    b     .Lhl_handled
+
+.Lhl_chk_gt:
+    mov   x0, x19
+    adrp  x1, str_cmd_gentest
+    add   x1, x1, :lo12:str_cmd_gentest
+    bl    zapp_strcmp
+    cmp   w0, #0
+    b.ne  .Lhl_chk_gt_arg
+    mov   w0, wzr
+    bl    zapp_ai_cmd_gentest
+    b     .Lhl_handled
+
+    /* "gentest <prompt>" -- the argument starts eight bytes in */
+.Lhl_chk_gt_arg:
+    mov   x0, x19
+    adrp  x1, str_cmd_gentest_sp
+    add   x1, x1, :lo12:str_cmd_gentest_sp
+    mov   w2, #8
+    bl    zapp_strncmp
+    cmp   w0, #0
+    b.ne  .Lhl_chk_p1
+    add   x0, x19, #8
+    bl    zapp_ai_cmd_gentest
+    b     .Lhl_handled
+
+.Lhl_chk_p1:
+    mov   x0, x19
+    adrp  x1, str_cmd_1
+    add   x1, x1, :lo12:str_cmd_1
+    bl    zapp_strcmp
+    b.eq  .Lhl_run_p1
+    mov   x0, x19
+    adrp  x1, str_cmd_demo_pf
+    add   x1, x1, :lo12:str_cmd_demo_pf
+    bl    zapp_strcmp
+    b.ne  .Lhl_chk_p2
+.Lhl_run_p1:
+    adrp  x0, DEMO_PF_OCEAN_PROMPT
+    add   x0, x0, :lo12:DEMO_PF_OCEAN_PROMPT
+    adrp  x1, DEMO_PF_OCEAN_UASM
+    add   x1, x1, :lo12:DEMO_PF_OCEAN_UASM
+    mov   w2, wzr
+    mov   w3, #3
+    mov   w4, wzr
+    bl    run_ai_pipeline
+    b     .Lhl_handled
+
+.Lhl_chk_p2:
+    mov   x0, x19
+    adrp  x1, str_cmd_2
+    add   x1, x1, :lo12:str_cmd_2
+    bl    zapp_strcmp
+    b.eq  .Lhl_run_p2
+    mov   x0, x19
+    adrp  x1, str_cmd_demo_mandel
+    add   x1, x1, :lo12:str_cmd_demo_mandel
+    bl    zapp_strcmp
+    b.ne  .Lhl_chk_p3
+.Lhl_run_p2:
+    adrp  x0, DEMO_PF_MANDEL_PROMPT
+    add   x0, x0, :lo12:DEMO_PF_MANDEL_PROMPT
+    adrp  x1, DEMO_PF_MANDEL_UASM
+    add   x1, x1, :lo12:DEMO_PF_MANDEL_UASM
+    mov   w2, wzr
+    mov   w3, #3
+    mov   w4, wzr
+    bl    run_ai_pipeline
+    b     .Lhl_handled
+
+.Lhl_chk_p3:
+    mov   x0, x19
+    adrp  x1, str_cmd_3
+    add   x1, x1, :lo12:str_cmd_3
+    bl    zapp_strcmp
+    b.eq  .Lhl_run_p3
+    mov   x0, x19
+    adrp  x1, str_cmd_demo_ud
+    add   x1, x1, :lo12:str_cmd_demo_ud
+    bl    zapp_strcmp
+    b.ne  .Lhl_chk_p4
+.Lhl_run_p3:
+    adrp  x0, DEMO_UD_MATRIX_PROMPT
+    add   x0, x0, :lo12:DEMO_UD_MATRIX_PROMPT
+    adrp  x1, DEMO_UD_MATRIX_UASM
+    add   x1, x1, :lo12:DEMO_UD_MATRIX_UASM
+    mov   w2, wzr
+    mov   w3, #3
+    mov   w4, wzr
+    bl    run_ai_pipeline
+    b     .Lhl_handled
+
+    /* "4" picks the prompt at run time, so it is the one numeric branch that is
+     * not a fixed blob */
+.Lhl_chk_p4:
+    mov   x0, x19
+    adrp  x1, str_cmd_4
+    add   x1, x1, :lo12:str_cmd_4
+    bl    zapp_strcmp
+    b.ne  .Lhl_chk_p5
+    bl    mandelbrot_preset_prompt
+    mov   w1, wzr
+    mov   w2, wzr
+    mov   w3, #3
+    mov   w4, wzr
+    bl    run_ai_pipeline
+    b     .Lhl_handled
+
+.Lhl_chk_p5:
+    mov   x0, x19
+    adrp  x1, str_cmd_5
+    add   x1, x1, :lo12:str_cmd_5
+    bl    zapp_strcmp
+    b.ne  .Lhl_chk_p6
+    adrp  x0, DEMO_PF_CANARY_PROMPT
+    add   x0, x0, :lo12:DEMO_PF_CANARY_PROMPT
+    adrp  x1, demo160_canary_broken_src
+    add   x1, x1, :lo12:demo160_canary_broken_src
+    mov   w2, wzr
+    mov   w3, #3
+    mov   w4, wzr
+    bl    run_ai_pipeline
+    b     .Lhl_handled
+
+.Lhl_chk_p6:
+    mov   x0, x19
+    adrp  x1, str_cmd_6
+    add   x1, x1, :lo12:str_cmd_6
+    bl    zapp_strcmp
+    b.ne  .Lhl_chk_p7
+    adrp  x0, str_snow_prompt
+    add   x0, x0, :lo12:str_snow_prompt
+    mov   w1, wzr
+    mov   w2, wzr
+    mov   w3, #3
+    mov   w4, wzr
+    bl    run_ai_pipeline
+    b     .Lhl_handled
+
+    /* "7" is the only branch that runs a 160x120 app instead of the AI pipeline */
+.Lhl_chk_p7:
+    mov   x0, x19
+    adrp  x1, str_cmd_7
+    add   x1, x1, :lo12:str_cmd_7
+    bl    zapp_strcmp
+    b.ne  .Lhl_chk_ai_prefix
+    adrp  x0, str_badge_arkanoid
+    add   x0, x0, :lo12:str_badge_arkanoid
+    LOAD_IMM32 w1, 0x0038EF7D
+    LOAD_IMM32 w2, 0x00123828
+    LOAD_IMM32 w3, 0x0055FFAA
+    bl    ui_set_viewport_state
+
+    adrp  x0, demo160_arkanoid_src
+    add   x0, x0, :lo12:demo160_arkanoid_src
+    adrp  x8, demo160_arkanoid_len
+    add   x8, x8, :lo12:demo160_arkanoid_len
+    ldr   w1, [x8]
+    mov   w2, wzr
+    adrp  x3, str_name_arkanoid160
+    add   x3, x3, :lo12:str_name_arkanoid160
+    bl    run160_program
+
+    adrp  x0, str_badge_exited
+    add   x0, x0, :lo12:str_badge_exited
+    LOAD_IMM32 w1, 0x002A486B
+    LOAD_IMM32 w2, 0x001B2B44
+    LOAD_IMM32 w3, 0x00AADDFF
+    bl    ui_set_viewport_state
+    b     .Lhl_handled
+
+    /* "ai <prompt>" -- the argument starts three bytes in */
+.Lhl_chk_ai_prefix:
+    mov   x0, x19
+    adrp  x1, str_cmd_ai_sp
+    add   x1, x1, :lo12:str_cmd_ai_sp
+    mov   w2, #3
+    bl    zapp_strncmp
+    cmp   w0, #0
+    b.ne  .Lhl_chk_free_text
+    add   x0, x19, #3
+    mov   w1, wzr
+    mov   w2, wzr
+    mov   w3, #3
+    mov   w4, wzr
+    bl    run_ai_pipeline
+    b     .Lhl_handled
+
+    /* Anything else is a free-form prompt, but only once the model is loaded */
+.Lhl_chk_free_text:
+    adrp  x8, g_ai_ready
+    add   x8, x8, :lo12:g_ai_ready
+    ldrb  w8, [x8]
+    cbz   w8, .Lhl_not_handled
+    mov   x0, x19
+    mov   w1, wzr
+    mov   w2, wzr
+    mov   w3, #3
+    mov   w4, wzr
+    bl    run_ai_pipeline
+
+.Lhl_handled:
+    mov   w0, #1
+    b     .Lhl_ret
+.Lhl_not_handled:
+    mov   w0, wzr
+.Lhl_ret:
+    ldp   x19, x20, [sp, #16]
+    ldp   x29, x30, [sp]
+    add   sp, sp, #48
+    ret
+    .size zapp_ai_handle_line, .-zapp_ai_handle_line
