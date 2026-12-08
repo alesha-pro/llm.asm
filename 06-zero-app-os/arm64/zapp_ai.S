@@ -592,6 +592,30 @@ ai_printf:
  * from the program, never from a transcription, so a mistyped literal cannot
  * silently change a UI assertion.  Names the port already defines are dropped
  * by the generator, hence no duplicates. */
+
+/* PHYS_DIRECT_BASE is zero here, not the x86 512 GiB: boot.S builds an identity map,
+ * so physical and virtual are the same number.  The override lives in
+ * tools/extract_rodata.py (ARCH_OVERRIDE) rather than in a .set below, because
+ * consts.inc is rewritten on every extraction and a fix placed here would be
+ * silently reverted the next time the generator ran. */
+
+/* Arm64-only: the top of backed RAM, and the reason the nvdimm probe loop needs a
+ * bound the x86 version does not.
+ *
+ * Makefile:40 runs `-M virt -m 512M`, so DRAM is [0x40000000, 0x60000000).  The five
+ * probes in nvdimm_probes are 4..8 GiB -- every one of them ABOVE that range.  The MMU
+ * identity-maps 0..37 GiB as NormalWB, so the access translates cleanly and then faults
+ * anyway, because a page-table entry says nothing about whether qemu put RAM behind it.
+ * x86 gets away with the same code because its direct map is a region the bootloader
+ * populates, not a window onto whatever DRAM happens to exist.
+ *
+ * Hence the bound in .Lai_nv_loop: a probe above RAM_END is not "not a model", it is
+ * unreadable, and reading it costs a panic instead of a skip.  Written by hand rather
+ * than extracted because x86 has no such name, so there is nothing to collide with.
+ * Coupled to the Makefile's -m and documented as such: raising -m without raising this
+ * leaves real RAM unprobed, which fails safe -- the model is simply not found. */
+    .set RAM_END, 0x60000000
+
     .include "consts.inc"
     .include "strpool.inc"
     .text
@@ -4159,8 +4183,18 @@ zapp_ai_init:
 .Lai_nv_loop:
     cmp   x22, #5
     b.ge  .Lai_have_model
-    ldr   x9, [sp, #72]
     ldr   x10, [x23, x22, lsl #3]
+    /* A probe above RAM_END is not "not a model", it is UNREADABLE, and the difference
+     * costs a panic instead of a skip.  boot.S identity-maps 0..37 GiB as NormalWB, so
+     * the access translates cleanly and then faults anyway: a page-table entry says
+     * nothing about whether qemu put RAM behind it, and `-m 512M` puts 512 MiB at
+     * 0x40000000 while all five probes sit at 4..8 GiB.  Load the probe before the
+     * bound check -- reading the array is a .rodata access, always safe, whereas the
+     * probe TARGET is not. */
+    LOAD_IMM32 x9, RAM_END
+    cmp   x10, x9
+    b.hs  .Lai_nv_next
+    ldr   x9, [sp, #72]
     add   x0, x9, x10                /* PHYS_DIRECT_BASE + probe */
     adrp  x1, str_zapp_magic
     add   x1, x1, :lo12:str_zapp_magic

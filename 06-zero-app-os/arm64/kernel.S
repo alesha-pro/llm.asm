@@ -3994,8 +3994,20 @@ smp_test_fn:
     cbnz    w2, .Lstf_atom
     ret
 
-/* m8b: interactive shell — .m8_test entry -> shell_loop */
+/* m8b: interactive shell — .m8_test entry -> shell_loop
+ *
+ * m104: zapp_ai_init is wired here rather than into a boot sequence, because this
+ * kernel has no boot sequence to speak of: kernel_main is a test harness (GIC init,
+ * framebuffer write-back, sandbox page walk, EL0 entry/exit) and .m8_test is the
+ * only place the interactive shell is reached from.  x86 kernel.asm:147 calls it
+ * once, after the MHZ banner and before parse_mb_cmdline; what matters is the
+ * property "once, before anything can ask for the model", and the test entry is the
+ * closest equivalent this kernel has.  Calling it from inside shell_loop instead
+ * would re-initialise on every entry, and zapp_ai_init is not idempotent -- it
+ * allocates the arena and loads the model.
+ */
 .m8_test:
+    bl      zapp_ai_init
     bl      shell_loop
     b       .neon_end
 
@@ -4096,6 +4108,14 @@ shell_loop:
     add     x1, x1, :lo12:cmd_str_run_sand
     bl      str_startswith
     cbnz    w0, .sl_run_sand
+    /* m104: zapp_ai_handle_line — the AI command dispatcher.  x86 kernel.asm:328
+     * tries it after the r160 command checks and before the unknown-command echo,
+     * so an AI line never falls through to the fallback.  Same position, same
+     * contract: a nonzero return means "handled, go back to the prompt". */
+    adrp    x0, g_line_buf
+    add     x0, x0, :lo12:g_line_buf
+    bl      zapp_ai_handle_line
+    cbnz    w0, .sl_prompt
     /* unknown command: echo it back */
     adrp    x0, msg_unknown
     add     x0, x0, :lo12:msg_unknown

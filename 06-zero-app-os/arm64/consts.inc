@@ -158,7 +158,7 @@
     .set VIEW_H, 480
     .set ARENA_NEED_BYTES, 536870912
     .set MAX_MAPPED_PA, 12884901888
-    .set PHYS_DIRECT_BASE, 549755813888
+    .set PHYS_DIRECT_BASE, 0            /* ARCH OVERRIDE of the x86 value: identity map, boot.S:77-95 */
     .set AP_STACKS_OFF, 534773760
     .set ZAPP_PATCH_MAX_LINES, 1024
     .set ZAPP_PATCH_MAX_BLOCKS, 64
