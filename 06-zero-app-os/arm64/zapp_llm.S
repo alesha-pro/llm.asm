@@ -2649,3 +2649,89 @@ has_closing_fence:
     mov     w0, wzr
     ret
     .size has_closing_fence, .-has_closing_fence
+
+/* ============================================================================
+ * The three character predicates the BPE tokenizer is built on.  x86
+ * src/zapp_llm.asm: z_is_letter_al, z_is_space_al, z_tolower_al -- all take the byte
+ * in al and return in eax, none call anything, so none need a frame.
+ *
+ * Two porting details that are easy to lose here:
+ *   * `cmp al, 'A'` compares eight bits, so garbage in the caller's upper bits is
+ *     ignored on x86 for free; in A64 the equivalent must narrow w0 first or a caller
+ *     passing 0x141 would fall through a different branch.
+ *   * z_tolower_al adds 32 to al and leaves the rest of eax alone, so it does NOT
+ *     narrow: adding to w0 keeps the upper bits, which matches, and masking afterwards
+ *     would not.
+ *   * their local labels (.no/.yes/.done) are shared by all three in NASM but are
+ *     global in gas, so each function gets its own prefix (pitfall #22, three hits in
+ *     forty lines).
+ * ------------------------------------------------------------------------- */
+    .globl z_is_letter_al
+z_is_letter_al:
+    and     w0, w0, #0xff
+    cmp     w0, #0x80
+    b.hs    .Lzl_yes
+    cmp     w0, #0x41                 /* 'A' */
+    b.lo    .Lzl_no
+    cmp     w0, #0x5a                 /* 'Z' */
+    b.ls    .Lzl_yes
+    cmp     w0, #0x61                 /* 'a' */
+    b.lo    .Lzl_no
+    cmp     w0, #0x7a                 /* 'z' */
+    b.ls    .Lzl_yes
+.Lzl_no:
+    mov     w0, wzr
+    ret
+.Lzl_yes:
+    mov     w0, #1
+    ret
+    .size z_is_letter_al, .-z_is_letter_al
+
+    .globl z_is_space_al
+z_is_space_al:
+    and     w0, w0, #0xff
+    cmp     w0, #0x20
+    b.eq    .Lzs_yes
+    cmp     w0, #9
+    b.eq    .Lzs_yes
+    cmp     w0, #13
+    b.eq    .Lzs_yes
+    cmp     w0, #10
+    b.eq    .Lzs_yes
+    mov     w0, wzr
+    ret
+.Lzs_yes:
+    mov     w0, #1
+    ret
+    .size z_is_space_al, .-z_is_space_al
+
+    .globl z_tolower_al
+z_tolower_al:
+    cmp     w0, #0x41
+    b.lo    .Lzt_done
+    cmp     w0, #0x5a
+    b.hi    .Lzt_done
+    add     w0, w0, #32               /* no narrowing: see the note above */
+.Lzt_done:
+    ret
+    .size z_tolower_al, .-z_tolower_al
+
+.balign 4
+.globl lf_char_cases   /* kernel.o reads it; cross-module data needs this (#290 fifth hit)
+lf_char_cases:
+    .byte 0x00, 0, 0, 0x00          /* non-ascii */
+    .byte 0x09, 0, 1, 0x09          /* tab */
+    .byte 0x0a, 0, 1, 0x0a          /* nl */
+    .byte 0x20, 0, 1, 0x20          /* space */
+    .byte 0x30, 0, 0, 0x30          /* 0 */
+    .byte 0x41, 1, 0, 0x61          /* A */
+    .byte 0x5a, 1, 0, 0x7a          /* Z */
+    .byte 0x5b, 0, 0, 0x5b          /* [ */
+    .byte 0x61, 1, 0, 0x61          /* a */
+    .byte 0x7a, 1, 0, 0x7a          /* z */
+    .byte 0x80, 1, 0, 0x80          /* non-ascii */
+    .byte 0xc3, 1, 0, 0xc3          /* non-ascii */
+
+.balign 4                       /* the table above is data inside .text: realign so
+                                       * that whatever follows can still be branched to
+                                       * (branch targets must be word aligned) */
