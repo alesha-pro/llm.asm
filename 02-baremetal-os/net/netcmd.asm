@@ -75,6 +75,8 @@ net_parse_ip:
     ja      .e
     imul    eax, eax, 10
     add     eax, edx
+    cmp     eax, 255
+    ja      .bad                        ; before it can wrap around
     inc     rsi
     inc     ecx
     jmp     .d
@@ -88,12 +90,14 @@ net_parse_ip:
     or      r8d, eax
     inc     r9d
     cmp     r9d, 4
-    je      .done
+    je      .last
     cmp     byte [rsi], '.'
     jne     .bad
     inc     rsi
     jmp     .oct
-.done:
+.last:
+    cmp     byte [rsi], 0               ; nothing may follow the fourth number
+    jne     .bad
     mov     eax, r8d
     ret
 .bad:
