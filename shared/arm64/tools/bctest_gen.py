@@ -21,7 +21,7 @@ DEFAULT_FNS = ["bpe_lookup_merge", "bpe_encode_chunk", "has_closing_fence",
                "z_is_letter_al", "z_is_space_al", "z_tolower_al",
                "zapp_llm_decode_piece", "llm_memcpy", "bpe_encode_nondigit_span",
                "bpe_encode_text", "llm_strlen", "llm_strncmp",
-               "apply_rope_head_avx2", "zapp_llm_tokenize_raw", "hv_expf", "rmsnorm", "micro_4x24", "micro_4x16"]
+               "apply_rope_head_avx2", "zapp_llm_tokenize_raw", "hv_expf", "rmsnorm", "micro_4x24", "micro_4x16", "micro_4x8", "gemm_4rows_blk", "dequant_8blocks_q8_0_avx2"]
 
 # name: (anchor, replacement, what is broken, expected number of anchor occurrences)
 MUTS = {
@@ -115,8 +115,9 @@ MUTS = {
     "mk24_acc_zero": ("    ldr     q6, [x2, #384]", "    movi    v6.4s, #0",
                       "row 1's first accumulator starts at zero instead of loading the "
                       "tile: caught only by a non-zero pre-fill (retro #451)", 1),
-    "mk24_wrow":     ("    add     x5, x0, #1024", "    add     x5, x0, #1028",
-                      "the W row stride is off by one float: row 1 reads row 1 shifted", 2),
+    "mk_row_stride": ("    add     x5, x0, #1024", "    add     x5, x0, #1028",
+                      "the W row stride is off by one float; the anchor is shared by all "
+                      "three micro-kernels, so this must break every tile width", 3),
     "mk24_xwalk":    ("    ldr     q9, [x1], #16", "    ldr     q9, [x1], #32",
                       "the X walk advances 32 bytes instead of 16, desynchronising the "
                       "post-index pointer", 1),
@@ -126,6 +127,19 @@ MUTS = {
                       "micro_4x16 row 2 starts at zero instead of loading the tile", 1),
     "mk16_xwalk":    ("    ldr     q25, [x1], #16", "    ldr     q25, [x1], #32",
                       "micro_4x16 X walk desynchronised", 1),
+    "mk8_acc_zero":  ("    ldr     q2, [x2, #384]", "    movi    v2.4s, #0",
+                      "micro_4x8 row 1 starts at zero instead of loading the tile", 1),
+    "g4_row_stride": ("    add     x1, x20, #1024", "    add     x1, x20, #1028",
+                      "row 1's float destination is one lane group off", 1),
+    "g4_tile_thresh":("    cmp     x3, #24", "    cmp     x3, #32",
+                      "the 24-column tile threshold moves: a 24-column remainder falls "
+                      "through to the 8-column path", 1),
+    "g4_b0_step":    ("    add     x21, x21, #24", "    add     x21, x21, #16",
+                      "the tile walk advances 16 columns after a 24-column tile", 1),
+    "g4_xpack_shift":("    lsl     x1, x21, #10", "    lsl     x1, x21, #12",
+                      "the per-column X stride is 4x too large", 1),
+    "g4_cbuf_shift": ("    lsl     x2, x21, #2", "    lsl     x2, x21, #4",
+                      "the tile pointer advances 4x too fast across columns", 1),
 }
 
 lines = open(ASM).read().split("\n")

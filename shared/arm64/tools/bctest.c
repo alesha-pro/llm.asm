@@ -559,6 +559,7 @@ static void rn_case(const char *tag, int n, float eps, float xs, float ws)
 /* ------------------------------------------------- GEMM micro-kernels ---- */
 extern void micro_4x24(const float *w, const float *x, float *cbuf);
 extern void micro_4x16(const float *w, const float *x, float *cbuf);
+extern void micro_4x8(const float *w, const float *x, float *cbuf);
 #define MK_ROW 96                     /* cbuf row stride in floats (384 bytes / 4) */
 /* model of src/zapp_llm.asm:3602/:3685 -- in-place accumulate, k in order, one
  * fmaf per step so the rounding path mirrors vfmadd231ps / fmla (retro #451) */
@@ -588,7 +589,9 @@ static void mk_case(const char *tag, int cols, float lo, float hi, int zero_init
     for (int i = 0; i < 4 * 256; i++) w[i] = g_mk_rand(lo, hi);
     for (int i = 0; i < 256 * cols; i++) x[i] = g_mk_rand(lo, hi);
     for (int i = 0; i < 4 * MK_ROW; i++) { ca[i] = cb[i] = zero_init ? 0.0f : g_mk_rand(-2.0f, 2.0f); }
-    if (cols == 24) micro_4x24(w, x, ca); else micro_4x16(w, x, ca);
+    if (cols == 24)      micro_4x24(w, x, ca);
+    else if (cols == 16) micro_4x16(w, x, ca);
+    else                 micro_4x8(w, x, ca);
     m_micro(cols, w, x, cb);
     int bad = 0, first = -1;
     for (int r = 0; r < 4; r++)
@@ -603,6 +606,72 @@ static void mk_case(const char *tag, int cols, float lo, float hi, int zero_init
            bad ? "MISMATCH" : "ok");
     if (bad) { fails++; printf("  (%d bad, first at %d: asm=%.9g model=%.9g)",
                                bad, first, (double)ca[first], (double)cb[first]); }
+    printf("\n");
+}
+
+/* ------------------------------------------- gemm_4rows_blk + micro_4x8 ---- */
+extern void micro_4x8(const float *w, const float *x, float *cbuf);
+extern void gemm_4rows_blk(const void *blk, long stride, const float *xpack,
+                           int bpad, float *wbuf, float *cbuf);
+/* Q8_0 block: 2-byte half-float scale + 32 int8, 34 bytes total (BLOCK_Q8_0_SIZE).
+ * _Float16 exists on this aarch64 host, so the half decode is a bit reinterpret,
+ * not a hand-rolled exponent walk. */
+/* External on purpose: the ported dequant_8blocks_q8_0_avx2 (shared/arm64/matmul.S
+ * helper) does `bl h2f` for the f16 scale decode, and the harness only extracts from
+ * zapp_llm.S, so this definition is what resolves that reference.  Both the asm side
+ * and the model side then use the SAME conversion, which is what the orchestration test
+ * wants: a difference in the half decode cannot hide a difference in row routing. */
+float h2f(uint16_t bits) { _Float16 h; memcpy(&h, &bits, 2); return (float)h; }
+static void m_dequant8(const uint8_t *blk, float *dst, int nb)
+{
+    for (int b = 0; b < nb; b++) {
+        const uint8_t *p = blk + b * 34;
+        float s = h2f((uint16_t)(p[0] | (p[1] << 8)));
+        for (int j = 0; j < 32; j++) dst[b * 32 + j] = (float)(int8_t)p[2 + j] * s;
+    }
+}
+static void m_gemm4(const uint8_t *blk, long stride, const float *xpack, int bpad,
+                    float *wbuf, float *cbuf)
+{
+    for (int r = 0; r < 4; r++) m_dequant8(blk + r * stride, wbuf + r * 256, 8);
+    int b0 = 0;
+    while (b0 < bpad) {
+        int rem = bpad - b0;
+        const float *xp = xpack + (long)b0 * 256;      /* b0 * 1024 bytes */
+        float *tile = (float *)((char *)cbuf + b0 * 4);
+        if (rem >= 24)      { m_micro(24, wbuf, xp, tile); b0 += 24; }
+        else if (rem == 16) { m_micro(16, wbuf, xp, tile); b0 += 16; }
+        else                { m_micro(8,  wbuf, xp, tile); b0 += 8; }
+    }
+}
+static uint8_t g_blk[4 * 320];
+static float g_wbuf_a[4 * 256], g_wbuf_b[4 * 256];
+static float g_cb_a[4 * MK_ROW], g_cb_b[4 * MK_ROW];
+static float g_xp[16384] __attribute__((aligned(16)));
+static void g4_case(const char *tag, int bpad, long stride, float lo, float hi)
+{
+    g_mk_s = 4242u + (unsigned)bpad;
+    for (int i = 0; i < (int)(4 * stride); i++) g_blk[i] = (uint8_t)g_mk_rand(0, 255);
+    for (int i = 0; i < (int)(16384); i++) g_xp[i] = g_mk_rand(lo, hi);
+    for (int i = 0; i < 4 * MK_ROW; i++)
+        g_cb_a[i] = g_cb_b[i] = g_mk_rand(-2.0f, 2.0f);
+    gemm_4rows_blk(g_blk, stride, g_xp, bpad, g_wbuf_a, g_cb_a);
+    m_gemm4(g_blk, stride, g_xp, bpad, g_wbuf_b, g_cb_b);
+    /* NaN-aware: two random bytes are a perfectly legal half-float scale and ~1/2048 of
+     * them are NaN, which then propagates through the whole row.  `!=` on NaN is always
+     * true, so a plain compare would call agreement a mismatch (this is what the first
+     * run of g4-pad16 did: 48 "bad" entries that were all NaN == NaN). */
+    int bad = 0, first = -1;
+    for (int i = 0; i < 4 * 256; i++)
+        if (!(g_wbuf_a[i] == g_wbuf_b[i]) && !(isnan(g_wbuf_a[i]) && isnan(g_wbuf_b[i]))) {
+            if (first < 0) first = i; bad++; }
+    for (int i = 0; i < 4 * MK_ROW; i++)
+        if (!(g_cb_a[i] == g_cb_b[i]) && !(isnan(g_cb_a[i]) && isnan(g_cb_b[i]))) {
+            if (first < 0) first = 4*256 + i; bad++; }
+    cases++;
+    printf("  case %2d %-14s bpad=%-3d stride=%ld range[%g,%g] -> %s",
+           cases, tag, bpad, stride, (double)lo, (double)hi, bad ? "MISMATCH" : "ok");
+    if (bad) { fails++; printf("  (%d bad, first at %d)", bad, first); }
     printf("\n");
 }
 
@@ -742,6 +811,18 @@ int main(void)
     mk_case("m16-uniform",   16, -0.5f,  0.5f, 0);
     mk_case("m16-wide",      16, -1e3f,  1e3f, 0);
     mk_case("m16-zeroinit",  16, -0.5f,  0.5f, 1);
+    mk_case("m8-uniform",     8, -0.5f,  0.5f, 0);
+    mk_case("m8-wide",        8, -1e3f,  1e3f, 0);
+
+    /* --- gemm_4rows_blk: exercises the 24/16/8 tile dispatch --- */
+    g4_case("g4-pad8",    8,  288, -0.5f, 0.5f);
+    g4_case("g4-pad16",   16, 288, -0.5f, 0.5f);
+    g4_case("g4-pad24",   24, 288, -0.5f, 0.5f);
+    g4_case("g4-pad32",   32, 288, -0.5f, 0.5f);   /* 24 + 8  */
+    g4_case("g4-pad40",   40, 288, -0.5f, 0.5f);   /* 24 + 16 */
+    g4_case("g4-pad48",   48, 288, -0.5f, 0.5f);   /* 24 + 24 */
+    g4_case("g4-wide",    48, 320, -1e3f, 1e3f);
+    g4_case("g4-stride",  24, 512, -0.5f, 0.5f);
 
     /* --- rmsnorm: bit-exact against the model of the x86 accumulator split --- */
     rn_case("dim-32",    32,   1e-6f,  1.0f, 1.0f);

@@ -4015,3 +4015,140 @@ micro_4x16:
     str     q23, [x2, #1200]
     ret
     .size micro_4x16, .-micro_4x16
+
+    .text
+    .balign 4
+
+/* ============================================================================
+ * GEMM bottom layer, part 2 (x86 src/zapp_llm.asm:3731 / :3765).
+ *
+ * micro_4x8 is the 8-column tail of the micro-kernel family (11 Q registers, all
+ * caller-saved, no frame).  gemm_4rows_blk drives the family: dequantize the four
+ * quantized weight rows into the float wbuf via dequant_8blocks_q8_0_avx2, then walk
+ * B_pad in 24/16/8-column tiles.  It calls, so the frame is mandatory (retro #438):
+ * x29/x30 plus the six values that must outlive a call in x19..x24.
+ * ------------------------------------------------------------------------- */
+    .globl micro_4x8
+micro_4x8:
+    /* void micro_4x8(const float *wbuf x0, const float *xp x1, float *cbuf x2)
+     * x86 src/zapp_llm.asm:3731.  The 8-column tail of the micro-kernel family:
+     * 4 rows x 8 floats accumulate in place, cbuf row stride still 384 bytes.
+     * 4 accumulators x 2 Q + 2 Q of X + 1 broadcast = 11 Q registers, all
+     * caller-saved (v0-v7 + v16-v18), so unlike micro_4x24 this needs NO frame. */
+    ldr     q0, [x2]
+    ldr     q1, [x2, #16]
+    ldr     q2, [x2, #384]
+    ldr     q3, [x2, #400]
+    ldr     q4, [x2, #768]
+    ldr     q5, [x2, #784]
+    ldr     q6, [x2, #1152]
+    ldr     q7, [x2, #1168]
+    mov     x4, x0
+    add     x5, x0, #1024
+    add     x6, x0, #2048
+    add     x7, x0, #3072
+    mov     x3, xzr
+.Lm8_lp:
+    ldr     q16, [x1], #16                  /* x[k][b0..b0+7] */
+    ldr     q17, [x1], #16
+    ldr     s18, [x4, x3]
+    dup     v18.4s, v18.s[0]
+    fmla    v0.4s, v18.4s, v16.4s
+    fmla    v1.4s, v18.4s, v17.4s
+    ldr     s18, [x5, x3]
+    dup     v18.4s, v18.s[0]
+    fmla    v2.4s, v18.4s, v16.4s
+    fmla    v3.4s, v18.4s, v17.4s
+    ldr     s18, [x6, x3]
+    dup     v18.4s, v18.s[0]
+    fmla    v4.4s, v18.4s, v16.4s
+    fmla    v5.4s, v18.4s, v17.4s
+    ldr     s18, [x7, x3]
+    dup     v18.4s, v18.s[0]
+    fmla    v6.4s, v18.4s, v16.4s
+    fmla    v7.4s, v18.4s, v17.4s
+    add     x3, x3, #4
+    cmp     x3, #1024
+    b.lo    .Lm8_lp
+    str     q0, [x2]
+    str     q1, [x2, #16]
+    str     q2, [x2, #384]
+    str     q3, [x2, #400]
+    str     q4, [x2, #768]
+    str     q5, [x2, #784]
+    str     q6, [x2, #1152]
+    str     q7, [x2, #1168]
+    ret
+    .size micro_4x8, .-micro_4x8
+
+
+    .globl gemm_4rows_blk
+gemm_4rows_blk:
+    /* void gemm_4rows_blk(const void *blk x0, long row_stride x1,
+     *                     const float *blk_xpack x2, int B_pad w3,
+     *                     float *wbuf x4, long cbuf_r_off x5)
+     * x86 src/zapp_llm.asm:3765.  Dequantizes the 4 quantized weight rows into the
+     * float wbuf, then walks B_pad in 24/16/8-column tiles calling the micro-kernels.
+     *
+     * It calls, so the frame is mandatory (retro #438): x29/x30 plus the six values
+     * that must outlive a call -- cbuf_r_off, wbuf, blk_ptr, row_stride, blk_xpack,
+     * B_pad -- live in x19..x24.  After the dequant phase blk_ptr and row_stride are
+     * dead, so x21 is reused as the b0 counter instead of paying for another save. */
+    stp     x29, x30, [sp, #-64]!
+    stp     x19, x20, [sp, #16]
+    stp     x21, x22, [sp, #32]
+    stp     x23, x24, [sp, #48]
+    mov     x19, x5                          /* cbuf_r_off (absolute) */
+    mov     x20, x4                          /* wbuf (float destination) */
+    mov     x21, x0                          /* blk (quantized source) */
+    mov     x22, x1                          /* row_stride */
+    mov     x23, x2                          /* blk_xpack */
+    mov     w24, w3                          /* B_pad, zero-extended */
+    mov     x0, x21
+    mov     x1, x20
+    bl      dequant_8blocks_q8_0_avx2        /* row 0 */
+    add     x0, x21, x22
+    add     x1, x20, #1024
+    bl      dequant_8blocks_q8_0_avx2        /* row 1 */
+    lsl     x0, x22, #1
+    add     x0, x21, x0
+    add     x1, x20, #2048
+    bl      dequant_8blocks_q8_0_avx2        /* row 2 */
+    lsl     x0, x22, #1
+    add     x0, x0, x22
+    add     x0, x21, x0
+    add     x1, x20, #3072
+    bl      dequant_8blocks_q8_0_avx2        /* row 3 */
+    /* tile walk: b0 in x21, rem in x3, xp in x1, tile in x2, wbuf in x0 */
+    mov     x21, xzr
+.Lg4_b_lp:
+    cmp     x21, x24
+    b.ge    .Lg4_done
+    sub     x3, x24, x21                     /* rem = B_pad - b0 */
+    lsl     x1, x21, #10                     /* b0 * 1024 bytes */
+    add     x1, x23, x1
+    lsl     x2, x21, #2                      /* &cbuf[r_off][b0] */
+    add     x2, x19, x2
+    mov     x0, x20
+    cmp     x3, #24
+    b.lt    .Lg4_chk16
+    bl      micro_4x24
+    add     x21, x21, #24
+    b       .Lg4_b_lp
+.Lg4_chk16:
+    cmp     x3, #16
+    b.ne    .Lg4_do8
+    bl      micro_4x16
+    add     x21, x21, #16
+    b       .Lg4_b_lp
+.Lg4_do8:
+    bl      micro_4x8
+    add     x21, x21, #8
+    b       .Lg4_b_lp
+.Lg4_done:
+    ldp     x23, x24, [sp, #48]
+    ldp     x21, x22, [sp, #32]
+    ldp     x19, x20, [sp, #16]
+    ldp     x29, x30, [sp], #64
+    ret
+    .size gemm_4rows_blk, .-gemm_4rows_blk
