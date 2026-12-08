@@ -3822,3 +3822,210 @@ run_ai_pipeline:
     add   sp, sp, #1424
     ret
     .size run_ai_pipeline, .-run_ai_pipeline
+/* uint64_t find_safe_arena_512mb(uint64_t mod_start, uint64_t mod_end)
+ *                                        x86 :2094, 118 source lines
+ * x0=mod_start, x1=mod_end -> x0
+ *
+ * x86 role map: r12->x2 mmap_len, r13->x3 mmap_addr, r14->x4 best_high,
+ *               r15->x5 best_low, rbx->x6 off
+ *
+ * A leaf: dep_census reports zero call targets, so there is no bl anywhere in the
+ * body and nothing has to survive a call.  Every value therefore stays inside the
+ * caller-saved window and the function needs no frame and no saves at all -- the
+ * shape rmsnorm and hv_expf already have.  check_abi is satisfied because no
+ * x19-x28 is written.
+ *
+ * On this port g_mb_magic is 0 (there is no multiboot handoff), so the mmap walk
+ * below never runs here and the fallback is the only live path.  It is still
+ * translated in full: the x86 path is the reference, and a function that is right
+ * only on the path this target happens to take is not finished. */
+    .globl find_safe_arena_512mb
+    .type  find_safe_arena_512mb, @function
+find_safe_arena_512mb:
+    adrp  x8, g_mb_magic
+    add   x8, x8, :lo12:g_mb_magic
+    ldr   w8, [x8]
+    LOAD_IMM32 w9, MB_BOOTLOADER_MAGIC
+    cmp   w8, w9
+    b.ne  .Lfa_fallback
+    adrp  x8, g_mb_info
+    add   x8, x8, :lo12:g_mb_info
+    ldr   x8, [x8]
+    cbz   x8, .Lfa_fallback
+
+    ldr   w9, [x8]                    /* mbi[0] flags */
+    tst   w9, #(1 << 6)               /* bit 6: a memory map is present */
+    b.eq  .Lfa_fallback
+
+    ldr   w2, [x8, #44]               /* mmap_len = mbi[11] */
+    ldr   x3, [x8, #48]               /* mmap_addr = mbi[12], zero-extended */
+    mov   x4, xzr                     /* best_high */
+    mov   x5, xzr                     /* best_low */
+    mov   x6, xzr                     /* off */
+    LOAD_IMM32 x7, ARENA_NEED_BYTES   /* hoisted: the x86 reloads it per entry */
+
+    /* ~0x1FFFFF, the 2 MiB alignment mask.  It does not fit an immediate and an
+     * AND cannot take one at this width, so it is built once here. */
+    LOAD_IMM32 x16, 0xFFE00000
+    movk  x16, #0xFFFF, lsl #32
+
+.Lfa_mmap_loop:
+    add   w9, w6, #4
+    cmp   x9, x2
+    b.hs  .Lfa_mmap_done
+
+    add   x9, x3, x6                  /* e = mmap_addr + off */
+    ldr   w10, [x9]                   /* e->size */
+    cmp   w10, #20
+    b.lo  .Lfa_mmap_done              /* short entry: the map ends here */
+
+    ldr   w11, [x9, #20]              /* e->type == 1, available */
+    cmp   w11, #1
+    b.ne  .Lfa_mmap_next
+    ldr   x12, [x9, #12]              /* e->len */
+    cmp   x12, x7
+    b.lo  .Lfa_mmap_next              /* too small to hold the arena */
+
+    ldr   x14, [x9, #4]               /* r0 = e->addr */
+    add   x15, x14, x12               /* r1 = e->addr + e->len */
+    /* MAX_MAPPED_PA is 12 GiB = 0x3_0000_0000, which does not fit 32 bits, so
+     * LOAD_IMM32 would silently produce zero and clamp every r1 to nothing.
+     * The probe caught it as "the model finds a candidate and the translation
+     * does not" -- three cases, all in the walk. */
+    movz  x13, #0x0000
+    movk  x13, #0x0003, lsl #32
+    cmp   x15, x13
+    b.ls  .Lfa_r1_ok
+    mov   x15, x13
+.Lfa_r1_ok:
+    LOAD_IMM32 x13, 0x22000000
+    cmp   x14, x13
+    b.hs  .Lfa_r0_clamped
+    mov   x14, x13
+.Lfa_r0_clamped:
+    mvn   x13, x16                    /* 0x1FFFFF: ADD's immediate is 12 bits (#471) */
+    add   x14, x14, x13
+    and   x14, x14, x16               /* align r0 up to 2 MiB */
+
+.Lfa_win_loop:
+    add   x17, x14, x7
+    cmp   x17, x15
+    b.hi  .Lfa_mmap_next              /* not enough room left in this entry */
+
+    /* Overlap test: (r0 < mod_end) && (mod_start < r0 + ARENA_NEED_BYTES) */
+    cmp   x14, x1
+    b.hs  .Lfa_no_overlap
+    cmp   x0, x17
+    b.hs  .Lfa_no_overlap
+
+    /* Overlaps the module: jump past mod_end and try again, aligned up */
+    mov   x14, x1
+    mvn   x13, x16
+    add   x14, x14, x13
+    and   x14, x14, x16
+    b     .Lfa_win_loop
+
+.Lfa_no_overlap:
+    movz  x13, #1, lsl #32            /* 4 GiB */
+    cmp   x14, x13
+    b.lo  .Lfa_cand_low
+    cbnz  x4, .Lfa_mmap_next          /* one high candidate is enough */
+    mov   x4, x14
+    b     .Lfa_mmap_next
+.Lfa_cand_low:
+    cbnz  x5, .Lfa_mmap_next
+    mov   x5, x14
+
+.Lfa_mmap_next:
+    add   w6, w10, w6                 /* off += e->size */
+    add   w6, w6, #4
+    b     .Lfa_mmap_loop
+
+.Lfa_mmap_done:
+    cbnz  x4, .Lfa_ret_high           /* a high candidate wins over a low one */
+    cbnz  x5, .Lfa_ret_low
+    b     .Lfa_fallback
+.Lfa_ret_high:
+    mov   x0, x4
+    b     .Lfa_ret
+.Lfa_ret_low:
+    mov   x0, x5
+    b     .Lfa_ret
+
+.Lfa_fallback:
+    movz  x13, #1, lsl #32
+    /* Two traps in six lines.  The x86 loads rax with 4 GiB first and overwrites
+     * it only on the other path, so branching first and assigning inside the
+     * taken arm leaves x0 holding mod_start -- that is what the probe caught.
+     * And x0 is the argument, so the compare has to happen BEFORE x0 is reused
+     * as the result; assigning first makes the test compare the answer against
+     * itself and always take the "not below" arm. */
+    cmp   x0, x13                     /* the argument, while it is still one */
+    mov   x0, x13                     /* the default answer: 4 GiB */
+    b.hs  .Lfa_one_gib                /* mod_start >= 4 GiB: hand back 1 GiB */
+    b     .Lfa_ret
+.Lfa_one_gib:
+    LOAD_IMM32 x0, 0x40000000
+.Lfa_ret:                             /* the shared exit, also used by the
+                                       * candidate returns above */
+    ret
+    .size find_safe_arena_512mb, .-find_safe_arena_512mb
+/* void zapp_ai_print_menu(void)   x86 :2430, 36 source lines
+ *
+ * One controls card and seven console lines, gated on g_ai_ready.  Every call is
+ * ai_printf(fmt) with no format arguments, so there is no positional remapping to
+ * get wrong -- which is why this is 36 lines and needs no frame at all.  The x86
+ * does `sub rsp, 8` / `add rsp, 8` around the body purely to keep 16-byte stack
+ * alignment; A64 has no such requirement, so the frame disappears with it. */
+    .globl zapp_ai_print_menu
+    .type  zapp_ai_print_menu, @function
+zapp_ai_print_menu:
+    /* Nine bl's in a row and a ret at the end: x30 is technically not needed,
+     * because every bl overwrites it and only the last one's target matters.
+     * check_abi still flags it, and rightly so -- the chain is one inserted call
+     * or one early return away from being wrong, and this file's convention is to
+     * save.  The frame goes up before the g_ai_ready test so the early return
+     * below can use the same exit. */
+    stp   x29, x30, [sp, #-16]!
+    mov   x29, sp
+    adrp  x8, g_ai_ready
+    add   x8, x8, :lo12:g_ai_ready
+    ldrb  w8, [x8]
+    cbz   w8, .Lpm_ret
+
+    mov   w0, wzr
+    bl    ui_draw_controls_card
+
+    LOAD_IMM32 w0, 0x00FFD166
+    bl    fb_console_set_fg
+    adrp  x0, str_menu_hdr
+    add   x0, x0, :lo12:str_menu_hdr
+    bl    ai_printf
+
+    LOAD_IMM32 w0, 0x00D8E2F0
+    bl    fb_console_set_fg
+    adrp  x0, str_menu_1
+    add   x0, x0, :lo12:str_menu_1
+    bl    ai_printf
+    adrp  x0, str_menu_2
+    add   x0, x0, :lo12:str_menu_2
+    bl    ai_printf
+    adrp  x0, str_menu_3
+    add   x0, x0, :lo12:str_menu_3
+    bl    ai_printf
+    adrp  x0, str_menu_4
+    add   x0, x0, :lo12:str_menu_4
+    bl    ai_printf
+    adrp  x0, str_menu_5
+    add   x0, x0, :lo12:str_menu_5
+    bl    ai_printf
+    adrp  x0, str_menu_6
+    add   x0, x0, :lo12:str_menu_6
+    bl    ai_printf
+    adrp  x0, str_menu_7
+    add   x0, x0, :lo12:str_menu_7
+    bl    ai_printf
+.Lpm_ret:
+    ldp   x29, x30, [sp], #16
+    ret
+    .size zapp_ai_print_menu, .-zapp_ai_print_menu
