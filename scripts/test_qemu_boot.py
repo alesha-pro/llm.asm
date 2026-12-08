@@ -16,6 +16,7 @@ Examples:
   scripts/test_qemu_boot.py gen --model models/qwen3-0.6b-q8_0.asmbin \
       --expect-model Qwen3-0.6B --accel kvm --expect-text assist
   scripts/test_qemu_boot.py banner --iso build/asm-llm-os.iso --accel kvm
+  scripts/test_qemu_boot.py banner --expect-isa SSE2 --accel kvm   # after make os SSE2=1
 
 Exit status 0 = all assertions passed, 1 = assertion failed, 2 = usage/setup.
 """
@@ -30,6 +31,8 @@ import time
 BANNER_RE = re.compile(
     rb"Model\s*:\s*(Qwen3-[0-9.]+B) (Q(?:8_0|4_0|4_K)(?:-all|-mix)?) \((\d+) MiB @ (0x[0-9a-fA-F]+), (\d+)L, ctx=(\d+)\)"
 )
+# Banner ISA tag per build profile (02-baremetal-os/kernel.asm, ban_avx_tsc).
+ISA_TAGS = {"AVX2": b"(AVX2+FMA,", "AVX1": b"(AVX1,", "SSE2": b"(SSE2,"}
 CPU_RE = re.compile(rb"CPU\s*:\s*([^\r\n]*)")
 SMP_RE = re.compile(rb"SMP\s*:\s*(\d+)/(\d+)\s+x86-64 cores online")
 PREFILL_RE = re.compile(rb"\[asm-llm-os\] prefill:\s*(\d+) tok in ([0-9.]+) ms \(([0-9.]+) tok/s\)")
@@ -281,6 +284,9 @@ def main():
     ap.add_argument("--max-tokens", type=int, default=8)
     ap.add_argument("--expect-model", help="e.g. Qwen3-0.6B (exact banner model name)")
     ap.add_argument("--expect-quant", help="e.g. Q8_0 or Q4_0 (exact banner weight type)")
+    ap.add_argument("--expect-isa", choices=sorted(ISA_TAGS), default="AVX2",
+                    help="ISA profile the kernel was built with: AVX2 (default), "
+                         "AVX1 (make os AVX1=1) or SSE2 (make os SSE2=1)")
     ap.add_argument("--expect-text", help="substring the generated reply must contain")
     ap.add_argument("--sane-reply", action="store_true",
                     help="reply must contain >= 2 words and no control / U+FFFD chars (for lossy quants)")
@@ -347,7 +353,7 @@ def main():
     check(c is not None, "banner has a CPU line")
     if c:
         print(f"[test] cpu: {c.group(1).decode(errors='replace').strip()}")
-        check(b"AVX2" in c.group(1), "CPU line reports AVX2")
+        check(ISA_TAGS[a.expect_isa] in c.group(1), f"CPU line reports {a.expect_isa} build")
     s = SMP_RE.search(buf)
     check(s is not None and s.group(1) == s.group(2) and int(s.group(1)) == a.smp,
           f"all {a.smp} cores online")
