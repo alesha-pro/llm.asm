@@ -41,3 +41,4 @@ clean:
 # header dependencies (data files included by the .S sources)
 kernel.o: ucase.inc
 zapp_ai.o: tok.inc
+zapp_ai.o: strpool.inc consts.inc

@@ -47,6 +47,7 @@
 
     .section .bss
     .align 4
+    .globl g_split_mode              /* zapp_ai.S reads it (RETRO #290) */
 g_split_mode:
     .space 4
     .globl fbc_col
