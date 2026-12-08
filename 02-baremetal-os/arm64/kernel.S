@@ -123,11 +123,18 @@ timer_ns:
     ret
 
 /* timer_ms: returns milliseconds since epoch */
+/* x30 parked: `bl timer_ns` overwrites it with the return address into this
+ * function, so the `ret` below would branch back to the `ldr` and loop.  Identical
+ * defect and identical fix to shared/arm64/kernel.S, found in the same round-111
+ * sweep -- the two copies are separate link units (02 links its own kernel.S, the
+ * root Makefile links the shared one) so fixing one leaves the other broken. */
 .globl timer_ms
 timer_ms:
+    stp     x29, x30, [sp, #-16]!
     bl      timer_ns
     ldr     x1, =1000000
     udiv    x0, x0, x1
+    ldp     x29, x30, [sp], #16
     ret
 
 /* ----- decimal print of a 64-bit value (small values): MSB-first via stack buffer ----- */

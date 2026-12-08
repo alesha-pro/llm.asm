@@ -106,12 +106,23 @@ timer_ns:
     udiv    x0, x0, x1
     ret
 
-/* timer_ms: returns milliseconds since epoch */
+/* timer_ms: returns milliseconds since epoch.
+ *
+ * x30 has to be parked.  `bl timer_ns` overwrites it with the return address into
+ * this function, so the `ret` at the end would branch back to the `ldr x1` below
+ * and loop forever.  Nothing calls timer_ms today -- it is defined here and in
+ * 02-baremetal-os and referenced by nobody -- which is exactly why the defect
+ * survived: check_abi found it in round 111 after the tool's x30 rule was fixed
+ * to accept `stp x30, xzr` parks, and the same run showed the x86-side helper has
+ * an arm64 caller-less twin.  Same shape as the tokenize_raw missing-x30 infinite
+ * loop (retro #438) and the ui_init_split_screen one (retro #332). */
 .globl timer_ms
 timer_ms:
+    stp     x29, x30, [sp, #-16]!
     bl      timer_ns
     ldr     x1, =1000000
     udiv    x0, x0, x1
+    ldp     x29, x30, [sp], #16
     ret
 
 /* ----- decimal print of a 64-bit value (small values): MSB-first via stack buffer ----- */
