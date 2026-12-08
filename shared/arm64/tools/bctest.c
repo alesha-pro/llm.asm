@@ -858,6 +858,127 @@ static void pmw_case(const char *tag, int tid, int nthreads, int add_res)
     printf("\n");
 }
 
+/* ------------------------------------- prefill_gate_up_pack_worker ----------
+ * The fused SwiGLU is modelled with the SAME constants and the SAME operation order as
+ * the ported FAST_EXP8_PS: every fused step in the asm (fmla / fmls) becomes an explicit
+ * fmaf here, because -ffp-contract=off would otherwise split it into two roundings
+ * (retro #451).  The clamp uses C's fmaxf/fminf, whose NaN rule ("return the other
+ * operand") matches the hardware FMAX/FMIN and the x86 VMAXPS/VMINPS. */
+extern void prefill_gate_up_pack_worker(int tid, int nthreads, const void *job);
+typedef struct { const void *wg, *wu, *xin, *xout; int b, bpad, ffn_dim, nb; } PGUJob;
+/* noinline on purpose: gcc 14.2 at -O1 miscompiles this function once it is inlined
+ * into pgu_model (the same source at -O0, -O2, or -O1 with noinline all agree; only
+ * -O1-with-inlining returns a different value for the same inputs).  The asm side is
+ * verified correct by the standalone probe, so the model is the one that has to stay
+ * out of line.  Root cause not chased further -- the harness only needs a reference. */
+static __attribute__((noinline)) float pgu_exp(float x)
+{
+    x = fmaxf(x, -88.0f);
+    x = fminf(x, 88.0f);
+    float k = rintf(x * 1.4426950408889634f);       /* frintn: nearest, ties to even */
+    float r = fmaf(-k, 0.693359375f, x);            /* fmls: one rounding */
+    r = fmaf(-k, -2.12194440e-4f, r);
+    float poly = 1.9875691500e-4f;
+    poly = fmaf(poly, r, 1.3981999507e-3f);
+    poly = fmaf(poly, r, 8.3334519073e-3f);
+    poly = fmaf(poly, r, 4.1665795894e-2f);
+    poly = fmaf(poly, r, 1.6666665459e-1f);
+    poly = fmaf(poly, r, 5.0000001201e-1f);
+    float rr = r * r;
+    poly = fmaf(poly, rr, r + 1.0f);   /* P*r*r + (r+1): (r+1) is the ADDEND */
+    uint32_t sb = ((uint32_t)(int)k + 127u) << 23;  /* fcvtzs + add + shl */
+    float scale; memcpy(&scale, &sb, 4);
+    return poly * scale;
+}
+/* Two configurations: the small one exercises NB=2 / B_PAD=24 / a real batch, and the
+ * wide one (FFN_DIM 256) is what gives `kin_base = r & 255` something to mask -- with
+ * FFN_DIM 16 every r is below 128, so a wrong mask width is invisible (the pgu_kin_base
+ * mutation survived the first version of this suite).  Buffers are sized for the widest. */
+#define PGU_FFN 256
+#define PGU_NB  2
+#define PGU_BPAD 24
+#define PGU_B   20
+/* gate and up are TWO separate FFN-row tensors (x86 src:5410/5413 points them at
+ * layer 6 and layer 7 of the weight blob), so the buffer must hold both -- pointing
+ * wu into the middle of a single-tensor array makes the worker read past the end. */
+static uint8_t g_pgw[2 * PGU_FFN * (PGU_NB * 8 * 34) + 64];
+/* 32 columns, not PGU_BPAD: the bpad=32 case below needs two 32-column x-pack blocks */
+static float g_pgx[PGU_NB * (32 * 256)] __attribute__((aligned(16)));
+static float g_pxo_a[PGU_FFN * 256], g_pxo_b[PGU_FFN * 256];
+static float g_cbg[8 * 96], g_cbu[8 * 96], g_pgwbuf[1024];
+static PGUJob g_pgu;
+static void pgu_model(int tid, int nthreads)
+{
+    int groups = g_pgu.ffn_dim >> 3;
+    int g0 = groups * tid / nthreads, g1 = groups * (tid + 1) / nthreads;
+    long row_stride = (long)g_pgu.nb * 8 * 34;
+    long xblk = (long)g_pgu.bpad << 10;
+    for (int g = g0; g < g1; g++) {
+        for (int r = 0; r < 8; r++) {
+            memset(&g_cbg[r * 96], 0, g_pgu.bpad * 4);
+            memset(&g_cbu[r * 96], 0, g_pgu.bpad * 4);
+        }
+        const uint8_t *wg = g_pgu.wg + (long)(g << 3) * row_stride;
+        const uint8_t *wu = g_pgu.wu + (long)(g << 3) * row_stride;
+        const char *xc = (const char *)g_pgu.xin;
+        for (int blk = 0; blk < g_pgu.nb; blk++) {
+            const float *xp = (const float *)xc;
+            gemm_4rows_blk(wg, row_stride, xp, g_pgu.bpad, g_pgwbuf, g_cbg);
+            gemm_4rows_blk(wg + 4 * row_stride, row_stride, xp, g_pgu.bpad,
+                           g_pgwbuf, g_cbg + 4 * 96);
+            gemm_4rows_blk(wu, row_stride, xp, g_pgu.bpad, g_pgwbuf, g_cbu);
+            gemm_4rows_blk(wu + 4 * row_stride, row_stride, xp, g_pgu.bpad,
+                           g_pgwbuf, g_cbu + 4 * 96);
+            wg += 8 * 34; wu += 8 * 34; xc += xblk;
+        }
+        int r = g << 3;
+        float *obb = (float *)((char *)g_pgu.xout + (long)(r >> 8) * xblk);
+        int kin = r & 255;
+        for (int b0 = 0; b0 < g_pgu.bpad; ) {
+            int nr = g_pgu.bpad - b0; if (nr > 24) nr = 24;
+            float *td = (float *)((char *)obb + (long)(b0 * 256 + kin * nr) * 4);
+            for (int dr = 0; dr < 8; dr++) {
+                float *rd = (float *)((char *)td + (long)dr * nr * 4);
+                for (int off = 0; off < nr; off += 4) {
+                    int bcur = b0 + off;
+                    for (int lane = 0; lane < 4; lane++) {
+                        float vg = g_cbg[dr * 96 + bcur + lane];
+                        float vu = g_cbu[dr * 96 + bcur + lane];
+                        float res = (vg / (1.0f + pgu_exp(-vg))) * vu;
+                        if (bcur + 4 > g_pgu.b && lane >= g_pgu.b - bcur) res = 0.0f;
+                        rd[off + lane] = res;
+                    }
+                }
+            }
+            b0 += nr;
+        }
+    }
+}
+static void pgu_case(const char *tag, int tid, int nthreads,
+                     int ffn, int nb, int bpad, int b)
+{
+    long wrow = (long)nb * 8 * 34;
+    g_pgu.wg = g_pgw; g_pgu.wu = g_pgw + (long)ffn * wrow;
+    g_pgu.xin = g_pgx; g_pgu.xout = g_pxo_a;
+    g_pgu.b = b; g_pgu.bpad = bpad; g_pgu.ffn_dim = ffn; g_pgu.nb = nb;
+    for (long i = 0; i < 2L * ffn * wrow; i++) g_pgw[i] = (uint8_t)(i * 11 + 5);
+    for (int i = 0; i < nb * bpad * 256; i++)
+        g_pgx[i] = 0.25f * (float)((i % 19) - 9);
+    for (int i = 0; i < ffn * 256; i++) g_pxo_a[i] = g_pxo_b[i] = -1.0f;
+    prefill_gate_up_pack_worker(tid, nthreads, &g_pgu);
+    g_pgu.xout = g_pxo_b;
+    pgu_model(tid, nthreads);
+    g_pgu.xout = g_pxo_a;
+    int bad = 0, first = -1;
+    for (int i = 0; i < ffn * 256; i++)
+        if (!feq(g_pxo_a[i], g_pxo_b[i])) { if (first < 0) first = i; bad++; }
+    cases++;
+    printf("  case %2d %-13s tid=%d nthr=%d ffn=%d nb=%d b=%d/%d -> %s",
+           cases, tag, tid, nthreads, ffn, nb, b, bpad, bad ? "MISMATCH" : "ok");
+    if (bad) { fails++; printf("  (%d bad, first at %d)", bad, first); }
+    printf("\n");
+}
+
 int main(void)
 {
     for (int i = 0; i < 256; i++) b2t[i] = (uint32_t)i + 100;   /* 'a'->197 ... */
@@ -1018,6 +1139,16 @@ int main(void)
     pmw_case("pmw-t0-1a", 0, 1, 1);
     pmw_case("pmw-t1-2", 1, 2, 0);
     pmw_case("pmw-t0-2", 0, 2, 1);
+
+    /* --- prefill_gate_up_pack_worker: fused SwiGLU against the C model --- */
+    pgu_case("pgu-t0-1", 0, 1, 16, 2, 24, 20);
+    pgu_case("pgu-t1-2", 1, 2, 16, 2, 24, 20);
+    pgu_case("pgu-t0-2", 0, 2, 16, 2, 24, 20);
+    /* wide: r reaches 248, so the 8-bit kin_base mask actually selects */
+    pgu_case("pgu-wide", 0, 1, 256, 1, 8, 4);
+    /* B_PAD 32 is the only shape where the `nr = min(24, B_PAD-b0)` cap is taken, so it
+     * is what gives the pgu_nr_cap mutation somewhere to bite (bpad 24 never exceeds 24) */
+    pgu_case("pgu-bp32", 0, 1, 16, 2, 32, 20);
 
     /* --- rmsnorm: bit-exact against the model of the x86 accumulator split --- */
     rn_case("dim-32",    32,   1e-6f,  1.0f, 1.0f);

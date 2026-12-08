@@ -21,7 +21,7 @@ DEFAULT_FNS = ["bpe_lookup_merge", "bpe_encode_chunk", "has_closing_fence",
                "z_is_letter_al", "z_is_space_al", "z_tolower_al",
                "zapp_llm_decode_piece", "llm_memcpy", "bpe_encode_nondigit_span",
                "bpe_encode_text", "llm_strlen", "llm_strncmp",
-               "apply_rope_head_avx2", "zapp_llm_tokenize_raw", "hv_expf", "rmsnorm", "micro_4x24", "micro_4x16", "micro_4x8", "gemm_4rows_blk", "dequant_8blocks_q8_0_avx2", "prefill_attn_worker", "prefill_matmul_worker"]
+               "apply_rope_head_avx2", "zapp_llm_tokenize_raw", "hv_expf", "rmsnorm", "micro_4x24", "micro_4x16", "micro_4x8", "gemm_4rows_blk", "dequant_8blocks_q8_0_avx2", "prefill_attn_worker", "prefill_matmul_worker", "prefill_gate_up_pack_worker"]
 
 # name: (anchor, replacement, what is broken, expected number of anchor occurrences)
 MUTS = {
@@ -152,20 +152,38 @@ MUTS = {
                       "the per-KV-head byte stride is doubled", 1),
     "paw_slot":      ("    mov     x5, sp", "    mov     x5, x26",
                       "flash attention is handed the q_group as its partial slot", 1),
-    "pmw_groups":    ("    lsr     w8, w8, #3", "    lsr     w8, w8, #2",
+    # Two-line anchor: `lsr w8, w8, #3` alone now matches four functions in the
+    # extracted file (the pgu worker joined DEFAULT_FNS in round 99), so the PMM_ROWS
+    # load above it is what makes this unique to prefill_matmul_worker.
+    "pmw_groups":    ("    ldr     w8, [x19, #PMM_ROWS]\n    lsr     w8, w8, #3",
+                      "    ldr     w8, [x19, #PMM_ROWS]\n    lsr     w8, w8, #2",
                       "the group count is ROWS>>2 instead of ROWS>>3", 1),
     "pmw_zc_rows":   ("    mov     w10, #8", "    mov     w10, #4",
                       "only half the cbuf rows are zeroed, so rows 4-7 accumulate on "
                       "whatever the previous group left", 1),
     "pmw_blk_step":  ("    add     x27, x27, #1", "    add     x27, x27, #2",
                       "the block loop skips every other X-pack block", 1),
-    "pmw_wadv":      ("    add     x25, x25, #(8 * BLOCK_Q8_0_SIZE)",
-                      "    add     x25, x25, #(4 * BLOCK_Q8_0_SIZE)",
+    # Two lines again: the pgu worker (round 99) advances x25 the same way, but it
+    # advances the x-pack through x27 while matmul uses x26, so the pair is unique.
+    "pmw_wadv":      ("    add     x25, x25, #(8 * BLOCK_Q8_0_SIZE)\n    add     x26, x26, x23",
+                      "    add     x25, x25, #(4 * BLOCK_Q8_0_SIZE)\n    add     x26, x26, x23",
                       "the weight pointer advances by one half-block per iteration", 1),
     "pmw_res_inv":   ("    cbnz    w8, .pm_st_add", "    cbz     w8, .pm_st_add",
                       "the residual test is inverted: set mode adds, add mode overwrites", 1),
     "pmw_out_base":  ("    lsl     x11, x20, #5", "    lsl     x11, x20, #3",
                       "the output group base is a quarter of the row group it should be", 1),
+    "pgu_nr_cap":    ("    mov     w8, #24", "    mov     w8, #16",
+                      "the tile width is capped at 16 instead of 24", 1),
+    "pgu_clamp_hi":  ("    fmin    v0.4s, v0.4s, v17.4s", "    fmin    v0.4s, v0.4s, v18.4s",
+                      "the exp upper clamp uses inv_ln2 instead of +88", 1),
+    "pgu_round":     ("    frintn  v1.4s, v1.4s", "    frintz  v1.4s, v1.4s",
+                      "k is truncated instead of rounded to nearest-even", 1),
+    "pgu_mask_inv":  ("    cmgt    v6.4s, v6.4s, v28.4s", "    cmge    v6.4s, v6.4s, v28.4s",
+                      "the pad mask keeps one lane too many", 1),
+    "pgu_silu_div":  ("    fdiv    v0.4s, v4.4s, v0.4s", "    fdiv    v0.4s, v0.4s, v4.4s",
+                      "silu divides by vg instead of by 1+exp(-vg)", 1),
+    "pgu_kin_base":  ("    and     x13, x10, #255", "    and     x13, x10, #127",
+                      "kin_base masks 7 bits instead of 8", 1),
 }
 
 lines = open(ASM).read().split("\n")

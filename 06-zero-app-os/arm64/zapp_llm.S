@@ -144,6 +144,17 @@
     .equ PMM_ADD_RES,    0x28
     .equ PMM_SIZE,       0x30
 
+/* ---- PrefillGateUpPackJob (fused gate/up/SwiGLU worker job, 48 bytes) — round 99 ---- */
+    .equ PGU_WGATE,      0x00
+    .equ PGU_WUP,        0x08
+    .equ PGU_X_PACK_IN,  0x10
+    .equ PGU_X_PACK_OUT, 0x18
+    .equ PGU_B,          0x20
+    .equ PGU_B_PAD,      0x24
+    .equ PGU_FFN_DIM,    0x28
+    .equ PGU_NB,         0x2C
+    .equ PGU_SIZE,       0x30
+
 /* CBUF_ROW_BYTES = PREFILL_B * 4 = 384, the row stride of every cbuf tile in the
  * prefill workers.  Written as a literal, not as `PREFILL_B * 4`, because the harness
  * constant extractor matches numeric immediates only. */
@@ -4471,3 +4482,297 @@ prefill_matmul_worker:
     ldp     x29, x30, [sp], #96
     ret
     .size prefill_matmul_worker, .-prefill_matmul_worker
+
+    .text
+    .balign 4
+
+/* ============================================================================
+ * prefill_gate_up_pack_worker (x86 src/zapp_llm.asm:4184) -- the last prefill worker.
+ * Fused Gate + Up + SwiGLU writing straight into the contiguous X_pack_out.
+ *
+ * The SwiGLU is the x86's INLINE FAST_EXP8_PS (src:713), NOT the silu_mul_avx2 helper
+ * the decode path calls: that one computes exp(-|x|) with a sign selection, this one
+ * computes exp(-x) behind a clamp, and the two are not bit-identical -- so the macro is
+ * ported literally (4 floats per Q register, inner loop steps by 4, pad mask against
+ * {0,1,2,3}).  gas spelling notes, all hit while assembling: FNMLA and FMADD resolve to
+ * the 4-operand FEAT_FP16 scalar forms above the armv8-a baseline, so the baseline
+ * spellings FMLS/FMLA are used (#443); Q registers have no shifted LDR/STR register
+ * form and LD1 rejects the register offset too, so byte offsets are precomputed;
+ * fmov v2.4s, v24.4s needs an immediate, so the copy is mov v2.16b, v24.16b.
+ * ------------------------------------------------------------------------- */
+    .globl prefill_gate_up_pack_worker
+prefill_gate_up_pack_worker:
+    /* void prefill_gate_up_pack_worker(int tid w0, int nthreads w1,
+     *                                  PrefillGateUpPackJob *j x2)
+     * x86 src/zapp_llm.asm:4184.  Fused Gate + Up + SwiGLU: per output-row group,
+     * accumulate the gate and up projections into two 8-row cbuf tiles through four
+     * gemm_4rows_blk calls per block, then write silu(gate)*up straight into the
+     * contiguous X_pack_out, zeroing the lanes past B.
+     *
+     * The SwiGLU is the x86's INLINE FAST_EXP8_PS sequence (src:713), NOT the
+     * silu_mul_avx2 helper the decode path uses: that helper computes exp(-|x|) with a
+     * sign selection, this one computes exp(-x) directly behind a clamp, and the two are
+     * not bit-identical.  Ported literally -- 4 floats per Q register instead of 8, so
+     * the inner loop steps by 4 and the pad mask compares against {0,1,2,3}.
+     *
+     * Ten values outlive the four gemm calls, so x19..x27 hold them (frame 96 bytes)
+     * and 10240 bytes of scratch (wbuf + cbuf_g + cbuf_u) is allocated through a
+     * register because 10240 > 4095 (fact #471). */
+    stp     x29, x30, [sp, #-96]!
+    stp     x19, x20, [sp, #16]
+    stp     x21, x22, [sp, #32]
+    stp     x23, x24, [sp, #48]
+    stp     x25, x26, [sp, #64]
+    stp     x27, x28, [sp, #80]
+    mov     w8, #10240
+    sub     sp, sp, x8
+    mov     x19, x2                          /* j */
+    ldr     w8, [x19, #PGU_FFN_DIM]
+    lsr     w8, w8, #3                       /* groups = FFN_DIM >> 3 */
+    COMPUTE_RANGE x8, x0, x1, x9, x11, x10
+    mov     x20, x9                          /* g0 */
+    mov     x21, x11                         /* g1 */
+    ldr     w8, [x19, #PGU_NB]
+    lsl     x8, x8, #3
+    mov     w9, #BLOCK_Q8_0_SIZE
+    mul     x22, x8, x9                      /* row_stride */
+    ldr     w8, [x19, #PGU_B_PAD]
+    lsl     x23, x8, #10                     /* xpack_blk_stride */
+.pgu_g_lp:
+    cmp     x20, x21
+    b.ge    .pgu_done
+    /* zero both cbuf tiles: B_PAD*4 bytes per row, 384-byte row stride */
+    ldr     w8, [x19, #PGU_B_PAD]
+    lsl     x8, x8, #2
+    movi    v0.16b, #0
+    add     x9, sp, #4096
+    add     x10, sp, #4096                   /* 7168 does not fit the 12-bit ADD */
+    add     x10, x10, #3072                  /* immediate (fact #471 again, per-offset) */
+    mov     w11, #8
+.pgu_zc_row:
+    mov     x12, x9
+    mov     x13, x10
+    add     x14, x9, x8
+.pgu_zc_b:
+    str     q0, [x12], #16
+    str     q0, [x13], #16
+    cmp     x12, x14
+    b.lt    .pgu_zc_b
+    add     x9, x9, #CBUF_ROW_BYTES
+    add     x10, x10, #CBUF_ROW_BYTES
+    subs    w11, w11, #1
+    b.gt    .pgu_zc_row
+    /* wg / wu for this group, x_pack_in for the block walk */
+    lsl     x14, x20, #3
+    mul     x14, x14, x22
+    ldr     x24, [x19, #PGU_WGATE]
+    add     x24, x24, x14
+    ldr     x25, [x19, #PGU_WUP]
+    add     x25, x25, x14
+    ldr     x27, [x19, #PGU_X_PACK_IN]
+    mov     x26, xzr
+.pgu_blk:
+    ldr     w8, [x19, #PGU_NB]
+    cmp     x26, x8
+    b.ge    .pgu_swiglu
+    ldr     w9, [x19, #PGU_B_PAD]
+    mov     x0, x24                          /* gate rows 0-3 */
+    mov     x1, x22
+    mov     x2, x27
+    mov     w3, w9
+    mov     x4, sp
+    add     x5, sp, #4096
+    bl      gemm_4rows_blk
+    lsl     x10, x22, #2
+    add     x0, x24, x10                     /* gate rows 4-7 */
+    mov     x1, x22
+    mov     x2, x27
+    mov     w3, w9
+    mov     x4, sp
+    add     x5, sp, #4096
+    add     x5, x5, #(4 * CBUF_ROW_BYTES)
+    bl      gemm_4rows_blk
+    mov     x0, x25                          /* up rows 0-3 */
+    mov     x1, x22
+    mov     x2, x27
+    mov     w3, w9
+    mov     x4, sp
+    add     x5, sp, #4096
+    add     x5, x5, #3072
+    bl      gemm_4rows_blk
+    lsl     x10, x22, #2
+    add     x0, x25, x10                     /* up rows 4-7 */
+    mov     x1, x22
+    mov     x2, x27
+    mov     w3, w9
+    mov     x4, sp
+    add     x5, sp, #4096
+    add     x5, x5, #3072
+    add     x5, x5, #(4 * CBUF_ROW_BYTES)
+    bl      gemm_4rows_blk
+    add     x24, x24, #(8 * BLOCK_Q8_0_SIZE)
+    add     x25, x25, #(8 * BLOCK_Q8_0_SIZE)
+    add     x27, x27, x23
+    add     x26, x26, #1
+    b       .pgu_blk
+.pgu_swiglu:
+    /* r = g << 3 ; out_blk = r >> 8 ; kin_base = r & 255 (the x86's packed output index) */
+    lsl     x10, x20, #3
+    lsr     x11, x10, #8
+    and     x13, x10, #255
+    ldr     x10, [x19, #PGU_X_PACK_OUT]
+    mul     x11, x11, x23
+    add     x10, x10, x11                    /* out_blk_base */
+    /* the four gemm calls clobbered every vector register, so the exp constants are
+     * (re)loaded here, once per group, not once per 4 elements */
+    ldr     s16, .Lpgu_lo
+    dup     v16.4s, v16.s[0]
+    ldr     s17, .Lpgu_hi
+    dup     v17.4s, v17.s[0]
+    ldr     s18, .Lpgu_invl2
+    dup     v18.4s, v18.s[0]
+    ldr     s19, .Lpgu_ln2hi
+    dup     v19.4s, v19.s[0]
+    ldr     s25, .Lpgu_ln2lo
+    dup     v25.4s, v25.s[0]
+    ldr     s24, .Lpgu_c6
+    dup     v24.4s, v24.s[0]
+    ldr     s23, .Lpgu_c5
+    dup     v23.4s, v23.s[0]
+    ldr     s22, .Lpgu_c4
+    dup     v22.4s, v22.s[0]
+    ldr     s21, .Lpgu_c3
+    dup     v21.4s, v21.s[0]
+    ldr     s26, .Lpgu_c2
+    dup     v26.4s, v26.s[0]
+    ldr     s27, .Lpgu_c1
+    dup     v27.4s, v27.s[0]
+    ldr     q28, .Lpgu_iota
+    mov     w12, #CBUF_ROW_BYTES             /* 384, loop invariant */
+    mov     x15, xzr                         /* b0 */
+.sw_b0:
+    ldr     w8, [x19, #PGU_B_PAD]
+    cmp     x15, x8
+    b.ge    .pgu_g_next
+    sub     w8, w8, w15                      /* rem = B_PAD - b0 */
+    cmp     w8, #24
+    b.le    .sw_nr_ok
+    mov     w8, #24
+.sw_nr_ok:
+    mov     w9, w8                           /* nr */
+    lsl     x11, x15, #8                     /* b0 * 256 */
+    mul     w14, w13, w9                     /* kin_base * nr */
+    add     x11, x11, x14
+    lsl     x11, x11, #2
+    add     x11, x10, x11                    /* tile_dst */
+    mov     x14, xzr                         /* dr = 0..7 */
+.sw_dr:
+    mul     w8, w14, w9
+    lsl     x8, x8, #2
+    add     x2, x11, x8                      /* row_dst = tile_dst + dr*nr*4 */
+    mul     x8, x14, x12
+    add     x3, sp, #4096
+    add     x3, x3, x8                       /* &cbuf_g[dr][0] */
+    add     x4, sp, #4096
+    add     x4, x4, #3072
+    add     x4, x4, x8                       /* &cbuf_u[dr][0] */
+    mov     w0, wzr                          /* off = 0 elements, step 4 */
+.sw_off:
+    add     w1, w15, w0                      /* b_cur = b0 + off (element index) */
+    lsl     x6, x1, #2                       /* byte offset: Q has no shifted register */
+    ldr     q4, [x3, x6]                     /* vg form, and LD1 rejects it too */
+    ldr     q5, [x4, x6]                     /* vu */
+    fneg    v0.4s, v4.4s                     /* -vg (vxorps with -0.0 in the x86) */
+    fmax    v0.4s, v0.4s, v16.4s             /* FAST_EXP8_PS, literally */
+    fmin    v0.4s, v0.4s, v17.4s
+    fmul    v1.4s, v0.4s, v18.4s
+    frintn  v1.4s, v1.4s                     /* vroundps 0x08 = nearest, ties to even */
+    fmls    v0.4s, v1.4s, v19.4s             /* r = x - k*ln2_hi.  FMLS/FMLA are the */
+    fmls    v0.4s, v1.4s, v25.4s             /* baseline spellings: gas resolves FNMLA and */
+                                             /* FMADD to the 4-operand FEAT_FP16 scalar */
+                                             /* forms, above the armv8-a baseline (#443) */
+    /* Horner.  FMADD/FMLA compute Vd + Vn*Vm, so the ADDEND must sit in the destination
+     * register -- which means the destination has to be pre-loaded with the constant.
+     * The first port wrote into the constant registers themselves (v23, v22, v21, v26,
+     * v27), which is fine for ONE pass and wrong for the next: the x86 reads its
+     * coefficients from memory every step, so it never has this problem.  Copy each
+     * constant into a scratch accumulator instead (v8-v12 are free here -- no call is
+     * made inside the SwiGLU loop) and the constants stay intact for the next group. */
+    /* ...and the five destinations must be CALLER-SAVED scratch, because v8-v15 are
+     * callee-saved in AArch64 (fact #288) and check_abi flagged v8-v12 written without
+     * being saved.  v2/v3/v6/v7 are dead at this point in the iteration and v20 is
+     * unused by this function, so all five are free and none needs a frame slot. */
+    mov     v2.16b, v23.16b                  /* v2 = c5 */
+    fmla    v2.4s, v24.4s, v0.4s             /* v2 = c5 + c6*r */
+    mov     v3.16b, v22.16b
+    fmla    v3.4s, v2.4s, v0.4s
+    mov     v6.16b, v21.16b
+    fmla    v6.4s, v3.4s, v0.4s
+    mov     v7.16b, v26.16b
+    fmla    v7.4s, v6.4s, v0.4s
+    mov     v20.16b, v27.16b
+    fmla    v20.4s, v7.4s, v0.4s             /* v20 = the final polynomial */
+    /* The x86 tail is `vfmadd213ps ymm2, ymm3, ymm0` = P*r*r + (r+1): the polynomial
+     * carries (exp(r)-1-r)/r^2 as a degree-5 series (c1 == 1/2, c2 == 1/6, c3 == 1/24),
+     * so (r+1) is the ADDEND and must sit in the destination register.  The first port
+     * had it backwards -- poly*(r+1) + r*r -- which shows up as exp(0) == 0.5, not 1.0. */
+    fmul    v3.4s, v0.4s, v0.4s              /* r*r */
+    fmov    v6.4s, #1.0
+    fadd    v6.4s, v6.4s, v0.4s              /* 1 + r : the ADDEND */
+    fmla    v6.4s, v20.4s, v3.4s             /* v6 = (1+r) + poly*r*r */
+    fcvtzs  v1.4s, v1.4s                     /* k as int32 */
+    movi    v7.4s, #127                      /* ADD (vector immediate) is not accepted */
+    add     v1.4s, v1.4s, v7.4s              /* here; MOVIMM + ADD is the portable form */
+    shl     v1.4s, v1.4s, #23                /* the exponent field, as a float */
+    fmul    v0.4s, v6.4s, v1.4s              /* exp(-vg) = poly * 2^k */
+    fmov    v6.4s, #1.0
+    fadd    v0.4s, v0.4s, v6.4s              /* 1 + exp(-vg) */
+    fdiv    v0.4s, v4.4s, v0.4s              /* silu(vg) */
+    fmul    v0.4s, v0.4s, v5.4s              /* * vu */
+    /* zero the lanes past B: valid = B - b_cur, keep lane i while valid > i */
+    add     w5, w1, #4
+    ldr     w7, [x19, #PGU_B]
+    cmp     w5, w7
+    b.le    .sw_store
+    sub     w5, w7, w1
+    ins     v6.s[0], w5
+    dup     v6.4s, v6.s[0]
+    cmgt    v6.4s, v6.4s, v28.4s
+    and     v0.16b, v0.16b, v6.16b
+.sw_store:
+    str     q0, [x2, x6]
+    add     w0, w0, #4
+    cmp     w0, w9
+    b.lt    .sw_off
+    add     x14, x14, #1
+    cmp     x14, #8
+    b.lt    .sw_dr
+    add     w15, w15, w9
+    b       .sw_b0
+.pgu_g_next:
+    add     x20, x20, #1
+    b       .pgu_g_lp
+.pgu_done:
+    mov     w8, #10240
+    add     sp, sp, x8
+    ldp     x27, x28, [sp, #80]
+    ldp     x25, x26, [sp, #64]
+    ldp     x23, x24, [sp, #48]
+    ldp     x21, x22, [sp, #32]
+    ldp     x19, x20, [sp, #16]
+    ldp     x29, x30, [sp], #96
+    ret
+    .balign 4
+.Lpgu_lo:     .float -88.0
+.Lpgu_hi:     .float 88.0
+.Lpgu_invl2:  .float 1.4426950408889634
+.Lpgu_ln2hi:  .float 0.693359375
+.Lpgu_ln2lo:  .float -2.12194440e-4
+.Lpgu_c6:     .float 1.9875691500e-4
+.Lpgu_c5:     .float 1.3981999507e-3
+.Lpgu_c4:     .float 8.3334519073e-3
+.Lpgu_c3:     .float 4.1665795894e-2
+.Lpgu_c2:     .float 1.6666665459e-1
+.Lpgu_c1:     .float 5.0000001201e-1
+.Lpgu_iota:   .long 0, 1, 2, 3
+    .size prefill_gate_up_pack_worker, .-prefill_gate_up_pack_worker
