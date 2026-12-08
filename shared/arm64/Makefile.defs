@@ -34,7 +34,14 @@ QEMU_CPU := cortex-a710
 else ifeq ($(ISA),v88)
 MARCH   := armv8.8-a+sve+dotprod+i8mm
 DEFINES := --defsym ISA_DOTPROD=1 --defsym ISA_I8MM=1 --defsym ISA_SVE=1
-QEMU_CPU := neoverse-v1
+# `sve=on` is not optional.  neoverse-v1 reports FEAT_SVE in ID_AA64PFR0_EL1 (the
+# SVE field reads 0x1) yet leaves the feature DISABLED, so without this flag the
+# first SVE instruction traps at EL1 no matter what CPACR_EL1.ZEN says -- which is
+# exactly the symptom that cost two rounds: v88 panicked at milestone 21 of 40 in
+# the transformer_forward -> matmul path, and since the fault was in the SVE block
+# that only assembles under ISA_SVE=1, every static check passed.  `-cpu max` and
+# `-cpu neoverse-v1,sve=on` both complete all 40 milestones.
+QEMU_CPU := neoverse-v1,sve=on
 else
 $(error unknown ISA=$(ISA); expected v80, v82, v86 or v88)
 endif

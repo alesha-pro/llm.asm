@@ -237,7 +237,29 @@ _start:
      * `isb` behind: with no write at all CPACR_EL1 read back 0 in every variant, and
      * since ZEN was never set the v88 SVE probe trapped on its first instruction.  The
      * stray isb is what gave it away -- a barrier with nothing to order. */
-    mov  x0, #(7 << 20)              /* FPEN=0b11 (NEON) | ZEN=0b11 (SVE) */
+    /* (3 << 20) | (3 << 16), from the Linux header the values were checked against:
+     *
+     *   /usr/src/linux-headers-6.12.47+rpt-common-rpi/arch/arm64/include/asm/sysreg.h
+     *   #define CPACR_EL1_FPEN_EL1EN  (BIT(20))   -- enable EL1 access
+     *   #define CPACR_EL1_FPEN_EL0EN  (BIT(21))   -- enable EL0 access, if EL1EN set
+     *   #define CPACR_EL1_ZEN_EL1EN   (BIT(16))   -- enable EL1 access
+     *   #define CPACR_EL1_ZEN_EL0EN   (BIT(17))   -- enable EL0 access, if EL1EN set
+     *
+     * So ZEN is bits [17:16] and FPEN is bits [21:20] -- two ADJACENT but DISJOINT
+     * fields.  The old `3 << 20` set FPEN and nothing else, and the `7 << 20` tried
+     * after it reached for bit 22, which belongs to neither field: it was three runs
+     * of guessing at a bit layout that one header file states outright.  The probe
+     * that kept trapping was never wrong about SVE; it was right, and the enable it
+     * was waiting for was in the wrong half of the register. */
+    ldr  x0, =0x300030               /* FPEN[21:20]=0b11 | ZEN[17:16]=0b11.
+                                      * A literal-pool load, not `mov #0x300030`:
+                                      * gas refuses an arbitrary 32-bit immediate
+                                      * ("immediate cannot be moved by a single
+                                      * instruction"), and 0x300030 has two fields
+                                      * set so it is not a bitmask immediate either.
+                                      * The old `3 << 20` happened to be encodable,
+                                      * which is part of why the wrong layout survived
+                                      * so long -- the instruction assembled. */
     msr  CPACR_EL1, x0
     isb
 
