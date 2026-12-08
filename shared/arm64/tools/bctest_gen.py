@@ -21,7 +21,7 @@ DEFAULT_FNS = ["bpe_lookup_merge", "bpe_encode_chunk", "has_closing_fence",
                "z_is_letter_al", "z_is_space_al", "z_tolower_al",
                "zapp_llm_decode_piece", "llm_memcpy", "bpe_encode_nondigit_span",
                "bpe_encode_text", "llm_strlen", "llm_strncmp",
-               "apply_rope_head_avx2", "zapp_llm_tokenize_raw", "hv_expf", "rmsnorm"]
+               "apply_rope_head_avx2", "zapp_llm_tokenize_raw", "hv_expf", "rmsnorm", "micro_4x24", "micro_4x16"]
 
 # name: (anchor, replacement, what is broken, expected number of anchor occurrences)
 MUTS = {
@@ -112,6 +112,20 @@ MUTS = {
                       "no longer line up", 1),
     "rn_inv_lane":   ("    dup     v24.4s, v2.s[0]", "    dup     v24.4s, v3.s[0]",
                       "the broadcast takes a stale fold intermediate instead of inv", 1),
+    "mk24_acc_zero": ("    ldr     q6, [x2, #384]", "    movi    v6.4s, #0",
+                      "row 1's first accumulator starts at zero instead of loading the "
+                      "tile: caught only by a non-zero pre-fill (retro #451)", 1),
+    "mk24_wrow":     ("    add     x5, x0, #1024", "    add     x5, x0, #1028",
+                      "the W row stride is off by one float: row 1 reads row 1 shifted", 2),
+    "mk24_xwalk":    ("    ldr     q9, [x1], #16", "    ldr     q9, [x1], #32",
+                      "the X walk advances 32 bytes instead of 16, desynchronising the "
+                      "post-index pointer", 1),
+    "mk24_store":    ("    str     q20, [x2, #768]", "    str     q20, [x2, #784]",
+                      "row 2's first accumulator is stored one lane group late", 1),
+    "mk16_acc_zero": ("    ldr     q16, [x2, #768]", "    movi    v16.4s, #0",
+                      "micro_4x16 row 2 starts at zero instead of loading the tile", 1),
+    "mk16_xwalk":    ("    ldr     q25, [x1], #16", "    ldr     q25, [x1], #32",
+                      "micro_4x16 X walk desynchronised", 1),
 }
 
 lines = open(ASM).read().split("\n")

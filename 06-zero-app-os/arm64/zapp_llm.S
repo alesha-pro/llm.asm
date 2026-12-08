@@ -3791,3 +3791,227 @@ rmsnorm:
     b.lo    .Lrn_scale
     ret
     .size rmsnorm, .-rmsnorm
+
+    .text
+    .balign 4
+
+/* ============================================================================
+ * GEMM micro-kernels for the prefill path (x86 src/zapp_llm.asm:3602 / :3685).
+ * Both accumulate a 4-row x N-column output tile in place:
+ *     cbuf[r][b] += sum_{k=0..255} w[r][k] * x[k][b]
+ * with w = wbuf[4][256] (row stride 1024 bytes) and x laid out [k][b] (row stride
+ * = the column count).  gemm_4rows_blk (next port) drives them over the B_pad axis.
+ *
+ * Register residency is the whole design: the x86 keeps 12 YMM accumulators + 3 X
+ * loads + 1 broadcast in its 16 YMM registers and the source says "Zero stack
+ * spills".  One YMM is two A64 Q registers, so micro_4x24 needs 32 Q registers --
+ * 24 accumulators in the two caller-saved ranges (v0-v7 + v16-v31) and the 7
+ * scratch registers in v8-v15, which are the callee-saved eight, hence its 128-byte
+ * frame.  micro_4x16 needs 21 and stays entirely caller-saved: no frame.
+ * ------------------------------------------------------------------------- */
+    .globl micro_4x24
+micro_4x24:
+    /* void micro_4x24(const float *wbuf x0,   w[4][256]
+     *                 const float *xp  x1,   x[k][b0..b0+23], row stride 24 floats
+     *                 float *cbuf      x2)   [4][96] tile, in-place accumulate
+     * x86 src/zapp_llm.asm:3602.  cbuf[r][b] += sum_k w[r][k] * x[k][b] for k=0..255.
+     *
+     * The x86 holds 12 YMM accumulators (4 rows x 3) + 3 X loads + 1 broadcast in its 16
+     * YMM registers.  One YMM is two A64 Q registers, so the same residency needs 32 Q
+     * registers: the 24 accumulators take v0-v7 plus v16-v31 (both caller-saved ranges),
+     * which leaves only v8-v15 for the X loads and the broadcast -- hence the 128-byte
+     * frame saving v8-v15 (fact #288: those eight are the callee-saved ones).  No bl in
+     * the body, so x30 needs no slot.
+     *
+     * Per-lane accumulation order is k = 0..255 in order, identical to the x86's unroll
+     * (the unroll only reorders independent accumulators, never one accumulator's own
+     * sequence), and every step is one fmla = one rounding, as vfmadd231ps is. */
+    stp     q8, q9, [sp, #-128]!
+    stp     q10, q11, [sp, #32]
+    stp     q12, q13, [sp, #64]
+    stp     q14, q15, [sp, #96]
+    /* load the 24 accumulators: 4 rows x 6 Q at +0..+80 inside a 384-byte row stride */
+    ldr     q0, [x2]
+    ldr     q1, [x2, #16]
+    ldr     q2, [x2, #32]
+    ldr     q3, [x2, #48]
+    ldr     q4, [x2, #64]
+    ldr     q5, [x2, #80]
+    ldr     q6, [x2, #384]
+    ldr     q7, [x2, #400]
+    ldr     q16, [x2, #416]
+    ldr     q17, [x2, #432]
+    ldr     q18, [x2, #448]
+    ldr     q19, [x2, #464]
+    ldr     q20, [x2, #768]
+    ldr     q21, [x2, #784]
+    ldr     q22, [x2, #800]
+    ldr     q23, [x2, #816]
+    ldr     q24, [x2, #832]
+    ldr     q25, [x2, #848]
+    ldr     q26, [x2, #1152]
+    ldr     q27, [x2, #1168]
+    ldr     q28, [x2, #1184]
+    ldr     q29, [x2, #1200]
+    ldr     q30, [x2, #1216]
+    ldr     q31, [x2, #1232]
+    /* W row bases: the x86 addresses them as [rdi + rax + {0,1024,2048,3072}]; A64 LDR
+     * has no base+index+immediate form, so the row stride becomes a pointer (fact #450) */
+    mov     x4, x0
+    add     x5, x0, #1024
+    add     x6, x0, #2048
+    add     x7, x0, #3072
+    mov     x3, xzr                         /* k * 4 */
+.Lm24_lp:
+    ldr     q8, [x1], #16                   /* x[k][b0..b0+23], 6 x 16 bytes */
+    ldr     q9, [x1], #16
+    ldr     q10, [x1], #16
+    ldr     q11, [x1], #16
+    ldr     q12, [x1], #16
+    ldr     q13, [x1], #16
+    ldr     s14, [x4, x3]
+    dup     v14.4s, v14.s[0]
+    fmla    v0.4s, v14.4s, v8.4s
+    fmla    v1.4s, v14.4s, v9.4s
+    fmla    v2.4s, v14.4s, v10.4s
+    fmla    v3.4s, v14.4s, v11.4s
+    fmla    v4.4s, v14.4s, v12.4s
+    fmla    v5.4s, v14.4s, v13.4s
+    ldr     s14, [x5, x3]
+    dup     v14.4s, v14.s[0]
+    fmla    v6.4s, v14.4s, v8.4s
+    fmla    v7.4s, v14.4s, v9.4s
+    fmla    v16.4s, v14.4s, v10.4s
+    fmla    v17.4s, v14.4s, v11.4s
+    fmla    v18.4s, v14.4s, v12.4s
+    fmla    v19.4s, v14.4s, v13.4s
+    ldr     s14, [x6, x3]
+    dup     v14.4s, v14.s[0]
+    fmla    v20.4s, v14.4s, v8.4s
+    fmla    v21.4s, v14.4s, v9.4s
+    fmla    v22.4s, v14.4s, v10.4s
+    fmla    v23.4s, v14.4s, v11.4s
+    fmla    v24.4s, v14.4s, v12.4s
+    fmla    v25.4s, v14.4s, v13.4s
+    ldr     s14, [x7, x3]
+    dup     v14.4s, v14.s[0]
+    fmla    v26.4s, v14.4s, v8.4s
+    fmla    v27.4s, v14.4s, v9.4s
+    fmla    v28.4s, v14.4s, v10.4s
+    fmla    v29.4s, v14.4s, v11.4s
+    fmla    v30.4s, v14.4s, v12.4s
+    fmla    v31.4s, v14.4s, v13.4s
+    add     x3, x3, #4
+    cmp     x3, #1024
+    b.lo    .Lm24_lp
+    str     q0, [x2]
+    str     q1, [x2, #16]
+    str     q2, [x2, #32]
+    str     q3, [x2, #48]
+    str     q4, [x2, #64]
+    str     q5, [x2, #80]
+    str     q6, [x2, #384]
+    str     q7, [x2, #400]
+    str     q16, [x2, #416]
+    str     q17, [x2, #432]
+    str     q18, [x2, #448]
+    str     q19, [x2, #464]
+    str     q20, [x2, #768]
+    str     q21, [x2, #784]
+    str     q22, [x2, #800]
+    str     q23, [x2, #816]
+    str     q24, [x2, #832]
+    str     q25, [x2, #848]
+    str     q26, [x2, #1152]
+    str     q27, [x2, #1168]
+    str     q28, [x2, #1184]
+    str     q29, [x2, #1200]
+    str     q30, [x2, #1216]
+    str     q31, [x2, #1232]
+    ldp     q14, q15, [sp, #96]
+    ldp     q12, q13, [sp, #64]
+    ldp     q10, q11, [sp, #32]
+    ldp     q8, q9, [sp], #128
+    ret
+    .size micro_4x24, .-micro_4x24
+
+
+    .globl micro_4x16
+micro_4x16:
+    /* void micro_4x16(const float *wbuf x0,   w[4][256]
+     *                 const float *xp  x1,   x[k][b0..b0+15], row stride 16 floats
+     *                 float *cbuf      x2)   [4][96] tile, in-place accumulate
+     * x86 src/zapp_llm.asm:3685.  Same shape as micro_4x24 with 16 columns: 16
+     * accumulators + 4 X loads + 1 broadcast = 21 Q registers, all of them caller-saved
+     * (v0-v7 + v16-v28), so this one needs NO frame at all. */
+    ldr     q0, [x2]
+    ldr     q1, [x2, #16]
+    ldr     q2, [x2, #32]
+    ldr     q3, [x2, #48]
+    ldr     q4, [x2, #384]
+    ldr     q5, [x2, #400]
+    ldr     q6, [x2, #416]
+    ldr     q7, [x2, #432]
+    ldr     q16, [x2, #768]
+    ldr     q17, [x2, #784]
+    ldr     q18, [x2, #800]
+    ldr     q19, [x2, #816]
+    ldr     q20, [x2, #1152]
+    ldr     q21, [x2, #1168]
+    ldr     q22, [x2, #1184]
+    ldr     q23, [x2, #1200]
+    mov     x4, x0
+    add     x5, x0, #1024
+    add     x6, x0, #2048
+    add     x7, x0, #3072
+    mov     x3, xzr
+.Lm16_lp:
+    ldr     q24, [x1], #16                  /* x[k][b0..b0+15] */
+    ldr     q25, [x1], #16
+    ldr     q26, [x1], #16
+    ldr     q27, [x1], #16
+    ldr     s28, [x4, x3]
+    dup     v28.4s, v28.s[0]
+    fmla    v0.4s, v28.4s, v24.4s
+    fmla    v1.4s, v28.4s, v25.4s
+    fmla    v2.4s, v28.4s, v26.4s
+    fmla    v3.4s, v28.4s, v27.4s
+    ldr     s28, [x5, x3]
+    dup     v28.4s, v28.s[0]
+    fmla    v4.4s, v28.4s, v24.4s
+    fmla    v5.4s, v28.4s, v25.4s
+    fmla    v6.4s, v28.4s, v26.4s
+    fmla    v7.4s, v28.4s, v27.4s
+    ldr     s28, [x6, x3]
+    dup     v28.4s, v28.s[0]
+    fmla    v16.4s, v28.4s, v24.4s
+    fmla    v17.4s, v28.4s, v25.4s
+    fmla    v18.4s, v28.4s, v26.4s
+    fmla    v19.4s, v28.4s, v27.4s
+    ldr     s28, [x7, x3]
+    dup     v28.4s, v28.s[0]
+    fmla    v20.4s, v28.4s, v24.4s
+    fmla    v21.4s, v28.4s, v25.4s
+    fmla    v22.4s, v28.4s, v26.4s
+    fmla    v23.4s, v28.4s, v27.4s
+    add     x3, x3, #4
+    cmp     x3, #1024
+    b.lo    .Lm16_lp
+    str     q0, [x2]
+    str     q1, [x2, #16]
+    str     q2, [x2, #32]
+    str     q3, [x2, #48]
+    str     q4, [x2, #384]
+    str     q5, [x2, #400]
+    str     q6, [x2, #416]
+    str     q7, [x2, #432]
+    str     q16, [x2, #768]
+    str     q17, [x2, #784]
+    str     q18, [x2, #800]
+    str     q19, [x2, #816]
+    str     q20, [x2, #1152]
+    str     q21, [x2, #1168]
+    str     q22, [x2, #1184]
+    str     q23, [x2, #1200]
+    ret
+    .size micro_4x16, .-micro_4x16

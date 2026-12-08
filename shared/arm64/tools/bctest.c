@@ -556,6 +556,56 @@ static void rn_case(const char *tag, int n, float eps, float xs, float ws)
     printf("\n");
 }
 
+/* ------------------------------------------------- GEMM micro-kernels ---- */
+extern void micro_4x24(const float *w, const float *x, float *cbuf);
+extern void micro_4x16(const float *w, const float *x, float *cbuf);
+#define MK_ROW 96                     /* cbuf row stride in floats (384 bytes / 4) */
+/* model of src/zapp_llm.asm:3602/:3685 -- in-place accumulate, k in order, one
+ * fmaf per step so the rounding path mirrors vfmadd231ps / fmla (retro #451) */
+static void m_micro(int cols, const float *w, const float *x, float *cbuf)
+{
+    for (int r = 0; r < 4; r++)
+        for (int b = 0; b < cols; b++) {
+            float acc = cbuf[r * MK_ROW + b];
+            for (int k = 0; k < 256; k++)
+                acc = fmaf(w[r * 256 + k], x[k * cols + b], acc);
+            cbuf[r * MK_ROW + b] = acc;
+        }
+}
+static unsigned g_mk_s = 777u;
+static float g_mk_rand(float lo, float hi)
+{
+    g_mk_s = g_mk_s * 1664525u + 1013904223u;
+    return lo + (hi - lo) * ((float)(g_mk_s >> 8) * (1.0f / 16777216.0f));
+}
+static void mk_case(const char *tag, int cols, float lo, float hi, int zero_init)
+{
+    static float w[4 * 256] __attribute__((aligned(16)));
+    static float x[256 * 24] __attribute__((aligned(16)));
+    static float ca[4 * MK_ROW] __attribute__((aligned(16)));
+    static float cb[4 * MK_ROW] __attribute__((aligned(16)));
+    g_mk_s = 777u + (unsigned)cols;
+    for (int i = 0; i < 4 * 256; i++) w[i] = g_mk_rand(lo, hi);
+    for (int i = 0; i < 256 * cols; i++) x[i] = g_mk_rand(lo, hi);
+    for (int i = 0; i < 4 * MK_ROW; i++) { ca[i] = cb[i] = zero_init ? 0.0f : g_mk_rand(-2.0f, 2.0f); }
+    if (cols == 24) micro_4x24(w, x, ca); else micro_4x16(w, x, ca);
+    m_micro(cols, w, x, cb);
+    int bad = 0, first = -1;
+    for (int r = 0; r < 4; r++)
+        for (int b = 0; b < cols; b++)
+            if (ca[r * MK_ROW + b] != cb[r * MK_ROW + b]) {
+                if (first < 0) first = r * MK_ROW + b;
+                bad++;
+            }
+    cases++;
+    printf("  case %2d %-16s cols=%d range[%g,%g] init=%s -> %s",
+           cases, tag, cols, (double)lo, (double)hi, zero_init ? "zero" : "nonzero",
+           bad ? "MISMATCH" : "ok");
+    if (bad) { fails++; printf("  (%d bad, first at %d: asm=%.9g model=%.9g)",
+                               bad, first, (double)ca[first], (double)cb[first]); }
+    printf("\n");
+}
+
 int main(void)
 {
     for (int i = 0; i < 256; i++) b2t[i] = (uint32_t)i + 100;   /* 'a'->197 ... */
@@ -684,6 +734,14 @@ int main(void)
       for (int k = 0; k < 60; k++) big[2 + k] = (char)('0' + (k % 10));
       big[62] = 0;
       text("digits-after-text", big, 200); }
+
+    /* --- GEMM micro-kernels: non-zero pre-fill is the discriminating input --- */
+    mk_case("m24-uniform",   24, -0.5f,  0.5f, 0);
+    mk_case("m24-wide",      24, -1e3f,  1e3f, 0);
+    mk_case("m24-zeroinit",  24, -0.5f,  0.5f, 1);
+    mk_case("m16-uniform",   16, -0.5f,  0.5f, 0);
+    mk_case("m16-wide",      16, -1e3f,  1e3f, 0);
+    mk_case("m16-zeroinit",  16, -0.5f,  0.5f, 1);
 
     /* --- rmsnorm: bit-exact against the model of the x86 accumulator split --- */
     rn_case("dim-32",    32,   1e-6f,  1.0f, 1.0f);
