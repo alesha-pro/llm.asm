@@ -1963,6 +1963,7 @@ ui_init_split_screen:
  * state plus the model byte count the controls card prints in MiB. */
     .section .bss
     .balign 8
+    .globl g_ai_ready
     .globl g_patch_mode
     .globl g_llm
     .globl g_model_size
@@ -1978,6 +1979,8 @@ ui_init_split_screen:
  * HUD_LINE_SIZE never made it into the generated file and this block would have
  * had to hand-type 49152 / 32768 / 256 -- the literal the generator exists to
  * prevent.  The *_SIZE rule added this round is what makes that possible. */
+g_ai_ready:
+    .space 1
 g_patch_mode:
     .space 1
     .balign 16
@@ -2922,3 +2925,900 @@ ai_stream_cb:
     add   sp, sp, #176
     ret
     .size ai_stream_cb, .-ai_stream_cb
+/* ============================================================================
+ * batch B6: run_ai_pipeline -- the 715-source-line orchestrator (x86 src:3395).
+ *
+ * x86 role map: r12->x19 olen, r13->x20 t_end.  Everything else stays in frame
+ * slots, which is why the function needs no more than two callee-saved registers
+ * even though it makes sixty-odd calls.
+ *
+ * The frame keeps the x86 offsets verbatim -- the job of translating this function
+ * is positional remapping, not re-derivation -- so `out` is at [sp,#48], ok_hud at
+ * [sp,#800], telem at [sp,#992], rlabel at [sp,#1088], the StreamCtx at [sp,#1136]
+ * and the saved arguments/counters at [sp,#1184..1269], exactly as on x86.  The
+ * saved registers go above them at [sp,#1320] because STP's signed offset only
+ * reaches +-512 (fact #319) and 1320 is far beyond that, so the base is computed
+ * once in the prologue and again in the epilogue.
+ * ==========================================================================*/
+    .globl run_ai_pipeline
+    .type  run_ai_pipeline, @function
+run_ai_pipeline:
+    /* The not-loaded early-out needs no frame: it prints and returns. */
+    adrp  x8, g_ai_ready
+    add   x8, x8, :lo12:g_ai_ready
+    ldrb  w8, [x8]
+    cbnz  w8, .Lpipe_ready
+    LOAD_IMM32 w0, 0x00FF5566
+    bl    fb_console_set_fg
+    adrp  x0, str_ai_not_loaded
+    add   x0, x0, :lo12:str_ai_not_loaded
+    bl    ai_printf
+    mov   w0, #0
+    ret
+
+.Lpipe_ready:
+    sub   sp, sp, #1424
+    /* Individual stores rather than stp, for two reasons that turn out to be the
+     * same reason.  STP/LDP's signed offset reaches only +-512 (fact #319) and
+     * the save area sits at [sp,#1320], far beyond it -- while STR/LDR's unsigned
+     * offset reaches 32 KB, so single accesses fit.  And check_abi only recognises
+     * a save through [sp,#imm]: with a computed base it reported "calls without
+     * saving x30 / writes x19 without saving" for a prologue that was in fact
+     * correct.  A big frame is common enough in this port that the tool should
+     * learn computed bases, but until it does, staying inside [sp,#imm] keeps the
+     * gate honest instead of training me to ignore its findings. */
+    str   x19, [sp, #1320]
+    str   x20, [sp, #1328]
+    str   x21, [sp, #1336]
+    str   x22, [sp, #1344]
+    str   x23, [sp, #1352]
+    str   x24, [sp, #1360]
+    str   x25, [sp, #1368]
+    str   x26, [sp, #1376]
+    str   x27, [sp, #1384]
+    str   x28, [sp, #1392]
+    str   x29, [sp, #1400]
+    str   x30, [sp, #1408]
+    mov   x29, sp
+
+    str   x0, [sp, #1184]             /* task_prompt */
+    str   x1, [sp, #1192]             /* initial_broken_uasm */
+    str   w2, [sp, #1232]             /* max_frames */
+    str   w3, [sp, #1236]             /* max_repairs */
+    str   x4, [sp, #1200]             /* test_tag */
+    str   wzr, [sp, #1208]            /* last_prefill_ms */
+    str   wzr, [sp, #1216]            /* last_decode_ms */
+    str   wzr, [sp, #1224]            /* last_tps_x10 */
+    str   wzr, [sp, #1244]            /* total_prompt_toks */
+    str   wzr, [sp, #1248]            /* total_gen_toks */
+    str   wzr, [sp, #1252]            /* repair_attempt */
+    strb  wzr, [sp, #1268]            /* had_repair */
+    strb  wzr, [sp, #1269]            /* has_patch_err */
+    strb  wzr, [sp, #544]             /* patch_err_obs[0] = '\0' */
+
+    LOAD_IMM32 w0, 0x0066CCFF
+    bl    fb_console_set_fg
+    ldr   x1, [sp, #1184]
+    adrp  x0, str_task_hdr
+    add   x0, x0, :lo12:str_task_hdr
+    bl    ai_printf
+
+    ldr   x1, [sp, #1192]
+    cbz   x1, .Lpipe_scratch
+
+    /* Resume from a supplied broken program: copy it into g_uasm_buf, clamped to
+     * UASM_BUF_SIZE-1 so the NUL below always lands inside the buffer. */
+    mov   x0, x1
+    bl    zapp_strlen
+    mov   x19, x0                     /* blen, reused as olen later */
+    LOAD_IMM32 x9, UASM_BUF_SIZE
+    cmp   x19, x9
+    b.lt  .Lpipe_blen_ok
+    sub   x19, x9, #1
+.Lpipe_blen_ok:
+    adrp  x0, g_uasm_buf
+    add   x0, x0, :lo12:g_uasm_buf
+    ldr   x1, [sp, #1192]
+    mov   x2, x19
+    bl    zapp_memcpy
+    adrp  x0, g_uasm_buf
+    add   x0, x0, :lo12:g_uasm_buf
+    strb  wzr, [x0, x19]
+
+    LOAD_IMM32 w0, 0x00FFD166
+    bl    fb_console_set_fg
+    adrp  x0, str_launching_r3
+    add   x0, x0, :lo12:str_launching_r3
+    bl    ai_printf
+    b     .Lpipe_loop_init
+
+.Lpipe_scratch:
+    ldr   x0, [sp, #1184]
+    adrp  x1, g_prompt_buf
+    add   x1, x1, :lo12:g_prompt_buf
+    LOAD_IMM32 x2, PROMPT_BUF_SIZE
+    bl    build_generate_prompt
+
+    bl    zapp_smp_active_cpus
+    adrp  x0, g_hud_line
+    add   x0, x0, :lo12:g_hud_line
+    LOAD_IMM32 x1, HUD_LINE_SIZE
+    adrp  x2, str_hud_gen_init
+    add   x2, x2, :lo12:str_hud_gen_init
+    mov   w3, w0
+    bl    zapp_snprintf
+
+    LOAD_IMM32 w0, 0x00142848
+    LOAD_IMM32 w1, 0x0066CCFF
+    adrp  x2, g_hud_line
+    add   x2, x2, :lo12:g_hud_line
+    bl    fb_draw_hud_bar
+
+    adrp  x0, str_badge_gen
+    add   x0, x0, :lo12:str_badge_gen
+    LOAD_IMM32 w1, 0x004CC9F0
+    LOAD_IMM32 w2, 0x00142848
+    LOAD_IMM32 w3, 0x0066CCFF
+    bl    ui_set_viewport_state
+
+    LOAD_IMM32 w0, 0x00A8DADC
+    bl    fb_console_set_fg
+    adrp  x0, str_streaming_uasm
+    add   x0, x0, :lo12:str_streaming_uasm
+    bl    ai_printf
+    LOAD_IMM32 w0, 0x00E8EEF8
+    bl    fb_console_set_fg
+
+    /* StreamCtx sc at [sp,#1136]: zero it, then set the label and palette. */
+    add   x0, sp, #1136
+    mov   w1, wzr
+    LOAD_IMM32 x2, SC_SIZE
+    bl    zapp_memset
+    adrp  x9, str_mode_ai_gen
+    add   x9, x9, :lo12:str_mode_ai_gen
+    str   x9, [sp, #1136 + SC_MODE_LABEL]
+    LOAD_IMM32 w9, 0x00142848
+    str   w9, [sp, #1136 + SC_HUD_BG]
+    LOAD_IMM32 w9, 0x0066CCFF
+    str   w9, [sp, #1136 + SC_HUD_FG]
+    bl    timer_ns
+    str   x0, [sp, #1136 + SC_T_START_NS]
+
+    str   wzr, [sp, #1260]            /* ptok */
+    str   wzr, [sp, #1264]            /* gtok */
+    bl    ps2_flush_keys
+    bl    zapp_smp_wake
+
+    /* zapp_llm_generate_raw takes eleven arguments.  On x86-64 the last five are
+     * stack arguments; on AArch64 the first eight are registers, so the token
+     * counters and the two callbacks move into x6/x7 and only the three that were
+     * arguments 9-11 on x86 keep a stack slot -- arguments 9, 10 and 11 here are
+     * the SAME three, because generate_raw's own port reads them at [sp,#96/104/112]
+     * after its prologue.  Position, not role, decides (fact #291). */
+    add   x9, sp, #1260
+    str   x9, [sp]                    /* 7th: &ptok  -> x6 */
+    add   x9, sp, #1264
+    str   x9, [sp, #8]                /* 8th: &gtok  -> x7 */
+    adrp  x9, ai_stream_cb
+    add   x9, x9, :lo12:ai_stream_cb
+    str   x9, [sp, #16]               /* 9th */
+    adrp  x9, ai_prefill_cb
+    add   x9, x9, :lo12:ai_prefill_cb
+    str   x9, [sp, #24]               /* 10th */
+    add   x9, sp, #1136
+    str   x9, [sp, #32]               /* 11th: &sc */
+
+    adrp  x0, g_llm
+    add   x0, x0, :lo12:g_llm
+    adrp  x1, g_prompt_buf
+    add   x1, x1, :lo12:g_prompt_buf
+    adrp  x2, g_gen_raw_buf
+    add   x2, x2, :lo12:g_gen_raw_buf
+    LOAD_IMM32 w3, GEN_RAW_BUF_SIZE
+    mov   w4, #2600                   /* max_new_tokens */
+    mov   w5, #1                      /* stop_on_fence */
+    ldr   x6, [sp]
+    ldr   x7, [sp, #8]
+    bl    zapp_llm_generate_raw
+    mov   w19, w0                     /* olen */
+
+    bl    zapp_smp_sleep
+    bl    timer_ns
+    mov   x20, x0                     /* t_end */
+
+    ldr   w9, [sp, #1260]
+    ldr   w10, [sp, #1244]
+    add   w10, w10, w9
+    str   w10, [sp, #1244]
+    ldr   w9, [sp, #1264]
+    ldr   w10, [sp, #1248]
+    add   w10, w10, w9
+    str   w10, [sp, #1248]
+
+    /* prefill_ms = (first_tok - start) / 1e6, decode_ms = (t_end - first_tok) / 1e6 */
+    ldr   x9, [sp, #1136 + SC_T_FIRST_TOK_NS]
+    ldr   x10, [sp, #1136 + SC_T_START_NS]
+    cmp   x9, x10
+    b.le  .Lpipe_pf_done
+    sub   x9, x9, x10
+    LOAD_IMM32 x10, 1000000
+    udiv  x9, x9, x10
+    str   x9, [sp, #1208]
+.Lpipe_pf_done:
+    ldr   x9, [sp, #1136 + SC_T_FIRST_TOK_NS]
+    cbz   x9, .Lpipe_dec_chk
+    cmp   x20, x9
+    b.le  .Lpipe_dec_chk
+    sub   x20, x20, x9
+    LOAD_IMM32 x9, 1000000
+    udiv  x20, x20, x9
+    str   x20, [sp, #1216]
+.Lpipe_dec_chk:
+    ldr   x9, [sp, #1216]
+    cbnz  x9, .Lpipe_tps
+    mov   x9, #1
+    str   x9, [sp, #1216]             /* a zero divisor would fault the udiv below */
+.Lpipe_tps:
+    ldr   w9, [sp, #1264]
+    sxtw  x9, w9
+    mov   w10, #10000
+    mul   x9, x9, x10
+    ldr   x10, [sp, #1216]
+    udiv  x9, x9, x10
+    str   x9, [sp, #1224]             /* last_tps_x10 */
+
+    mov   w10, #10
+    udiv  x11, x9, x10                /* tps/10  */
+    msub  x9, x11, x10, x9            /* tps%10  */
+
+    /* str_gen_done has six conversions, so seven arguments: all seven fit in
+     * x0-x6 and nothing goes on the stack. */
+    adrp  x0, str_gen_done
+    add   x0, x0, :lo12:str_gen_done
+    ldr   w1, [sp, #1264]
+    ldr   x2, [sp, #1216]
+    ldr   w3, [sp, #1260]
+    ldr   x4, [sp, #1208]
+    mov   x5, x11
+    mov   x6, x9
+    bl    ai_printf
+
+    cmp   w19, #-2
+    b.ne  .Lpipe_chk_err
+    LOAD_IMM32 w0, 0x00222A3A
+    LOAD_IMM32 w1, 0x00AADDFF
+    adrp  x2, str_gen_cancelled
+    add   x2, x2, :lo12:str_gen_cancelled
+    bl    fb_draw_hud_bar
+    mov   w0, #0
+    b     .Lpipe_ret
+.Lpipe_chk_err:
+    cmp   w19, #0
+    b.gt  .Lpipe_extract
+
+    LOAD_IMM32 w0, 0x008A1118
+    LOAD_IMM32 w1, 0x00FFFFFF
+    adrp  x2, str_gen_failed
+    add   x2, x2, :lo12:str_gen_failed
+    bl    fb_draw_hud_bar
+    mov   w0, #0
+    b     .Lpipe_ret
+
+.Lpipe_extract:
+    adrp  x0, g_gen_raw_buf
+    add   x0, x0, :lo12:g_gen_raw_buf
+    adrp  x1, g_uasm_buf
+    add   x1, x1, :lo12:g_uasm_buf
+    LOAD_IMM32 x2, UASM_BUF_SIZE
+    bl    extract_uasm_clean
+
+.Lpipe_loop_init:
+    ldr   w9, [sp, #1236]             /* max_repairs */
+    adrp  x8, g_patch_mode
+    add   x8, x8, :lo12:g_patch_mode
+    ldrb  w8, [x8]
+    cbz   w8, .Lpipe_eff_ok
+    mov   w9, #6                      /* patch mode gets a fixed six attempts */
+.Lpipe_eff_ok:
+    str   w9, [sp, #1240]             /* eff_max_repairs */
+    str   wzr, [sp, #1256]            /* attempt */
+.Lpipe_loop:
+    ldr   w9, [sp, #1256]
+    ldr   w10, [sp, #1240]
+    cmp   w9, w10
+    b.gt  .Lpipe_false
+
+    /* ok_hud at [sp,#800], three variants.  The number of arguments each one
+     * needs comes from its format string, not from the x86 register shuffling:
+     * str_ok_hud_rep has four conversions (args 4-7), str_ok_hud_gen two
+     * (args 4-5), str_ok_hud_r3 none.  On x86 the r3 branch passes no extra
+     * argument at all and the gen branch leaves rdx holding the div remainder,
+     * which is exactly what its second conversion reads. */
+    ldrb  w9, [sp, #1268]            /* had_repair */
+    cbnz  w9, .Lpipe_hud_repaired
+    ldr   x9, [sp, #1192]            /* initial_broken_uasm */
+    cbnz  x9, .Lpipe_hud_r3
+
+    ldr   x9, [sp, #1224]
+    mov   w10, #10
+    udiv  x11, x9, x10               /* tps/10 */
+    msub  x9, x11, x10, x9           /* tps%10 */
+    add   x0, sp, #800
+    mov   w1, #180
+    adrp  x2, str_ok_hud_gen
+    add   x2, x2, :lo12:str_ok_hud_gen
+    mov   x3, x11
+    mov   x4, x9
+    bl    zapp_snprintf
+    b     .Lpipe_hud_ready
+.Lpipe_hud_r3:
+    add   x0, sp, #800
+    mov   w1, #180
+    adrp  x2, str_ok_hud_r3
+    add   x2, x2, :lo12:str_ok_hud_r3
+    bl    zapp_snprintf
+    b     .Lpipe_hud_ready
+.Lpipe_hud_repaired:
+    ldr   x9, [sp, #1224]
+    mov   w10, #10
+    udiv  x11, x9, x10               /* tps/10 */
+    msub  x9, x11, x10, x9           /* tps%10 */
+    add   x0, sp, #800
+    mov   w1, #180
+    adrp  x2, str_ok_hud_rep
+    add   x2, x2, :lo12:str_ok_hud_rep
+    ldr   w3, [sp, #1252]            /* repair_attempt */
+    ldr   w4, [sp, #1240]            /* eff_max_repairs */
+    mov   x5, x11
+    mov   x6, x9
+    bl    zapp_snprintf
+
+.Lpipe_hud_ready:
+    ldrb  w9, [sp, #1269]            /* has_patch_err */
+    cbz   w9, .Lpipe_run160
+
+    add   x0, sp, #48                /* out */
+    mov   w1, wzr
+    LOAD_IMM32 x2, RO_SIZE
+    bl    zapp_memset
+    mov   w9, #RUN_ASM_ERR
+    str   w9, [sp, #48 + RO_STATUS]
+    add   x0, sp, #48 + RO_OBS
+    mov   w1, #256
+    adrp  x2, str_fmt_s
+    add   x2, x2, :lo12:str_fmt_s
+    add   x3, sp, #544               /* patch_err_obs */
+    bl    zapp_snprintf
+    add   x0, sp, #48 + RO_SHORT_HUD
+    mov   w1, #180
+    adrp  x2, str_patch_fmt_hud
+    add   x2, x2, :lo12:str_patch_fmt_hud
+    bl    zapp_snprintf
+    strb  wzr, [sp, #1269]
+    b     .Lpipe_chk_outcome
+
+.Lpipe_run160:
+    adrp  x0, g_uasm_buf
+    add   x0, x0, :lo12:g_uasm_buf
+    bl    zapp_strlen
+    mov   x9, x0                     /* the length -- x0 is about to be reloaded */
+    adrp  x0, g_uasm_buf
+    add   x0, x0, :lo12:g_uasm_buf
+    mov   x1, x9
+    ldr   w2, [sp, #1232]            /* max_frames */
+    add   x3, sp, #800               /* ok_hud */
+    adrp  x8, g_patch_mode
+    add   x8, x8, :lo12:g_patch_mode
+    ldrb  w4, [x8]
+    add   x5, sp, #48                /* &out */
+    bl    run160_monitored
+
+.Lpipe_chk_outcome:
+    ldr   w9, [sp, #48 + RO_STATUS]
+    cmp   w9, #RUN_OK
+    b.eq  .Lpipe_success
+    cmp   w9, #RUN_ABORT
+    b.eq  .Lpipe_success
+    b     .Lpipe_faulted
+
+.Lpipe_success:
+    ldr   x9, [sp, #1224]
+    mov   w10, #10
+    udiv  x11, x9, x10               /* tps/10 */
+    msub  x9, x11, x10, x9           /* tps%10 */
+
+    /* str_telem_fmt has six conversions and zapp_snprintf already takes three
+     * fixed arguments, so this is a nine-argument call: x0-x7 plus one stack
+     * slot.  The x86 parked all six of its extra values on the stack because it
+     * only has six argument registers; here four of them become x4-x7. */
+    add   x0, sp, #992               /* telem[96] */
+    mov   w1, #96
+    adrp  x2, str_telem_fmt
+    add   x2, x2, :lo12:str_telem_fmt
+    ldr   w3, [sp, #1248]            /* total_gen_toks */
+    mov   x4, x11
+    mov   x5, x9
+    ldr   w6, [sp, #1252]            /* repair_attempt */
+    ldr   w7, [sp, #48 + RO_FRAMES]
+    ldr   w9, [sp, #48 + RO_COLORS]
+    str   x9, [sp]                   /* the 9th argument */
+    bl    zapp_snprintf
+
+    add   x0, sp, #992
+    bl    ui_draw_controls_card
+
+    ldr   x1, [sp, #1200]            /* test_tag */
+    cbz   x1, .Lpipe_interactive
+
+    ldr   x9, [sp, #1224]
+    mov   w10, #10
+    udiv  x11, x9, x10               /* tps/10 */
+    msub  x9, x11, x10, x9           /* tps%10 */
+
+    /* str_stage3_pass has eleven conversions: twelve arguments, so x0-x7 and
+     * four stack slots.  Argument 2 is test_tag, which the x86 leaves in rsi
+     * from the test three lines above and never reloads -- positional mapping
+     * has to notice that or the first conversion reads garbage. */
+    adrp  x0, str_stage3_pass
+    add   x0, x0, :lo12:str_stage3_pass
+    ldr   w2, [sp, #1252]            /* repair_attempt */
+    ldr   w3, [sp, #48 + RO_FRAMES]
+    ldr   w4, [sp, #48 + RO_NONBG]
+    ldr   w5, [sp, #48 + RO_COLORS]
+    ldr   w6, [sp, #1244]            /* total_prompt_toks */
+    ldr   w7, [sp, #1248]            /* total_gen_toks */
+    /* x11/x9 hold tps/10 and tps%10 from the divide above, so the two ms loads
+     * must not reuse x9 or the twelfth argument would be a timestamp. */
+    ldr   x12, [sp, #1208]
+    str   x12, [sp]                  /* 9th: last_prefill_ms */
+    ldr   x12, [sp, #1216]
+    str   x12, [sp, #8]              /* 10th: last_decode_ms */
+    str   x11, [sp, #16]             /* 11th: tps/10 */
+    str   x9, [sp, #24]              /* 12th: tps%10 */
+    bl    ai_printf
+
+.Lpipe_interactive:
+    ldr   w9, [sp, #1232]
+    cbnz  w9, .Lpipe_true
+    LOAD_IMM32 w0, 0x00123828
+    LOAD_IMM32 w1, 0x0055FFAA
+    adrp  x2, str_hud_exited
+    add   x2, x2, :lo12:str_hud_exited
+    bl    fb_draw_hud_bar
+
+    adrp  x0, str_badge_exited
+    add   x0, x0, :lo12:str_badge_exited
+    LOAD_IMM32 w1, 0x002A486B
+    LOAD_IMM32 w2, 0x001B2B44
+    LOAD_IMM32 w3, 0x00AADDFF
+    bl    ui_set_viewport_state
+
+    LOAD_IMM32 w0, 0x0055FFAA
+    bl    fb_console_set_fg
+    adrp  x0, str_app_exited
+    add   x0, x0, :lo12:str_app_exited
+    ldr   w1, [sp, #48 + RO_FRAMES]
+    bl    ai_printf
+
+.Lpipe_true:
+    mov   w0, #1
+    b     .Lpipe_ret
+
+.Lpipe_faulted:
+    /* Red HUD and red viewport border, then the forensic text. */
+    ldr   x9, [sp, #1240]
+    str   x9, [sp]                   /* 7th argument: eff_max_repairs */
+    adrp  x8, g_patch_mode
+    add   x8, x8, :lo12:g_patch_mode
+    ldrb  w8, [x8]
+    cbnz  w8, .Lpipe_flt_word_ok
+    adrp  x4, str_word_repairing
+    add   x4, x4, :lo12:str_word_repairing
+    b     .Lpipe_flt_word
+.Lpipe_flt_word_ok:
+    adrp  x4, str_word_patching
+    add   x4, x4, :lo12:str_word_patching
+.Lpipe_flt_word:
+    adrp  x0, g_hud_line
+    add   x0, x0, :lo12:g_hud_line
+    LOAD_IMM32 x1, HUD_LINE_SIZE
+    adrp  x2, str_fault_hud_fmt
+    add   x2, x2, :lo12:str_fault_hud_fmt
+    add   x3, sp, #48 + RO_SHORT_HUD
+    ldr   w5, [sp, #1256]
+    add   w5, w5, #1                 /* attempt + 1 */
+    ldr   w6, [sp, #1240]
+    bl    zapp_snprintf
+
+    LOAD_IMM32 w0, 0x009B111E
+    LOAD_IMM32 w1, 0x00FFFFFF
+    adrp  x2, g_hud_line
+    add   x2, x2, :lo12:g_hud_line
+    bl    fb_draw_hud_bar
+
+    adrp  x0, str_badge_fault
+    add   x0, x0, :lo12:str_badge_fault
+    LOAD_IMM32 w1, 0x00FF3355
+    LOAD_IMM32 w2, 0x009B111E
+    LOAD_IMM32 w3, 0x00FFFFFF
+    bl    ui_set_viewport_state
+
+    adrp  x8, g_split_mode
+    add   x8, x8, :lo12:g_split_mode
+    ldr   w8, [x8]
+    cbz   w8, .Lpipe_flt_log
+    ldr   w9, [sp, #48 + RO_FRAMES]
+    cbnz  w9, .Lpipe_flt_log
+    mov   w0, #VIEW_X
+    mov   w1, #VIEW_Y
+    mov   w2, #VIEW_W
+    mov   w3, #VIEW_H
+    LOAD_IMM32 w4, 0x0018070B
+    bl    fb_fill_rect
+
+    mov   w0, #(VIEW_X + 140)
+    mov   w1, #(VIEW_Y + 190)
+    adrp  x2, str_vp_fault_1
+    add   x2, x2, :lo12:str_vp_fault_1
+    LOAD_IMM32 w3, 0x00FF5566
+    LOAD_IMM32 w4, 0x0018070B
+    mov   w5, #42
+    bl    ui_draw_text
+
+    mov   w0, #(VIEW_X + 48)
+    mov   w1, #(VIEW_Y + 222)
+    add   x2, sp, #48 + RO_SHORT_HUD
+    LOAD_IMM32 w3, 0x00FFFFFF
+    LOAD_IMM32 w4, 0x0018070B
+    mov   w5, #68
+    bl    ui_draw_text
+
+    mov   w0, #(VIEW_X + 100)
+    mov   w1, #(VIEW_Y + 258)
+    adrp  x2, str_vp_fault_2
+    add   x2, x2, :lo12:str_vp_fault_2
+    LOAD_IMM32 w3, 0x00FFD166
+    LOAD_IMM32 w4, 0x0018070B
+    mov   w5, #52
+    bl    ui_draw_text
+.Lpipe_flt_log:
+    LOAD_IMM32 w0, 0x00FF5566
+    bl    fb_console_set_fg
+    adrp  x0, str_fault_caught
+    add   x0, x0, :lo12:str_fault_caught
+    add   x1, sp, #48 + RO_OBS
+    bl    ai_printf
+
+    ldr   w9, [sp, #1256]            /* attempt */
+    ldr   w10, [sp, #1240]           /* eff_max_repairs */
+    cmp   w9, w10
+    b.lt  .Lpipe_repair                /* signed: attempt < eff_max_repairs */
+
+    /* Out of attempts.  str_rep_exhausted has three conversions, so the two
+     * eff_max_repairs values at args 5 and 6 are both real. */
+    adrp  x0, g_hud_line
+    add   x0, x0, :lo12:g_hud_line
+    LOAD_IMM32 x1, HUD_LINE_SIZE
+    adrp  x2, str_rep_exhausted
+    add   x2, x2, :lo12:str_rep_exhausted
+    add   x3, sp, #48 + RO_SHORT_HUD
+    ldr   w4, [sp, #1240]
+    ldr   w5, [sp, #1240]
+    bl    zapp_snprintf
+
+    LOAD_IMM32 w0, 0x008A1118
+    LOAD_IMM32 w1, 0x00FFFFFF
+    adrp  x2, g_hud_line
+    add   x2, x2, :lo12:g_hud_line
+    bl    fb_draw_hud_bar
+
+    ldr   x1, [sp, #1200]            /* test_tag */
+    cbz   x1, .Lpipe_false
+    adrp  x0, str_stage3_fail
+    add   x0, x0, :lo12:str_stage3_fail
+    ldr   w1, [sp, #1252]            /* repair_attempt */
+    add   x2, sp, #48 + RO_OBS
+    bl    ai_printf
+    b     .Lpipe_false
+
+.Lpipe_repair:
+    ldr   w9, [sp, #1232]
+    cbnz  w9, .Lpipe_no_pause
+    LOAD_IMM32 w0, 900000            /* 900 ms; over 16 bits, so MOVZ+MOVK */
+    bl    pit_delay_us               /* only when the caller asked for no frames */
+.Lpipe_no_pause:
+    ldr   w9, [sp, #1256]
+    add   w9, w9, #1
+    str   w9, [sp, #1252]            /* repair_attempt = attempt + 1 */
+    mov   w9, #1
+    strb  w9, [sp, #1268]            /* had_repair = true */
+
+    ldr   x0, [sp, #1184]            /* task_prompt */
+    adrp  x1, g_uasm_buf
+    add   x1, x1, :lo12:g_uasm_buf
+    add   x2, sp, #48 + RO_OBS
+    adrp  x3, g_prompt_buf
+    add   x3, x3, :lo12:g_prompt_buf
+    LOAD_IMM32 x4, PROMPT_BUF_SIZE
+    adrp  x8, g_patch_mode
+    add   x8, x8, :lo12:g_patch_mode
+    ldrb  w5, [x8]
+    bl    build_repair_prompt
+
+    LOAD_IMM32 w0, 0x009B111E
+    LOAD_IMM32 w1, 0x00FFFFFF
+    adrp  x2, g_hud_line
+    add   x2, x2, :lo12:g_hud_line
+    bl    fb_draw_hud_bar
+
+    LOAD_IMM32 w0, 0x00FFD166
+    bl    fb_console_set_fg
+    adrp  x0, str_hw_intercept
+    add   x0, x0, :lo12:str_hw_intercept
+    bl    ai_printf
+
+    bl    zapp_smp_active_cpus
+    mov   x9, x0                     /* active_cpus, arg 5 of the next call */
+    adrp  x8, g_patch_mode
+    add   x8, x8, :lo12:g_patch_mode
+    ldrb  w8, [x8]
+    cbnz  w8, .Lpipe_hdr_patch
+    adrp  x1, str_word_REPAIR
+    add   x1, x1, :lo12:str_word_REPAIR
+    b     .Lpipe_hdr_ok
+.Lpipe_hdr_patch:
+    adrp  x1, str_word_PATCH
+    add   x1, x1, :lo12:str_word_PATCH
+.Lpipe_hdr_ok:
+    adrp  x0, str_ai_rep_hdr
+    add   x0, x0, :lo12:str_ai_rep_hdr
+    ldr   w2, [sp, #1252]
+    ldr   w3, [sp, #1240]
+    mov   w4, w9
+    bl    ai_printf
+
+    LOAD_IMM32 w0, 0x00A8FFCC
+    bl    fb_console_set_fg
+
+    adrp  x8, g_patch_mode
+    add   x8, x8, :lo12:g_patch_mode
+    ldrb  w8, [x8]
+    cbnz  w8, .Lpipe_rl_patch
+    adrp  x2, str_rlabel_repair
+    add   x2, x2, :lo12:str_rlabel_repair
+    b     .Lpipe_rl_ok
+.Lpipe_rl_patch:
+    adrp  x2, str_rlabel_patch
+    add   x2, x2, :lo12:str_rlabel_patch
+.Lpipe_rl_ok:
+    add   x0, sp, #1088              /* rlabel[48] */
+    mov   w1, #48
+    ldr   w3, [sp, #1252]
+    bl    zapp_snprintf
+
+    add   x0, sp, #1136
+    mov   w1, wzr
+    LOAD_IMM32 x2, SC_SIZE
+    bl    zapp_memset
+    add   x9, sp, #1088
+    str   x9, [sp, #1136 + SC_MODE_LABEL]
+    LOAD_IMM32 w9, 0x009B111E
+    str   w9, [sp, #1136 + SC_HUD_BG]
+    LOAD_IMM32 w9, 0x00FFFFFF
+    str   w9, [sp, #1136 + SC_HUD_FG]
+    bl    timer_ns
+    str   x0, [sp, #1136 + SC_T_START_NS]
+
+    str   wzr, [sp, #1260]
+    str   wzr, [sp, #1264]
+    bl    ps2_flush_keys
+    bl    zapp_smp_wake
+
+    add   x9, sp, #1260
+    str   x9, [sp]
+    add   x9, sp, #1264
+    str   x9, [sp, #8]
+    adrp  x9, ai_stream_cb
+    add   x9, x9, :lo12:ai_stream_cb
+    str   x9, [sp, #16]
+    adrp  x9, ai_prefill_cb
+    add   x9, x9, :lo12:ai_prefill_cb
+    str   x9, [sp, #24]
+    add   x9, sp, #1136
+    str   x9, [sp, #32]
+
+    mov   w4, #2600
+    adrp  x8, g_patch_mode
+    add   x8, x8, :lo12:g_patch_mode
+    ldrb  w8, [x8]
+    cbz   w8, .Lpipe_rmax_ok
+    mov   w4, #384                   /* a patch is a few hundred bytes */
+.Lpipe_rmax_ok:
+    adrp  x0, g_llm
+    add   x0, x0, :lo12:g_llm
+    adrp  x1, g_prompt_buf
+    add   x1, x1, :lo12:g_prompt_buf
+    adrp  x2, g_gen_raw_buf
+    add   x2, x2, :lo12:g_gen_raw_buf
+    LOAD_IMM32 w3, GEN_RAW_BUF_SIZE
+    mov   w5, #1
+    ldr   x6, [sp]
+    ldr   x7, [sp, #8]
+    bl    zapp_llm_generate_raw
+    mov   w19, w0                    /* olen */
+
+    bl    zapp_smp_sleep
+    bl    timer_ns
+    mov   x20, x0                    /* t_end */
+
+    ldr   w9, [sp, #1260]
+    ldr   w10, [sp, #1244]
+    add   w10, w10, w9
+    str   w10, [sp, #1244]
+    ldr   w9, [sp, #1264]
+    ldr   w10, [sp, #1248]
+    add   w10, w10, w9
+    str   w10, [sp, #1248]
+
+    ldr   x9, [sp, #1136 + SC_T_FIRST_TOK_NS]
+    ldr   x10, [sp, #1136 + SC_T_START_NS]
+    cmp   x9, x10
+    b.le  .Lpipe_rpf_done
+    sub   x9, x9, x10
+    LOAD_IMM32 x10, 1000000
+    udiv  x9, x9, x10
+    str   x9, [sp, #1208]
+.Lpipe_rpf_done:
+    ldr   x9, [sp, #1136 + SC_T_FIRST_TOK_NS]
+    cbz   x9, .Lpipe_rdec_chk
+    cmp   x20, x9
+    b.le  .Lpipe_rdec_chk
+    sub   x20, x20, x9
+    LOAD_IMM32 x9, 1000000
+    udiv  x20, x20, x9
+    str   x20, [sp, #1216]
+.Lpipe_rdec_chk:
+    ldr   x9, [sp, #1216]
+    cbnz  x9, .Lpipe_rtps
+    mov   x9, #1
+    str   x9, [sp, #1216]
+.Lpipe_rtps:
+    ldr   w9, [sp, #1264]
+    sxtw  x9, w9
+    mov   w10, #10000
+    mul   x9, x9, x10
+    ldr   x10, [sp, #1216]
+    udiv  x9, x9, x10
+    str   x9, [sp, #1224]
+
+    mov   w10, #10
+    udiv  x11, x9, x10               /* tps/10 */
+    msub  x9, x11, x10, x9           /* tps%10 */
+
+    /* str_rep_done has nine conversions: ten arguments, so x0-x7 plus two stack
+     * slots.  The x86 put arguments 7-10 on the stack; here 7 and 8 become x6/x7. */
+    adrp  x8, g_patch_mode
+    add   x8, x8, :lo12:g_patch_mode
+    ldrb  w8, [x8]
+    cbnz  w8, .Lpipe_rd_patch
+    adrp  x1, str_word_Repair
+    add   x1, x1, :lo12:str_word_Repair
+    b     .Lpipe_rd_ok
+.Lpipe_rd_patch:
+    adrp  x1, str_word_Patch
+    add   x1, x1, :lo12:str_word_Patch
+.Lpipe_rd_ok:
+    adrp  x0, str_rep_done
+    add   x0, x0, :lo12:str_rep_done
+    ldr   w2, [sp, #1252]
+    ldr   w3, [sp, #1240]
+    ldr   w4, [sp, #1264]            /* gtok */
+    ldr   x5, [sp, #1216]            /* last_decode_ms */
+    ldr   w6, [sp, #1260]            /* ptok          -> x6, was stack arg 7 */
+    ldr   x7, [sp, #1208]            /* last_prefill_ms -> x7, was stack arg 8 */
+    str   x11, [sp]                  /* 9th: tps/10 */
+    str   x9, [sp, #8]               /* 10th: tps%10 */
+    bl    ai_printf
+
+    cmp   w19, #-2
+    b.ne  .Lpipe_rchk_err
+    LOAD_IMM32 w0, 0x00222A3A
+    LOAD_IMM32 w1, 0x00AADDFF
+    adrp  x2, str_rep_cancelled
+    add   x2, x2, :lo12:str_rep_cancelled
+    bl    fb_draw_hud_bar
+    b     .Lpipe_false
+.Lpipe_rchk_err:
+    cmp   w19, #0
+    b.gt  .Lpipe_apply
+
+    LOAD_IMM32 w0, 0x008A1118
+    LOAD_IMM32 w1, 0x00FFFFFF
+    adrp  x2, str_rep_failed
+    add   x2, x2, :lo12:str_rep_failed
+    bl    fb_draw_hud_bar
+    b     .Lpipe_false
+
+.Lpipe_apply:
+    adrp  x8, g_patch_mode
+    add   x8, x8, :lo12:g_patch_mode
+    ldrb  w8, [x8]
+    cbnz  w8, .Lpipe_patch_apply
+    adrp  x0, g_gen_raw_buf
+    add   x0, x0, :lo12:g_gen_raw_buf
+    bl    text_starts_with_patch
+    cbnz  w0, .Lpipe_patch_apply
+    b     .Lpipe_full_extract
+
+.Lpipe_patch_apply:
+    adrp  x0, g_uasm_buf
+    add   x0, x0, :lo12:g_uasm_buf
+    adrp  x1, g_gen_raw_buf
+    add   x1, x1, :lo12:g_gen_raw_buf
+    adrp  x2, g_patched_buf
+    add   x2, x2, :lo12:g_patched_buf
+    LOAD_IMM32 w3, PATCHED_BUF_SIZE
+    bl    apply_uasm_patches
+    cmp   w0, #0
+    b.lt  .Lpipe_malformed
+
+    mov   w19, w0                    /* plen */
+    adrp  x0, g_uasm_buf
+    add   x0, x0, :lo12:g_uasm_buf
+    adrp  x1, g_patched_buf
+    add   x1, x1, :lo12:g_patched_buf
+    sxtw  x2, w19
+    add   x2, x2, #1                 /* plen + 1: the NUL the patch did not write */
+    bl    zapp_memcpy
+
+    adrp  x0, str_patch_applied
+    add   x0, x0, :lo12:str_patch_applied
+    mov   w1, w19
+    bl    ai_printf
+    b     .Lpipe_next
+
+.Lpipe_malformed:
+    mov   w9, #1
+    strb  w9, [sp, #1269]            /* has_patch_err */
+    add   x0, sp, #544               /* patch_err_obs */
+    mov   w1, #256
+    adrp  x2, str_patch_err_obs
+    add   x2, x2, :lo12:str_patch_err_obs
+    bl    zapp_snprintf
+    adrp  x0, str_patch_rejected
+    add   x0, x0, :lo12:str_patch_rejected
+    bl    ai_printf
+    b     .Lpipe_next
+
+.Lpipe_full_extract:
+    adrp  x0, g_gen_raw_buf
+    add   x0, x0, :lo12:g_gen_raw_buf
+    adrp  x1, g_uasm_buf
+    add   x1, x1, :lo12:g_uasm_buf
+    LOAD_IMM32 x2, UASM_BUF_SIZE
+    bl    extract_uasm_clean
+
+.Lpipe_next:
+    ldr   w9, [sp, #1256]
+    add   w9, w9, #1
+    str   w9, [sp, #1256]
+    b     .Lpipe_loop
+
+.Lpipe_false:
+    mov   w0, wzr
+.Lpipe_ret:
+    ldr   x30, [sp, #1408]
+    ldr   x29, [sp, #1400]
+    ldr   x28, [sp, #1392]
+    ldr   x27, [sp, #1384]
+    ldr   x26, [sp, #1376]
+    ldr   x25, [sp, #1368]
+    ldr   x24, [sp, #1360]
+    ldr   x23, [sp, #1352]
+    ldr   x22, [sp, #1344]
+    ldr   x21, [sp, #1336]
+    ldr   x20, [sp, #1328]
+    ldr   x19, [sp, #1320]
+    add   sp, sp, #1424
+    ret
+    .size run_ai_pipeline, .-run_ai_pipeline
