@@ -2983,3 +2983,293 @@ bpe_encode_chunk:
     mov     w0, wzr
     ret
     .size bpe_encode_chunk, .-bpe_encode_chunk
+
+    .text
+    .balign 4
+
+/* ============================================================================
+ * int bpe_encode_nondigit_span(const ZappLlmStream *st x0, const uint8 *s x1, int len w2,
+ *                              uint32 *out x3, int max_out w4)  ->  w0 = tokens written
+ * x86 src/zapp_llm.asm:1589.  It cuts a non-digit span into chunks (contraction, word,
+ * punctuation run, space run, single byte) and hands each to bpe_encode_chunk.
+ *
+ * Frame 96 bytes: x29/x30 + x19..x23 and seven scalars (len, max_out, total, c1, c2, j,
+ * last_nl).  The scalars live in the frame on purpose:
+ *   * the byte predicates clobber w0 (and w9 in z_tolower_al), so a c1/c2/last_nl kept in
+ *     a caller-saved register would be a latent bug that only bites when the predicate
+ *     implementation changes;
+ *   * nothing else is live across bl bpe_encode_chunk -- x19..x23 plus the frame hold it.
+ * Behaviour kept exactly, not "cleaned up":
+ *   * .Lnd_punct_nosp calls z_is_space_al on the byte the *previous* ldrb left in w0.
+ *     That load looks redundant because the branch above already looked at it; deleting
+ *     it feeds the predicate a stale value (retro #311 shape).
+ *   * three different run caps: 60 for letters, 56 for punctuation, 60 again for CR/LF
+ *     and for the space scan -- four constants, three values, all the source's.
+ *   * the space run splits after the last CR/LF it saw; with no CR/LF it hands the last
+ *     space back to the next token, but only when the run is longer than one byte.
+ *   * every path advances i past start, so a chunk is never empty and the outer loop
+ *     always progresses; the two gates at the loop head (i < len, total < max_out) are
+ *     both signed.
+ * Verified natively on this machine's A72 by shared/arm64/tools/bctest.sh.
+ * ------------------------------------------------------------------------- */
+.set ND_FRAME, 96
+.set ND_LEN,     56
+.set ND_MAXOUT,  60
+.set ND_TOTAL,   64
+.set ND_C1,      68
+.set ND_C2,      72
+.set ND_J,       76
+.set ND_LASTNL,  80
+    .globl bpe_encode_nondigit_span
+bpe_encode_nondigit_span:
+    sub     sp, sp, #ND_FRAME
+    stp     x29, x30, [sp, #0]
+    mov     x29, sp
+    stp     x19, x20, [sp, #16]
+    stp     x21, x22, [sp, #32]
+    str     x23, [sp, #48]
+    mov     x19, x0                   /* st */
+    mov     x20, x1                   /* s */
+    mov     x21, x3                   /* out */
+    str     w2, [sp, #ND_LEN]
+    str     w4, [sp, #ND_MAXOUT]
+    str     wzr, [sp, #ND_TOTAL]
+    mov     w22, wzr                  /* i = 0 */
+.Lnd_loop:
+    ldr     w7, [sp, #ND_LEN]
+    cmp     w22, w7                   /* signed, as the source's cmp/jge */
+    b.ge    .Lnd_done
+    ldr     w7, [sp, #ND_TOTAL]
+    ldr     w8, [sp, #ND_MAXOUT]
+    cmp     w7, w8
+    b.ge    .Lnd_done                 /* output budget exhausted */
+    mov     w23, w22                  /* start = i */
+    ldrb    w0, [x20, w22, uxtw]
+    cmp     w0, #0x27                 /* apostrophe */
+    b.ne    .Lnd_letter
+
+    /* 1. contractions: 's 't 'm 'd 're 've 'll */
+    add     w6, w22, #1
+    ldr     w7, [sp, #ND_LEN]
+    cmp     w6, w7
+    b.ge    .Lnd_letter               /* nothing follows: same exit as a non-match */
+    ldrb    w0, [x20, w6, uxtw]
+    bl      z_tolower_al
+    and     w7, w0, #0xff             /* the source moves al -> dl: byte-valued */
+    str     w7, [sp, #ND_C1]
+    str     wzr, [sp, #ND_C2]         /* c2 = 0 unless there is a third byte */
+    add     w6, w22, #2
+    ldr     w7, [sp, #ND_LEN]
+    cmp     w6, w7
+    b.ge    .Lnd_apos_chk
+    ldrb    w0, [x20, w6, uxtw]
+    bl      z_tolower_al
+    and     w7, w0, #0xff
+    str     w7, [sp, #ND_C2]
+.Lnd_apos_chk:
+    ldr     w7, [sp, #ND_C1]
+    cmp     w7, #0x73                 /* s */
+    b.eq    .Lnd_apos2
+    cmp     w7, #0x74                 /* t */
+    b.eq    .Lnd_apos2
+    cmp     w7, #0x6d                 /* m */
+    b.eq    .Lnd_apos2
+    cmp     w7, #0x64                 /* d */
+    b.eq    .Lnd_apos2
+    cmp     w7, #0x72                 /* r */
+    b.ne    .Lnd_apos_v
+    ldr     w8, [sp, #ND_C2]
+    cmp     w8, #0x65                 /* e */
+    b.eq    .Lnd_apos3
+.Lnd_apos_v:
+    cmp     w7, #0x76                 /* v */
+    b.ne    .Lnd_apos_l
+    ldr     w8, [sp, #ND_C2]
+    cmp     w8, #0x65
+    b.eq    .Lnd_apos3
+.Lnd_apos_l:
+    cmp     w7, #0x6c                 /* l */
+    b.ne    .Lnd_letter
+    ldr     w8, [sp, #ND_C2]
+    cmp     w8, #0x6c
+    b.ne    .Lnd_letter
+.Lnd_apos3:
+    add     w22, w22, #3
+    b       .Lnd_emit
+.Lnd_apos2:
+    add     w22, w22, #2
+    b       .Lnd_emit
+
+    /* 2. letter run, at most 60 bytes */
+.Lnd_letter:
+    ldrb    w0, [x20, w22, uxtw]
+    bl      z_is_letter_al
+    cbz     w0, .Lnd_preletter
+.Lnd_let_lp:
+    ldr     w7, [sp, #ND_LEN]
+    cmp     w22, w7
+    b.ge    .Lnd_emit
+    mov     w7, w22
+    sub     w7, w7, w23
+    cmp     w7, #60
+    b.ge    .Lnd_emit
+    ldrb    w0, [x20, w22, uxtw]
+    bl      z_is_letter_al
+    cbz     w0, .Lnd_emit
+    add     w22, w22, #1
+    b       .Lnd_let_lp
+
+    /* 3. any byte but CR/LF that is followed by a letter joins the letter run */
+.Lnd_preletter:
+    ldrb    w0, [x20, w22, uxtw]
+    cmp     w0, #13
+    b.eq    .Lnd_punct
+    cmp     w0, #10
+    b.eq    .Lnd_punct
+    add     w6, w22, #1
+    ldr     w7, [sp, #ND_LEN]
+    cmp     w6, w7
+    b.ge    .Lnd_punct
+    ldrb    w0, [x20, w6, uxtw]
+    bl      z_is_letter_al
+    cbz     w0, .Lnd_punct
+    add     w22, w22, #1
+    b       .Lnd_let_lp
+
+    /* 4. punctuation run: an optional leading space, non-space non-letter up to 56,
+     *    then CR/LF up to 60 */
+.Lnd_punct:
+    ldrb    w0, [x20, w22, uxtw]      /* this load is also the argument of the predicate
+                                       * call at .Lnd_punct_nosp -- load-bearing */
+    cmp     w0, #0x20
+    b.ne    .Lnd_punct_nosp
+    add     w6, w22, #1
+    ldr     w7, [sp, #ND_LEN]
+    cmp     w6, w7
+    b.ge    .Lnd_space
+    ldrb    w0, [x20, w6, uxtw]
+    bl      z_is_space_al
+    cbnz    w0, .Lnd_space
+    ldrb    w0, [x20, w6, uxtw]
+    bl      z_is_letter_al
+    cbnz    w0, .Lnd_space
+    add     w22, w22, #1
+    b       .Lnd_punct_body
+.Lnd_punct_nosp:
+    bl      z_is_space_al             /* w0 still holds s[i] */
+    cbnz    w0, .Lnd_space
+    ldrb    w0, [x20, w22, uxtw]
+    bl      z_is_letter_al
+    cbnz    w0, .Lnd_space
+.Lnd_punct_body:
+    ldr     w7, [sp, #ND_LEN]
+    cmp     w22, w7
+    b.ge    .Lnd_punct_nl
+    mov     w7, w22
+    sub     w7, w7, w23
+    cmp     w7, #56
+    b.ge    .Lnd_punct_nl
+    ldrb    w0, [x20, w22, uxtw]
+    bl      z_is_space_al
+    cbnz    w0, .Lnd_punct_nl
+    ldrb    w0, [x20, w22, uxtw]
+    bl      z_is_letter_al
+    cbnz    w0, .Lnd_punct_nl
+    add     w22, w22, #1
+    b       .Lnd_punct_body
+.Lnd_punct_nl:
+    ldr     w7, [sp, #ND_LEN]
+    cmp     w22, w7
+    b.ge    .Lnd_emit
+    mov     w7, w22
+    sub     w7, w7, w23
+    cmp     w7, #60
+    b.ge    .Lnd_emit
+    ldrb    w0, [x20, w22, uxtw]
+    cmp     w0, #13
+    b.eq    .Lnd_punct_nlinc
+    cmp     w0, #10
+    b.ne    .Lnd_emit
+.Lnd_punct_nlinc:
+    add     w22, w22, #1
+    b       .Lnd_punct_nl
+
+    /* 5. space run: split after the last CR/LF, otherwise keep the final space */
+.Lnd_space:
+    ldrb    w0, [x20, w22, uxtw]
+    bl      z_is_space_al
+    cbz     w0, .Lnd_fallback
+    str     w22, [sp, #ND_J]
+    mov     w7, #-1
+    str     w7, [sp, #ND_LASTNL]
+.Lnd_sp_scan:
+    ldr     w6, [sp, #ND_J]
+    ldr     w7, [sp, #ND_LEN]
+    cmp     w6, w7
+    b.ge    .Lnd_sp_decide
+    mov     w7, w6
+    sub     w7, w7, w23
+    cmp     w7, #60
+    b.ge    .Lnd_sp_decide
+    ldrb    w0, [x20, w6, uxtw]
+    bl      z_is_space_al
+    cbz     w0, .Lnd_sp_decide
+    ldrb    w7, [x20, w6, uxtw]       /* reloaded: bl has already eaten w0 */
+    cmp     w7, #13
+    b.eq    .Lnd_sp_setnl
+    cmp     w7, #10
+    b.ne    .Lnd_sp_next
+.Lnd_sp_setnl:
+    str     w6, [sp, #ND_LASTNL]
+.Lnd_sp_next:
+    add     w6, w6, #1
+    str     w6, [sp, #ND_J]
+    b       .Lnd_sp_scan
+.Lnd_sp_decide:
+    ldr     w7, [sp, #ND_LASTNL]
+    cmp     w7, #0
+    b.lt    .Lnd_sp_nonl              /* the source's test/js: signed */
+    add     w22, w7, #1               /* i = last_nl + 1 */
+    b       .Lnd_emit
+.Lnd_sp_nonl:
+    ldr     w6, [sp, #ND_J]
+    ldr     w7, [sp, #ND_LEN]
+    cmp     w6, w7
+    b.ge    .Lnd_sp_all
+    mov     w7, w6
+    sub     w7, w7, w23
+    cmp     w7, #1
+    b.le    .Lnd_sp_all
+    sub     w22, w6, #1               /* leave the trailing space to the next token */
+    b       .Lnd_emit
+.Lnd_sp_all:
+    mov     w22, w6
+    b       .Lnd_emit
+.Lnd_fallback:
+    add     w22, w22, #1              /* one byte, so the outer loop always progresses */
+
+.Lnd_emit:
+    ldr     w7, [sp, #ND_TOTAL]
+    ldr     w8, [sp, #ND_MAXOUT]
+    sub     w8, w8, w7                /* max_out - total */
+    mov     x0, x19
+    add     x1, x20, w23, uxtw        /* s + start */
+    mov     w2, w22
+    sub     w2, w2, w23               /* i - start */
+    add     x3, x21, w7, uxtw #2      /* out + total*4 */
+    mov     w4, w8
+    bl      bpe_encode_chunk          /* clobbers every temporary: nothing is live here
+                                       * except x19-x23 and the stack slots */
+    ldr     w7, [sp, #ND_TOTAL]
+    add     w7, w7, w0
+    str     w7, [sp, #ND_TOTAL]
+    b       .Lnd_loop
+.Lnd_done:
+    ldr     w0, [sp, #ND_TOTAL]
+    ldr     x23, [sp, #48]
+    ldp     x21, x22, [sp, #32]
+    ldp     x19, x20, [sp, #16]
+    ldp     x29, x30, [sp, #0]
+    add     sp, sp, #ND_FRAME
+    ret
+    .size bpe_encode_nondigit_span, .-bpe_encode_nondigit_span

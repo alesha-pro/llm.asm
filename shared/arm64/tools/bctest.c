@@ -14,7 +14,7 @@
 #include <string.h>
 #include <stdint.h>
 
-#define CAP 16u
+#define CAP 64u   /* the span cases need ~20 slots and the probe has no iteration cap: a full table would spin forever */
 #define OFF_HDR 8
 #define OFF_B2T 24
 #define OFF_HT  56
@@ -177,11 +177,126 @@ static void chars(unsigned b)
 #define OFF_VPOOL 48
 #define HDR_VOCAB 32
 extern int zapp_llm_decode_piece(const void *st, unsigned piece, int max_len, char *out);
+extern int bpe_encode_nondigit_span(const void *st, const unsigned char *s, int len,
+                                   uint32_t *out, int max_out);
+
+/* merges shared by the span cases.  b2t maps a byte to byte+100, so the pairs below are
+ * the token ids of the byte pairs written in the comments.  Several of them exist only so
+ * that a chunk boundary becomes *visible*: a merge whose left half is the result of an
+ * earlier merge can only fire when both bytes land in the same chunk, which is exactly
+ * what the run caps decide. */
+static void ht_add_c(char c1, char c2, uint32_t merged, uint32_t rank)
+{   /* the table keys are *tokens*, and b2t maps a byte to byte+100, so never type an
+     * operand by hand: pass bytes and let this do the arithmetic (rule: no mental math) */
+    ht_add((uint32_t)(unsigned char)c1 + 100, (uint32_t)(unsigned char)c2 + 100, merged, rank);
+}
+static void ht_add_m(uint32_t left_tok, char right, uint32_t merged, uint32_t rank)
+{
+    ht_add(left_tok, (uint32_t)(unsigned char)right + 100, merged, rank);
+}
+/* merges shared by the span cases.  Several exist only so that a chunk boundary becomes
+ * *visible*: a merge whose left half is the result of an earlier merge can fire only when
+ * both operands land in the same chunk, and that is exactly what the run caps decide. */
+static void ht_std(void)
+{
+    ht_clear();
+    ht_add_c('x', 'x', 500, 1);
+    ht_add_c(' ', ' ', 501, 1);          ht_add_m(501, ' ', 798, 2);
+    ht_add_c('\n', '\n', 506, 1);
+    ht_add_c(' ', '\n', 530, 1);        ht_add_m(530, '\n', 531, 2);
+    ht_add_c('\'', 's', 502, 1);
+    ht_add_c('\'', 'l', 503, 1);        ht_add_m(503, 'l', 504, 2);
+    ht_add_c('\'', 'r', 510, 1);        ht_add_m(510, 'e', 511, 2);
+    ht_add_c('\'', 'v', 512, 1);        ht_add_m(512, 'e', 513, 2);
+    ht_add_c('a', 'b', 505, 1);
+    ht_add_c('3', 'b', 507, 1);          /* the digit joins a following letter run */
+    ht_add_c('!', '\r', 508, 1);        ht_add_m(508, '\n', 509, 2);
+    ht_add_c('a', 'a', 700, 1);          ht_add_m(700, 'b', 750, 2);
+    ht_add_c('!', '!', 733, 1);          ht_add_m(733, '!', 799, 2);
+}
+
+static int m_span(const unsigned char *s, int len, uint32_t *out, int max_out);
+static void span(const char *tag, const unsigned char *s, int max_out)
+{
+    uint32_t a[1024], m[1024];
+    memset(a, 0xAB, sizeof a); memset(m, 0xAB, sizeof m);
+    int ra = bpe_encode_nondigit_span(st, s, (int)strlen((const char *)s), a, max_out);
+    int rm = m_span(s, (int)strlen((const char *)s), m, max_out);
+    int ok = (ra == rm) && !memcmp(a, m, (size_t)(rm > 0 ? rm : 1) * 4);
+    cases++;
+    printf("  case %2d %-18s span n=%2d asm ret=%3d model ret=%3d", cases, tag,
+           (int)strlen((const char *)s), ra, rm);
+    if (!ok) {
+        fails++;
+        printf("   MISMATCH first diff at %d: asm", (int)rm + 1);
+        for (int k = 0; k < rm + 2 && k < 64; k++)
+            if (a[k] != m[k]) { printf(" [%d]=%08x vs model %08x", k, a[k], m[k]); break; }
+        printf("%s", a[0] == m[0] ? "" : "");
+    }
+    printf("\n");
+}
 
 static uint32_t voffs[5];
 static uint16_t vlens[5];
 static char vpool[] = "HelloWorld!!!ABC.";
 static uint32_t vsz = 5;
+
+static unsigned m_letter_b(unsigned v) { unsigned lo = v & 0xff;
+    return lo >= 0x80 || (lo >= 0x41 && lo <= 0x5a) || (lo >= 0x61 && lo <= 0x7a); }
+static unsigned m_space_b(unsigned v) { unsigned lo = v & 0xff;
+    return lo == 0x20 || lo == 9 || lo == 13 || lo == 10; }
+static unsigned m_tol(unsigned v) { unsigned lo = v & 0xff;
+    return (lo >= 0x41 && lo <= 0x5a) ? lo + 32 : lo; }
+
+/* model of src/zapp_llm.asm:1589 -- cuts a non-digit span into chunks and runs each
+ * through the chunk model.  Control flow mirrors the source's chain of tests so that a
+ * "cleaner" re-reading cannot silently change a boundary. */
+static int m_span(const unsigned char *s, int len, uint32_t *out, int max_out)
+{
+    int i = 0, total = 0, guard = 0;
+    while (i < len && total < max_out) {
+        int start = i;
+        if (++guard > 100000) { printf("MODEL HANG\n"); break; }
+        if (s[i] == 0x27 && i + 1 < len) {           /* 1. contractions */
+            unsigned c1 = m_tol(s[i + 1]), c2 = (i + 2 < len) ? m_tol(s[i + 2]) : 0;
+            if (c1 == 's' || c1 == 't' || c1 == 'm' || c1 == 'd') { i += 2; goto emit; }
+            if ((c1 == 'r' || c1 == 'v') && c2 == 'e') { i += 3; goto emit; }
+            if (c1 == 'l' && c2 == 'l') { i += 3; goto emit; }
+        }
+        if (m_letter_b(s[i])) goto letter_run;        /* 2. letter run */
+        if (s[i] != 13 && s[i] != 10 && i + 1 < len && m_letter_b(s[i + 1])) {
+            i++; goto letter_run;                     /* 3. joined by one leading byte */
+        }
+        if (s[i] == ' ') {                            /* 4. punctuation run */
+            if (i + 1 >= len) goto space_run;
+            if (m_space_b(s[i + 1]) || m_letter_b(s[i + 1])) goto space_run;
+            i++;
+        } else if (m_space_b(s[i]) || m_letter_b(s[i])) {
+            goto space_run;
+        }
+        while (i < len && (i - start) < 56 && !m_space_b(s[i]) && !m_letter_b(s[i])) i++;
+        while (i < len && (i - start) < 60 && (s[i] == 13 || s[i] == 10)) i++;
+        goto emit;
+    space_run:                                        /* 5. space run */
+        if (!m_space_b(s[i])) { i++; goto emit; }
+        {
+            int j = i, last_nl = -1;
+            while (j < len && (j - start) < 60 && m_space_b(s[j])) {
+                if (s[j] == 13 || s[j] == 10) last_nl = j;
+                j++;
+            }
+            if (last_nl >= 0) i = last_nl + 1;
+            else if (j < len && (j - start) > 1) i = j - 1;
+            else i = j;
+        }
+        goto emit;
+    letter_run:
+        while (i < len && (i - start) < 60 && m_letter_b(s[i])) i++;
+    emit:
+        total += model(s + start, i - start, out + total, max_out - total);
+    }
+    return total;
+}
 
 static int m_decode(unsigned piece, int max_len, char *out)
 {
@@ -269,6 +384,41 @@ int main(void)
     probe("hit-second", 199, 200);
     probe("miss", 197, 200);
     probe("miss-sentinel", 197, 199);
+
+    /* --- span cutting: chunk boundaries must be exactly the source's --- */
+    ht_std();
+    span("letters",       (const unsigned char *)"hello", 200);
+    span("apos-s",        (const unsigned char *)"it's", 200);
+    span("apos-ll",       (const unsigned char *)"we'll", 200);
+    span("apos-re",       (const unsigned char *)"you're", 200);
+    span("apos-ve",       (const unsigned char *)"i've", 200);
+    span("apos-no",       (const unsigned char *)"a'bc", 200);
+    /* the contraction rule only fires when the apostrophe is the FIRST byte of the span,
+     * so a 3-byte advance ('re 've 'll) needs the apostrophe leading the chunk */
+    span("apos3-ll",      (const unsigned char *)"'ll", 200);
+    span("apos3-ve",      (const unsigned char *)"'ve", 200);
+    span("apos3-re",      (const unsigned char *)"'re", 200);
+    span("apos3-mid",     (const unsigned char *)"x 're", 200);
+    span("apos-at-eol",   (const unsigned char *)"it'", 200);
+    span("digit-joins",   (const unsigned char *)"a3b", 200);
+    span("punct-split",   (const unsigned char *)"hello, world", 200);
+    span("3spaces",       (const unsigned char *)"a   b", 200);
+    span("2nl",           (const unsigned char *)"a\n\nb", 200);
+    span("sp-nl",         (const unsigned char *)"a \nb", 200);
+    span("sp-nl-nl",      (const unsigned char *)"a \n\nb", 200);
+    span("bang-crlf",     (const unsigned char *)"!\r\nx", 200);
+    { char big[128];
+      memset(big, 'a', 60); big[60] = 'b'; big[61] = 0;           /* letter cap 60 */
+      span("letter-cap", (const unsigned char *)big, 200);
+      memset(big, '!', 57); big[57] = 0;                          /* punct cap 56 */
+      span("punct-cap", (const unsigned char *)big, 200);
+      memset(big, ' ', 61); big[61] = 'a'; big[62] = 0;           /* space cap 60 */
+      span("space-cap", (const unsigned char *)big, 200);
+      memset(big, 'x', 40); big[40] = 0;
+      span("x-run", (const unsigned char *)big, 200); }
+    span("budget-1",      (const unsigned char *)"hello, world", 1);
+    span("budget-3",      (const unsigned char *)"it's fine", 3);
+    span("budget-0",      (const unsigned char *)"hello", 0);
 
     /* --- vocab piece decoding: range gate, max_len gate, truncation, NUL --- */
     dec("full", 0, 64);

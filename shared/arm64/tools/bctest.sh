@@ -12,7 +12,7 @@
 set -u
 D="$(cd "$(dirname "$0")" && pwd)"
 T="$(mktemp -d)"; trap 'rm -rf "$T"' EXIT
-MUTS="signed_rank no_rescan clamp64 no_clamp fence_nowindow letter_narrow space_narrow dp_no_clamp"
+MUTS="signed_rank no_rescan clamp64 no_clamp fence_nowindow letter_narrow space_narrow dp_no_clamp nd_no_lastnl nd_cap61 nd_punct57 nd_apos3_len"
 rc=0
 NCASE=0
 
@@ -23,10 +23,13 @@ for m in "" $MUTS; do
     if ! gcc -O1 -o "$T/t" "$D/bctest.c" "$T/fn.S" >"$T/cc.log" 2>&1; then
         echo "[leaves] COMPILE FAILED ($m):"; cat "$T/cc.log"; exit 1
     fi
-    "$T/t" >"$T/out.log" 2>&1; got=$?
+    timeout 20 "$T/t" >"$T/out.log" 2>&1; got=$?
     last="$(tail -1 "$T/out.log")"; echo "    ${m:-base}: $last"
     [ -z "$m" ] && NCASE="$(printf %s "$last" | sed -n 's/.*: \([0-9]*\) cases.*/\1/p')"
     want=0; [ -n "$m" ] && want=1
+    if [ "$got" -eq 124 ]; then
+        echo "    ${m:-base}: TIMED OUT (a planted bug that never terminates still counts)"; got=1
+    fi
     if [ "$got" -eq 0 ] && [ "$want" -eq 1 ]; then
         echo "    ${m}: MUTATION SURVIVED -> the case set has no teeth there"; rc=1
     elif [ "$got" -ne 0 ] && [ "$want" -eq 0 ]; then
