@@ -29,8 +29,9 @@ ifeq ($(UNAME_S),Darwin)
     $(patsubst %/,%,$(dir $(shell command -v ld.lld 2>/dev/null))) \
   )
   LLD_BIN := $(firstword \
-    $(wildcard /opt/homebrew/opt/lld/bin) \
+	$(wildcard /opt/homebrew/opt/lld/bin) \
 	$(wildcard /usr/local/opt/lld/bin) \
+	$(wildcard $(LLVM_BIN)) \
     $(patsubst %/,%,$(dir $(shell command -v ld.lld 2>/dev/null))) \
   )
   OS_LD   := $(if $(LLD_BIN),$(LLD_BIN)/ld.lld,ld.lld)
@@ -43,7 +44,7 @@ else
 endif
 
 ifeq ($(LLD_BIN),)
-$(error linker ld.lld not found)
+$(error $(LLD_BIN)linker ld.lld not found)
 endif
 ifeq ($(LLVM_BIN),)
 $(error llvm compiler not found)
