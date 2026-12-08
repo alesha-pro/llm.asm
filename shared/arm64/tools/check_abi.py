@@ -85,6 +85,110 @@ def saved(body):
     return sx, sv
 
 
+# ---------------------------------------------------------------------------
+# Frame slot map.  A callee-saved register whose save slot collides with another
+# store is invisible to the "writes but did not save" rule -- both sides look
+# symmetric -- yet the caller gets a corrupted register back.  zapp_vsnprintf
+# shipped for five waves with `str x30, [sp,#136]` inside the byte range covered
+# by `stp x27, x28, [sp,#128]`, and nothing caught it until a caller happened to
+# hold a live x28 across the call (batch B6: llen came back as a code address).
+# ---------------------------------------------------------------------------
+CS_X = set(range(19, 29)) | {30}          # x19-x28 plus the link register
+CS_V = set(range(8, 16))                  # v8-v15 / q8-q15
+
+
+def _eff(line, cur):
+    """Effective byte offset of an [sp]-relative store, tracking pre-index `!` and
+    post-index `, #N` writebacks, which otherwise read as bogus overlaps: two
+    consecutive `stp ..., [sp,#-16]!` push to different addresses."""
+    m = re.search(r'\[sp(?:,\s*#(-?\d+))?\]!', line)
+    if m:
+        k = int(m.group(1) or 0)
+        return cur + k, cur + k
+    m = re.search(r'\[sp\],\s*#(-?\d+)', line)
+    if m:
+        return cur, cur + int(m.group(1))
+    m = re.search(r'\[sp(?:,\s*#(-?\d+))?\]', line)
+    if m:
+        return cur + int(m.group(1) or 0), cur
+    return None, cur
+
+
+def frame_slots(text):
+    """Slot map of a function's PROLOGUE only: the straight-line run of instructions
+    before the first branch, return or jump target.  Real callee saves live there,
+    and a whole-body scan would walk several `sub sp` sites on different paths and
+    invent overlaps.  A label at column zero counts as a jump target for the same
+    reason."""
+    frame = None
+    slots = []
+    cur = 0
+    simple = True                      # no writeback forms -> the frame bound is checkable
+    body = []
+    for line in text.split('\n')[1:]:      # line 1 is the function's own label
+        if re.match(r'^\S', line) or re.match(r'^\s+(b|bl|blr|br|cbz|cbnz|tbz|tbnz|ret)\b', line) \
+                or re.match(r'^\s+b\.\w+', line):
+            break
+        body.append(line)
+    for no, line in enumerate(body, 2):
+        m = re.match(r'\s*sub\s+sp,\s*sp,\s*#(\d+)\s*$', line)
+        if m:
+            cur -= int(m.group(1))
+            if frame is None:
+                frame = int(m.group(1))
+            continue
+        m = re.match(r'\s*add\s+sp,\s*sp,\s*#(\d+)\s*$', line)
+        if m:
+            cur += int(m.group(1))
+            continue
+        m = re.match(r'\s*(stp|ldp)\s+([xwd])(\d+),\s*([xwd])(\d+),\s*(.*)$', line)
+        if m:
+            sz = 16 if m.group(2) in 'dq' else 8
+            off, new = _eff(line, cur)
+            if off is None:
+                continue
+            if new != cur:
+                simple = False
+            cur = new
+            if m.group(1) == 'stp':
+                slots.append((off, off + sz, m.group(2) + m.group(3), no))
+                slots.append((off + sz, off + 2 * sz, m.group(4) + m.group(5), no))
+            continue
+        m = re.match(r'\s*(str|ldr)\s+([xwdq])(\d+),\s*(.*)$', line)
+        if m and m.group(1) == 'str':
+            off, new = _eff(line, cur)
+            if off is None:
+                continue
+            if new != cur:
+                simple = False
+            cur = new
+            sz = 4 if m.group(2) == 'w' else 8 if m.group(2) == 'x' else 16
+            slots.append((off, off + sz, m.group(2) + m.group(3), no))
+    return (frame if simple else None), slots
+
+
+def check_slots_text(name, text):
+    out = []
+    frame, slots = frame_slots(text)
+    for lo, hi, reg, no in slots:
+        n = re.sub(r'^[xwdq]', '', reg)
+        callee = (n.isdigit() and int(n) in CS_X) or (reg[0] in 'dq' and int(n) in CS_V)
+        if not callee:
+            continue
+        if frame is not None and hi > frame:
+            out.append('%s: save slot of %s at [sp,#%d] runs past the %d-byte frame'
+                       % (name, reg, lo, frame))
+        for lo2, hi2, reg2, no2 in slots:
+            if (lo2, reg2) >= (lo, reg):      # report each colliding pair exactly once
+                continue
+            if lo2 < hi and hi2 > lo:
+                out.append('%s: %s saved at [sp,#%d] (line %d) overlaps %s at [sp,#%d] '
+                           '(line %d) -- one of the two comes back wrong'
+                           % (name, reg, lo, no, reg2, lo2, no2))
+                break
+    return out
+
+
 def audit(path):
     lines = open(path, encoding='utf-8', errors='replace').read().split('\n')
     labels = [(n, LABEL.match(l).group(1)) for n, l in enumerate(lines)
@@ -124,6 +228,7 @@ def audit(path):
                 re.search(r'(?:stp|ldp|str)\s+x30,\s*x\d+,\s*\[sp', whole) or \
                 re.search(r'(?:str|ldr)\s+x30,\s*\[sp', whole)
         notes = [] if (not calls or keeps) else ['calls without saving x30']
+        notes = notes + check_slots_text(name, own)
         if miss or vmiss or notes:
             findings.append((name, miss, vmiss, notes))
     return findings, len(order)

@@ -314,13 +314,18 @@ fmt_u64:
     .globl zapp_vsnprintf
     .type  zapp_vsnprintf, @function
 zapp_vsnprintf:
-    sub   sp, sp, #144
+    sub   sp, sp, #160
     stp   x19, x20, [sp, #64]
     stp   x21, x22, [sp, #80]
     stp   x23, x24, [sp, #96]
     stp   x25, x26, [sp, #112]
     stp   x27, x28, [sp, #128]
-    str   x30, [sp, #136]
+    /* x30 needs its own slot: [sp,#128] covers bytes 128..143, so the previous
+     * `str x30, [sp,#136]` landed on the saved x28 and every caller that held a
+     * live x28 across a printf call silently received a code address back
+     * (found in batch B6: llen came out as zapp_snprintf+0x3c).  tmp is 0..31 and
+     * the va copy 32..63, so the frame has to be 160 for the link register. */
+    str   x30, [sp, #144]
     mov   x19, x0
     mov   x20, x1
     mov   x21, x2
@@ -488,8 +493,8 @@ zapp_vsnprintf:
     ldp   x23, x24, [sp, #96]
     ldp   x21, x22, [sp, #80]
     ldp   x19, x20, [sp, #64]
-    ldr   x30, [sp, #136]
-    add   sp, sp, #144
+    ldr   x30, [sp, #144]
+    add   sp, sp, #160
     ret
     .size zapp_vsnprintf, .-zapp_vsnprintf
 
