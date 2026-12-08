@@ -1119,3 +1119,42 @@ pit_delay_us:
     ldp   x19, x20, [sp], #16
     ret
     .size pit_delay_us, .-pit_delay_us
+
+.text
+
+/* ============================================================================
+ * int serial_putc(char c) and void pit_wait_ticks(uint32 ticks)
+ * x86 src/drivers.asm:1104 and :1136.
+ *
+ * Neither is a lift.  Both x86 bodies are port I/O -- they poll the 16550's
+ * THR-empty bit and out() the byte, or program PIT channel 2 and poll its output
+ * flip-flop -- and AArch64 has no port I/O at all.  This port already carries the
+ * equivalents elsewhere, so the honest translation is a wrapper over them rather than
+ * a reimplementation of hardware that is not here:
+ *   * serial_putc  -> uart_putc, which blocks on the PL011's busy flag: same contract
+ *     (do not return until the byte is handed to the console).  A tail branch, so this
+ *     costs nothing over calling uart_putc directly; it exists so that code lifted from
+ *     the x86 sources keeps its call target.
+ *   * pit_wait_ticks -> pit_delay_us, which spins on CNTPCT_EL0.  One x86 tick here is
+ *     a millisecond -- the record field is named SBR_TICKS_MS for the same reason -- so
+ *     the conversion is a multiply by 1000.  It calls, so x30 is saved (#281).
+ * Anything that later decides these two names are the wrong vocabulary for an ARM port
+ * can rename the call sites and delete this block; until then the dependency graph the
+ * census tool walks is satisfied, which is what keeps that tool's output usable as a
+ * progress measure.
+ * ------------------------------------------------------------------------- */
+    .globl serial_putc
+serial_putc:
+    b       uart_putc
+    .size serial_putc, .-serial_putc
+
+    .globl pit_wait_ticks
+pit_wait_ticks:
+    stp     x29, x30, [sp, #-16]!
+    mov     x29, sp
+    mov     w1, #1000
+    mul     w0, w0, w1                /* milliseconds to microseconds */
+    bl      pit_delay_us
+    ldp     x29, x30, [sp], #16
+    ret
+    .size pit_wait_ticks, .-pit_wait_ticks
