@@ -177,13 +177,14 @@ bool guest_gva_to_gpa(uint64_t guest_cr3, uint64_t gva, uint64_t *gpa_out);
 bool guest_read_gva(uint64_t guest_cr3, uint64_t gva, void *dst, size_t len);
 bool guest_write_gva(uint64_t guest_cr3, uint64_t gva, const void *src, size_t len);
 
-#if defined(__x86_64__)
-/* m125: the x86 instruction-length decoder + the surgeon patch engine both
- * consume Vmcb/GuestRegs (x86 SVM state); they land with the x86_decode.c and
- * surgeon.c ports. */
-// x86-64 Instruction Length Decoder
+// x86-64 Instruction Length Decoder (m127: portable -- x86 decodes variable
+// 1-15 B lengths; AArch64 A64 is fixed 4 B, x86_decode.c provides both)
 int x86_decode_len(const uint8_t *code, int max_len);
 
+#if defined(__x86_64__)
+/* m127: the surgeon patch engine consumes Vmcb/GuestRegs (x86 SVM state); it
+ * lands with the surgeon.c port.  x86_decode_len moved to the portable section
+ * above (m127: AArch64 A64 fixed 4 B, x86_decode.c provides both). */
 // Surgeon Patch Engine (Stage 1 deterministic -> Stage 2 LLM hook)
 typedef struct {
     uint32_t   vector;

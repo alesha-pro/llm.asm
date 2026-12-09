@@ -28,6 +28,7 @@ test_boot_helpers.elf
 test_smp.elf
 test_npt.elf
 test_fb.elf
+test_x86_decode.elf
 e2e_t*_out.txt
 e2e_t*_err.txt
 

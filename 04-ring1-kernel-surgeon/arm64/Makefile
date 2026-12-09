@@ -9,7 +9,7 @@ CC      := aarch64-linux-gnu-gcc
 CFLAGS  := -ffreestanding -nostdlib -Wall -march=$(MARCH) -I../hv
 
 .PHONY: all qemu-run run verify verify-m2 verify-m3 qemu-run-el2 \
-	qemu-run-smp verify-smp test-serial test-boot-helpers test-smp test-npt test-fb clean
+	qemu-run-smp verify-smp test-serial test-boot-helpers test-smp test-npt test-fb test-x86-decode clean
 all: kernel.elf
 
 boot.o: boot.S linker.ld
@@ -113,5 +113,17 @@ test-fb:
 	$(CC) -nostdlib -Wl,--build-id=none -T linker.ld -o test_fb.elf fb.o serial.o boot_helpers.o test_fb.o test_fb_start.o -lgcc
 	@out="$$(timeout 15 qemu-system-aarch64 -M virt -cpu $(QEMU_CPU) -m 512M -nographic -kernel test_fb.elf 2>&1)"; printf '%s\n' "$$out" | grep -E '\[fb\]|^  fb_'; printf '%s\n' "$$out" | grep -q '\[fb\] PASS' && echo 'test-fb: PASS -- fb_init defaults + fb_put_pixel/bounds clip + fb_fill_rect + fb_draw_border + FONT_8X16 glyph/str bit-exact' || { echo 'test-fb: FAIL'; exit 1; }
 
+
+# m127: ARM64 instruction-length decoder test (x86_decode.c).  A64 instructions
+# are fixed 4 bytes, so x86_decode_len on AArch64 returns 4/-1; this builds it
+# with the serial console + boot helpers + a bare-metal C test pinning the
+# fixed-length contract surgeon.c will rely on.  Same gcc -nostdlib -lgcc link
+# as the other hv tests.
+test-x86-decode:
+	$(CC) $(CFLAGS) -c ../hv/x86_decode.c ../hv/serial.c ../hv/boot_helpers.c ../hv/test_x86_decode.c
+	$(AS) $(ASFLAGS) ../hv/test_x86_decode_start.S -o test_x86_decode_start.o
+	$(CC) -nostdlib -Wl,--build-id=none -T linker.ld -o test_x86_decode.elf x86_decode.o serial.o boot_helpers.o test_x86_decode.o test_x86_decode_start.o -lgcc
+	@out="$$(timeout 15 qemu-system-aarch64 -M virt -cpu $(QEMU_CPU) -m 512M -nographic -kernel test_x86_decode.elf 2>&1)"; printf '%s\n' "$$out" | grep -E 'x86-decode|^  '; printf '%s\n' "$$out" | grep -q '\[x86-decode\] PASS' && echo 'test-x86-decode: PASS -- A64 fixed 4B length contract (window>=4 -> 4, else -1, content-independent)' || { echo 'test-x86-decode: FAIL'; exit 1; }
+
 clean:
-	rm -f *.o kernel.elf test_serial.elf test_boot_helpers.elf test_smp.elf test_npt.elf test_fb.elf
+	rm -f *.o kernel.elf test_serial.elf test_boot_helpers.elf test_smp.elf test_npt.elf test_fb.elf test_x86_decode.elf

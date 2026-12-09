@@ -1,5 +1,6 @@
 #include "svm.h"
 
+#if defined(__x86_64__)
 // Compact x86-64 instruction length decoder (Intel/AMD 64-bit mode)
 // Handles legacy prefixes, REX, 1-byte / 0F 2-byte / 0F 38 / 0F 3A opcodes,
 // ModRM, SIB, disp8/disp32, imm8/imm16/imm32/imm64, and Group 3 (F6/F7).
@@ -218,3 +219,17 @@ int x86_decode_len(const uint8_t *code, int max_len) {
     if (pos > max_len) return -1;
     return pos;
 }
+
+#elif defined(__aarch64__)
+/* m127: AArch64 A64 instructions are a FIXED 4 bytes (unlike x86 variable
+ * 1-15), so the instruction-length decoder is trivial: length 4 unless the
+ * caller window (max_len) is smaller.  The surgeon patches the guest A64 code
+ * one fixed-size instruction at a time; this is the ARM counterpart of
+ * x86_decode_len and keeps the svm.h contract identical for both arches. */
+int x86_decode_len(const uint8_t *code, int max_len) {
+    (void) code;
+    if (max_len <= 0) return -1;
+    return (max_len >= 4) ? 4 : -1;
+}
+
+#endif
