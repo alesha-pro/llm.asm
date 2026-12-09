@@ -72,6 +72,7 @@ vector_table:
     stp   x19, x20, [sp, #-64]!
     stp   x21, x22, [sp, #16]
     stp   x23, x30, [sp, #32]
+    stp   x24, x25, [sp, #48]
     mrs   x19, ESR_EL1
     mrs   x20, FAR_EL1
     mrs   x21, ELR_EL1
@@ -83,6 +84,14 @@ vector_table:
      * reads 0 the CPU does not have the feature and no amount of enabling helps. */
     mrs   x22, CPACR_EL1
     mrs   x23, ID_AA64PFR0_EL1
+    /* EXPERIMENT: which EL is .panic running at, and which bank do the
+     * mrs reads hit?  CurrentEL is the ground truth; SCTLR_EL1 is a known
+     * value (0x280000019, written above).  If CurrentEL reads EL2 here, the
+     * exception was taken to EL2 and ESR/FAR/ELR went to the EL2 banks
+     * while these mrs read the EL1 ones -- stale zeros. */
+    mrs   x24, CurrentEL
+    mrs   x25, SCTLR_EL1
+.Lpanic_print:
     adrp  x0, msg_panic
     add   x0, x0, :lo12:msg_panic
     bl    write_cstr
@@ -111,9 +120,20 @@ vector_table:
     bl    write_cstr
     mov   x0, x23
     bl    panic_hex64
+    adrp  x0, msg_curi_lbl
+    add   x0, x0, :lo12:msg_curi_lbl
+    bl    write_cstr
+    mov   x0, x24
+    bl    panic_hex64
+    adrp  x0, msg_sctlr_lbl
+    add   x0, x0, :lo12:msg_sctlr_lbl
+    bl    write_cstr
+    mov   x0, x25
+    bl    panic_hex64
     adrp  x0, msg_panic_nl
     add   x0, x0, :lo12:msg_panic_nl
     bl    write_cstr
+    ldp   x25, x24, [sp, #48]
     ldp   x23, x30, [sp, #32]
     ldp   x21, x22, [sp, #16]
     ldp   x19, x20, [sp], #64
@@ -132,7 +152,17 @@ panic_hex64:
                                      * between the labels.  0x40000000 is the -M virt
                                      * DRAM base; the PL011 is at 0x09000000. */
     mov   x1, x0
-    mov   x3, #15
+    /* Round 116: the shift base was #15 with a step of #1 -- sixteen OVERLAPPING
+     * 4-bit windows (bits[18:15] down to bits[3:0]), so every reading was a
+     * misprint: bits[63:19] never printed at all, and the low 19 bits printed
+     * with each digit overlapping its neighbour.  This is the true root cause of
+     * the 0xDEADBEEF self-test coming out as B6DB7FFEDB7EDB7E (0xDEADBEEF>>15&0xf
+     * = B, >>14 = 6, >>13 = D, >>12 = B -- the first four digits ARE the windows
+     * of the constant; the TX-FIFO wait loop below fixed a real but separate
+     * hazard and was mis-credited with this one).  The docs' "CPACR=0x136C80" and
+     * "PFR0 SVE=1" readings in 06-sve-el1-enable.md came from this broken printer
+     * and are re-derived below once it prints truth. */
+    mov   x3, #60
 .Lph_loop:
     mov   x0, x1
     lsr   x0, x0, x3
@@ -166,7 +196,7 @@ panic_hex64:
                                      * stably for its first ten characters and then
                                      * drifted between runs.  Partly-right, partly-garbage
                                      * is a transport symptom, not a code symptom. */
-    subs  x3, x3, #1
+    subs  x3, x3, #4               /* next nibble down: 60, 56, ..., 4, 0 */
     b.ge  .Lph_loop
     ret
 .size panic_hex64, .-panic_hex64
@@ -251,15 +281,25 @@ _start:
      * of guessing at a bit layout that one header file states outright.  The probe
      * that kept trapping was never wrong about SVE; it was right, and the enable it
      * was waiting for was in the wrong half of the register. */
-    ldr  x0, =0x300030               /* FPEN[21:20]=0b11 | ZEN[17:16]=0b11.
-                                      * A literal-pool load, not `mov #0x300030`:
-                                      * gas refuses an arbitrary 32-bit immediate
-                                      * ("immediate cannot be moved by a single
-                                      * instruction"), and 0x300030 has two fields
-                                      * set so it is not a bitmask immediate either.
-                                      * The old `3 << 20` happened to be encodable,
-                                      * which is part of why the wrong layout survived
-                                      * so long -- the instruction assembled. */
+    ldr  x0, =0x330000               /* FPEN[21:20]=0b11 | ZEN[17:16]=0b11.
+                                      * Round 116: this was 0x300030 -- the ZEN
+                                      * contribution written as 0x30 (bits[5:4])
+                                      * instead of 0x30000 (bits[17:16]), two hex
+                                      * digits short.  The comment above always
+                                      * said (3<<20)|(3<<16)=0x330000; the literal
+                                      * did not match it.  qemu's sve_exception_el
+                                      * (helper.c, its CheckSVEEnabled) switches
+                                      * on ZEN: 0/2 trap to EL1, 3 matches no case
+                                      * and falls through -- so 0x300030 (ZEN=0)
+                                      * trapped every SVE access at EL1 with
+                                      * EC=0x19 regardless of anything at EL2,
+                                      * and the docs' "0x300030 is the correct
+                                      * value" was itself the bug.  CPTR_EL2.TZ
+                                      * resets 0 in qemu, so with ZEN right the
+                                      * EL2 half of the enable sequence is never
+                                      * even reached.  A literal-pool load, not
+                                      * `mov #0x330000`: gas refuses an arbitrary
+                                      * 32-bit immediate. */
     msr  CPACR_EL1, x0
     isb
 
@@ -272,6 +312,41 @@ _start:
     add  x0, x0, :lo12:vector_table
     msr  VBAR_EL1, x0
     isb
+
+    /* === SVE at EL1 -- resolved, round 116 (v88) =========================
+     *
+     * The v88 SVE failure (milestone 21, open since round 106) traced at
+     * last to the CPACR_EL1 literal above: 0x300030 put the ZEN contribution
+     * at bits[5:4] instead of bits[17:16] -- two hex digits short of the
+     * (3<<20)|(3<<16)=0x330000 its own comment specified.  qemu's
+     * sve_exception_el (target/arm/helper.c, its CheckSVEEnabled) switches
+     * on ZEN: 0/2 trap to EL1, 3 matches no case and falls through to the
+     * CPTR_EL2.TZ check -- and CPTR_EL2.TZ resets 0 in qemu -- so with ZEN
+     * correct the EL2 half of the enable sequence is never reached, and 06's
+     * EL1 entry needs no EL2 dance at all.
+     *
+     * What the wrong literal cost, and why it hid for ten rounds:
+     * panic_hex64 printed sixteen OVERLAPPING 4-bit windows (shift base #15,
+     * step #1) instead of nibbles 60-down-to-0, so every register reading in
+     * the panic line was a misprint.  The true ESR of the SVE trap
+     * (0x66000000, EC=0x19) has bits[18:0]=0 and printed as "ESR=0", which
+     * read as "not an ordinary abort encoding" and sent the diagnosis down
+     * the EL2-register route: mrs CPTR_EL2 from EL1 is UNDEFINED (EC=0x00),
+     * eret with SPSR_EL1=EL2h is an illegal return (EC=0x0E ILL) -- both
+     * measured, both dead ends, before the printer was fixed and the
+     * syndrome came clean.  The docs' recommended 0x300030 was itself the
+     * bug: a recommended constant copied without recomputing it. */
+    .if ISA_SVE
+    /* Boot-time SVE self-test: the first SVE instruction in the image.  It
+     * traps iff the enable sequence is wrong -- which is how round 116 found
+     * the CPACR_EL1 ZEN literal two hex digits short of the value its own
+     * comment specified.  Trapping here panics at boot with the true ESR
+     * (EC=0x19) instead of hiding behind milestone 21. */
+    ptrue p0.b
+    adrp  x0, msg_sve_ok
+    add   x0, x0, :lo12:msg_sve_ok
+    bl    write_cstr
+    .endif
 
     /* hand off to the kernel (kernel.S kernel_main, milestone 2) */
     bl   kernel_main
@@ -313,8 +388,14 @@ msg_cpacr_lbl:
     .asciz " CPACR="
 msg_pfr_lbl:
     .asciz " PFR0="
+msg_curi_lbl:
+    .asciz " CURI="
+msg_sctlr_lbl:
+    .asciz " SCTLR="
 msg_panic_nl:
     .asciz "\n"
+msg_sve_ok:
+    .asciz " SVE probe passed\n"
 
 .section .bss
 .align 4
