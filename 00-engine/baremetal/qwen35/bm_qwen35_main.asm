@@ -691,6 +691,9 @@ bm_prefill_ids:
 ; ============================================================================
 %define WT_MAX_CHUNKS   32768               ; 64 GiB of weights
 %define WT_VRAM_RESERVE (2048*1024*1024)    ; IMMA views + activations + 2K KV
+%ifndef WT_CACHE_RESERVE                    ; VRAM kept free when caching experts:
+%define WT_CACHE_RESERVE (2560*1024*1024)   ; IMMA 1.43G + act 0.26G + ~32K KV + slack
+%endif
 
 ; bm_plan_weights: fills wt_map/wt_vram_bytes; wt_offload=0 keeps the VRAM path.
 bm_plan_weights:
@@ -760,6 +763,34 @@ bm_plan_weights:
     dec ecx
     jnz .pc
     shl rax,21
+%ifndef BM_OFFLOAD_ALL_TEST
+    ; Static expert cache: VRAM left after the resident weights and
+    ; WT_CACHE_RESERVE also takes routed-expert chunks, in file order (every
+    ; token visits every layer, so no chunk is hotter than another on average).
+    ; ponytail: static fill; per-expert hit counting if routing proves skewed.
+    mov rdx,[bm_env_ptr]
+    mov rcx,[rdx+ENV_VRAM_FREE]
+    mov rdx,WT_CACHE_RESERVE
+    sub rcx,rdx
+    jbe .store
+    sub rcx,rax
+    jbe .store
+    shr rcx,21                          ; chunks we may still place in VRAM
+    jz .store
+    xor edx,edx
+.fill:
+    cmp rdx,[wt_chunks]
+    jae .store
+    bts [wt_map],rdx
+    jc .fnext                           ; already resident
+    add rax,1<<21
+    dec rcx
+    jz .store
+.fnext:
+    inc rdx
+    jmp .fill
+.store:
+%endif
     mov [wt_vram_bytes],rax
 .done:
     pop r15
