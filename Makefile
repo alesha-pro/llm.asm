@@ -29,9 +29,9 @@ ifeq ($(UNAME_S),Darwin)
     $(patsubst %/,%,$(dir $(shell command -v ld.lld 2>/dev/null))) \
   )
   LLD_BIN := $(firstword \
-	$(wildcard /opt/homebrew/opt/lld/bin/ld.lld) \
-	$(wildcard /usr/local/opt/lld/bin/ld.lld) \
-    $(wildcard $(LLVM_BIN)/ld.lld) \
+	$(wildcard /opt/homebrew/opt/lld/bin) \
+	$(wildcard /usr/local/opt/lld/bin) \
+    $(wildcard $(LLVM_BIN)) \
     $(patsubst %/,%,$(dir $(shell command -v ld.lld 2>/dev/null))) \
   )
   OS_LD   := $(if $(shell command -v ld.lld 2>/dev/null),ld.lld,ld.lld)
