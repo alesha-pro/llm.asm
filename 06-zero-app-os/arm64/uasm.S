@@ -4006,7 +4006,14 @@ var_shift_emit:
 
 /* branch_emit: w0 = kind (0=B 1=BL 2=B.cond), w1 = cond.  op1 = OP_LBL. */
 branch_emit:
-    stp   x29, x30, [sp, #-16]!
+    stp   x19, x20, [sp, #-48]!       /* m119: x19/x20 = input args, x21/x22
+                                      * = label ptr/len -- callee-saved, and
+                                      * the bl find_label/emit_word/set_err
+                                      * below would otherwise eat the caller's
+                                      * values (check_abi: true violation, the
+                                      * only one in uasm.S) */
+    stp   x21, x22, [sp, #16]
+    stp   x29, x30, [sp, #32]
     mov   w19, w0
     mov   w20, w1
     adrp  x8, op1
@@ -4134,7 +4141,9 @@ branch_emit:
     add   x0, x0, :lo12:err_too_many_fix
     bl    set_err
 .be_ret:
-    ldp   x29, x30, [sp], #16
+    ldp   x29, x30, [sp, #32]
+    ldp   x21, x22, [sp, #16]
+    ldp   x19, x20, [sp], #48
     ret
 
 /* --- SPECIALS --- */
