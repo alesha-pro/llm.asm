@@ -525,11 +525,13 @@ static void dequant_row_q6k(const BlockQ6K *row, float *dst, int cols) {
     }
 }
 
-#if defined(__x86_64__)
-/* m129: matmul/forward/init/tokenizer/generate stay x86 until the following
- * waves; the ARM64 build carries the kernel layer only (the #elif block at
- * EOF holds the NEON rmsnorm). */
-
+/* m130: matmul -- the job structs, the single-token worker (matmul_worker),
+ * and both run drivers are portable: they call the shared dot_q4_K/q6_K and
+ * dequant_row_*.  Only the batched-prefill GEMM inner loop
+ * (matmul_batch_worker) is arch-specific and split below.  cols is a
+ * multiple of 256 by the block structure (nb = cols>>8) and X is the
+ * 16-aligned r1_llm_init arena buffer, so the NEON vld1q_f32 loads stay
+ * naturally aligned. */
 #define PREFILL_B 16
 
 typedef struct {
@@ -542,6 +544,7 @@ typedef struct {
     int            cols;
 } MatmulBatchJob;
 
+#if defined(__x86_64__)
 static void matmul_batch_worker(int tid, int nthreads, void *arg) {
     const MatmulBatchJob *job = (const MatmulBatchJob *)arg;
     const int r0 = (job->rows * tid) / nthreads;
@@ -582,6 +585,62 @@ static void matmul_batch_worker(int tid, int nthreads, void *arg) {
         }
     }
 }
+#elif defined(__aarch64__)
+/* m130: NEON port of the batched-prefill GEMM.  x86 carries one __m256
+ * (8 lanes) per batch; NEON carries two float32x4_t per batch -- acc_lo
+ * (lanes 0-3) and acc_hi (lanes 4-7) -- at the same 8-float granularity, so
+ * acc_lo[b][i] / acc_hi[b][i] accumulate the SAME products in the SAME order
+ * as x86 lanes i / i+4.  Only the final horizontal sum differs (two 4-lane
+ * trees added vs one 8-lane tree), hence the test compares with tolerance,
+ * not bit-exact.  dequant into the shared wbuf; hsum via hsum_f32x4 (m129).
+ * wbuf is aligned(32); xb+k is 16-aligned because cols % 256 == 0 (block
+ * structure) and X is the 16-aligned arena buffer. */
+static void matmul_batch_worker(int tid, int nthreads, void *arg) {
+    const MatmulBatchJob *job = (const MatmulBatchJob *)arg;
+    const int r0 = (job->rows * tid) / nthreads;
+    const int r1 = (job->rows * (tid + 1)) / nthreads;
+    const int cols = job->cols;
+    const int rows = job->rows;
+    const int B = job->B;
+    const int nb = cols >> 8;
+    float wbuf[256] __attribute__((aligned(32)));
+
+    size_t row_bytes = (job->dtype == R1M_DTYPE_Q4K)
+        ? ((size_t)nb * sizeof(BlockQ4K))
+        : ((size_t)nb * sizeof(BlockQ6K));
+
+    for (int r = r0; r < r1; r++) {
+        const uint8_t *row_ptr = job->w_base + (size_t)r * row_bytes;
+        float32x4_t acc_lo[PREFILL_B], acc_hi[PREFILL_B];
+        for (int b = 0; b < B; b++) {
+            acc_lo[b] = vdupq_n_f32(0.0f);
+            acc_hi[b] = vdupq_n_f32(0.0f);
+        }
+
+        for (int blk = 0; blk < nb; blk++) {
+            if (job->dtype == R1M_DTYPE_Q4K) {
+                dequant_row_q4k(((const BlockQ4K *)row_ptr) + blk, wbuf, 256);
+            } else {
+                dequant_row_q6k(((const BlockQ6K *)row_ptr) + blk, wbuf, 256);
+            }
+            int col_off = blk << 8;
+            for (int b = 0; b < B; b++) {
+                const float *xb = job->X + (size_t)b * cols + col_off;
+                for (int k = 0; k < 256; k += 8) {
+                    acc_lo[b] = vfmaq_f32(acc_lo[b],
+                                          vld1q_f32(wbuf + k), vld1q_f32(xb + k));
+                    acc_hi[b] = vfmaq_f32(acc_hi[b],
+                                          vld1q_f32(wbuf + k + 4), vld1q_f32(xb + k + 4));
+                }
+            }
+        }
+        for (int b = 0; b < B; b++) {
+            job->Out[(size_t)b * rows + r] =
+                hsum_f32x4(acc_lo[b]) + hsum_f32x4(acc_hi[b]);
+        }
+    }
+}
+#endif
 
 static void matmul_batch_run(const R1LlmState *st, int tensor_idx, const float *X, float *Out, int B, int rows, int cols) {
     MatmulBatchJob job = {
@@ -644,6 +703,11 @@ static void matmul_run(const R1LlmState *st, int tensor_idx, const float *x, flo
         matmul_worker(0, 1, &job);
     }
 }
+
+#if defined(__x86_64__)
+/* m129: forward/init/tokenizer/generate stay x86 until the following waves;
+ * the ARM64 build now carries the kernel layer (m129) + matmul (m130).  The
+ * #elif block at EOF holds the NEON rmsnorm. */
 
 static void rmsnorm(float *out, const float *x, const float *w, int n, float eps) {
     __m256 acc = _mm256_setzero_ps();

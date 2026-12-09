@@ -77,9 +77,14 @@ static BlockQ6K g_q6[T_NB];
 static float    g_x[T_COLS];
 static float    g_xn[64], g_wn[64], g_on[64], g_oref[64];
 
+// m130 T14: trivial dispatch (runs fn inline on "thread 0") -- exercises the
+// st->dispatch routing branch that the SMP production path uses.
+static int g_dispatch_calls;
+static void test_dispatch(R1ParallelFn fn, void *ctx) { g_dispatch_calls++; fn(0, 1, ctx); }
+
 void test_llm_engine_main(void) {
     enable_avx2_cpu();
-    kprintf("[llm-engine] ARM64 kernel-layer test (m129)\n");
+    kprintf("[llm-engine] ARM64 kernel-layer + matmul test (m130)\n");
 
     // T1: fp16_to_fp32 golden table (Python-generated, exp classes covered)
     for (int i = 0; i < G_FP16_N; i++) {
@@ -99,8 +104,8 @@ void test_llm_engine_main(void) {
 
     // T3: hsum_f32x4 exact sums (teeth: a lane-0-only sum would fail)
     {
-        float v4[4]  = { 1.0f, 2.0f, 3.0f, 4.0f };
-        float v4b[4] = { 0.5f, 0.25f, 0.125f, 0.0625f };
+        float v4[4]  __attribute__((aligned(16))) = { 1.0f, 2.0f, 3.0f, 4.0f };
+        float v4b[4] __attribute__((aligned(16))) = { 0.5f, 0.25f, 0.125f, 0.0625f };
         CHECK(hsum_f32x4(vld1q_f32(v4))  == 10.0f,
               "T3 hsum int bits 0x%08x want 0x41200000", (unsigned)fbits(hsum_f32x4(vld1q_f32(v4))));
         CHECK(hsum_f32x4(vld1q_f32(v4b)) == 0.9375f,
@@ -250,6 +255,138 @@ void test_llm_engine_main(void) {
         CHECK(dst[0] == -54.0f,                        // 1.0 * 2 * (-27)
               "T9 dequant q6k dst0=0x%08x want 0xc2580000 (-54)",
               (unsigned)fbits(dst[0]));
+    }
+
+    // T10-T14: matmul (m130) -- the batched-prefill GEMM (matmul_batch_worker,
+    // NEON) + the single-token worker, both Q4_K and Q6_K, zero-block exact +
+    // random multi-block (nb=2) vs the scalar dequant+dot reference, plus the
+    // dispatch routing branch.  Reference = ref_dot_q4_K/q6_K (dequant + scalar
+    // dot); tolerance for the 4-lane vs scalar accumulation-order difference.
+    {   // T10: matmul_run (single-token GEMV), Q4_K
+        enum { M_ROWS = 3, M_NB = 2, M_COLS = M_NB * 256 };
+        static BlockQ4K w[M_ROWS * M_NB];
+        static float x[M_COLS] __attribute__((aligned(16)));
+        float out[M_ROWS];
+        R1MTensorDesc td = { .offset = 0, .dtype = R1M_DTYPE_Q4K,
+                             .nbytes = (uint32_t)(M_ROWS * M_NB * sizeof(BlockQ4K)) };
+        R1LlmState st = { .model_base = (const uint8_t *)w, .tdescs = &td };
+        for (int i = 0; i < M_ROWS * M_NB; i++) {       // zero blocks -> exact 0
+            w[i].d = 0x3C00; w[i].dmin = 0x3800;
+            hv_memset(w[i].scales, 0, 12); hv_memset(w[i].qs, 0, 128);
+        }
+        for (int i = 0; i < M_COLS; i++) x[i] = rng_f();
+        matmul_run(&st, 0, x, out, M_ROWS, M_COLS);
+        { int bad = 0; for (int r = 0; r < M_ROWS; r++) if (out[r] != 0.0f) bad++;
+          CHECK(bad == 0, "T10 q4_K zero out nonzero %d/%d", bad, M_ROWS); }
+        for (int i = 0; i < M_ROWS * M_NB; i++) {       // random multi-block
+            w[i].d = rng_fp16(); w[i].dmin = rng_fp16();
+            for (int s = 0; s < 12; s++) w[i].scales[s] = rng_u8();
+            for (int s = 0; s < 128; s++) w[i].qs[s] = rng_u8();
+        }
+        for (int i = 0; i < M_COLS; i++) x[i] = rng_f();
+        matmul_run(&st, 0, x, out, M_ROWS, M_COLS);
+        { int bad = 0;
+          for (int r = 0; r < M_ROWS; r++)
+              if (!near_f(out[r], ref_dot_q4_K(&w[r * M_NB], x, M_COLS), 1e-3f)) bad++;
+          CHECK(bad == 0, "T10 q4_K random %d/%d mismatch", bad, M_ROWS); }
+    }
+    {   // T11: matmul_run (single-token GEMV), Q6_K
+        enum { M_ROWS = 3, M_NB = 2, M_COLS = M_NB * 256 };
+        static BlockQ6K w[M_ROWS * M_NB];
+        static float x[M_COLS] __attribute__((aligned(16)));
+        float out[M_ROWS];
+        R1MTensorDesc td = { .offset = 0, .dtype = R1M_DTYPE_Q6K,
+                             .nbytes = (uint32_t)(M_ROWS * M_NB * sizeof(BlockQ6K)) };
+        R1LlmState st = { .model_base = (const uint8_t *)w, .tdescs = &td };
+        for (int i = 0; i < M_ROWS * M_NB; i++) {
+            w[i].d = 0x3C00;
+            hv_memset(w[i].ql, 0, 128); hv_memset(w[i].qh, 0, 64);
+            hv_memset(w[i].scales, 0, 16);
+        }
+        for (int i = 0; i < M_COLS; i++) x[i] = rng_f();
+        matmul_run(&st, 0, x, out, M_ROWS, M_COLS);
+        { int bad = 0; for (int r = 0; r < M_ROWS; r++) if (out[r] != 0.0f) bad++;
+          CHECK(bad == 0, "T11 q6_K zero out nonzero %d/%d", bad, M_ROWS); }
+        for (int i = 0; i < M_ROWS * M_NB; i++) {
+            w[i].d = rng_fp16();
+            for (int s = 0; s < 16; s++) w[i].scales[s] = (int8_t)rng_u8();
+            for (int s = 0; s < 128; s++) w[i].ql[s] = rng_u8();
+            for (int s = 0; s < 64; s++)  w[i].qh[s] = rng_u8();
+        }
+        for (int i = 0; i < M_COLS; i++) x[i] = rng_f();
+        matmul_run(&st, 0, x, out, M_ROWS, M_COLS);
+        { int bad = 0;
+          for (int r = 0; r < M_ROWS; r++)
+              if (!near_f(out[r], ref_dot_q6_K(&w[r * M_NB], x, M_COLS), 1e-3f)) bad++;
+          CHECK(bad == 0, "T11 q6_K random %d/%d mismatch", bad, M_ROWS); }
+    }
+    {   // T12: matmul_batch_run (batched prefill GEMM), Q4_K, B=3 rows=2 nb=2
+        enum { M_ROWS = 2, M_NB = 2, M_COLS = M_NB * 256, M_B = 3 };
+        static BlockQ4K w[M_ROWS * M_NB];
+        static float X[M_B * M_COLS] __attribute__((aligned(16)));
+        static float Out[M_B * M_ROWS];
+        R1MTensorDesc td = { .offset = 0, .dtype = R1M_DTYPE_Q4K,
+                             .nbytes = (uint32_t)(M_ROWS * M_NB * sizeof(BlockQ4K)) };
+        R1LlmState st = { .model_base = (const uint8_t *)w, .tdescs = &td };
+        for (int i = 0; i < M_ROWS * M_NB; i++) {
+            w[i].d = rng_fp16(); w[i].dmin = rng_fp16();
+            for (int s = 0; s < 12; s++) w[i].scales[s] = rng_u8();
+            for (int s = 0; s < 128; s++) w[i].qs[s] = rng_u8();
+        }
+        for (int i = 0; i < M_B * M_COLS; i++) X[i] = rng_f();
+        matmul_batch_run(&st, 0, X, Out, M_B, M_ROWS, M_COLS);
+        { int bad = 0;
+          for (int b = 0; b < M_B; b++)
+              for (int r = 0; r < M_ROWS; r++)
+                  if (!near_f(Out[b * M_ROWS + r],
+                              ref_dot_q4_K(&w[r * M_NB], X + b * M_COLS, M_COLS), 1e-3f)) bad++;
+          CHECK(bad == 0, "T12 q4_K batch %d/%d mismatch", bad, M_B * M_ROWS); }
+    }
+    {   // T13: matmul_batch_run, Q6_K
+        enum { M_ROWS = 2, M_NB = 2, M_COLS = M_NB * 256, M_B = 3 };
+        static BlockQ6K w[M_ROWS * M_NB];
+        static float X[M_B * M_COLS] __attribute__((aligned(16)));
+        static float Out[M_B * M_ROWS];
+        R1MTensorDesc td = { .offset = 0, .dtype = R1M_DTYPE_Q6K,
+                             .nbytes = (uint32_t)(M_ROWS * M_NB * sizeof(BlockQ6K)) };
+        R1LlmState st = { .model_base = (const uint8_t *)w, .tdescs = &td };
+        for (int i = 0; i < M_ROWS * M_NB; i++) {
+            w[i].d = rng_fp16();
+            for (int s = 0; s < 16; s++) w[i].scales[s] = (int8_t)rng_u8();
+            for (int s = 0; s < 128; s++) w[i].ql[s] = rng_u8();
+            for (int s = 0; s < 64; s++)  w[i].qh[s] = rng_u8();
+        }
+        for (int i = 0; i < M_B * M_COLS; i++) X[i] = rng_f();
+        matmul_batch_run(&st, 0, X, Out, M_B, M_ROWS, M_COLS);
+        { int bad = 0;
+          for (int b = 0; b < M_B; b++)
+              for (int r = 0; r < M_ROWS; r++)
+                  if (!near_f(Out[b * M_ROWS + r],
+                              ref_dot_q6_K(&w[r * M_NB], X + b * M_COLS, M_COLS), 1e-3f)) bad++;
+          CHECK(bad == 0, "T13 q6_K batch %d/%d mismatch", bad, M_B * M_ROWS); }
+    }
+    {   // T14: dispatch routing -- st->dispatch set must route through it and
+        // match the inline (dispatch==NULL) path bit-for-bit.
+        enum { M_ROWS = 2, M_NB = 1, M_COLS = M_NB * 256 };
+        static BlockQ4K w[M_ROWS * M_NB];
+        static float x[M_COLS] __attribute__((aligned(16)));
+        float out_a[M_ROWS], out_b[M_ROWS];
+        R1MTensorDesc td = { .offset = 0, .dtype = R1M_DTYPE_Q4K, .nbytes = 0 };
+        R1LlmState st = { .model_base = (const uint8_t *)w, .tdescs = &td };
+        for (int i = 0; i < M_ROWS * M_NB; i++) {
+            w[i].d = rng_fp16(); w[i].dmin = rng_fp16();
+            for (int s = 0; s < 12; s++) w[i].scales[s] = rng_u8();
+            for (int s = 0; s < 128; s++) w[i].qs[s] = rng_u8();
+        }
+        for (int i = 0; i < M_COLS; i++) x[i] = rng_f();
+        g_dispatch_calls = 0;
+        st.dispatch = test_dispatch;
+        matmul_run(&st, 0, x, out_a, M_ROWS, M_COLS);
+        st.dispatch = NULL;
+        matmul_run(&st, 0, x, out_b, M_ROWS, M_COLS);
+        CHECK(g_dispatch_calls == 1, "T14 dispatch calls %d want 1", g_dispatch_calls);
+        { int bad = 0; for (int r = 0; r < M_ROWS; r++) if (out_a[r] != out_b[r]) bad++;
+          CHECK(bad == 0, "T14 dispatch vs inline %d/%d mismatch", bad, M_ROWS); }
     }
 
     kprintf("[llm-engine] %s (%d checks, %d fail)\n",
