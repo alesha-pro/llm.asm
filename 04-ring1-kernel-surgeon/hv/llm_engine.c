@@ -1103,9 +1103,9 @@ int r1_llm_decode_piece(const R1LlmState *st, uint32_t tok_id, char *out, int ma
     return copy;
 }
 
-#if defined(__x86_64__)
-/* m131: generate stays x86 (AVX2 attention/residual in its inline forward);
- * the NEON port is the next wave (m132). */
+/* m133: r1_llm_generate is portable C -- the 4 AVX2 hot spots in its inline
+ * batched-prefill forward (QK dot / VO accum / residual add x2) now call the
+ * arch-split m132 helpers above; both arches build it. */
 int r1_llm_generate(R1LlmState *st, const char *system_msg, const char *user_msg,
                     char *out_text, int max_out_bytes, int max_new_tokens,
                     int *prompt_toks_out, int *gen_toks_out,
@@ -1178,9 +1178,7 @@ int r1_llm_generate(R1LlmState *st, const char *system_msg, const char *user_msg
                     float max_s = -1e30f;
                     for (int t = 0; t <= pos; t++) {
                         const float *kh = st->k_cache + loff + (size_t)t * kv_dim + kvh * hd;
-                        __m256 acc = _mm256_setzero_ps();
-                        for (int i = 0; i < hd; i += 8) acc = _mm256_fmadd_ps(_mm256_loadu_ps(qh+i), _mm256_loadu_ps(kh+i), acc);
-                        float sc = hsum256_ps(acc) * inv_sqrt_hd;
+                        float sc = attn_qk_score(qh, kh, hd, inv_sqrt_hd);
                         att[t] = sc;
                         if (sc > max_s) max_s = sc;
                     }
@@ -1192,18 +1190,13 @@ int r1_llm_generate(R1LlmState *st, const char *system_msg, const char *user_msg
                     for (int i = 0; i < hd; i++) oh[i] = 0.0f;
                     for (int t = 0; t <= pos; t++) {
                         const float *vh = st->v_cache + loff + (size_t)t * kv_dim + kvh * hd;
-                        __m256 va = _mm256_set1_ps(att[t]);
-                        for (int i = 0; i < hd; i += 8) {
-                            _mm256_storeu_ps(oh+i, _mm256_fmadd_ps(va, _mm256_loadu_ps(vh+i), _mm256_loadu_ps(oh+i)));
-                        }
+                        attn_vo_fma(oh, vh, att[t], hd);
                     }
                 }
             }
 
             matmul_batch_run(st, base_t + 4, st->bxb, st->bxb2, B, dim, dim);
-            for (int i = 0; i < B * dim; i += 8) {
-                _mm256_storeu_ps(st->bx + i, _mm256_add_ps(_mm256_loadu_ps(st->bx + i), _mm256_loadu_ps(st->bxb2 + i)));
-            }
+            residual_add(st->bx, st->bxb2, B * dim);
 
             const float *ffn_norm = (const float *)(st->model_base + st->tdescs[base_t + 5].offset);
             for (int b = 0; b < B; b++) rmsnorm(st->bxb + (size_t)b * dim, st->bx + (size_t)b * dim, ffn_norm, dim, h->rms_eps);
@@ -1214,9 +1207,7 @@ int r1_llm_generate(R1LlmState *st, const char *system_msg, const char *user_msg
                 st->bhb[i] = (g / (1.0f + hv_expf(-g))) * st->bhb2[i];
             }
             matmul_batch_run(st, base_t + 8, st->bhb, st->bxb2, B, dim, ffn_dim);
-            for (int i = 0; i < B * dim; i += 8) {
-                _mm256_storeu_ps(st->bx + i, _mm256_add_ps(_mm256_loadu_ps(st->bx + i), _mm256_loadu_ps(st->bxb2 + i)));
-            }
+            residual_add(st->bx, st->bxb2, B * dim);
         }
 
         // Only compute logits for the very last prompt token!
@@ -1265,11 +1256,11 @@ int r1_llm_generate(R1LlmState *st, const char *system_msg, const char *user_msg
     return out_pos;
 }
 
-#elif defined(__aarch64__)
+#if defined(__aarch64__)
 
-/* m129: ARM64 kernel layer only.  The matmul/forward/init/tokenizer/generate
- * stack (x86 region above) ports in the following waves -- they depend on
- * this kernel layer plus the EL2 guest context (main.c re-architecture). */
+/* m133: ARM64 NEON rmsnorm -- the last ARM64-specific function in llm_engine.c.
+ * The matmul/forward/init/tokenizer/generate stack is now portable C in the
+ * shared section above (m130-m133); main.c/surgeon.c EL2 re-arch is separate. */
 static void rmsnorm(float *out, const float *x, const float *w, int n, float eps) {
     float32x4_t acc = vdupq_n_f32(0);
     for (int i = 0; i < n; i += 4) {

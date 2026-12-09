@@ -53,7 +53,7 @@ typedef void (*R1ParallelFn)(int tid, int nthreads, void *ctx);
 typedef void (*R1ParallelDispatch)(R1ParallelFn fn, void *ctx);
 typedef void (*R1TokenCallback)(const char *piece, int piece_len, int step, void *user_ctx);
 
-typedef struct {
+typedef struct __attribute__((aligned(16))) {
     const uint8_t      *model_base;
     const R1MHeader    *hdr;
     const R1MTensorDesc *tdescs;

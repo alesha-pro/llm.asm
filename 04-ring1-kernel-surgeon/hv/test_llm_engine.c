@@ -216,6 +216,28 @@ static void build_forward_model(void) {
     td[9].dtype = R1M_DTYPE_Q4K;  td[9].offset = off;  td[9].nbytes = 256 * 144;  off = put_q4k(off, 256, 256);  // gate
     td[10].dtype = R1M_DTYPE_Q4K; td[10].offset = off; td[10].nbytes = 256 * 144; off = put_q4k(off, 256, 256);  // up
     td[11].dtype = R1M_DTYPE_Q4K; td[11].offset = off; td[11].nbytes = 256 * 144; off = put_q4k(off, 256, 256);  // down
+
+    /* m133: tokenizer structures so r1_llm_generate's tokenize/decode work.
+     * vocab_size=8: token i -> single byte 'a'+i (no merges); b2t maps 'a'..'h'. */
+    off = (off + 3) & ~(size_t)3;
+    h->b2t_off = off;    off += 256 * sizeof(uint32_t);
+    off = (off + 3) & ~(size_t)3;
+    h->voffs_off = off;  off += 9 * sizeof(uint32_t);       /* 8 tokens + end sentinel */
+    off = (off + 1) & ~(size_t)1;
+    h->vlens_off = off;  off += 8 * sizeof(uint16_t);
+    off = (off + 3) & ~(size_t)3;
+    h->merge_ht_off = off; off += 64 * sizeof(R1MMergeSlot);
+    h->vpool_off = off;   off += 8;
+    h->vpool_size = 8;
+    for (int i = 0; i < 8; i++) g_fmodel[h->vpool_off + i] = (uint8_t)('a' + i);
+    uint32_t *b2t = (uint32_t *)(g_fmodel + h->b2t_off);
+    for (int i = 0; i < 8; i++) b2t[(uint8_t)('a' + i)] = (uint32_t)i;
+    uint32_t *voffs = (uint32_t *)(g_fmodel + h->voffs_off);
+    uint16_t *vlens = (uint16_t *)(g_fmodel + h->vlens_off);
+    for (int i = 0; i < 8; i++) { voffs[i] = (uint32_t)i; vlens[i] = 1; }
+    voffs[8] = 8;
+    R1MMergeSlot *ht = (R1MMergeSlot *)(g_fmodel + h->merge_ht_off);
+    for (int i = 0; i < 64; i++) ht[i].rank = 0xFFFFFFFFU;   /* no merges */
 }
 
 /* scalar reference matmul (row-wise) via the tested ref_dot_q4_K/q6_K */
@@ -293,7 +315,7 @@ static void ref_forward(const R1LlmState *st, uint32_t token, int pos, float *lo
 
 void test_llm_engine_main(void) {
     enable_avx2_cpu();
-    kprintf("[llm-engine] ARM64 kernel-layer + matmul + init/tokenizer + forward test (m132)\n");
+    kprintf("[llm-engine] ARM64 kernel-layer + matmul + init/tokenizer + forward + generate test (m133)\n");
 
     // T1: fp16_to_fp32 golden table (Python-generated, exp classes covered)
     for (int i = 0; i < G_FP16_N; i++) {
@@ -696,6 +718,45 @@ void test_llm_engine_main(void) {
         int det = 1;
         for (int i = 0; i < 8; i++) if (fbits(st.logits[i]) != fbits(got[i])) det = 0;
         CHECK(det, "T18 forward deterministic");
+    }
+
+    // T19: m133 generate batched-prefill forward vs sequential transformer_forward.
+    // max_new_tokens=0 -> prefill only; st.logits = last prompt token's logits.
+    // Reference = transformer_forward per prompt position (same incremental cache).
+    // Tolerance: batched GEMM (matmul_batch_run) vs single (matmul_run) accum.
+    {
+        build_forward_model();
+        R1LlmState st;
+        CHECK(r1_llm_init(&st, g_fmodel, g_arena, NULL), "T19 init");
+        uint32_t prompt_ids[R1M_MAX_SEQ];
+        int n_prompt = r1_llm_tokenize_chat(&st, "", "a", prompt_ids, R1M_MAX_SEQ - 4);
+        CHECK(n_prompt > 0 && n_prompt < 256, "T19 tokenize n=%d", n_prompt);
+        char out[64];
+        int pt = 0, gt = 0;
+        r1_llm_generate(&st, "", "a", out, sizeof(out), 0, &pt, &gt, NULL, NULL);
+        float got[8], ref[8];
+        for (int i = 0; i < 8; i++) got[i] = st.logits[i];
+        for (int i = 0; i < n_prompt; i++) transformer_forward(&st, prompt_ids[i], i, true);
+        for (int i = 0; i < 8; i++) ref[i] = st.logits[i];
+        int bad = 0;
+        for (int i = 0; i < 8; i++) if (!near_f(got[i], ref[i], 2e-3f)) bad++;
+        CHECK(bad == 0, "T19 prefill==sequential (%d/8) got0=%08x ref0=%08x", bad, fbits(got[0]), fbits(ref[0]));
+    }
+
+    // T20: generate e2e (prefill + decode) deterministic across re-init.
+    {
+        build_forward_model();
+        R1LlmState st;
+        char out1[64] __attribute__((aligned(16))) = {0}, out2[64] __attribute__((aligned(16))) = {0};
+        int pt, gt, gt2;
+        r1_llm_init(&st, g_fmodel, g_arena, NULL);
+        r1_llm_generate(&st, "", "a", out1, sizeof(out1), 2, &pt, &gt, NULL, NULL);
+        r1_llm_init(&st, g_fmodel, g_arena, NULL);            /* re-init: reset cache/scratch */
+        pt = 0; gt2 = 0;
+        r1_llm_generate(&st, "", "a", out2, sizeof(out2), 2, &pt, &gt2, NULL, NULL);
+        int same = (gt == gt2);
+        for (int i = 0; same && (out1[i] || out2[i]); i++) if (out1[i] != out2[i]) same = 0;
+        CHECK(same, "T20 generate deterministic gt=%d/%d out=%s", gt, gt2, out1);
     }
 
     kprintf("[llm-engine] %s (%d checks, %d fail)\n",
