@@ -4108,6 +4108,42 @@ shell_loop:
     add     x1, x1, :lo12:cmd_str_run_sand
     bl      str_startswith
     cbnz    w0, .sl_run_sand
+    adrp    x0, g_line_buf
+    add     x0, x0, :lo12:g_line_buf
+    adrp    x1, cmd_str_run_mandelbrot
+    add     x1, x1, :lo12:cmd_str_run_mandelbrot
+    bl      str_startswith
+    cbnz    w0, .sl_run_mandelbrot
+    adrp    x0, g_line_buf
+    add     x0, x0, :lo12:g_line_buf
+    adrp    x1, cmd_str_run_mouse
+    add     x1, x1, :lo12:cmd_str_run_mouse
+    bl      str_startswith
+    cbnz    w0, .sl_run_mouse
+    adrp    x0, g_line_buf
+    add     x0, x0, :lo12:g_line_buf
+    adrp    x1, cmd_str_r160_sand
+    add     x1, x1, :lo12:cmd_str_r160_sand
+    bl      str_startswith
+    cbnz    w0, .sl_r160_sand
+    adrp    x0, g_line_buf
+    add     x0, x0, :lo12:g_line_buf
+    adrp    x1, cmd_str_r160_snake
+    add     x1, x1, :lo12:cmd_str_r160_snake
+    bl      str_startswith
+    cbnz    w0, .sl_r160_snake
+    adrp    x0, g_line_buf
+    add     x0, x0, :lo12:g_line_buf
+    adrp    x1, cmd_str_r160_ark
+    add     x1, x1, :lo12:cmd_str_r160_ark
+    bl      str_startswith
+    cbnz    w0, .sl_r160_ark
+    adrp    x0, g_line_buf
+    add     x0, x0, :lo12:g_line_buf
+    adrp    x1, cmd_str_r160_mand
+    add     x1, x1, :lo12:cmd_str_r160_mand
+    bl      str_startswith
+    cbnz    w0, .sl_r160_mand
     /* m104: zapp_ai_handle_line — the AI command dispatcher.  x86 kernel.asm:328
      * tries it after the r160 command checks and before the unknown-command echo,
      * so an AI line never falls through to the fallback.  Same position, same
@@ -4197,6 +4233,91 @@ shell_loop:
     adrp    x3, name_sand
     add     x3, x3, :lo12:name_sand
     bl      assemble_and_run
+    b       .sl_prompt
+/* m120: run mandelbrot -- x86 .do_run_mandelbrot.  "run mandelbrot" is 14
+ * chars; parse_opt_u64 reads the optional frame budget after it. */
+.sl_run_mandelbrot:
+    adrp    x0, g_line_buf
+    add     x0, x0, :lo12:g_line_buf
+    add     x0, x0, #14
+    bl      parse_opt_u64
+    mov     x2, x0
+    adrp    x0, demo_mandelbrot_src
+    add     x0, x0, :lo12:demo_mandelbrot_src
+    ldr     x1, =demo_mandelbrot_len
+    adrp    x3, name_mandelbrot
+    add     x3, x3, :lo12:name_mandelbrot
+    bl      assemble_and_run
+    b       .sl_prompt
+/* m120: run mouse -- x86 .do_run_mouse.  "run mouse" is 9 chars; the optional
+ * argument is a timeout in ms (0 = run until ESC/q). */
+.sl_run_mouse:
+    adrp    x0, g_line_buf
+    add     x0, x0, :lo12:g_line_buf
+    add     x0, x0, #9
+    bl      parse_opt_u64
+    mov     x2, x0
+    adrp    x0, demo_mouse_src
+    add     x0, x0, :lo12:demo_mouse_src
+    ldr     x1, =demo_mouse_len
+    adrp    x3, name_mouse
+    add     x3, x3, :lo12:name_mouse
+    bl      assemble_and_run
+    b       .sl_prompt
+/* m120: run160 <app> -- x86 .do_r160_*.  Frame160 variants go through
+ * run160_program (frame160.S), not assemble_and_run.  run160 mandelbrot
+ * reuses mandel160_src (m7's incbin of apps160/mandelbrot.uasm). */
+.sl_r160_sand:
+    adrp    x0, g_line_buf
+    add     x0, x0, :lo12:g_line_buf
+    add     x0, x0, #11
+    bl      parse_opt_u64
+    mov     x2, x0
+    adrp    x0, demo160_sand_src
+    add     x0, x0, :lo12:demo160_sand_src
+    ldr     x1, =demo160_sand_len
+    adrp    x3, name_sand
+    add     x3, x3, :lo12:name_sand
+    bl      run160_program
+    b       .sl_prompt
+.sl_r160_snake:
+    adrp    x0, g_line_buf
+    add     x0, x0, :lo12:g_line_buf
+    add     x0, x0, #12
+    bl      parse_opt_u64
+    mov     x2, x0
+    adrp    x0, demo160_snake_src
+    add     x0, x0, :lo12:demo160_snake_src
+    ldr     x1, =demo160_snake_len
+    adrp    x3, name_snake
+    add     x3, x3, :lo12:name_snake
+    bl      run160_program
+    b       .sl_prompt
+.sl_r160_ark:
+    adrp    x0, g_line_buf
+    add     x0, x0, :lo12:g_line_buf
+    add     x0, x0, #15
+    bl      parse_opt_u64
+    mov     x2, x0
+    adrp    x0, demo160_arkanoid_src
+    add     x0, x0, :lo12:demo160_arkanoid_src
+    ldr     x1, =demo160_arkanoid_len
+    adrp    x3, name_arkanoid
+    add     x3, x3, :lo12:name_arkanoid
+    bl      run160_program
+    b       .sl_prompt
+.sl_r160_mand:
+    adrp    x0, g_line_buf
+    add     x0, x0, :lo12:g_line_buf
+    add     x0, x0, #17
+    bl      parse_opt_u64
+    mov     x2, x0
+    adrp    x0, mandel160_src
+    add     x0, x0, :lo12:mandel160_src
+    ldr     x1, =mandel160_len
+    adrp    x3, name_mandelbrot
+    add     x3, x3, :lo12:name_mandelbrot
+    bl      run160_program
     b       .sl_prompt
 .sl_help:
     adrp    x0, msg_help
@@ -5211,6 +5332,33 @@ sandbox_fault_resume:
     ldp   x29, x30, [sp], #16
     ret
 
+/* parse_opt_u64 -- x86 kernel.asm parse_opt_u64 port.  Skips spaces at [x0],
+ * parses an optional unsigned decimal, returns the value in x0 (0 if absent,
+ * which callers read as "unlimited").  Leaf: no calls, w1-w3 scratch. */
+parse_opt_u64:
+    mov     w1, wzr
+.po_skip:
+    ldrb    w2, [x0]
+    cmp     w2, #' '
+    b.ne    .po_dig
+    add     x0, x0, #1
+    b       .po_skip
+.po_dig:
+    cmp     w2, #'0'
+    b.lt    .po_done
+    cmp     w2, #'9'
+    b.gt    .po_done
+    sub     w2, w2, #'0'
+    mov     w3, #10
+    mul     x1, x1, x3
+    add     x1, x1, x2
+    add     x0, x0, #1
+    ldrb    w2, [x0]
+    b       .po_dig
+.po_done:
+    mov     x0, x1
+    ret
+
 /* ============================================================================
  * m8c: assemble_and_run — x86 kernel.asm:706 port (UART console variant).
  * void assemble_and_run(const char *src, uint64 len, uint64 timeout_ms,
@@ -5812,6 +5960,7 @@ msg_help:
     .ascii "  run ud          - invalid opcode test\n"
     .ascii "  run de          - divide-by-zero test\n"
     .ascii "  run sand|snake|arkanoid|mandelbrot - demos\n"
+    .ascii "  run160 sand|snake|arkanoid|mandelbrot - frame160 demos\n"
     .ascii "  asm             - custom micro-asm until 'END'\n"
     .ascii "  selftest        - sandbox + uasm checks\n"
     .asciz "  clear | halt    - clear console / shutdown\n"
@@ -5831,6 +5980,12 @@ cmd_str_run_hang:   .asciz "run hang"
 cmd_str_run_snake:  .asciz "run snake"
 cmd_str_run_arkanoid: .asciz "run arkanoid"
 cmd_str_run_sand:   .asciz "run sand"
+cmd_str_run_mandelbrot: .asciz "run mandelbrot"
+cmd_str_run_mouse:  .asciz "run mouse"
+cmd_str_r160_sand:  .asciz "run160 sand"
+cmd_str_r160_snake: .asciz "run160 snake"
+cmd_str_r160_ark:   .asciz "run160 arkanoid"
+cmd_str_r160_mand:  .asciz "run160 mandelbrot"
 cmd_str_asm:        .asciz "asm"
 msg_asm_enter:      .asciz "[uasm] Enter micro-asm lines, finish with 'END':\n"
 kw_END_up:          .asciz "END"
@@ -5910,6 +6065,145 @@ demo_arkanoid_len = . - demo_arkanoid_src
 demo_sand_src:
     .incbin "../apps/falling_sand.uasm"
 demo_sand_len = . - demo_sand_src
+/* m120: sandbox full-app shell commands -- run mandelbrot (apps/ full-screen)
+ * and run160 sand/snake/arkanoid (apps160/ frame160 variants).  run160
+ * mandelbrot reuses mandel160_src further down (m7 already incbins
+ * apps160/mandelbrot.uasm -- one implementation, no duplicate). */
+demo_mandelbrot_src:
+    .incbin "../apps/mandelbrot.uasm"
+demo_mandelbrot_len = . - demo_mandelbrot_src
+demo160_sand_src:
+    .incbin "../apps160/falling_sand.uasm"
+demo160_sand_len = . - demo160_sand_src
+demo160_snake_src:
+    .incbin "../apps160/snake.uasm"
+demo160_snake_len = . - demo160_snake_src
+demo160_arkanoid_src:
+    .incbin "../apps160/arkanoid.uasm"
+demo160_arkanoid_len = . - demo160_arkanoid_src
+
+/* m120: emit_mouse_box -- gas port of src/demos.asm's NASM macro (110 lines,
+ * db->​.ascii converted by script, %if %1 -> .if \flag).  The mouse_box demo
+ * app source: x86-flavoured micro-asm (uasm.S encodes it as A64).  flag=1
+ * adds the pause/jmp-frame_loop tail (interactive "run mouse"); flag=0 is
+ * the single-frame variant (demo_mouse_frame_src, x86 kernel.asm:669). */
+.macro emit_mouse_box flag
+    .ascii "; Demo 1: Bare-Metal Mouse Square (5 primitives, 0 widgets)\n"
+    .ascii "mov r12, [rdi + 0x00]     ; r12 = fb_ptr\n"
+    .ascii "mov r13, [rdi + 0x08]     ; r13 = stride (4096)\n"
+    .ascii "mov r14, [rdi + 0x18]     ; r14 = input_ptr\n"
+    .ascii "mov r15, rdi              ; r15 = abi_ptr\n"
+    .ascii "frame_loop:\n"
+    .ascii "  ; Check 'q' key for clean exit\n"
+    .ascii "  mov eax, [r14 + 0x14]   ; last_key\n"
+    .ascii "  cmp eax, 'q'\n"
+    .ascii "  je done_exit\n"
+    .ascii "  ; Clear 1024x736 canvas to dark grid using raw fb_ptr + stride\n"
+    .ascii "  xor r8d, r8d            ; y = 0\n"
+    .ascii "bg_y:\n"
+    .ascii "  cmp r8d, 736\n"
+    .ascii "  jae bg_done\n"
+    .ascii "  mov rax, r8\n"
+    .ascii "  imul rax, r13           ; y * stride\n"
+    .ascii "  lea r9, [r12 + rax]     ; row_ptr = fb_ptr + y*stride\n"
+    .ascii "  mov ecx, r8d\n"
+    .ascii "  and ecx, 63\n"
+    .ascii "  xor ebx, ebx            ; x = 0\n"
+    .ascii "bg_x:\n"
+    .ascii "  cmp ebx, 1024\n"
+    .ascii "  jae bg_y_next\n"
+    .ascii "  mov edx, 0x00101828     ; deep slate bg\n"
+    .ascii "  test ecx, ecx\n"
+    .ascii "  je bg_grid\n"
+    .ascii "  mov eax, ebx\n"
+    .ascii "  and eax, 63\n"
+    .ascii "  test eax, eax\n"
+    .ascii "  jne bg_put\n"
+    .ascii "bg_grid:\n"
+    .ascii "  mov edx, 0x001D2A42     ; subtle 64px grid line\n"
+    .ascii "bg_put:\n"
+    .ascii "  mov [r9 + rbx*4], edx\n"
+    .ascii "  inc ebx\n"
+    .ascii "  jmp bg_x\n"
+    .ascii "bg_y_next:\n"
+    .ascii "  inc r8d\n"
+    .ascii "  jmp bg_y\n"
+    .ascii "bg_done:\n"
+    .ascii "  ; Read mouse_x, mouse_y, mouse_buttons from InputState\n"
+    .ascii "  movsxd r10, dword [r14 + 0x00] ; mx\n"
+    .ascii "  movsxd r11, dword [r14 + 0x04] ; my\n"
+    .ascii "  mov eax, [r14 + 0x10]          ; buttons\n"
+    .ascii "  mov edx, 0x0000E5FF            ; default: bright cyan\n"
+    .ascii "  test eax, 1\n"
+    .ascii "  je chk_rmb\n"
+    .ascii "  mov edx, 0x00FF2A85            ; LMB: neon magenta\n"
+    .ascii "  jmp color_ok\n"
+    .ascii "chk_rmb:\n"
+    .ascii "  test eax, 2\n"
+    .ascii "  je color_pulse\n"
+    .ascii "  mov edx, 0x00FFD000            ; RMB: bright gold\n"
+    .ascii "  jmp color_ok\n"
+    .ascii "color_pulse:\n"
+    .ascii "  ; Subtle green channel pulse using ticks_ms\n"
+    .ascii "  mov rax, [r15 + 0x10]          ; ticks_ms\n"
+    .ascii "  shr rax, 4\n"
+    .ascii "  and eax, 0x3F\n"
+    .ascii "  shl eax, 8\n"
+    .ascii "  xor edx, eax\n"
+    .ascii "color_ok:\n"
+    .ascii "  ; Draw 64x64 square centered at (mx, my)\n"
+    .ascii "  mov r8, r11\n"
+    .ascii "  sub r8, 32              ; y0 = my - 32\n"
+    .ascii "  mov rcx, r11\n"
+    .ascii "  add rcx, 32             ; y1 = my + 32\n"
+    .ascii "sq_y:\n"
+    .ascii "  cmp r8, rcx\n"
+    .ascii "  jge sq_done\n"
+    .ascii "  cmp r8, 0\n"
+    .ascii "  jl sq_y_next\n"
+    .ascii "  cmp r8, 736\n"
+    .ascii "  jge sq_y_next\n"
+    .ascii "  mov rax, r8\n"
+    .ascii "  imul rax, r13\n"
+    .ascii "  lea r9, [r12 + rax]\n"
+    .ascii "  mov rbx, r10\n"
+    .ascii "  sub rbx, 32             ; x = mx - 32\n"
+    .ascii "  mov rsi, r10\n"
+    .ascii "  add rsi, 32             ; x1 = mx + 32\n"
+    .ascii "sq_x:\n"
+    .ascii "  cmp rbx, rsi\n"
+    .ascii "  jge sq_y_next\n"
+    .ascii "  cmp rbx, 0\n"
+    .ascii "  jl sq_x_next\n"
+    .ascii "  cmp rbx, 1024\n"
+    .ascii "  jge sq_x_next\n"
+    .ascii "  mov [r9 + rbx*4], edx\n"
+    .ascii "sq_x_next:\n"
+    .ascii "  inc rbx\n"
+    .ascii "  jmp sq_x\n"
+    .ascii "sq_y_next:\n"
+    .ascii "  inc r8\n"
+    .ascii "  jmp sq_y\n"
+    .ascii "sq_done:\n"
+    .ascii "  ; Draw bright white 4x4 core dot at (mx, my)\n"
+    .ascii "  mov rax, r11\n"
+    .ascii "  imul rax, r13\n"
+    .ascii "  lea r9, [r12 + rax]\n"
+    .ascii "  mov dword [r9 + r10*4], 0x00FFFFFF\n"
+.if \flag
+    .ascii "  pause\n"
+    .ascii "  jmp frame_loop\n"
+.endif
+    .ascii "done_exit:\n"
+    .ascii "  exit 0\n"
+.endm
+
+demo_mouse_src:
+    emit_mouse_box 1
+demo_mouse_len = . - demo_mouse_src
+demo_mouse_frame_src:
+    emit_mouse_box 0
+demo_mouse_frame_len = . - demo_mouse_frame_src
 name_pf: .asciz "pf"
 name_ud: .asciz "ud"
 name_de: .asciz "de"

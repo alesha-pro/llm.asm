@@ -3167,6 +3167,11 @@ addsub_imm_emit:
     bl    alu_shifted
     b     .enci_done
 .test_mr:
+    cmp   w26, #OP_IMM          /* m120: test mem, imm -- apps160/snake.uasm:45
+                                 * `test dword [rbp+40],3`.  .test_mr used to
+                                 * take only the reg form and reject the imm one
+                                 * with bad_ops_enc ("invalid operand"). */
+    b.eq  .test_mi
     cmp   w26, #OP_REG
     b.ne  .bad_ops_enc
     adrp  x8, op1
@@ -3193,6 +3198,50 @@ addsub_imm_emit:
     b.ne  .test_mr_go
     mov   w4, #1
 .test_mr_go:
+    bl    alu_shifted
+    b     .enci_done
+
+.test_mi:
+    /* m120: test mem, imm -- x86 `test [mem], imm` = AND, flags only.  A64 has
+     * no TST-with-immediate, so: load the memory operand into IP0 (x16),
+     * materialise the immediate into IP1 (x17), then ANDS the two.  Width
+     * follows the memory operand (dword -> 32-bit).  mov_imm_rt preserves
+     * x16/x8 (it scratches x9/x11-x15 only -- verified above), so the loaded
+     * memory value survives the materialisation. */
+    adrp  x8, op1
+    add   x8, x8, :lo12:op1
+    ldrb  w1, [x8, #O_SIZE]     /* memory operand size */
+    cbnz  w1, .test_mi_ld
+    adrp  x9, op2
+    add   x9, x9, :lo12:op2
+    ldrb  w1, [x9, #O_SIZE]
+.test_mi_ld:
+    mov   w2, #16               /* dest = x16 (IP0) */
+    mov   w0, #0
+    mov   w3, #0
+    bl    mem_ldst              /* [mem] -> x16 */
+    adrp  x8, op1               /* reload: mem_ldst may clobber x8 */
+    add   x8, x8, :lo12:op1
+    ldrb  w27, [x8, #O_SIZE]    /* test width = memory width */
+    adrp  x9, op2
+    add   x9, x9, :lo12:op2
+    ldr   x2, [x9, #O_IMM]      /* immediate value */
+    mov   w0, #17               /* dest = x17 (IP1) */
+    mov   w1, #0
+    cmp   w27, #32
+    b.ne  .test_mi_mat
+    mov   w1, #1
+.test_mi_mat:
+    bl    mov_imm_rt            /* imm -> x17 (keeps x16) */
+    mov   w0, #6                /* ANDS: x86 test semantics (flags, no writeback) */
+    mov   w1, #31
+    mov   w2, #16               /* x16 = memory value */
+    mov   w3, #17               /* x17 = immediate */
+    mov   w4, #0
+    cmp   w27, #32
+    b.ne  .test_mi_go
+    mov   w4, #1
+.test_mi_go:
     bl    alu_shifted
     b     .enci_done
 
