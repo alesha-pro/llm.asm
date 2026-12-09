@@ -646,6 +646,23 @@ align 16
 %endif
 %endmacro
 
+; Four blocks' integer lanes in registers 0..3 -> xmm0 = float([T0 T1 T2 T3]).
+%macro A5_T4 0
+%if AVX1
+    vphaddd xmm0, xmm0, xmm1
+    vphaddd xmm2, xmm2, xmm3
+    vphaddd xmm0, xmm0, xmm2
+%else
+    vphaddd ymm0, ymm0, ymm1
+    vphaddd ymm2, ymm2, ymm3
+    vphaddd ymm0, ymm0, ymm2
+    vextracti128 xmm1, ymm0, 1
+    vpaddd  xmm0, xmm0, xmm1
+%endif
+    vcvtdq2ps xmm0, xmm0
+%endmacro
+
+
 %if !AVX1
 ; ----------------------------------------------------------------------------
 ; Exact arithmetic (A5; docs/VERIFICATION.md "What exact means"): per row and
@@ -673,21 +690,6 @@ align 16
     vpmaddwd   ymm%1, ymm%1, ymm15      ; 8 x int32
 %endmacro
 
-; Four blocks' integer lanes in registers 0..3 -> xmm0 = float([T0 T1 T2 T3]).
-%macro A5_T4 0
-%if AVX1
-    vphaddd xmm0, xmm0, xmm1
-    vphaddd xmm2, xmm2, xmm3
-    vphaddd xmm0, xmm0, xmm2
-%else
-    vphaddd ymm0, ymm0, ymm1
-    vphaddd ymm2, ymm2, ymm3
-    vphaddd ymm0, ymm0, ymm2
-    vextracti128 xmm1, ymm0, 1
-    vpaddd  xmm0, xmm0, xmm1
-%endif
-    vcvtdq2ps xmm0, xmm0
-%endmacro
 
 
 
