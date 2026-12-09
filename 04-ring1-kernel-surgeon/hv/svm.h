@@ -181,24 +181,46 @@ bool guest_write_gva(uint64_t guest_cr3, uint64_t gva, const void *src, size_t l
 // 1-15 B lengths; AArch64 A64 is fixed 4 B, x86_decode.c provides both)
 int x86_decode_len(const uint8_t *code, int max_len);
 
-#if defined(__x86_64__)
-/* m127: the surgeon patch engine consumes Vmcb/GuestRegs (x86 SVM state); it
- * lands with the surgeon.c port.  x86_decode_len moved to the portable section
- * above (m127: AArch64 A64 fixed 4 B, x86_decode.c provides both). */
-// Surgeon Patch Engine (Stage 1 deterministic -> Stage 2 LLM hook)
-typedef struct {
-    uint32_t   vector;
-    uint64_t   error_code;
-    uint64_t   cr2;
-    uint64_t   rip_gva;
-    uint64_t   rip_gpa;
-    uint8_t    orig_bytes[16];
-    uint8_t    insn_len;
-    uint32_t   heal_index;
-    GuestRegs *regs;
-    Vmcb      *vmcb;
-} SurgeonContext;
+#if defined(__aarch64__)
+/* m134: ARM64 EL2 hypervisor -- guest trap info + register frame.
+ * The x86 Vmcb.save/GuestRegs map onto two ARM64 pieces: (a) the EL1 guest
+ * GP registers, saved by the EL2 synchronous vector into El2GuestGp around
+ * the ERET boundary; (b) ELR_EL2/ESR_EL2/FAR_EL2/SPSR_EL2, captured in
+ * El2TrapInfo when the guest traps.  The surgeon's fault logic is arch-neutral
+ * (it lands with the surgeon.c port); only this state access is EL2-specific. */
 
+/* ESR_EL2: EC = exception class [31:26], ISS = instruction-specific [24:0]. */
+#define ESR_EC(esr)  (((uint32_t)(esr) >> 26) & 0x3FU)
+
+/* EC values for the lower-EL traps the surgeon dispatches on: */
+#define EC_INST_ABORT_LO  0x20U  /* instruction abort from lower EL */
+#define EC_DATA_ABORT_LO  0x24U  /* data abort from lower EL  (#PF analogue) */
+#define EC_SVC_LO         0x15U  /* SVC from lower EL         (hypercall) */
+#define EC_HVC_LO         0x16U  /* HVC from lower EL         (VMMCALL analogue) */
+#define EC_SMC_LO         0x17U
+#define EC_FP_TRAP        0x1CU  /* FP/ADVSIMD trap (HCR_EL2.TFC) */
+
+/* Guest GP frame (x0-x30 + SP_EL0), saved/restored across the ERET boundary. */
+typedef struct {
+    uint64_t x[31];
+    uint64_t sp;
+} El2GuestGp;
+
+/* Trap context for the surgeon: where the guest faulted and why. */
+typedef struct {
+    uint64_t pc;    /* ELR_EL2  -- guest faulting PC         */
+    uint64_t esr;   /* ESR_EL2  -- syndrome (EC via ESR_EC)  */
+    uint64_t far;   /* FAR_EL2  -- faulting VA (aborts only) */
+    uint64_t spsr;  /* SPSR_EL2 -- guest PSTATE              */
+} El2TrapInfo;
+
+#endif  /* __aarch64__: EL2 trap info + guest GP frame */
+
+// Surgeon Patch Engine (Stage 1 deterministic -> Stage 2 LLM hook).
+// m134: the patch engine's data types and its LLM/lifecycle entry points are
+// arch-neutral (portable C); only the guest-state the fault handler reads
+// differs -- Vmcb/GuestRegs on x86 SVM, the EL2 trap frame on ARM64.
+// x86_decode_len lives in the portable section above (m127).
 typedef struct {
     uint8_t     patch_bytes[16];
     uint8_t     patch_len;
@@ -228,7 +250,28 @@ typedef struct __attribute__((packed)) {
 bool          surgeon_llm_init(void);
 bool          surgeon_llm_is_ready(void);
 void          surgeon_set_hint(const R1ContextHint *hint);
-SurgeonResult surgeon_handle_fault(Vmcb *vmcb, GuestRegs *regs, uint32_t vector, uint64_t err, uint64_t cr2);
 uint32_t      surgeon_get_heal_count(void);
 void          surgeon_redraw_hud(void);
-#endif  /* __x86_64__: x86_decode + surgeon (Vmcb/GuestRegs) */
+
+#if defined(__x86_64__)
+/* m134: x86 surgeon fault handler reads guest state from the SVM VMCB /
+ * VMRUN frame (Vmcb/GuestRegs). */
+typedef struct {
+    uint32_t   vector;
+    uint64_t   error_code;
+    uint64_t   cr2;
+    uint64_t   rip_gva;
+    uint64_t   rip_gpa;
+    uint8_t    orig_bytes[16];
+    uint8_t    insn_len;
+    uint32_t   heal_index;
+    GuestRegs *regs;
+    Vmcb      *vmcb;
+} SurgeonContext;
+
+SurgeonResult surgeon_handle_fault(Vmcb *vmcb, GuestRegs *regs, uint32_t vector, uint64_t err, uint64_t cr2);
+#elif defined(__aarch64__)
+/* m134: ARM64 surgeon fault handler reads guest state from the EL2 trap
+ * frame (El2TrapInfo = ELR/ESR/FAR/SPSR; El2GuestGp = the x0-x30/SP frame). */
+SurgeonResult surgeon_handle_fault(El2TrapInfo *trap, El2GuestGp *gp, uint32_t ec, uint64_t iss, uint64_t far);
+#endif

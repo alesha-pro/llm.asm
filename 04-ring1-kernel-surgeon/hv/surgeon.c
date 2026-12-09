@@ -75,6 +75,8 @@ void surgeon_redraw_hud(void) {
     );
 }
 
+#if defined(__x86_64__)
+/* m134: x86 opcode patterns for the surgeon's diagnostic traps. */
 static void mini_disasm(const uint8_t *b, int len, char *out, size_t cap) {
     if (len >= 2 && b[0] == 0x0F && b[1] == 0x0B) {
         hv_snprintf(out, cap, "ud2");
@@ -107,6 +109,21 @@ static void mini_disasm(const uint8_t *b, int len, char *out, size_t cap) {
         hv_snprintf(out, cap, "op_%02x_%02x", b[0], len > 1 ? b[1] : 0);
     }
 }
+#elif defined(__aarch64__)
+/* m134: A64 fixed 4-byte. Minimal disasm -- raw word + the trap patterns the
+ * surgeon recognises; the LLM diagnoses primarily from the byte stream. */
+static void mini_disasm(const uint8_t *b, int len, char *out, size_t cap) {
+    if (len >= 4) {
+        uint32_t w = (uint32_t)b[0] | ((uint32_t)b[1] << 8) |
+                     ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
+        if (w == 0xD4200000U)      hv_snprintf(out, cap, "brk #0");   /* kernel BUG()/trap */
+        else if (w == 0xD503201FU) hv_snprintf(out, cap, "nop");
+        else                       hv_snprintf(out, cap, "a64_%08x", w);
+    } else {
+        hv_snprintf(out, cap, "op_%02x", len > 0 ? b[0] : 0);
+    }
+}
+#endif
 
 static int hex_val(char c) {
     if (c >= '0' && c <= '9') return c - '0';
@@ -133,6 +150,7 @@ static void copy_line_after(const char *p, char *dst, size_t cap) {
     dst[i] = '\0';
 }
 
+#if defined(__x86_64__)
 static bool validate_patch_bytes(const uint8_t *patch, int plen, int expected_len) {
     if (plen != expected_len || plen <= 0 || plen > 15) return false;
     int pos = 0;
@@ -159,6 +177,28 @@ static bool validate_patch_bytes(const uint8_t *patch, int plen, int expected_le
     }
     return (pos == plen);
 }
+#elif defined(__aarch64__)
+/* m134: A64 patch validation -- fixed 4-byte. The patch must be whole
+ * instructions and must not branch out of the patched slot. */
+static bool validate_patch_bytes(const uint8_t *patch, int plen, int expected_len) {
+    if (plen != expected_len || plen <= 0 || plen > 15) return false;
+    for (int pos = 0; pos < plen; ) {
+        if (x86_decode_len(patch + pos, plen - pos) != 4 || pos + 4 > plen) return false;
+        uint32_t w = (uint32_t)patch[pos] | ((uint32_t)patch[pos+1] << 8) |
+                     ((uint32_t)patch[pos+2] << 16) | ((uint32_t)patch[pos+3] << 24);
+        uint32_t top6 = w >> 26;
+        if (top6 == 0x05U || top6 == 0x25U) return false;        /* B / BL imm26 */
+        if ((w & 0xFF000000U) == 0x54000000U) return false;      /* B.cond */
+        uint32_t b25 = (w >> 25) & 0x3FU;
+        if (b25 == 0x1AU || b25 == 0x1BU) return false;          /* CBZ/CBNZ, TBZ/TBNZ */
+        uint32_t mu = w & 0xFFFFFC1FU;                           /* mask out Rn [9:5] */
+        if (mu == 0xD61F0000U || mu == 0xD63F0000U ||
+            mu == 0xD65F0000U) return false;                     /* BR / BLR / RET */
+        pos += 4;
+    }
+    return true;
+}
+#endif
 
 typedef struct {
     uint32_t       event_num;
@@ -182,6 +222,7 @@ static void token_stream_cb(const char *piece, int piece_len, int step, void *us
     }
 }
 
+#if defined(__x86_64__)
 SurgeonResult surgeon_handle_fault(Vmcb *vmcb, GuestRegs *regs, uint32_t vector, uint64_t err, uint64_t cr2) {
     uint64_t rip_gva = vmcb->save.rip;
     uint64_t rip_gpa = 0;
@@ -391,3 +432,259 @@ SurgeonResult surgeon_handle_fault(Vmcb *vmcb, GuestRegs *regs, uint32_t vector,
     surgeon_redraw_hud();
     return decision;
 }
+#elif defined(__aarch64__)
+/* m134: ARM64 EL2 surgeon fault handling.  The guest (EL1) traps to EL2;
+ * boot.S el2_sync saves the GP frame + ESR/ELR/FAR/SPSR and dispatches here
+ * via hv_guest_exit.  State maps onto the x86 path 1:1: ELR_EL2->rip,
+ * TTBR1_EL1->cr3, El2GuestGp.x[]->GuestRegs, ESR EC->vector, FAR->cr2.
+ * r1_llm_generate's NEON matmul clobbers v0-v31, so the FP bank is saved and
+ * restored around it -- the ARM64 analogue of x86 xsave/xrstor around the LLM. */
+
+static inline uint64_t guest_kernel_ttbr(void) {
+    uint64_t v;
+    __asm__ volatile("mrs %0, TTBR1_EL1" : "=r"(v));
+    return v;
+}
+
+static void arm64_fp_save(void *buf) {
+    __asm__ volatile(
+        "stp q0,  q1,  [%0, #0]\n"     "stp q2,  q3,  [%0, #32]\n"
+        "stp q4,  q5,  [%0, #64]\n"    "stp q6,  q7,  [%0, #96]\n"
+        "stp q8,  q9,  [%0, #128]\n"   "stp q10, q11, [%0, #160]\n"
+        "stp q12, q13, [%0, #192]\n"   "stp q14, q15, [%0, #224]\n"
+        "stp q16, q17, [%0, #256]\n"   "stp q18, q19, [%0, #288]\n"
+        "stp q20, q21, [%0, #320]\n"   "stp q22, q23, [%0, #352]\n"
+        "stp q24, q25, [%0, #384]\n"   "stp q26, q27, [%0, #416]\n"
+        "stp q28, q29, [%0, #448]\n"   "stp q30, q31, [%0, #480]\n"
+        : : "r"(buf) : "memory");
+}
+
+static void arm64_fp_restore(const void *buf) {
+    __asm__ volatile(
+        "ldp q0,  q1,  [%0, #0]\n"     "ldp q2,  q3,  [%0, #32]\n"
+        "ldp q4,  q5,  [%0, #64]\n"    "ldp q6,  q7,  [%0, #96]\n"
+        "ldp q8,  q9,  [%0, #128]\n"   "ldp q10, q11, [%0, #160]\n"
+        "ldp q12, q13, [%0, #192]\n"   "ldp q14, q15, [%0, #224]\n"
+        "ldp q16, q17, [%0, #256]\n"   "ldp q18, q19, [%0, #288]\n"
+        "ldp q20, q21, [%0, #320]\n"   "ldp q22, q23, [%0, #352]\n"
+        "ldp q24, q25, [%0, #384]\n"   "ldp q26, q27, [%0, #416]\n"
+        "ldp q28, q29, [%0, #448]\n"   "ldp q30, q31, [%0, #480]\n"
+        : : "r"(buf) : "memory");
+}
+
+SurgeonResult surgeon_handle_fault(El2TrapInfo *trap, El2GuestGp *gp,
+                                   uint32_t ec, uint64_t iss, uint64_t far) {
+    uint64_t rip_gva = trap->pc;
+    uint64_t rip_gpa = 0;
+    uint64_t ttbr = guest_kernel_ttbr();
+
+    if (!guest_gva_to_gpa(ttbr, rip_gva, &rip_gpa)) {
+        kprintf("[SURGEON] Cannot translate RIP GVA 0x%016lx\n", rip_gva);
+        return SURGEON_RES_PASS_TO_LINUX;
+    }
+
+    uint8_t orig_bytes[16];
+    hv_memset(orig_bytes, 0, sizeof(orig_bytes));
+    if (!guest_read_gva(ttbr, rip_gva, orig_bytes, 15)) {
+        if (!guest_read_gva(ttbr, rip_gva, orig_bytes, 2)) {
+            return SURGEON_RES_PASS_TO_LINUX;
+        }
+    }
+
+    // futex_detect_cmpxchg probe pass-through: A64 atomic (LL/SC LDXR/STXR or
+    // LSE CAS/SWP) at the probe VA 0 -- the ARM64 analogue of x86's LOCK
+    // CMPXCHG probe.  A72/v8.0 uses LL/SC; newer cores may use LSE.  Encodings:
+    // LDXR/STXR/CAS top byte 0x88, CASL(64-bit) 0xC8.
+    if (!g_hint_active && ec == EC_DATA_ABORT_LO && far == 0) {
+        uint32_t w = (uint32_t)orig_bytes[0] | ((uint32_t)orig_bytes[1] << 8) |
+                     ((uint32_t)orig_bytes[2] << 16) | ((uint32_t)orig_bytes[3] << 24);
+        if ((w >> 24) == 0x88U || (w >> 24) == 0xC8U) {
+            return SURGEON_RES_PASS_TO_LINUX;
+        }
+    }
+
+    int ilen = x86_decode_len(orig_bytes, 15);
+    if (ilen <= 0 || ilen > 15) {
+        return SURGEON_RES_PASS_TO_LINUX;
+    }
+
+    g_event_count++;
+    const char *exc_short = (ec == EC_DATA_ABORT_LO) ? "#DA" :
+                            (ec == EC_INST_ABORT_LO) ? "#IA" :
+                            (ec == EC_SVC_LO || ec == EC_HVC_LO) ? "#HC" : "#EX";
+    const char *fname = (ec == EC_DATA_ABORT_LO) ? "#DA (DATA ABORT)" :
+                        (ec == EC_INST_ABORT_LO) ? "#IA (INSN ABORT)" :
+                        (ec == EC_SVC_LO || ec == EC_HVC_LO) ? "#HC (HYPERCALL)" : "#EXCP";
+
+    char hex_orig[64], disasm[96];
+    size_t hpos = 0;
+    for (int i = 0; i < ilen && hpos + 4 < sizeof(hex_orig); i++) {
+        hpos += (size_t)hv_snprintf(hex_orig + hpos, sizeof(hex_orig) - hpos, "%s%02x", i ? " " : "", orig_bytes[i]);
+    }
+    mini_disasm(orig_bytes, ilen, disasm, sizeof(disasm));
+
+    R1ContextHint h;
+    if (g_hint_active) {
+        h = g_hint;
+        g_hint_active = false;
+    } else {
+        hv_memset(&h, 0, sizeof(h));
+        h.stack_ok     = (gp->sp >= 0xFFFF800000000000ULL) ? 1U : 0U;
+        h.obs_complete = 1U;
+        hv_snprintf(h.sym, sizeof(h.sym), "ring0+0x%lx", rip_gva & 0xFFFFULL);
+        if (ec == EC_DATA_ABORT_LO) {
+            hv_snprintf(h.contract, sizeof(h.contract),
+                        "Optional telemetry store to unmapped pointer before commit; skipping store preserves state and returns 0.");
+            hv_snprintf(h.log_tail, sizeof(h.log_tail), "kernel: stage=pre_commit opt_ptr=NULL");
+        } else if (ec == EC_INST_ABORT_LO) {
+            hv_snprintf(h.contract, sizeof(h.contract),
+                        "Instruction fetch fault; the page must become present before the PC retries.");
+            hv_snprintf(h.log_tail, sizeof(h.log_tail), "kernel: insn_fetch retry_pc=%lx", rip_gva);
+        } else {
+            hv_snprintf(h.contract, sizeof(h.contract),
+                        "Hypercall/SVC trap; delegating to the EL2 handler completes cleanly.");
+            hv_snprintf(h.log_tail, sizeof(h.log_tail), "kernel: svc/hvc handled");
+        }
+    }
+
+    char user_prompt[1280];
+    hv_snprintf(user_prompt, sizeof(user_prompt),
+        "[RING-1 TELEMETRY]\n"
+        "EXC: %s (ec=0x%02x iss=0x%04lx el=1)\n"
+        "FAR: 0x%016lx\n"
+        "RIP: %s (len=%d)\n"
+        "BYTES: %s\n"
+        "DISASM: %s\n"
+        "REGS: X0=0x%lx X1=0x%lx X2=0x%lx X3=0x%lx X4=0x%lx X5=0x%lx SP=0x%lx PSTATE=0x%lx\n"
+        "CONTRACT: %s\n"
+        "CTX: extable=%u bug_warn=%u lock_held=%u irq_ctx=%u side_effect=%u stack_ok=%u obs_complete=%u\n"
+        "LOG_TAIL:\n  %s\n"
+        "Output ONLY 3 lines (no <think>, no markdown):\n"
+        "DIAGNOSIS: <one short sentence>\n"
+        "ACTION: <PATCH_BYTES | PASS_TO_LINUX | HALT_FOR_DUMP>\n"
+        "PATCH: <exact-length space-separated hex bytes or NONE>",
+        exc_short, ec, iss, far,
+        h.sym, ilen, hex_orig, disasm,
+        gp->x[0], gp->x[1], gp->x[2], gp->x[3], gp->x[4], gp->x[5], gp->sp, trap->spsr,
+        h.contract,
+        h.extable, h.bug_warn, h.lock_held, h.irq_ctx, h.side_effect, h.stack_ok, h.obs_complete,
+        h.log_tail
+    );
+
+    kprintf("\n====================================================================\n");
+    kprintf("[RING -1 AI SURGEON] LIVE INTERCEPT #%u: %s (ec=0x%02x el=1 far=0x%lx)\n",
+            g_event_count, fname, ec, far);
+    kprintf("[RING -1 AI SURGEON] RIP_GVA=0x%016lx  RIP_GPA=0x%016lx  ORIG(%dB)=%s (%s)\n",
+            rip_gva, rip_gpa, ilen, hex_orig, disasm);
+
+    StreamHudCtx sctx;
+    hv_memset(&sctx, 0, sizeof(sctx));
+    sctx.event_num  = g_event_count;
+    sctx.fault_name = fname;
+    sctx.rip_gva    = rip_gva;
+    sctx.orig_bytes = orig_bytes;
+    sctx.insn_len   = (uint8_t)ilen;
+    fb_draw_thinking_hud(g_event_count, fname, rip_gva, orig_bytes, (uint8_t)ilen, r1_smp_num_cpus(), NULL);
+
+    char llm_out[512];
+    hv_memset(llm_out, 0, sizeof(llm_out));
+    int ptok = 0, gtok = 0;
+    uint32_t elapsed_ms = 0;
+
+    if (g_llm.ready) {
+        void *xs_buf = (void *)(uintptr_t)XSAVE_BUF_PA;
+        hv_memset(xs_buf, 0, 4096);
+        arm64_fp_save(xs_buf);
+
+        uint64_t t0 = read_tsc();
+        const char *sys_msg = "Ring -1 Kernel Surgeon. Output 3 lines only: DIAGNOSIS, ACTION, PATCH.";
+        r1_llm_generate(&g_llm, sys_msg, user_prompt, llm_out, sizeof(llm_out), 64,
+                        &ptok, &gtok, token_stream_cb, &sctx);
+        uint64_t dt_tsc = read_tsc() - t0;
+        elapsed_ms = (uint32_t)(dt_tsc / 2300000ULL);
+
+        arm64_fp_restore(xs_buf);
+
+        kprintf("[RING -1 LLM] MiniCPM5-2B Q4_K_M (%d L1 cores, prompt=%d tok, gen=%d tok, ~%u ms):\n%s\n",
+                r1_smp_num_cpus(), ptok, gtok, elapsed_ms, llm_out);
+    } else {
+        hv_snprintf(llm_out, sizeof(llm_out),
+                    "DIAGNOSIS: No NVDIMM model attached; halting safely.\n"
+                    "ACTION: HALT_FOR_DUMP\nPATCH: NONE");
+    }
+
+    char diag[160] = "Ring -1 AI diagnosis";
+    char act[24]   = "HALT_FOR_DUMP";
+    char pat_s[128] = "NONE";
+
+    const char *p_diag = find_substr(llm_out, "DIAGNOSIS:");
+    if (p_diag) copy_line_after(p_diag + 10, diag, sizeof(diag));
+    const char *p_act = find_substr(llm_out, "ACTION:");
+    if (p_act) copy_line_after(p_act + 7, act, sizeof(act));
+    const char *p_pat = find_substr(llm_out, "PATCH:");
+    if (p_pat) copy_line_after(p_pat + 6, pat_s, sizeof(pat_s));
+
+    SurgeonResult decision = SURGEON_RES_HALT_FOR_DUMP;
+    uint8_t patch_bytes[16] = {0};
+    uint8_t patch_len = 0;
+
+    if (hv_strncmp(act, "PATCH_BYTES", 11) == 0) {
+        hv_snprintf(act, sizeof(act), "PATCH_BYTES");
+        const char *q = pat_s;
+        while (*q && patch_len < 16) {
+            while (*q == ' ' || *q == ',') q++;
+            if (!*q) break;
+            int hi = hex_val(q[0]), lo = q[1] ? hex_val(q[1]) : -1;
+            if (hi < 0 || lo < 0) break;
+            patch_bytes[patch_len++] = (uint8_t)((hi << 4) | lo);
+            q += 2;
+        }
+        if (validate_patch_bytes(patch_bytes, patch_len, ilen)) {
+            if (guest_write_gva(ttbr, rip_gva, patch_bytes, patch_len)) {
+                g_heal_count++;
+                decision = SURGEON_RES_PATCHED;
+                // EL2: the patched instruction sits at ELR_EL2; hv_guest_exit's
+                // ERET resumes it (no event-injection slot to clear, unlike x86).
+                kprintf("[RING -1 AI SURGEON] VERIFIED & APPLIED PATCH (%u B) -> ERET RESUME!\n", patch_len);
+            } else {
+                hv_snprintf(act, sizeof(act), "HALT_FOR_DUMP");
+                hv_snprintf(diag, sizeof(diag), "Failed to write guest physical page; halting safely.");
+                decision = SURGEON_RES_HALT_FOR_DUMP;
+            }
+        } else {
+            kprintf("[RING -1 AI SURGEON] SAFETY REJECT: invalid patch len=%u (expected %d) -> HALT_FOR_DUMP\n",
+                    patch_len, ilen);
+            hv_snprintf(act, sizeof(act), "HALT_FOR_DUMP");
+            decision = SURGEON_RES_HALT_FOR_DUMP;
+        }
+    } else if (hv_strncmp(act, "PASS_TO_LINUX", 13) == 0) {
+        hv_snprintf(act, sizeof(act), "PASS_TO_LINUX");
+        decision = SURGEON_RES_PASS_TO_LINUX;
+        kprintf("[RING -1 AI SURGEON] DECISION: PASS_TO_LINUX (delegating to guest kernel)\n");
+    } else {
+        hv_snprintf(act, sizeof(act), "HALT_FOR_DUMP");
+        decision = SURGEON_RES_HALT_FOR_DUMP;
+        kprintf("[RING -1 AI SURGEON] DECISION: HALT_FOR_DUMP (unsafe state — freezing guest!)\n");
+    }
+    kprintf("====================================================================\n");
+
+    g_last.valid = true;
+    g_last.event_num = g_event_count;
+    hv_snprintf(g_last.fault_name, sizeof(g_last.fault_name), "%s", fname);
+    g_last.cpl = 0;                       // EL1 guest
+    g_last.cr2 = far;
+    g_last.rip_gva = rip_gva;
+    g_last.rip_gpa = rip_gpa;
+    hv_memcpy(g_last.orig_bytes, orig_bytes, (size_t)ilen);
+    g_last.insn_len = (uint8_t)ilen;
+    hv_memcpy(g_last.patch_bytes, patch_bytes, patch_len);
+    g_last.patch_len = patch_len;
+    hv_snprintf(g_last.action, sizeof(g_last.action), "%s", act);
+    hv_snprintf(g_last.diagnosis, sizeof(g_last.diagnosis), "%s", diag);
+    g_last.elapsed_ms = elapsed_ms;
+    g_last.gen_toks = (uint32_t)gtok;
+
+    surgeon_redraw_hud();
+    return decision;
+}
+#endif
