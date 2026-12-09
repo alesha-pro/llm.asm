@@ -67,6 +67,7 @@ k_p_apps_pre:    db `/apps/`,0
 k_jk_stream:     db `stream`,0
 k_jk_max_tokens: db `max_tokens`,0
 k_jk_max_comp:   db `max_completion_tokens`,0
+k_jk_reasoning:  db `reasoning_effort`,0
 k_jk_messages:   db `messages`,0
 k_jk_role:       db `role`,0
 k_jk_content:    db `content`,0
