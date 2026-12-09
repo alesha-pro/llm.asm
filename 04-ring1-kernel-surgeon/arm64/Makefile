@@ -9,7 +9,7 @@ CC      := aarch64-linux-gnu-gcc
 CFLAGS  := -ffreestanding -nostdlib -Wall -march=$(MARCH) -I../hv
 
 .PHONY: all qemu-run run verify verify-m2 verify-m3 qemu-run-el2 \
-	qemu-run-smp verify-smp test-serial clean
+	qemu-run-smp verify-smp test-serial test-boot-helpers clean
 all: kernel.elf
 
 boot.o: boot.S linker.ld
@@ -61,5 +61,16 @@ test-serial:
 	$(LD) -T linker.ld -o test_serial.elf serial.o test_serial.o test_serial_start.o
 	@out="$$(timeout 15 qemu-system-aarch64 -M virt -cpu $(QEMU_CPU) -m 512M -nographic -kernel test_serial.elf 2>&1)"; printf '%s\n' "$$out" | grep -E 'hv-serial|hex=|str='; printf '%s\n' "$$out" | grep -q '\[hv-serial\] DONE' && echo 'test-serial: PASS -- PL011 serial + kprintf(%x/%d/%u/%s/%5d) + hv_strlen/hv_strcmp verified' || { echo 'test-serial: FAIL'; exit 1; }
 
+# m123: ARM64 boot-helper layer runtime test (read_tsc / flush_host_tlb /
+# enable_avx2_cpu).  Builds boot_helpers.c + the serial console + a bare-metal
+# C test, runs under qemu, checks for PASS.  enable_avx2_cpu is exercised from
+# a COLD FP state (the entry stub does not pre-enable FP), so the CPACR_EL1.FPEN
+# write is a real test rather than a no-op.
+test-boot-helpers:
+	$(CC) $(CFLAGS) -c ../hv/serial.c ../hv/boot_helpers.c ../hv/test_boot_helpers.c
+	$(AS) $(ASFLAGS) ../hv/test_boot_helpers_start.S -o test_boot_helpers_start.o
+	$(LD) -T linker.ld -o test_boot_helpers.elf serial.o boot_helpers.o test_boot_helpers.o test_boot_helpers_start.o
+	@out="$$(timeout 15 qemu-system-aarch64 -M virt -cpu $(QEMU_CPU) -m 512M -nographic -kernel test_boot_helpers.elf 2>&1)"; printf '%s\n' "$$out" | grep -E 'boot-helpers|enable_avx2|read_tsc|flush_host'; printf '%s\n' "$$out" | grep -q '\[boot-helpers\] PASS' && echo 'test-boot-helpers: PASS -- read_tsc(CNTVCT_EL0)/flush_host_tlb(TLBI)/enable_avx2_cpu(CPACR_EL1) verified' || { echo 'test-boot-helpers: FAIL'; exit 1; }
+
 clean:
-	rm -f *.o kernel.elf test_serial.elf
+	rm -f *.o kernel.elf test_serial.elf test_boot_helpers.elf

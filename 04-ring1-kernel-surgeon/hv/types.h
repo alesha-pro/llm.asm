@@ -45,3 +45,8 @@ extern uint64_t read_tsc(void);
 extern void cpuid_raw(uint32_t leaf, uint32_t subleaf,
                       uint32_t *a, uint32_t *b, uint32_t *c, uint32_t *d);
 extern void flush_host_tlb(void);
+/* m123: general FP/SIMD enable (x86 CR0/CR4/XCR0 -> AArch64 CPACR_EL1.FPEN).
+ * Lives here, not only in smp.h, because the ARM64 boot-helper test and any
+ * non-SMP caller need it; smp.h re-declares it for the x86 SSE-state group
+ * (xsave/xrstor/xcr0) and the duplicate identical declaration is harmless. */
+extern void enable_avx2_cpu(void);
