@@ -4,6 +4,8 @@
 #include "smp.h"
 #include "linux_boot.h"
 
+#if defined(__x86_64__)
+/* x86-64: the AMD-SVM hypervisor core (VMCB, VMRUN, NPT). */
 static Vmcb    g_guest_vmcb __attribute__((aligned(4096)));
 static Vmcb    g_host_vmcb  __attribute__((aligned(4096)));
 static uint8_t g_hsave[4096] __attribute__((aligned(4096)));
@@ -309,3 +311,109 @@ void hv_main(uint64_t magic, uint64_t mbi_addr) {
     kprintf("[HV] Hypervisor halted cleanly (heals=%u l1_cores=%d llm_ready=%d pf_pass=%lu).\n",
             surgeon_get_heal_count(), r1_smp_num_cpus(), surgeon_llm_is_ready() ? 1 : 0, pf_reinjected);
 }
+#endif
+
+#if defined(__aarch64__)
+/* =====================================================================
+ * m134: ARM64 EL2 hypervisor.  The x86 original is a bare-metal Type-1
+ * AMD-SVM hypervisor: Linux runs at Ring 0 while #VMEXIT traps into the
+ * hypervisor at Ring -1 (the VMRUN loop dispatches VMEXIT codes).  The ARM64
+ * counterpart: the guest runs at EL1, traps to EL2 via the el2_sync vector
+ * (boot.S), which saves the GP frame + trap registers and calls hv_guest_exit
+ * -- the C dispatcher replacing the VMRUN loop.  Surgeon/LLM/NPT/SMP state is
+ * the same (surgeon.c/npt.c/smp.c are arch-split); only trap plumbing is
+ * EL2-specific.
+ * ===================================================================== */
+
+void hv_main(uint64_t dtb_addr, uint64_t image_addr, uint32_t image_size) {
+    serial_init();
+    kprintf("\n====================================================================\n");
+    kprintf("  RING -1 KERNEL SURGEON (ARM64 EL2 Hypervisor + MiniCPM5-2B)\n");
+    kprintf("====================================================================\n");
+
+    BootAssets assets;
+    hv_memset(&assets, 0, sizeof(assets));
+    if (!linux_boot_init(dtb_addr, image_addr, image_size, &assets)) {
+        kprintf("[HV] FATAL: linux_boot_init failed!\n");
+        return;
+    }
+
+    uint64_t fb_size = (uint64_t)assets.fb.pitch * assets.fb.height;
+    if (assets.fb.addr != 0) host_ensure_mapped(assets.fb.addr, fb_size);
+    fb_init(&assets.fb);
+    assets.fb = g_fb;
+
+    int n_cores = r1_smp_init(24);
+    bool llm_ok = surgeon_llm_init();
+    fb_draw_boot_banner(n_cores, llm_ok);
+
+    /* Guest stage-2 (the NPT counterpart): npt_init builds the L1->L2 identity
+     * table with HV_ARENA/LLM_ARENA punched out.  Point VTTBR_EL2 at it (the
+     * boot.S M4 table is the hypervisor's own; this one is the guest's). */
+    uint64_t npt_root = npt_init(g_fb.addr, fb_size);
+    __asm__ volatile("msr VTTBR_EL2, %0" :: "r"(npt_root));
+    kprintf("[EL2] stage-2 ready @ 0x%lx (guest stage-2, arenas isolated)\n", npt_root);
+
+    LinuxGuestInit guest_init;
+    if (!linux_prepare_guest(&assets, &guest_init)) {
+        kprintf("[HV] FATAL: linux_prepare_guest failed!\n");
+        return;
+    }
+
+    kprintf("[EL2] Entering guest -> Linux @ entry=0x%lx dtb=0x%lx sp=0x%lx\n",
+            guest_init.entry, guest_init.dtb_addr, guest_init.guest_sp);
+
+    /* ERET to the guest at EL1 (boot.S): ELR_EL2=entry, SP_EL1=sp, x0=dtb.
+     * Does not return until the guest halts the hypervisor. */
+    el2_enter_guest(guest_init.entry, guest_init.dtb_addr, guest_init.guest_sp);
+
+    kprintf("[HV] Hypervisor halted cleanly (heals=%u l1_cores=%d llm_ready=%d).\n",
+            surgeon_get_heal_count(), r1_smp_num_cpus(), surgeon_llm_is_ready() ? 1 : 0);
+}
+
+bool hv_guest_exit(El2GuestGp *gp, El2TrapInfo *trap) {
+    uint32_t ec = ESR_EC(trap->esr);
+    uint64_t iss = trap->esr & 0x1FFFFFFULL;
+    uint64_t far = trap->far;
+
+    /* Instruction/data abort -> the AI surgeon (the x86 #PF/#DE/#UD path). */
+    if (ec == EC_DATA_ABORT_LO || ec == EC_INST_ABORT_LO) {
+        SurgeonResult r = surgeon_handle_fault(trap, gp, ec, iss, far);
+        if (r == SURGEON_RES_HALT_FOR_DUMP) {
+            kprintf("[RING -1] HALT_FOR_DUMP EXECUTED — GUEST FROZEN SAFELY!\n");
+            return true;
+        }
+        return false;   /* PATCHED / PASS_TO_LINUX: ERET resumes the guest */
+    }
+
+    /* HVC/SVC -> hypercall (the x86 VMMCALL path). */
+    if (ec == EC_HVC_LO || ec == EC_SVC_LO) {
+        uint64_t cmd = gp->x[0];
+        if (cmd == 0x53555247ULL) {            // SURG: status
+            gp->x[0] = 0x4F4B5F52494E4731ULL;  // "RING1_OK"
+            gp->x[1] = surgeon_get_heal_count();
+            gp->x[2] = (uint64_t)r1_smp_num_cpus();
+            gp->x[3] = surgeon_llm_is_ready() ? 1ULL : 0ULL;
+            kprintf("[HVC] Status: heals=%u l1_cores=%d llm_ready=%d\n",
+                    surgeon_get_heal_count(), r1_smp_num_cpus(), surgeon_llm_is_ready() ? 1 : 0);
+        } else if (cmd == 0x53555248ULL) {     // SURH: redraw HUD
+            surgeon_redraw_hud();
+            gp->x[0] = 0;
+        } else if (cmd == 0x53555249ULL) {     // SURI: set hint
+            R1ContextHint h;
+            if (guest_read_gva(guest_kernel_ttbr(), gp->x[1], &h, sizeof(h))) {
+                surgeon_set_hint(&h);
+                gp->x[0] = 0;
+            } else {
+                gp->x[0] = 1;
+            }
+        }
+        trap->pc += 4;   // HVC/SVC is 4 bytes; boot.S writes this back to ELR_EL2
+        return false;
+    }
+
+    kprintf("[EL2] Unhandled guest trap ec=0x%02x esr=0x%lx far=0x%lx pc=0x%lx\n",
+            ec, trap->esr, far, trap->pc);
+    return true;   // halt on unhandled
+}
+#endif

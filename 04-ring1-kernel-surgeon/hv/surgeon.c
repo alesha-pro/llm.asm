@@ -440,12 +440,6 @@ SurgeonResult surgeon_handle_fault(Vmcb *vmcb, GuestRegs *regs, uint32_t vector,
  * r1_llm_generate's NEON matmul clobbers v0-v31, so the FP bank is saved and
  * restored around it -- the ARM64 analogue of x86 xsave/xrstor around the LLM. */
 
-static inline uint64_t guest_kernel_ttbr(void) {
-    uint64_t v;
-    __asm__ volatile("mrs %0, TTBR1_EL1" : "=r"(v));
-    return v;
-}
-
 static void arm64_fp_save(void *buf) {
     __asm__ volatile(
         "stp q0,  q1,  [%0, #0]\n"     "stp q2,  q3,  [%0, #32]\n"

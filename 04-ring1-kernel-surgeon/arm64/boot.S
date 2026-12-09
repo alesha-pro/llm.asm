@@ -417,9 +417,16 @@ el2_sync:
     and     x0, x0, #0xF
     cmp     x0, #5
     b.ne    .sync_el2_trap
-    /* Guest #VMEXIT: the guest wrote 'G' then trapped; print its banner
-     * on its behalf, then reclaim control at EL2 instead of returning —
-     * the post-exit decision a hypervisor makes. */
+    /* Guest trap: real guest (el2_enter_guest armed el2_guest_active) or the
+     * milestone-3 boot-proof guest?  Boot-proof reclaims at EL2; the real
+     * guest dispatches to hv_guest_exit (the C VMRUN-loop dispatcher). */
+    adrp    x0, el2_guest_active
+    add     x0, x0, :lo12:el2_guest_active
+    ldr     x0, [x0]
+    cbnz    x0, .sync_guest_dispatch
+    /* Boot-proof guest #VMEXIT: the guest wrote 'G' then trapped; print its
+     * banner on its behalf, then reclaim control at EL2 instead of returning
+     * — the post-exit decision a hypervisor makes. */
     adrp    x0, m_guest_hello
     add     x0, x0, :lo12:m_guest_hello
     bl      write_cstr
@@ -429,6 +436,138 @@ el2_sync:
     ldr     x0, =hypervisor_post_guest
     msr     ELR_EL2, x0
     mov     x0, #0x3C9                /* SPSR_EL2: EL2h + DAIF masked */
+    msr     SPSR_EL2, x0
+    eret
+
+/* ----- Real-guest trap dispatch (m135): save the EL1 guest's full state,
+ * call hv_guest_exit (the C dispatcher replacing the x86 VMRUN loop), then
+ * ERET back to the guest (resume) or to hv_main (halt).  Frame layout
+ * mirrors the x86 VMCB save area: El2GuestGp.x[0..30]+sp <-> GuestRegs,
+ * El2TrapInfo <-> the exit-code/info triple.  The FP bank (v0-v31) is saved
+ * too: surgeon.c wraps r1_llm_generate in arm64_fp_save/restore, but kprintf's
+ * variadic prologue and NEON struct copies in the fault path can touch
+ * v8-v31 outside that wrap, so the vector handler owns the bank. ----- */
+.sync_guest_dispatch:
+    /* --- Save guest GP frame (x0-x30 + SP_EL1) into El2GuestGp --- */
+    str     x30, [sp, #-16]!           /* park guest x30 (x30 is the base) */
+    adrp    x30, el2_guest_gp
+    add     x30, x30, :lo12:el2_guest_gp
+    stp     x0, x1, [x30, #0]
+    stp     x2, x3, [x30, #16]
+    stp     x4, x5, [x30, #32]
+    stp     x6, x7, [x30, #48]
+    str     x8, [x30, #64]
+    str     x9, [x30, #72]
+    stp     x10, x11, [x30, #80]
+    stp     x12, x13, [x30, #96]
+    stp     x14, x15, [x30, #112]
+    stp     x16, x17, [x30, #128]
+    stp     x18, x19, [x30, #144]
+    stp     x20, x21, [x30, #160]
+    stp     x22, x23, [x30, #176]
+    stp     x24, x25, [x30, #192]
+    stp     x26, x27, [x30, #208]
+    stp     x28, x29, [x30, #224]
+    mrs     x1, SP_EL1                 /* guest kernel stack */
+    str     x1, [x30, #248]
+    ldr     x1, [sp], #16              /* guest x30 */
+    str     x1, [x30, #240]
+    /* --- Save guest FP bank (v0-v31) --- */
+    adrp    x0, el2_guest_fp
+    add     x0, x0, :lo12:el2_guest_fp
+    stp     q0, q1, [x0, #0]
+    stp     q2, q3, [x0, #32]
+    stp     q4, q5, [x0, #64]
+    stp     q6, q7, [x0, #96]
+    stp     q8, q9, [x0, #128]
+    stp     q10, q11, [x0, #160]
+    stp     q12, q13, [x0, #192]
+    stp     q14, q15, [x0, #224]
+    stp     q16, q17, [x0, #256]
+    stp     q18, q19, [x0, #288]
+    stp     q20, q21, [x0, #320]
+    stp     q22, q23, [x0, #352]
+    stp     q24, q25, [x0, #384]
+    stp     q26, q27, [x0, #416]
+    stp     q28, q29, [x0, #448]
+    stp     q30, q31, [x0, #480]
+    /* --- Save trap registers into El2TrapInfo --- */
+    adrp    x0, el2_trap_info
+    add     x0, x0, :lo12:el2_trap_info
+    mrs     x1, ELR_EL2
+    str     x1, [x0, #0]               /* pc */
+    mrs     x1, ESR_EL2
+    str     x1, [x0, #8]               /* esr */
+    mrs     x1, FAR_EL2
+    str     x1, [x0, #16]              /* far */
+    mrs     x1, SPSR_EL2
+    str     x1, [x0, #24]              /* spsr */
+    /* --- hv_guest_exit(gp, trap) -> bool (true = halt) --- */
+    adrp    x0, el2_guest_gp
+    add     x0, x0, :lo12:el2_guest_gp
+    adrp    x1, el2_trap_info
+    add     x1, x1, :lo12:el2_trap_info
+    bl      hv_guest_exit
+    cbnz    w0, .sync_guest_halt       /* true -> halt: back to hv_main */
+    /* --- Resume: restore FP bank, then GP frame, then ERET to guest --- */
+    adrp    x0, el2_guest_fp
+    add     x0, x0, :lo12:el2_guest_fp
+    ldp     q0, q1, [x0, #0]
+    ldp     q2, q3, [x0, #32]
+    ldp     q4, q5, [x0, #64]
+    ldp     q6, q7, [x0, #96]
+    ldp     q8, q9, [x0, #128]
+    ldp     q10, q11, [x0, #160]
+    ldp     q12, q13, [x0, #192]
+    ldp     q14, q15, [x0, #224]
+    ldp     q16, q17, [x0, #256]
+    ldp     q18, q19, [x0, #288]
+    ldp     q20, q21, [x0, #320]
+    ldp     q22, q23, [x0, #352]
+    ldp     q24, q25, [x0, #384]
+    ldp     q26, q27, [x0, #416]
+    ldp     q28, q29, [x0, #448]
+    ldp     q30, q31, [x0, #480]
+    adrp    x30, el2_guest_gp
+    add     x30, x30, :lo12:el2_guest_gp
+    ldp     x0, x1, [x30, #0]
+    ldp     x2, x3, [x30, #16]
+    ldp     x4, x5, [x30, #32]
+    ldp     x6, x7, [x30, #48]
+    ldr     x8, [x30, #64]
+    ldr     x9, [x30, #72]
+    ldp     x10, x11, [x30, #80]
+    ldp     x12, x13, [x30, #96]
+    ldp     x14, x15, [x30, #112]
+    ldp     x16, x17, [x30, #128]
+    ldp     x18, x19, [x30, #144]
+    ldp     x20, x21, [x30, #160]
+    ldp     x22, x23, [x30, #176]
+    ldp     x24, x25, [x30, #192]
+    ldp     x26, x27, [x30, #208]
+    ldp     x28, x29, [x30, #224]
+    ldr     x30, [x30, #248]           /* guest SP_EL1 */
+    msr     SP_EL1, x30
+    adrp    x30, el2_guest_gp          /* reload base for the x30 slot */
+    add     x30, x30, :lo12:el2_guest_gp
+    ldr     x30, [x30, #240]           /* guest x30 */
+    /* ELR_EL2 = trap->pc (hv_guest_exit may have advanced it for HVC/SVC),
+     * SPSR_EL2 = trap->spsr, then ERET back to the guest. */
+    adrp    x0, el2_trap_info
+    add     x0, x0, :lo12:el2_trap_info
+    ldr     x1, [x0, #0]
+    msr     ELR_EL2, x1
+    ldr     x1, [x0, #24]
+    msr     SPSR_EL2, x1
+    eret
+.sync_guest_halt:
+    /* hv_guest_exit returned true: ERET to hv_main's continuation (the
+     * address el2_enter_guest stashed).  EL2h + DAIF masked. */
+    adrp    x0, el2_guest_return
+    add     x0, x0, :lo12:el2_guest_return
+    ldr     x0, [x0]
+    msr     ELR_EL2, x0
+    mov     x0, #0x3C9                 /* SPSR_EL2: EL2h + DAIF masked */
     msr     SPSR_EL2, x0
     eret
 .sync_el2_trap:
@@ -482,6 +621,45 @@ guest_main:
     hvc     #0                        /* #VMEXIT -> el2_sync reclaims */
     b       .                         /* unreachable unless the handler
                                        * returns to guest+4 */
+
+/* ----- el2_enter_guest (m135): the VMRUN analogue — enter the guest at
+ * EL1.  x0 = entry PC, x1 = dtb (guest x0), x2 = guest SP_EL1.  Stashes the
+ * BL return address for the halt path, arms el2_guest_active so el2_sync
+ * dispatches to hv_guest_exit instead of the boot-proof reclaim, then ERETs.
+ * Does not return: the guest traps to el2_sync, which resumes it (ERET back)
+ * or halts (ERET to the stashed address -> hv_main continues after its
+ * el2_enter_guest call).  SP_EL1 write from EL2 is KVM-proven (hyp/sysreg-
+ * sr.h read/write sysreg sp_el1 around guest entry/exit). ----- */
+    .globl  el2_enter_guest
+    .type   el2_enter_guest, %function
+el2_enter_guest:
+    adrp    x3, el2_guest_return
+    add     x3, x3, :lo12:el2_guest_return
+    str     x30, [x3]                  /* halt return address (into hv_main) */
+    adrp    x3, el2_guest_active
+    add     x3, x3, :lo12:el2_guest_active
+    mov     w4, #1
+    str     w4, [x3]                   /* arm the real-guest dispatch path */
+    msr     ELR_EL2, x0                /* guest entry PC */
+    mov     x0, #0x3C5                 /* SPSR_EL2: EL1h + DAIF masked */
+    msr     SPSR_EL2, x0
+    msr     SP_EL1, x2                 /* guest kernel stack */
+    mov     x0, x1                     /* x0 = dtb (Linux boot protocol) */
+    mov     x1, xzr
+    mov     x2, xzr
+    mov     x3, xzr
+    eret                               /* -> guest at EL1 */
+    .size   el2_enter_guest, . - el2_enter_guest
+
+/* Weak stub so kernel.elf (boot.o only) links before the hv/ C layer is
+ * wired into the kernel image; the real hv_guest_exit (hv/main.c) overrides
+ * it at link time once main.o joins the build. */
+    .weak   hv_guest_exit
+    .type   hv_guest_exit, %function
+hv_guest_exit:
+    mov     w0, #0                     /* false = resume */
+    ret
+    .size   hv_guest_exit, . - hv_guest_exit
 
 el2_panic:
     adrp    x0, m_panic
@@ -589,6 +767,13 @@ probe_done:   .quad 0                  /* primary->secondary handshake: set
                                         * after the CPU_ON sweep so the
                                         * secondary prints after the primary's
                                         * statuses (no UART interleave) */
+    .align 4
+el2_guest_active: .quad 0              /* m135: 1 once el2_enter_guest arms
+                                        * the real-guest dispatch path; el2_sync
+                                        * branches on it (boot-proof guest = 0) */
+el2_guest_return: .quad 0              /* m135: el2_enter_guest's BL return
+                                        * address — the ERET target when
+                                        * hv_guest_exit returns true (halt) */
 
     .section .bss
     .align 4
@@ -596,6 +781,16 @@ sec_stack:    .space 4096               /* secondary CPU EL2 stack */
 bss_start:
     .space  16384                     /* 16 KiB EL2 stack */
 stack_top:
+    /* m135: EL2 guest trap frames — El2GuestGp (x[31]+sp, 256 B), the guest
+     * FP bank (v0-v31, 512 B), El2TrapInfo (pc/esr/far/spsr, 32 B).  Written
+     * by the el2_sync guest vector, read by hv_guest_exit / the resume path.
+     * Placed ABOVE the 16 KiB EL2 stack (SP starts at stack_top and grows
+     * down) so the stack can never clobber them; inside [bss_start,bss_end)
+     * so the _start zeroing loop clears them. */
+    .align 4
+el2_guest_gp:    .space 256
+el2_guest_fp:    .space 512
+el2_trap_info:   .space 32
 bss_end:
 
     /* M4: stage-2 (NPT) L1 identity block table — NOBITS, built at runtime

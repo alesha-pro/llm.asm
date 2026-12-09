@@ -214,6 +214,22 @@ typedef struct {
     uint64_t spsr;  /* SPSR_EL2 -- guest PSTATE              */
 } El2TrapInfo;
 
+/* The guest kernel's TTBR1_EL1 (stage-1 base for the EL1&0 regime).  EL2 can
+ * read it directly -- the guest context is preserved across the trap.  Needed by
+ * the surgeon (GVA->GPA walks, surgeon.c) and hv_guest_exit (the SURI hint
+ * read, main.c). */
+static inline uint64_t guest_kernel_ttbr(void) {
+    uint64_t v;
+    __asm__ volatile("mrs %0, TTBR1_EL1" : "=r"(v));
+    return v;
+}
+
+/* EL2 guest entry/exit.  boot.S el2_enter_guest sets up ELR_EL2/SPSR_EL2/SP_EL1
+ * + x0=dtb and ERETs to the guest at EL1; main.c hv_guest_exit is the per-trap C
+ * dispatcher the el2_sync guest vector calls (the x86 VMRUN-loop analogue). */
+void el2_enter_guest(uint64_t entry, uint64_t dtb, uint64_t sp);
+bool hv_guest_exit(El2GuestGp *gp, El2TrapInfo *trap);
+
 #endif  /* __aarch64__: EL2 trap info + guest GP frame */
 
 // Surgeon Patch Engine (Stage 1 deterministic -> Stage 2 LLM hook).
