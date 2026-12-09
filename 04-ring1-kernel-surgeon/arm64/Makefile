@@ -9,7 +9,7 @@ CC      := aarch64-linux-gnu-gcc
 CFLAGS  := -ffreestanding -nostdlib -Wall -march=$(MARCH) -I../hv
 
 .PHONY: all qemu-run run verify verify-m2 verify-m3 qemu-run-el2 \
-	qemu-run-smp verify-smp test-serial test-boot-helpers test-smp test-npt clean
+	qemu-run-smp verify-smp test-serial test-boot-helpers test-smp test-npt test-fb clean
 all: kernel.elf
 
 boot.o: boot.S linker.ld
@@ -100,5 +100,18 @@ test-npt:
 	$(CC) -nostdlib -Wl,--build-id=none -T linker.ld -o test_npt.elf serial.o boot_helpers.o npt.o test_npt.o test_npt_start.o -lgcc
 	@out="$$(timeout 15 qemu-system-aarch64 -M virt -cpu $(QEMU_CPU) -m 512M -nographic -kernel test_npt.elf 2>&1)"; printf '%s\n' "$$out" | grep -E '\[npt\]|guest_|npt_init'; printf '%s\n' "$$out" | grep -q '\[npt\] PASS' && echo 'test-npt: PASS -- stage-1 L1->L2->L3 walk + guest_read/write_gva + stage-2 npt_init arena punch-out' || { echo 'test-npt: FAIL'; exit 1; }
 
+
+# m126: ARM64 framebuffer runtime test (fb.c).  fb.c is pure portable C (no
+# arch guards -- compiled clean for AArch64 with -Wall -Wextra UNCHANGED), so
+# this builds it with the serial console (hv_snprintf/hv_strcmp/kprintf) +
+# boot helpers (enable_avx2_cpu for kprintf FP prologue) + a bare-metal C test
+# that renders into a synthetic in-RAM framebuffer and checks pixels
+# bit-exactly against FONT_8X16.
+test-fb:
+	$(CC) $(CFLAGS) -c ../hv/fb.c ../hv/serial.c ../hv/boot_helpers.c ../hv/test_fb.c
+	$(AS) $(ASFLAGS) ../hv/test_fb_start.S -o test_fb_start.o
+	$(CC) -nostdlib -Wl,--build-id=none -T linker.ld -o test_fb.elf fb.o serial.o boot_helpers.o test_fb.o test_fb_start.o -lgcc
+	@out="$$(timeout 15 qemu-system-aarch64 -M virt -cpu $(QEMU_CPU) -m 512M -nographic -kernel test_fb.elf 2>&1)"; printf '%s\n' "$$out" | grep -E '\[fb\]|^  fb_'; printf '%s\n' "$$out" | grep -q '\[fb\] PASS' && echo 'test-fb: PASS -- fb_init defaults + fb_put_pixel/bounds clip + fb_fill_rect + fb_draw_border + FONT_8X16 glyph/str bit-exact' || { echo 'test-fb: FAIL'; exit 1; }
+
 clean:
-	rm -f *.o kernel.elf test_serial.elf test_boot_helpers.elf test_smp.elf test_npt.elf
+	rm -f *.o kernel.elf test_serial.elf test_boot_helpers.elf test_smp.elf test_npt.elf test_fb.elf
