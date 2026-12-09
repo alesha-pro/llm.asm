@@ -9,7 +9,7 @@ CC      := aarch64-linux-gnu-gcc
 CFLAGS  := -ffreestanding -nostdlib -Wall -march=$(MARCH) -I../hv
 
 .PHONY: all qemu-run run verify verify-m2 verify-m3 qemu-run-el2 \
-	qemu-run-smp verify-smp test-serial test-boot-helpers test-smp test-npt test-fb test-x86-decode clean
+	qemu-run-smp verify-smp test-serial test-boot-helpers test-smp test-npt test-fb test-x86-decode test-linux-boot clean
 all: kernel.elf
 
 boot.o: boot.S linker.ld
@@ -125,5 +125,17 @@ test-x86-decode:
 	$(CC) -nostdlib -Wl,--build-id=none -T linker.ld -o test_x86_decode.elf x86_decode.o serial.o boot_helpers.o test_x86_decode.o test_x86_decode_start.o -lgcc
 	@out="$$(timeout 15 qemu-system-aarch64 -M virt -cpu $(QEMU_CPU) -m 512M -nographic -kernel test_x86_decode.elf 2>&1)"; printf '%s\n' "$$out" | grep -E 'x86-decode|^  '; printf '%s\n' "$$out" | grep -q '\[x86-decode\] PASS' && echo 'test-x86-decode: PASS -- A64 fixed 4B length contract (window>=4 -> 4, else -1, content-independent)' || { echo 'test-x86-decode: FAIL'; exit 1; }
 
+# m128: ARM64 linux_boot rewrite test.  linux_boot.c (DTB /memory + Image
+# header parse, big-endian FDT walker) + the serial console + boot helpers,
+# with a real 64-byte guest Image header sample (hv/test_linux_boot_image.h,
+# generated from 05-ebpf-jev/testbed/vmlinuz).  The start stub saves qemu's x0
+# (DTB per booting.rst) for the real-DTB path; the synthetic-FDT round-trip
+# and the no-DTB fallback carry the test when x0 is absent.
+test-linux-boot:
+	$(CC) $(CFLAGS) -c ../hv/linux_boot.c ../hv/serial.c ../hv/boot_helpers.c ../hv/test_linux_boot.c
+	$(AS) $(ASFLAGS) ../hv/test_linux_boot_start.S -o test_linux_boot_start.o
+	$(CC) -nostdlib -Wl,--build-id=none -T linker.ld -o test_linux_boot.elf linux_boot.o serial.o boot_helpers.o test_linux_boot.o test_linux_boot_start.o -lgcc
+	@out="$$(timeout 15 qemu-system-aarch64 -M virt -cpu $(QEMU_CPU) -m 512M -nographic -kernel test_linux_boot.elf 2>&1)"; printf '%s\n' "$$out" | grep -E 'linux-boot|LBOOT|^  '; printf '%s\n' "$$out" | grep -q '\[linux-boot\] PASS' && echo 'test-linux-boot: PASS -- ARM64 Image header + DTB /memory parse + guest init contract (real vmlinuz sample)' || { echo 'test-linux-boot: FAIL'; exit 1; }
+
 clean:
-	rm -f *.o kernel.elf test_serial.elf test_boot_helpers.elf test_smp.elf test_npt.elf test_fb.elf test_x86_decode.elf
+	rm -f *.o kernel.elf test_serial.elf test_boot_helpers.elf test_smp.elf test_npt.elf test_fb.elf test_x86_decode.elf test_linux_boot.elf

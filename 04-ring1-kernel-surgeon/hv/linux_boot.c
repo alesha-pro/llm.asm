@@ -1,5 +1,9 @@
 #include "linux_boot.h"
 
+#if defined(__x86_64__)
+/* m128: x86-64 multiboot2 guest discovery -- the original flow, byte-identical
+ * under the guard (clang --target=x86_64 regression per retro #687). */
+
 #define HV_ARENA_START 0x00200000ULL
 #define HV_ARENA_END   0x00400000ULL
 
@@ -335,3 +339,207 @@ bool linux_prepare_guest(const BootAssets *assets, LinuxGuestInit *init_out) {
     init_out->guest_rsp        = GUEST_STACK_PA;
     return true;
 }
+
+#elif defined(__aarch64__)
+/* =====================================================================
+ * m128: ARM64 guest-boot assets -- DTB + kernel Image discovery.
+ *
+ * The x86 original discovers the guest via multiboot2.  ARM64 has no
+ * multiboot2: the caller (boot.S / future hv_main) supplies the DTB address
+ * (qemu -kernel passes it in x0, or a synthesized blob) and the guest Image
+ * address/size.  This file verifies the Image header, walks the DTB for
+ * /memory and /chosen initrd, and computes the guest initial state for
+ * ERET-to-EL1 entry.
+ *
+ * Image header (Documentation/arm64/booting.rst; little-endian on the wire):
+ *   0x00 "MZ" (PE/EFI header) or code0;  0x08 text_offset (u32);
+ *   0x10 image_size (u64);  0x18 flags (u64);  0x38 magic "ARM\x64" (u32).
+ * Entry (qemu in_asm trace on the real 05 vmlinuz): ERET to image_base + 0 --
+ * the MZ bytes decode as ccmp and fall through to a branch at offset 4 into
+ * the kernel entry stub.  DTB is big-endian (fdt spec); x0=dtb, x1-x3=0.
+ * ===================================================================== */
+
+#define FDT_MAGIC        0xD00DFEEDU
+#define FDT_BEGIN_NODE   0x1U
+#define FDT_END_NODE     0x2U
+#define FDT_PROP         0x3U
+#define FDT_NOP          0x4U
+#define FDT_END          0x9U
+
+#define ARM64_IMG_MAGIC  0x644D5241U   /* "ARM\x64" at Image offset 0x38 */
+
+/* Fallback RAM map when no usable DTB /memory: qemu -M virt DRAM. */
+#define ARM64_RAM_BASE   0x40000000ULL
+#define ARM64_RAM_SIZE   0x20000000ULL /* 512 MiB (matches the test -m 512M) */
+
+/* DTB fields are big-endian; the host is little-endian. */
+static uint32_t fdt_rd32(const void *p) {
+    uint32_t v; hv_memcpy(&v, p, 4); return __builtin_bswap32(v);
+}
+static uint64_t fdt_rd64(const void *p) {
+    uint64_t v; hv_memcpy(&v, p, 8); return __builtin_bswap64(v);
+}
+
+/* Walk the DTB struct block; fill mmap (/memory reg) + initrd (/chosen).
+ * True = structurally valid (magic ok, walked to FDT_END); a valid DTB with
+ * no /memory leaves mmap_count == 0 and the caller falls back.  Cell widths
+ * come from the root node's #address-cells/#size-cells (default 2/2, what
+ * qemu virt and the test's synthetic DTB both use). */
+static bool fdt_scan(uint64_t dtb, BootAssets *out) {
+    const uint8_t *b = (const uint8_t *)(uintptr_t)dtb;
+    uint32_t magic = fdt_rd32(b);
+    if (magic != FDT_MAGIC) {
+        kprintf("[LBOOT] DTB bad magic 0x%08x at 0x%lx\n", magic, dtb);
+        return false;
+    }
+    uint32_t totalsize = fdt_rd32(b + 0x04);
+    uint32_t off_str   = fdt_rd32(b + 0x0C);
+    uint32_t sz_struct = fdt_rd32(b + 0x24);
+    if (totalsize < 40 || sz_struct == 0 || off_str == 0) {
+        kprintf("[LBOOT] DTB bad sizes (total=%u struct=%u strings=%u)\n",
+                totalsize, sz_struct, off_str);
+        return false;
+    }
+    const uint8_t *st   = b + fdt_rd32(b + 0x08);
+    const uint8_t *send = st + sz_struct;
+    const uint8_t *strs = b + off_str;
+
+    uint32_t depth = 0, acells = 2, scells = 2;
+    bool at_root = false, at_memory = false, at_chosen = false;
+
+    const uint8_t *p = st;
+    while (p + 4 <= send) {
+        uint32_t tok = fdt_rd32(p); p += 4;
+        if (tok == FDT_BEGIN_NODE) {
+            const char *name = (const char *)p;
+            size_t nlen = hv_strlen(name);
+            p += (uint32_t)((nlen + 1 + 3) & ~3U);            /* NUL + 4-align */
+            depth++;
+            at_root   = (depth == 1 && name[0] == '\0');      /* root node: "" */
+            at_memory = (depth == 2 && hv_strcmp(name, "memory") == 0);
+            at_chosen = (depth == 2 && hv_strcmp(name, "chosen") == 0);
+        } else if (tok == FDT_END_NODE) {
+            if (depth > 0) depth--;
+            at_root = at_memory = at_chosen = false;
+        } else if (tok == FDT_PROP) {
+            if (p + 8 > send) break;
+            uint32_t plen = fdt_rd32(p);
+            uint32_t poff = fdt_rd32(p + 4);
+            p += 8;
+            const char *pname = (const char *)(strs + poff);
+            if (at_root && hv_strcmp(pname, "#address-cells") == 0 && plen >= 4) {
+                acells = fdt_rd32(p);
+            } else if (at_root && hv_strcmp(pname, "#size-cells") == 0 && plen >= 4) {
+                scells = fdt_rd32(p);
+            } else if (at_memory && hv_strcmp(pname, "reg") == 0) {
+                uint32_t stride = (acells + scells) * 4;
+                for (uint32_t o = 0; stride && o + stride <= plen &&
+                                 out->mmap_count < 64; o += stride) {
+                    uint64_t addr = 0, len = 0;
+                    for (uint32_t c = 0; c < acells; c++)
+                        addr = (addr << 32) | fdt_rd32(p + o + c * 4);
+                    for (uint32_t c = 0; c < scells; c++)
+                        len = (len << 32) | fdt_rd32(p + o + acells * 4 + c * 4);
+                    out->mmap[out->mmap_count].addr = addr;
+                    out->mmap[out->mmap_count].len  = len;
+                    out->mmap[out->mmap_count].type = 1;      /* available */
+                    out->mmap_count++;
+                }
+            } else if (at_chosen && hv_strcmp(pname, "linux,initrd-start") == 0) {
+                out->initrd_addr = (plen >= 8) ? fdt_rd64(p) : fdt_rd32(p);
+            } else if (at_chosen && hv_strcmp(pname, "linux,initrd-end") == 0) {
+                uint64_t end = (plen >= 8) ? fdt_rd64(p) : fdt_rd32(p);
+                if (end >= out->initrd_addr)
+                    out->initrd_size = (uint32_t)(end - out->initrd_addr);
+            }
+            p += (plen + 3) & ~3U;
+        } else if (tok == FDT_END) {
+            return true;
+        } else if (tok == FDT_NOP) {
+            continue;
+        } else {
+            kprintf("[LBOOT] DTB unknown token 0x%x at struct+0x%lx\n",
+                    tok, (uint64_t)(p - st - 4));
+            return false;
+        }
+    }
+    kprintf("[LBOOT] DTB struct block ended without FDT_END\n");
+    return false;
+}
+
+bool linux_boot_init(uint64_t dtb_addr, uint64_t image_addr, uint32_t image_size,
+                     BootAssets *out) {
+    hv_memset(out, 0, sizeof(*out));
+    out->dtb_addr = dtb_addr;
+
+    /* 1. guest kernel Image: verify the header, record addr/size.
+     * image_size: caller-known size, or 0 to take it from the header
+     * (>= 64 readable bytes must exist at image_addr). */
+    if (image_addr == 0 || (image_size != 0 && image_size < 64)) {
+        kprintf("[LBOOT] ERROR: no guest Image (addr=0x%lx size=%u)\n",
+                image_addr, image_size);
+        return false;
+    }
+    const uint8_t *img = (const uint8_t *)(uintptr_t)image_addr;
+    uint32_t magic, text_offset;
+    uint64_t img_size, flags;
+    hv_memcpy(&magic,       img + 0x38, 4);      /* Image header is LE */
+    hv_memcpy(&text_offset, img + 0x08, 4);
+    hv_memcpy(&img_size,    img + 0x10, 8);
+    hv_memcpy(&flags,       img + 0x18, 8);
+    if (magic != ARM64_IMG_MAGIC) {
+        kprintf("[LBOOT] ERROR: bad Image magic 0x%08x (expected ARM\\x64)\n", magic);
+        return false;
+    }
+    bool pe = (img[0] == 'M' && img[1] == 'Z');
+    kprintf("[LBOOT] Image @0x%lx: %s text_offset=0x%x image_size=%lx flags=0x%lx\n",
+            image_addr, pe ? "PE" : "raw", text_offset, img_size, flags);
+    if (img_size != 0 && image_size != 0 && (uint64_t)image_size != img_size)
+        kprintf("[LBOOT] WARN: caller size %u != header image_size %lx\n",
+                image_size, img_size);
+    out->vmlinuz_addr = image_addr;
+    out->vmlinuz_size = image_size ? image_size : (uint32_t)img_size;
+
+    /* 2. memory map + initrd from the DTB (qemu-generated or synthesized). */
+    if (dtb_addr != 0)
+        fdt_scan(dtb_addr, out);
+
+    /* 3. fallback: no usable /memory -> qemu virt DRAM defaults. */
+    if (out->mmap_count == 0) {
+        kprintf("[LBOOT] WARN: no DTB /memory -- falling back to virt RAM "
+                "0x%lx+0x%lx\n", ARM64_RAM_BASE, ARM64_RAM_SIZE);
+        out->mmap[0].addr = ARM64_RAM_BASE;
+        out->mmap[0].len  = ARM64_RAM_SIZE;
+        out->mmap[0].type = 1;
+        out->mmap_count   = 1;
+    }
+    return true;
+}
+
+bool linux_prepare_guest(const BootAssets *assets, LinuxGuestInit *init_out) {
+    if (assets->vmlinuz_addr == 0) {
+        kprintf("[LBOOT] ERROR: linux_prepare_guest with no vmlinuz\n");
+        return false;
+    }
+    /* Entry: image base + 0 (code0).  MZ decodes as ccmp and falls through to
+     * the branch at offset 4 -> kernel entry stub (qemu in_asm proven).
+     * x0=dtb, x1-x3=0 per booting.rst; the guest head.S raises EL1 itself. */
+    init_out->entry    = assets->vmlinuz_addr;
+    init_out->dtb_addr = assets->dtb_addr;
+
+    /* Guest SP_EL1: top of the last RAM entry minus one page -- program-
+     * derived so it tracks any -m size.  The kernel leaves the entry stack
+     * early in head.S; the full-boot milestone verifies no memblock clash. */
+    if (assets->mmap_count > 0) {
+        uint32_t last = assets->mmap_count - 1;
+        init_out->guest_sp = assets->mmap[last].addr + assets->mmap[last].len
+                             - 0x10000ULL;
+    } else {
+        init_out->guest_sp = ARM64_RAM_BASE + ARM64_RAM_SIZE - 0x10000ULL;
+    }
+    kprintf("[LBOOT] guest ready: entry=0x%lx dtb=0x%lx sp=0x%lx (x1-x3=0)\n",
+            init_out->entry, init_out->dtb_addr, init_out->guest_sp);
+    return true;
+}
+
+#endif /* __x86_64__ multiboot2 / __aarch64__ DTB+Image */
