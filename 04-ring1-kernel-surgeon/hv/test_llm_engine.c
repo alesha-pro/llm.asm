@@ -82,9 +82,66 @@ static float    g_xn[64], g_wn[64], g_on[64], g_oref[64];
 static int g_dispatch_calls;
 static void test_dispatch(R1ParallelFn fn, void *ctx) { g_dispatch_calls++; fn(0, 1, ctx); }
 
+// m131 T15/T16: synthetic minimal model (R1SURG01 header + tdescs + byte-level
+// BPE vocab).  Tokenizer vocab: token 0="a", 1="b", 2="ab"; byte_to_tok maps
+// 'a'->0, 'b'->1; one merge rule (0,1)->2 rank 1.  Serves both the init test
+// (magic/pointer setup + 64-aligned arena carve + RoPE table) and the
+// tokenizer test (merge lookup + encode + decode).
+static uint8_t g_model[4096];
+static uint8_t g_arena[1 << 20];          // 1 MiB; r1_llm_init carves ~422 KiB
+
+static void build_test_model(void) {
+    hv_memset(g_model, 0, sizeof(g_model));
+    R1MHeader *h = (R1MHeader *)g_model;
+    hv_memcpy(h->magic, "R1SURG01", 8);
+    h->dim = 64; h->n_layers = 1; h->ffn_dim = 64;
+    h->n_heads = 1; h->n_kv_heads = 1; h->head_dim = 64;
+    h->vocab_size = 3; h->n_tensors = 1;
+    h->rms_eps = 1e-5f; h->rope_theta = 10000.0f;
+    h->merge_ht_cap = 64;
+    h->bos_id = 100; h->eos_id = 101; h->im_start_id = 102; h->im_end_id = 103;
+    h->think_start_id = 104; h->think_end_id = 105; h->nl_nl_id = 106;
+
+    size_t off = sizeof(R1MHeader);
+    off = (off + 7) & ~(size_t)7;             /* tdescs: u64 offset field */
+    h->tdesc_off = off; off += sizeof(R1MTensorDesc);
+    off = (off + 3) & ~(size_t)3;             /* byte_to_tok: u32 */
+    h->b2t_off = off;   off += 256 * sizeof(uint32_t);
+    off = (off + 3) & ~(size_t)3;             /* vocab_offs: u32 */
+    h->voffs_off = off; off += 4 * sizeof(uint32_t);
+    off = (off + 1) & ~(size_t)1;             /* vocab_lens: u16 */
+    h->vlens_off = off; off += 3 * sizeof(uint16_t);
+    off = (off + 3) & ~(size_t)3;             /* merge_ht: u32 fields */
+    h->merge_ht_off = off; off += 64 * sizeof(R1MMergeSlot);
+    h->vpool_off = off;  off += 4;            /* vocab_pool: bytes */
+    h->vpool_size = 4;
+
+    g_model[h->vpool_off + 0] = 'a';
+    g_model[h->vpool_off + 1] = 'b';
+    g_model[h->vpool_off + 2] = 'a';
+    g_model[h->vpool_off + 3] = 'b';
+
+    uint32_t *b2t = (uint32_t *)(g_model + h->b2t_off);
+    b2t[(uint8_t)'a'] = 0; b2t[(uint8_t)'b'] = 1;
+
+    uint32_t *voffs = (uint32_t *)(g_model + h->voffs_off);
+    voffs[0] = 0; voffs[1] = 1; voffs[2] = 2; voffs[3] = 4;
+    uint16_t *vlens = (uint16_t *)(g_model + h->vlens_off);
+    vlens[0] = 1; vlens[1] = 1; vlens[2] = 2;
+
+    R1MMergeSlot *ht = (R1MMergeSlot *)(g_model + h->merge_ht_off);
+    for (int i = 0; i < 64; i++) ht[i].rank = 0xFFFFFFFFU;       /* empty */
+    uint32_t idx = ((0u * 2654435761U) ^ (1u * 2246822519U)) & 63u;
+    ht[idx].left_id = 0; ht[idx].right_id = 1;
+    ht[idx].merged_id = 2; ht[idx].rank = 1;
+
+    R1MTensorDesc *td = (R1MTensorDesc *)(g_model + h->tdesc_off);
+    td[0].offset = 0; td[0].dtype = R1M_DTYPE_Q4K; td[0].nbytes = 144;
+}
+
 void test_llm_engine_main(void) {
     enable_avx2_cpu();
-    kprintf("[llm-engine] ARM64 kernel-layer + matmul test (m130)\n");
+    kprintf("[llm-engine] ARM64 kernel-layer + matmul + init/tokenizer test (m131)\n");
 
     // T1: fp16_to_fp32 golden table (Python-generated, exp classes covered)
     for (int i = 0; i < G_FP16_N; i++) {
@@ -387,6 +444,54 @@ void test_llm_engine_main(void) {
         CHECK(g_dispatch_calls == 1, "T14 dispatch calls %d want 1", g_dispatch_calls);
         { int bad = 0; for (int r = 0; r < M_ROWS; r++) if (out_a[r] != out_b[r]) bad++;
           CHECK(bad == 0, "T14 dispatch vs inline %d/%d mismatch", bad, M_ROWS); }
+    }
+
+    // T15-T16: r1_llm_init + byte-level BPE tokenizer (m131 portable C, now
+    // shared).  Synthetic minimal model (build_test_model): R1SURG01 header +
+    // tdescs + vocab (token 0="a", 1="b", 2="ab"; merge (0,1)->2 rank 1).
+    // Init verifies magic/pointer setup + 64-byte-aligned arena carve + RoPE
+    // pos-0 table; tokenizer verifies merge lookup + encode (with/without a
+    // merge rule) + piece decode.
+    build_test_model();
+    {   // T15: r1_llm_init
+        R1LlmState st;
+        bool ok = r1_llm_init(&st, g_model, g_arena, NULL);
+        CHECK(ok && st.ready, "T15 init ok+ready");
+        CHECK(st.hdr == (const R1MHeader *)g_model, "T15 hdr ptr");
+        CHECK(st.tdescs == (const R1MTensorDesc *)(g_model + ((R1MHeader *)g_model)->tdesc_off),
+              "T15 tdescs ptr");
+        CHECK(((uintptr_t)st.x & 63) == 0 && ((uintptr_t)st.k_cache & 63) == 0,
+              "T15 arena 64-aligned");
+        CHECK(st.k_cache && st.v_cache && st.x && st.logits && st.k_cache != st.v_cache,
+              "T15 buffers non-null distinct");
+        CHECK(st.rope_cos[0] == 1.0f && st.rope_sin[0] == 0.0f,
+              "T15 rope pos0 cos=1 sin=0");
+        ((R1MHeader *)g_model)->magic[0] = 'X';          // negative: bad magic
+        R1LlmState st2;
+        CHECK(r1_llm_init(&st2, g_model, g_arena, NULL) == false, "T15 bad magic false");
+        ((R1MHeader *)g_model)->magic[0] = 'R';          // restore
+    }
+    {   // T16: byte-level BPE tokenizer
+        build_test_model();                              // fresh (independent of T15)
+        R1LlmState st;
+        r1_llm_init(&st, g_model, g_arena, NULL);
+        uint32_t ids[16];
+        int n = bpe_encode_text(&st, "ab", ids, 16);     // merge (0,1)->2
+        CHECK(n == 1 && ids[0] == 2, "T16 encode 'ab'->[2] n=%d id=%u", n, n > 0 ? ids[0] : 0);
+        n = bpe_encode_text(&st, "a", ids, 16);          // single, no merge
+        CHECK(n == 1 && ids[0] == 0, "T16 encode 'a'->[0] n=%d", n);
+        n = bpe_encode_text(&st, "ba", ids, 16);         // (1,0) is not a rule -> [1,0]
+        CHECK(n == 2 && ids[0] == 1 && ids[1] == 0, "T16 encode 'ba'->[1,0] n=%d", n);
+        uint32_t mid, rk;
+        CHECK(bpe_lookup_merge(&st, 0, 1, &mid, &rk) && mid == 2 && rk == 1,
+              "T16 lookup (0,1) found");
+        CHECK(!bpe_lookup_merge(&st, 1, 0, &mid, &rk), "T16 lookup (1,0) absent");
+        char buf[8];
+        int dl = r1_llm_decode_piece(&st, 2, buf, sizeof(buf));
+        CHECK(dl == 2 && buf[0] == 'a' && buf[1] == 'b' && buf[2] == '\0',
+              "T16 decode 2 -> 'ab' dl=%d", dl);
+        dl = r1_llm_decode_piece(&st, 0, buf, sizeof(buf));
+        CHECK(dl == 1 && buf[0] == 'a', "T16 decode 0 -> 'a' dl=%d", dl);
     }
 
     kprintf("[llm-engine] %s (%d checks, %d fail)\n",

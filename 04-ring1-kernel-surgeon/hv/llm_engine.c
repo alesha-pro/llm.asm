@@ -724,10 +724,16 @@ static void rmsnorm(float *out, const float *x, const float *w, int n, float eps
         _mm256_storeu_ps(out + i, _mm256_mul_ps(_mm256_mul_ps(vx, vinv), vw));
     }
 }
+#endif  /* m131: rmsnorm x86 -- the NEON rmsnorm is in the #elif at EOF */
 
 // ============================================================================
 // Init & Transformer Forward (LlamaForCausalLM)
 // ============================================================================
+/* m131: r1_llm_init is portable C -- header magic check + pointer setup +
+ * 64-byte-aligned arena carve (ALLOC_F32) + RoPE cos/sin table via the shared
+ * scalar helpers hv_pow_d/hv_sincos_d.  No x86 intrinsics; both arches build
+ * it.  The 64-byte arena alignment also satisfies the vld1q_f32 contract
+ * (>= 16) for transformer_forward / matmul inputs. */
 bool r1_llm_init(R1LlmState *st, const void *model_base, void *arena_64mb, R1ParallelDispatch dispatch) {
     hv_memset(st, 0, sizeof(*st));
     const R1MHeader *h = (const R1MHeader *)model_base;
@@ -794,6 +800,9 @@ bool r1_llm_init(R1LlmState *st, const void *model_base, void *arena_64mb, R1Par
     return true;
 }
 
+#if defined(__x86_64__)
+/* m131: transformer_forward stays x86 (AVX2 attention QK dot / VO accumulation
+ * / residual add); the NEON port is the next wave (m132). */
 static void transformer_forward(R1LlmState *st, uint32_t token, int pos, bool compute_logits) {
     const R1MHeader *h = st->hdr;
     const int dim      = (int)h->dim;
@@ -921,10 +930,14 @@ static void transformer_forward(R1LlmState *st, uint32_t token, int pos, bool co
     rmsnorm(st->xb, st->x, out_norm, dim, h->rms_eps);
     matmul_run(st, 2, st->xb, st->logits, (int)h->vocab_size, dim);
 }
+#endif  /* m131: transformer_forward x86 */
 
 // ============================================================================
 // Bare-Metal Byte-Level BPE Tokenizer (O(1) FNV-1a Merge Lookup)
 // ============================================================================
+/* m131: the byte-level BPE tokenizer (merge lookup, chunk/text encode, chat
+ * template, piece decode) is portable C -- FNV-1a hashing + array scans, no
+ * x86 intrinsics; both arches build it. */
 static bool bpe_lookup_merge(const R1LlmState *st, uint32_t lid, uint32_t rid,
                              uint32_t *merged_out, uint32_t *rank_out) {
     uint32_t mask = st->hdr->merge_ht_cap - 1U;
@@ -1052,6 +1065,9 @@ int r1_llm_decode_piece(const R1LlmState *st, uint32_t tok_id, char *out, int ma
     return copy;
 }
 
+#if defined(__x86_64__)
+/* m131: generate stays x86 (AVX2 attention/residual in its inline forward);
+ * the NEON port is the next wave (m132). */
 int r1_llm_generate(R1LlmState *st, const char *system_msg, const char *user_msg,
                     char *out_text, int max_out_bytes, int max_new_tokens,
                     int *prompt_toks_out, int *gen_toks_out,

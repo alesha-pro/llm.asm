@@ -148,7 +148,7 @@ test-llm-engine:
 	$(CC) $(CFLAGS) -c ../hv/serial.c ../hv/boot_helpers.c ../hv/test_llm_engine.c
 	$(AS) $(ASFLAGS) ../hv/test_llm_engine_start.S -o test_llm_engine_start.o
 	$(CC) -nostdlib -Wl,--build-id=none -T linker.ld -o test_llm_engine.elf serial.o boot_helpers.o test_llm_engine.o test_llm_engine_start.o -lgcc
-	@out="$$(timeout 15 qemu-system-aarch64 -M virt -cpu $(QEMU_CPU) -m 512M -nographic -kernel test_llm_engine.elf 2>&1)"; printf '%s\n' "$$out" | grep -E 'llm-engine|^  '; printf '%s\n' "$$out" | grep -q '\[llm-engine\] PASS' && echo 'test-llm-engine: PASS -- ARM64 Q4_K/Q6_K dot + dequant + rmsnorm + fp16/sqrt + matmul kernel layer (golden + tolerance)' || { echo 'test-llm-engine: FAIL'; exit 1; }
+	@out="$$(timeout 15 qemu-system-aarch64 -M virt -cpu $(QEMU_CPU) -m 512M -nographic -kernel test_llm_engine.elf 2>&1)"; printf '%s\n' "$$out" | grep -E 'llm-engine|^  '; printf '%s\n' "$$out" | grep -q '\[llm-engine\] PASS' && echo 'test-llm-engine: PASS -- ARM64 Q4_K/Q6_K dot + dequant + rmsnorm + fp16/sqrt + matmul + init/tokenizer (golden + tolerance)' || { echo 'test-llm-engine: FAIL'; exit 1; }
 
 clean:
 	rm -f *.o kernel.elf test_serial.elf test_boot_helpers.elf test_smp.elf test_npt.elf test_fb.elf test_x86_decode.elf test_linux_boot.elf test_llm_engine.elf
