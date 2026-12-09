@@ -280,6 +280,59 @@ def test_nested_initializer_rows():
     print("PASS nested initializer rows (72 layouts, callback reuse, excess row diagnostics)")
 
 
+def test_sparse_global_initializer_rows():
+    # Padding must not consume the 256 slots reserved for explicit values.
+    for cols in (255, 256, 257):
+        for ctype, width in (("int", 4), ("unsigned char", 1)):
+            for inferred in (False, True):
+                for values in ((1, 2), (0, 2), (1, 0, 3)):
+                    rows = "" if inferred else str(len(values))
+                    init = ", ".join("{" + str(v) + "}" if v else "{}" for v in values)
+                    first = " || ".join(f"a[{i}][0] != {v}" for i, v in enumerate(values))
+                    code = f"""
+                    {ctype} a[{rows}][{cols}] = {{{init}}};
+                    int main() {{
+                        if ({first} || sizeof(a) != {len(values) * cols * width}) return 1;
+                        for (int i = 0; i < {len(values)}; i++)
+                            for (int j = 1; j < {cols}; j++)
+                                if (a[i][j] != 0) return 2;
+                        return 0;
+                    }}
+                    """
+                    rc, out, err = run_c(code)
+                    assert rc == 0 and main_ret(out) == 0, (ctype, rows, cols, values, rc, out, err)
+
+    init = ", ".join("{" + str(i + 1) + "}" for i in range(256))
+    code = f"""
+    int a[][2] = {{{init}}};
+    int main() {{
+        if (sizeof(a) != 2048) return 1;
+        for (int i = 0; i < 256; i++)
+            if (a[i][0] != i + 1 || a[i][1] != 0) return 2;
+        return 0;
+    }}
+    """
+    rc, out, err = run_c(code)
+    assert rc == 0 and main_ret(out) == 0, (rc, out, err)
+
+    # String allocations must remain separate from the array's destination.
+    for rows in ("2", ""):
+        code = f"""
+        char *a[{rows}][256] = {{{{"ab"}}, {{"cd"}}}};
+        int main() {{
+            if (a[0][0][0] != 'a' || a[0][0][1] != 'b' || a[0][0][2] != 0) return 1;
+            if (a[1][0][0] != 'c' || a[1][0][1] != 'd' || a[1][0][2] != 0) return 2;
+            for (int i = 0; i < 2; i++)
+                for (int j = 1; j < 256; j++)
+                    if (a[i][j] != 0) return 3;
+            return 0;
+        }}
+        """
+        rc, out, err = run_c(code)
+        assert rc == 0 and main_ret(out) == 0, (rows, rc, out, err)
+    print("PASS sparse global rows (39 layouts, slot 255 boundary, 256 values, strings)")
+
+
 def test_interactive_calculator():
     code = r"""
     #include <os.h>
@@ -459,6 +512,7 @@ if __name__ == "__main__":
     test_arrays_pointers_strings()
     test_partial_local_initializers()
     test_nested_initializer_rows()
+    test_sparse_global_initializer_rows()
     test_interactive_calculator()
     test_snake_game()
     test_diagnostics()

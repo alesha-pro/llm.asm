@@ -4267,9 +4267,9 @@ tc_parse_top:
     push r13
     push r14
     push r15
-    ; Reserve temp buffer for global array brace initializers (256 dwords = 1024 B)
+    ; Reserve 256 (value, destination index) pairs for global brace initializers
     ; plus 64 bytes of local variables!
-    sub rsp,1104
+    sub rsp,2128
     ; [rsp+0]   = base_ty
     ; [rsp+4]   = decl_ty
     ; [rsp+8]   = dim1
@@ -4279,9 +4279,9 @@ tc_parse_top:
     ; [rsp+24]  = param_cnt
     ; [rsp+28]  = ent_pc
     ; [rsp+32]  = fn_ptr (u64)
-    ; [rsp+40]  = init_cnt (u32)
+    ; [rsp+40]  = number of collected explicit values (u32)
     ; [rsp+44]  = end index of the current inner brace
-    ; [rsp+64..1087] = temp u32[256] init values
+    ; [rsp+64..2111] = temp (u32 value, u32 index)[256]
 
     ; Skip stray top-level semicolons
     cmp dword [tc_tok],';'
@@ -4601,7 +4601,8 @@ tc_parse_top:
 
 .g_arr_brace:
     call tc_next                        ; consume '{'
-    xor r14d,r14d                       ; init count
+    xor r14d,r14d                       ; logical element index, including padding
+    mov dword [rsp+40],0
     xor ebx,ebx                         ; sub-brace depth (0 or 1 for 2D rows)
 .gb_lp:
     cmp dword [tc_tok],'}'
@@ -4627,9 +4628,12 @@ tc_parse_top:
     jae .gb_bad
 .gb_value:
     call tc_const_expr
-    cmp r14d,256
+    mov ecx,[rsp+40]
+    cmp ecx,256
     jae .gb_skip
-    mov [rsp+64+r14*4],eax
+    mov [rsp+64+rcx*8],eax
+    mov [rsp+68+rcx*8],r14d
+    inc dword [rsp+40]
 .gb_skip:
     inc r14d
     cmp dword [tc_tok],','
@@ -4645,17 +4649,7 @@ tc_parse_top:
     mov edi,'}'
     lea rsi,[k_tc_err_rbrace]
     call tc_expect
-    mov ecx,[rsp+44]
-    cmp ecx,256
-    jbe .gb_pad
-    mov ecx,256
-.gb_pad:
-    cmp r14d,ecx
-    jae .gb_row_done
-    mov dword [rsp+64+r14*4],0
-    inc r14d
-    jmp .gb_pad
-.gb_row_done:
+    ; Static data starts zeroed; omitted elements need no staging entries.
     mov r14d,[rsp+44]
     xor ebx,ebx
     cmp dword [tc_tok],','
@@ -4697,30 +4691,25 @@ tc_parse_top:
     mov esi,[rsp+16]
     call tc_alloc_static
     mov ebx,eax                         ; static off
-    ; Write collected values into data_buf[ebx..]
+    ; Write explicit values at their logical indices; leave padding zeroed.
     mov r15,[tc_data_buf]
     xor ecx,ecx
-    cmp r14d,r13d
-    jbe .gb_lim
-    mov r14d,r13d
-.gb_lim:
-    cmp r14d,256
-    jbe .gb_wr
-    mov r14d,256
 .gb_wr:
-    cmp ecx,r14d
+    cmp ecx,[rsp+40]
     jae .g_add_sym
-    mov eax,[rsp+64+rcx*4]
+    mov edx,[rsp+68+rcx*8]
+    cmp edx,r13d
+    jae .g_add_sym
+    mov eax,[rsp+64+rcx*8]
     cmp dword [rsp+16],1
     je .gb_w1
-    mov edx,ecx
     shl edx,2
     add edx,ebx
     mov [r15+rdx],eax
     inc ecx
     jmp .gb_wr
 .gb_w1:
-    lea edx,[ebx+ecx]
+    lea edx,[ebx+edx]
     mov [r15+rdx],al
     inc ecx
     jmp .gb_wr
@@ -4782,7 +4771,7 @@ tc_parse_top:
     call tc_expect
 
 .done:
-    add rsp,1104
+    add rsp,2128
     pop r15
     pop r14
     pop r13
