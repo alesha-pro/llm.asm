@@ -233,9 +233,13 @@ quantize_row_q8_0:
  * void dequant_row_q8_0(row x0, out x1, K x2)
  * -------------------------------------------------------------------- */
 dequant_row_q8_0:
-    stp     x19, x20, [sp, #-64]!
+    stp     x19, x20, [sp, #-160]!
     stp     x21, x22, [sp, #16]
     stp     x29, x30, [sp, #32]
+    stp     q8, q9, [sp, #48]
+    stp     q10, q11, [sp, #80]
+    stp     q12, q13, [sp, #112]
+    str     q14, [sp, #144]
     mov     x19, x0
     mov     x20, x1
     add     x21, x0, x2                   /* scales ptr */
@@ -295,9 +299,13 @@ dequant_row_q8_0:
     add     x2, x2, #1
     b       .Ldr_blk
 .Ldr_done:
+    ldr     q14, [sp, #144]
+    ldp     q12, q13, [sp, #112]
+    ldp     q10, q11, [sp, #80]
+    ldp     q8, q9, [sp, #48]
     ldp     x29, x30, [sp, #32]
     ldp     x21, x22, [sp, #16]
-    ldp     x19, x20, [sp], #64
+    ldp     x19, x20, [sp], #160
     ret
 
 /* --------------------------------------------------------------------
@@ -306,13 +314,16 @@ dequant_row_q8_0:
  *   accum per row: f32 scalar in s8; blocks in ascending order.
  * -------------------------------------------------------------------- */
 matmul_q8_0_range:
-    stp     x19, x20, [sp, #-128]!
+    stp     x19, x20, [sp, #-240]!
     stp     x21, x22, [sp, #16]
     stp     x23, x24, [sp, #32]
     stp     x25, x26, [sp, #48]
     stp     x27, x28, [sp, #64]
     stp     x29, x30, [sp, #80]
     stp     q8, q9, [sp, #96]             /* q8 = f32 accumulator */
+    stp     q10, q11, [sp, #128]          /* v10-v15: NEON dot paths clobber */
+    stp     q12, q13, [sp, #160]          /* v10-v13 (sshll), v14 (sdot/smlal), */
+    stp     q14, q15, [sp, #192]          /* v15 via `addv s15` (round 111 gap) */
 
     mov     x19, x0                       /* W */
     mov     x21, x2                       /* out */
@@ -327,7 +338,8 @@ matmul_q8_0_range:
     mov     x28, x9                       /* keep = scales-flag addr unused after */
     cmp     w9, #0
     cset    w10, ne
-    str     w10, [sp, #120]               /* is_fp16 */
+    str     w10, [sp, #224]               /* is_fp16 (own slot: #120 sat inside */
+                                          /* the q9 save range #112-127) */
     mov     x11, #4                       /* K>>4 = fp16 scale bytes */
     mov     x12, #2                       /* scale elem bytes (fallback) */
     cbnz    w10, .Lmm_st
@@ -433,7 +445,7 @@ matmul_q8_0_range:
     smmla   v16.4s, v3.16b, v23.16b       /* s=3 */
     umov    w5, v16.s[0]                  /* row 2p int32 block dot */
     umov    w6, v16.s[2]                  /* row 2p+1 */
-    ldr     w1, [sp, #120]
+    ldr     w1, [sp, #224]
     cbnz    w1, .Lmm_um_sc16
     ldr     s1, [x8]
     ldr     s2, [x8, x23]
@@ -577,7 +589,7 @@ matmul_q8_0_range:
 .endif
 .endif
     /* ---- combined scale f = s_w[b] * s_x[b] ---- */
-    ldr     w1, [sp, #120]
+    ldr     w1, [sp, #224]
     cbnz    w1, .Lmm_sc16
     ldr     s1, [x13, x2, lsl #2]         /* fp32 w scale */
     b       .Lmm_scok
@@ -603,13 +615,16 @@ matmul_q8_0_range:
     subs    x20, x20, #1
     b.ne    .Lmm_row
 .Lmm_exit:
+    ldp     q14, q15, [sp, #192]
+    ldp     q12, q13, [sp, #160]
+    ldp     q10, q11, [sp, #128]
     ldp     q8, q9, [sp, #96]
     ldp     x29, x30, [sp, #80]
     ldp     x27, x28, [sp, #64]
     ldp     x25, x26, [sp, #48]
     ldp     x23, x24, [sp, #32]
     ldp     x21, x22, [sp, #16]
-    ldp     x19, x20, [sp], #128
+    ldp     x19, x20, [sp], #240
     ret
 
 /* --------------------------------------------------------------------
