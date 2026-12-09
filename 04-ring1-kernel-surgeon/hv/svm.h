@@ -1,6 +1,10 @@
 #pragma once
 #include "types.h"
 
+#if defined(__x86_64__)
+/* m125: x86-64 AMD SVM -- the MSR definitions, VMCB layout, GuestRegs and
+ * svm_vmrun below are SVM-specific.  The NPT/guest-memory helper declarations
+ * (further down) are arch-neutral and live outside this guard. */
 #define MSR_EFER        0xC0000080U
 #define MSR_VM_CR       0xC0010114U
 #define MSR_VM_HSAVE_PA 0xC0010117U
@@ -164,14 +168,19 @@ typedef struct {
 } GuestRegs;
 
 extern void svm_vmrun(uint64_t guest_vmcb_pa, uint64_t host_vmcb_pa, GuestRegs *regs);
+#endif  /* __x86_64__: MSR / VMCB / GuestRegs / svm_vmrun */
 
-// NPT & Guest Memory Helpers
+// NPT & Guest Memory Helpers (arch-neutral; npt.c implements both)
 uint64_t npt_init(uint64_t fb_addr, uint64_t fb_size);
 void host_ensure_mapped(uint64_t phys_addr, uint64_t size);
 bool guest_gva_to_gpa(uint64_t guest_cr3, uint64_t gva, uint64_t *gpa_out);
 bool guest_read_gva(uint64_t guest_cr3, uint64_t gva, void *dst, size_t len);
 bool guest_write_gva(uint64_t guest_cr3, uint64_t gva, const void *src, size_t len);
 
+#if defined(__x86_64__)
+/* m125: the x86 instruction-length decoder + the surgeon patch engine both
+ * consume Vmcb/GuestRegs (x86 SVM state); they land with the x86_decode.c and
+ * surgeon.c ports. */
 // x86-64 Instruction Length Decoder
 int x86_decode_len(const uint8_t *code, int max_len);
 
@@ -221,3 +230,4 @@ void          surgeon_set_hint(const R1ContextHint *hint);
 SurgeonResult surgeon_handle_fault(Vmcb *vmcb, GuestRegs *regs, uint32_t vector, uint64_t err, uint64_t cr2);
 uint32_t      surgeon_get_heal_count(void);
 void          surgeon_redraw_hud(void);
+#endif  /* __x86_64__: x86_decode + surgeon (Vmcb/GuestRegs) */

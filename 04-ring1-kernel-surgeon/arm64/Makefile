@@ -9,7 +9,7 @@ CC      := aarch64-linux-gnu-gcc
 CFLAGS  := -ffreestanding -nostdlib -Wall -march=$(MARCH) -I../hv
 
 .PHONY: all qemu-run run verify verify-m2 verify-m3 qemu-run-el2 \
-	qemu-run-smp verify-smp test-serial test-boot-helpers test-smp clean
+	qemu-run-smp verify-smp test-serial test-boot-helpers test-smp test-npt clean
 all: kernel.elf
 
 boot.o: boot.S linker.ld
@@ -88,5 +88,17 @@ test-smp:
 	$(CC) -nostdlib -Wl,--build-id=none -T linker.ld -o test_smp.elf serial.o boot_helpers.o smp.o smp_arm64.o test_smp.o test_smp_start.o -lgcc
 	@out="$$(timeout 15 qemu-system-aarch64 -M virt -cpu $(QEMU_CPU) -smp 2 -m 512M -nographic -kernel test_smp.elf 2>&1)"; printf '%s\n' "$$out" | grep -E '\[smp\]|r1_smp|counter='; printf '%s\n' "$$out" | grep -q '\[smp\] PASS' && echo 'test-smp: PASS -- PSCI CPU_ON secondary online + r1_smp_dispatch ran on both cores' || { echo 'test-smp: FAIL'; exit 1; }
 
+
+# m125: ARM64 NPT/guest-memory runtime test (npt.c stage-2 npt_init + the
+# stage-1 guest_gva_to_gpa walk + guest_read/write_gva).  Builds the hv C NPT
+# module with the serial console + boot helpers + a bare-metal C test that
+# builds a synthetic stage-1 table (L1->L2->L3) and verifies the stage-2
+# HV/LLM arena punch-out.  Same gcc -nostdlib -lgcc link as test-smp.
+test-npt:
+	$(CC) $(CFLAGS) -c ../hv/serial.c ../hv/boot_helpers.c ../hv/npt.c ../hv/test_npt.c
+	$(AS) $(ASFLAGS) ../hv/test_npt_start.S -o test_npt_start.o
+	$(CC) -nostdlib -Wl,--build-id=none -T linker.ld -o test_npt.elf serial.o boot_helpers.o npt.o test_npt.o test_npt_start.o -lgcc
+	@out="$$(timeout 15 qemu-system-aarch64 -M virt -cpu $(QEMU_CPU) -m 512M -nographic -kernel test_npt.elf 2>&1)"; printf '%s\n' "$$out" | grep -E '\[npt\]|guest_|npt_init'; printf '%s\n' "$$out" | grep -q '\[npt\] PASS' && echo 'test-npt: PASS -- stage-1 L1->L2->L3 walk + guest_read/write_gva + stage-2 npt_init arena punch-out' || { echo 'test-npt: FAIL'; exit 1; }
+
 clean:
-	rm -f *.o kernel.elf test_serial.elf test_boot_helpers.elf test_smp.elf
+	rm -f *.o kernel.elf test_serial.elf test_boot_helpers.elf test_smp.elf test_npt.elf
