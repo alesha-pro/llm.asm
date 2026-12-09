@@ -4144,6 +4144,12 @@ shell_loop:
     add     x1, x1, :lo12:cmd_str_r160_mand
     bl      str_startswith
     cbnz    w0, .sl_r160_mand
+    adrp    x0, g_line_buf
+    add     x0, x0, :lo12:g_line_buf
+    adrp    x1, cmd_str_eval160
+    add     x1, x1, :lo12:cmd_str_eval160
+    bl      str_startswith
+    cbnz    w0, .sl_eval160
     /* m104: zapp_ai_handle_line — the AI command dispatcher.  x86 kernel.asm:328
      * tries it after the r160 command checks and before the unknown-command echo,
      * so an AI line never falls through to the fallback.  Same position, same
@@ -4318,6 +4324,16 @@ shell_loop:
     adrp    x3, name_mandelbrot
     add     x3, x3, :lo12:name_mandelbrot
     bl      run160_program
+    b       .sl_prompt
+/* m121: eval160 -- x86 .do_eval160 (kernel.asm:448).  "eval160" is 7 chars;
+ * eval160_command skip_sp's the space then parses n_frames/blit/hex-tape from
+ * line_buf+7, reads uasm source until "END", assembles, runs frame160 frames
+ * with hash checkpoints, and emits one machine-readable EVAL_* line. */
+.sl_eval160:
+    adrp    x0, g_line_buf
+    add     x0, x0, :lo12:g_line_buf
+    add     x0, x0, #7
+    bl      eval160_command
     b       .sl_prompt
 .sl_help:
     adrp    x0, msg_help

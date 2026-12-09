@@ -1215,7 +1215,13 @@ serial_write_hex64:
     add   x10, x10, :lo12:hex_digits
     ldrb  w0, [x10, x9]               /* fact #505: LDR's register offset rejects a 32-bit index */
     bl    serial_putc
-    sub   w19, w19, #4
+    subs  w19, w19, #4                  /* m121: was `sub` (no flags!) -- b.ge then
+                                         * tested uart_putc's stale `tst w2,#0x20`
+                                         * flags (N=0,V=0 -> ge always true), so the
+                                         * loop never exited and printed the same
+                                         * 16-digit pattern forever.  subs sets the
+                                         * flags b.ge needs.  Latent until eval160
+                                         * was the first caller ever to run it. */
     b.ge  .Lswh_lp                    /* jns: loop while the shift stays >= 0 */
     ldp   x19, x20, [sp], #16
     ldp   x29, x30, [sp], #16
