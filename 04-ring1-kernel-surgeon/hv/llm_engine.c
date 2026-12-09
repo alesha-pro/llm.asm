@@ -800,9 +800,61 @@ bool r1_llm_init(R1LlmState *st, const void *model_base, void *arena_64mb, R1Par
     return true;
 }
 
+/* m132: rmsnorm is arch-split (x86 AVX2 in the m131 block above; NEON at EOF).
+ * transformer_forward (now portable, below) calls it before the NEON definition
+ * -> forward-declare.  Redundant-but-harmless on x86 (defined at the m131 block). */
+static void rmsnorm(float *out, const float *x, const float *w, int n, float eps);
+
+// ============================================================================
+// m132: transformer_forward attention/residual hot spots -- arch-split.
+// The forward pass is portable C (RoPE/softmax/SwiGLU scalar; matmul/rmsnorm
+// via the m129/m130 kernels); only these 3 loops were AVX2.  QK score is a
+// reduction: NEON uses two float32x4_t accumulators at x86's 8-float lane
+// granularity, so the final hsum tree differs from x86's 8-lane -> tolerance,
+// not bit-exact (same scheme as the m130 matmul).  VO accumulation and
+// residual add are element-wise FMA/add -> bit-exact on both arches.
+// ============================================================================
 #if defined(__x86_64__)
-/* m131: transformer_forward stays x86 (AVX2 attention QK dot / VO accumulation
- * / residual add); the NEON port is the next wave (m132). */
+static inline float attn_qk_score(const float *qh, const float *kh, int hd, float inv_sqrt_hd) {
+    __m256 acc = _mm256_setzero_ps();
+    for (int i = 0; i < hd; i += 8)
+        acc = _mm256_fmadd_ps(_mm256_loadu_ps(qh + i), _mm256_loadu_ps(kh + i), acc);
+    return hsum256_ps(acc) * inv_sqrt_hd;
+}
+static inline void attn_vo_fma(float *oh, const float *vh, float a, int hd) {
+    __m256 va = _mm256_set1_ps(a);
+    for (int i = 0; i < hd; i += 8) {
+        __m256 vo = _mm256_loadu_ps(oh + i);
+        vo = _mm256_fmadd_ps(va, _mm256_loadu_ps(vh + i), vo);
+        _mm256_storeu_ps(oh + i, vo);
+    }
+}
+static inline void residual_add(float *x, const float *add, int n) {
+    for (int i = 0; i < n; i += 8)
+        _mm256_storeu_ps(x + i, _mm256_add_ps(_mm256_loadu_ps(x + i), _mm256_loadu_ps(add + i)));
+}
+#elif defined(__aarch64__)
+static inline float attn_qk_score(const float *qh, const float *kh, int hd, float inv_sqrt_hd) {
+    float32x4_t alo = vdupq_n_f32(0.0f), ahi = vdupq_n_f32(0.0f);
+    for (int i = 0; i < hd; i += 8) {
+        alo = vfmaq_f32(alo, vld1q_f32(qh + i),     vld1q_f32(kh + i));
+        ahi = vfmaq_f32(ahi, vld1q_f32(qh + i + 4), vld1q_f32(kh + i + 4));
+    }
+    return (hsum_f32x4(alo) + hsum_f32x4(ahi)) * inv_sqrt_hd;
+}
+static inline void attn_vo_fma(float *oh, const float *vh, float a, int hd) {
+    float32x4_t va = vdupq_n_f32(a);
+    for (int i = 0; i < hd; i += 4)
+        vst1q_f32(oh + i, vfmaq_f32(vld1q_f32(oh + i), va, vld1q_f32(vh + i)));
+}
+static inline void residual_add(float *x, const float *add, int n) {
+    for (int i = 0; i < n; i += 4)
+        vst1q_f32(x + i, vaddq_f32(vld1q_f32(x + i), vld1q_f32(add + i)));
+}
+#endif
+
+/* m132: transformer_forward is portable C -- the 3 AVX2 hot spots are the
+ * arch-split helpers above; both arches build it. */
 static void transformer_forward(R1LlmState *st, uint32_t token, int pos, bool compute_logits) {
     const R1MHeader *h = st->hdr;
     const int dim      = (int)h->dim;
@@ -868,11 +920,7 @@ static void transformer_forward(R1LlmState *st, uint32_t token, int pos, bool co
             float max_s = -1e30f;
             for (int t = 0; t <= pos; t++) {
                 const float *kh = st->k_cache + loff + (size_t)t * kv_dim + kvh * hd;
-                __m256 acc = _mm256_setzero_ps();
-                for (int i = 0; i < hd; i += 8) {
-                    acc = _mm256_fmadd_ps(_mm256_loadu_ps(qh + i), _mm256_loadu_ps(kh + i), acc);
-                }
-                float sc = hsum256_ps(acc) * inv_sqrt_hd;
+                float sc = attn_qk_score(qh, kh, hd, inv_sqrt_hd);
                 att[t] = sc;
                 if (sc > max_s) max_s = sc;
             }
@@ -892,20 +940,13 @@ static void transformer_forward(R1LlmState *st, uint32_t token, int pos, bool co
             for (int i = 0; i < hd; i++) oh[i] = 0.0f;
             for (int t = 0; t <= pos; t++) {
                 const float *vh = st->v_cache + loff + (size_t)t * kv_dim + kvh * hd;
-                __m256 va = _mm256_set1_ps(att[t]);
-                for (int i = 0; i < hd; i += 8) {
-                    __m256 vo = _mm256_loadu_ps(oh + i);
-                    vo = _mm256_fmadd_ps(va, _mm256_loadu_ps(vh + i), vo);
-                    _mm256_storeu_ps(oh + i, vo);
-                }
+                attn_vo_fma(oh, vh, att[t], hd);
             }
         }
 
         // Output projection + residual
         matmul_run(st, base_t + 4, st->xb, st->xb2, dim, dim);
-        for (int i = 0; i < dim; i += 8) {
-            _mm256_storeu_ps(st->x + i, _mm256_add_ps(_mm256_loadu_ps(st->x + i), _mm256_loadu_ps(st->xb2 + i)));
-        }
+        residual_add(st->x, st->xb2, dim);
 
         // FFN SwiGLU: silu(gate(x)) * up(x) -> down -> residual
         const float *ffn_norm = (const float *)(st->model_base + st->tdescs[base_t + 5].offset);
@@ -918,9 +959,7 @@ static void transformer_forward(R1LlmState *st, uint32_t token, int pos, bool co
             st->hb[i] = silu * st->hb2[i];
         }
         matmul_run(st, base_t + 8, st->hb, st->xb2, dim, ffn_dim);
-        for (int i = 0; i < dim; i += 8) {
-            _mm256_storeu_ps(st->x + i, _mm256_add_ps(_mm256_loadu_ps(st->x + i), _mm256_loadu_ps(st->xb2 + i)));
-        }
+        residual_add(st->x, st->xb2, dim);
     }
 
     if (!compute_logits) return;
@@ -930,7 +969,6 @@ static void transformer_forward(R1LlmState *st, uint32_t token, int pos, bool co
     rmsnorm(st->xb, st->x, out_norm, dim, h->rms_eps);
     matmul_run(st, 2, st->xb, st->logits, (int)h->vocab_size, dim);
 }
-#endif  /* m131: transformer_forward x86 */
 
 // ============================================================================
 // Bare-Metal Byte-Level BPE Tokenizer (O(1) FNV-1a Merge Lookup)

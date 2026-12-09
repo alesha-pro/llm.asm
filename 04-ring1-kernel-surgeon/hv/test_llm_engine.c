@@ -87,8 +87,12 @@ static void test_dispatch(R1ParallelFn fn, void *ctx) { g_dispatch_calls++; fn(0
 // 'a'->0, 'b'->1; one merge rule (0,1)->2 rank 1.  Serves both the init test
 // (magic/pointer setup + 64-aligned arena carve + RoPE table) and the
 // tokenizer test (merge lookup + encode + decode).
-static uint8_t g_model[4096];
-static uint8_t g_arena[1 << 20];          // 1 MiB; r1_llm_init carves ~422 KiB
+/* m132: 64-align model/arena byte arrays -- packed weights sit at g_fmodel+off
+ * and rmsnorm/dot vld1q them; with MMU off an unaligned ldr q faults (m130
+ * lesson), so the base must be >=16-byte aligned.  (ALLOC_F32 already 64-aligns
+ * the carved arena state; aligning the base keeps the family uniform.) */
+static uint8_t g_model[4096]    __attribute__((aligned(64)));
+static uint8_t g_arena[1 << 20] __attribute__((aligned(64)));  // 1 MiB
 
 static void build_test_model(void) {
     hv_memset(g_model, 0, sizeof(g_model));
@@ -139,9 +143,157 @@ static void build_test_model(void) {
     td[0].offset = 0; td[0].dtype = R1M_DTYPE_Q4K; td[0].nbytes = 144;
 }
 
+// ============================================================================
+// m132 T18: synthetic forward-pass model with real Q4_K/Q6_K weights for the
+// end-to-end transformer_forward (NEON) vs scalar-reference test.  Layout:
+// dim=256 (1 block/row), 1 layer, 2 Q heads / 1 KV head, head_dim=128,
+// ffn_dim=256, vocab=8.  12 tensors: emb, out_norm, lm_head, then 9/layer.
+// ============================================================================
+static uint8_t g_fmodel[512 * 1024] __attribute__((aligned(64)));  // weights vld1q'd by rmsnorm
+
+static void fill_q4_block(BlockQ4K *b) {
+    b->d = rng_fp16(); b->dmin = rng_fp16();
+    for (int s = 0; s < 12; s++) b->scales[s] = rng_u8();
+    for (int s = 0; s < 128; s++) b->qs[s] = rng_u8();
+}
+static void fill_q6_block(BlockQ6K *b) {
+    b->d = rng_fp16();
+    for (int s = 0; s < 16; s++) b->scales[s] = (int8_t)rng_u8();
+    for (int s = 0; s < 128; s++) b->ql[s] = rng_u8();
+    for (int s = 0; s < 64; s++) b->qh[s] = rng_u8();
+}
+/* place a quantized weight matrix (rows x cols), 64-aligned; return new off */
+static size_t put_q4k(size_t off, int rows, int cols) {
+    off = (off + 63) & ~(size_t)63;
+    int nb = cols >> 8;
+    for (int r = 0; r < rows; r++)
+        for (int b = 0; b < nb; b++)
+            fill_q4_block((BlockQ4K *)(g_fmodel + off + ((size_t)r * nb + b) * sizeof(BlockQ4K)));
+    return (off + (size_t)rows * nb * sizeof(BlockQ4K) + 63) & ~(size_t)63;
+}
+static size_t put_q6k(size_t off, int rows, int cols) {
+    off = (off + 63) & ~(size_t)63;
+    int nb = cols >> 8;
+    for (int r = 0; r < rows; r++)
+        for (int b = 0; b < nb; b++)
+            fill_q6_block((BlockQ6K *)(g_fmodel + off + ((size_t)r * nb + b) * sizeof(BlockQ6K)));
+    return (off + (size_t)rows * nb * sizeof(BlockQ6K) + 63) & ~(size_t)63;
+}
+static size_t put_f32(size_t off, int n) {
+    off = (off + 63) & ~(size_t)63;
+    float *p = (float *)(g_fmodel + off);
+    for (int i = 0; i < n; i++) p[i] = 1.0f + 0.001f * (float)i;   // sane norm weights
+    return (off + (size_t)n * sizeof(float) + 63) & ~(size_t)63;
+}
+
+static void build_forward_model(void) {
+    hv_memset(g_fmodel, 0, sizeof(g_fmodel));
+    R1MHeader *h = (R1MHeader *)g_fmodel;
+    hv_memcpy(h->magic, "R1SURG01", 8);
+    h->dim = 256; h->n_layers = 1; h->ffn_dim = 256;
+    h->n_heads = 2; h->n_kv_heads = 1; h->head_dim = 128;
+    h->vocab_size = 8; h->n_tensors = 12;
+    h->rms_eps = 1e-5f; h->rope_theta = 10000.0f;
+    h->merge_ht_cap = 64;
+    h->bos_id = 1; h->eos_id = 2; h->im_start_id = 3; h->im_end_id = 4;
+    h->think_start_id = 5; h->think_end_id = 6; h->nl_nl_id = 7;
+
+    size_t toff = (sizeof(R1MHeader) + 15) & ~(size_t)15;
+    h->tdesc_off = toff;
+    R1MTensorDesc *td = (R1MTensorDesc *)(g_fmodel + toff);
+    size_t off = toff + 12 * sizeof(R1MTensorDesc);
+    off = (off + 63) & ~(size_t)63;   /* td[0].offset is assigned before put_* aligns; pre-align so it matches the write site */
+
+    td[0].dtype = R1M_DTYPE_Q4K;  td[0].offset = off;  td[0].nbytes = 8 * 144;    off = put_q4k(off, 8, 256);    // emb
+    td[1].dtype = R1M_DTYPE_F32;  td[1].offset = off;  td[1].nbytes = 256 * 4;    off = put_f32(off, 256);       // out_norm
+    td[2].dtype = R1M_DTYPE_Q6K;  td[2].offset = off;  td[2].nbytes = 8 * 210;    off = put_q6k(off, 8, 256);    // lm_head
+    td[3].dtype = R1M_DTYPE_F32;  td[3].offset = off;  td[3].nbytes = 256 * 4;    off = put_f32(off, 256);       // attn_norm
+    td[4].dtype = R1M_DTYPE_Q4K;  td[4].offset = off;  td[4].nbytes = 256 * 144;  off = put_q4k(off, 256, 256);  // Q
+    td[5].dtype = R1M_DTYPE_Q4K;  td[5].offset = off;  td[5].nbytes = 128 * 144;  off = put_q4k(off, 128, 256);  // K
+    td[6].dtype = R1M_DTYPE_Q4K;  td[6].offset = off;  td[6].nbytes = 128 * 144;  off = put_q4k(off, 128, 256);  // V
+    td[7].dtype = R1M_DTYPE_Q4K;  td[7].offset = off;  td[7].nbytes = 256 * 144;  off = put_q4k(off, 256, 256);  // O
+    td[8].dtype = R1M_DTYPE_F32;  td[8].offset = off;  td[8].nbytes = 256 * 4;    off = put_f32(off, 256);       // ffn_norm
+    td[9].dtype = R1M_DTYPE_Q4K;  td[9].offset = off;  td[9].nbytes = 256 * 144;  off = put_q4k(off, 256, 256);  // gate
+    td[10].dtype = R1M_DTYPE_Q4K; td[10].offset = off; td[10].nbytes = 256 * 144; off = put_q4k(off, 256, 256);  // up
+    td[11].dtype = R1M_DTYPE_Q4K; td[11].offset = off; td[11].nbytes = 256 * 144; off = put_q4k(off, 256, 256);  // down
+}
+
+/* scalar reference matmul (row-wise) via the tested ref_dot_q4_K/q6_K */
+static void ref_matmul(const R1LlmState *st, int tidx, const float *x, float *out, int rows, int cols) {
+    const uint8_t *w = st->model_base + st->tdescs[tidx].offset;
+    int nb = cols >> 8;
+    size_t rb = (size_t)nb * (st->tdescs[tidx].dtype == R1M_DTYPE_Q4K ? sizeof(BlockQ4K) : sizeof(BlockQ6K));
+    for (int r = 0; r < rows; r++) {
+        const uint8_t *row = w + (size_t)r * rb;
+        if (st->tdescs[tidx].dtype == R1M_DTYPE_Q4K)
+            out[r] = ref_dot_q4_K((const BlockQ4K *)row, x, cols);
+        else
+            out[r] = ref_dot_q6_K((const BlockQ6K *)row, x, cols);
+    }
+}
+
+/* scalar reference forward pass (ground truth): reuses ref_matmul/ref_rmsnorm +
+ * scalar attention/RoPE/softmax/SwiGLU.  Clobbers the st-> scratch buffers, so
+ * run it AFTER saving transformer_forward's logits. */
+static void ref_forward(const R1LlmState *st, uint32_t token, int pos, float *logits) {
+    const R1MHeader *h = st->hdr;
+    int dim = h->dim, ffn_dim = h->ffn_dim, n_heads = h->n_heads, n_kv = h->n_kv_heads, hd = h->head_dim;
+    int kv_dim = n_kv * hd, kv_mul = n_heads / n_kv, half = hd / 2;
+    float inv_sqrt_hd = 1.0f / hv_sqrtf((float)hd);
+    size_t emb_rb = (size_t)(dim >> 8) * sizeof(BlockQ4K);
+    dequant_row_q4k((const BlockQ4K *)(st->model_base + st->tdescs[0].offset + (size_t)token * emb_rb), st->x, dim);
+    const float *rcos = st->rope_cos + pos * half, *rsin = st->rope_sin + pos * half;
+    for (int l = 0; l < h->n_layers; l++) {
+        int bt = 3 + l * 9;
+        ref_rmsnorm(st->xb, st->x, (const float *)(st->model_base + st->tdescs[bt].offset), dim, h->rms_eps);
+        ref_matmul(st, bt + 1, st->xb, st->q, dim, dim);
+        ref_matmul(st, bt + 2, st->xb, st->k, kv_dim, dim);
+        ref_matmul(st, bt + 3, st->xb, st->v, kv_dim, dim);
+        for (int hh = 0; hh < n_heads; hh++) { float *p = st->q + hh * hd; for (int i = 0; i < half; i++) { float a = p[2*i], b = p[2*i+1], c = rcos[i], s = rsin[i]; p[2*i] = a*c - b*s; p[2*i+1] = a*s + b*c; } }
+        for (int hh = 0; hh < n_kv; hh++) { float *p = st->k + hh * hd; for (int i = 0; i < half; i++) { float a = p[2*i], b = p[2*i+1], c = rcos[i], s = rsin[i]; p[2*i] = a*c - b*s; p[2*i+1] = a*s + b*c; } }
+        size_t loff = (size_t)l * R1M_MAX_SEQ * kv_dim;
+        hv_memcpy(st->k_cache + loff + (size_t)pos * kv_dim, st->k, (size_t)kv_dim * sizeof(float));
+        hv_memcpy(st->v_cache + loff + (size_t)pos * kv_dim, st->v, (size_t)kv_dim * sizeof(float));
+        for (int head = 0; head < n_heads; head++) {
+            const float *qh = st->q + head * hd;
+            float *att = st->att + head * R1M_MAX_SEQ;
+            int kvh = head / kv_mul;
+            float max_s = -1e30f;
+            for (int t = 0; t <= pos; t++) {
+                const float *kh = st->k_cache + loff + (size_t)t * kv_dim + kvh * hd;
+                float sc = 0.0f;
+                for (int i = 0; i < hd; i++) sc += qh[i] * kh[i];
+                sc *= inv_sqrt_hd;
+                att[t] = sc;
+                if (sc > max_s) max_s = sc;
+            }
+            float sum_e = 0.0f;
+            for (int t = 0; t <= pos; t++) { float e = hv_expf(att[t] - max_s); att[t] = e; sum_e += e; }
+            float inv_e = 1.0f / sum_e;
+            for (int t = 0; t <= pos; t++) att[t] *= inv_e;
+            float *oh = st->xb + head * hd;
+            for (int i = 0; i < hd; i++) oh[i] = 0.0f;
+            for (int t = 0; t <= pos; t++) {
+                const float *vh = st->v_cache + loff + (size_t)t * kv_dim + kvh * hd;
+                for (int i = 0; i < hd; i++) oh[i] += att[t] * vh[i];
+            }
+        }
+        ref_matmul(st, bt + 4, st->xb, st->xb2, dim, dim);
+        for (int i = 0; i < dim; i++) st->x[i] += st->xb2[i];
+        ref_rmsnorm(st->xb, st->x, (const float *)(st->model_base + st->tdescs[bt + 5].offset), dim, h->rms_eps);
+        ref_matmul(st, bt + 6, st->xb, st->hb, ffn_dim, dim);
+        ref_matmul(st, bt + 7, st->xb, st->hb2, ffn_dim, dim);
+        for (int i = 0; i < ffn_dim; i++) { float g = st->hb[i]; st->hb[i] = (g / (1.0f + hv_expf(-g))) * st->hb2[i]; }
+        ref_matmul(st, bt + 8, st->hb, st->xb2, dim, ffn_dim);
+        for (int i = 0; i < dim; i++) st->x[i] += st->xb2[i];
+    }
+    ref_rmsnorm(st->xb, st->x, (const float *)(st->model_base + st->tdescs[1].offset), dim, h->rms_eps);
+    ref_matmul(st, 2, st->xb, logits, h->vocab_size, dim);
+}
+
 void test_llm_engine_main(void) {
     enable_avx2_cpu();
-    kprintf("[llm-engine] ARM64 kernel-layer + matmul + init/tokenizer test (m131)\n");
+    kprintf("[llm-engine] ARM64 kernel-layer + matmul + init/tokenizer + forward test (m132)\n");
 
     // T1: fp16_to_fp32 golden table (Python-generated, exp classes covered)
     for (int i = 0; i < G_FP16_N; i++) {
@@ -492,6 +644,58 @@ void test_llm_engine_main(void) {
               "T16 decode 2 -> 'ab' dl=%d", dl);
         dl = r1_llm_decode_piece(&st, 0, buf, sizeof(buf));
         CHECK(dl == 1 && buf[0] == 'a', "T16 decode 0 -> 'a' dl=%d", dl);
+    }
+
+    // T17: m132 arch-split attention/residual helpers vs scalar references.
+    // QK score is a reduction -> tolerance (NEON hsum tree differs); VO accum +
+    // residual add are element-wise -> bit-exact.
+    {
+        float qh[8], kh[8];
+        for (int i = 0; i < 8; i++) { qh[i] = (float)((i * 37) % 11) - 5.0f; kh[i] = (float)((i * 53) % 13) - 6.0f; }
+        float inv = 1.0f / hv_sqrtf(8.0f);
+        float got = attn_qk_score(qh, kh, 8, inv), ref = 0.0f;
+        for (int i = 0; i < 8; i++) ref += qh[i] * kh[i];
+        ref *= inv;
+        CHECK(near_f(got, ref, 1e-3f), "T17 attn_qk_score got=%08x ref=%08x", fbits(got), fbits(ref));
+
+        float oh[8], vh[8], oh_ref[8];
+        for (int i = 0; i < 8; i++) { oh[i] = (float)((i * 29) % 7) - 3.0f; vh[i] = (float)((i * 41) % 9) - 4.0f; oh_ref[i] = oh[i]; }
+        attn_vo_fma(oh, vh, 0.37f, 8);
+        for (int i = 0; i < 8; i++) oh_ref[i] = __builtin_fmaf(0.37f, vh[i], oh_ref[i]);  // FMA matches vfmaq/fmadd
+        int vo_ok = 1;
+        for (int i = 0; i < 8; i++) if (!near_f(oh[i], oh_ref[i], 1e-6f)) vo_ok = 0;
+        CHECK(vo_ok, "T17 attn_vo_fma near-exact oh0=%08x ref0=%08x", fbits(oh[0]), fbits(oh_ref[0]));
+
+        float x[8], add[8], x_ref[8];
+        for (int i = 0; i < 8; i++) { x[i] = (float)((i * 17) % 11) - 5.0f; add[i] = (float)((i * 61) % 13) - 6.0f; x_ref[i] = x[i]; }
+        residual_add(x, add, 8);
+        for (int i = 0; i < 8; i++) x_ref[i] += add[i];
+        int ra_ok = 1;
+        for (int i = 0; i < 8; i++) if (x[i] != x_ref[i]) ra_ok = 0;
+        CHECK(ra_ok, "T17 residual_add bit-exact");
+    }
+
+    // T18: end-to-end transformer_forward (NEON) vs scalar reference forward.
+    // pos=0 is self-contained (attention reads only the K/V this call caches).
+    // Synthetic model with real Q4_K/Q6_K weights; tolerance covers the NEON-vs-
+    // scalar accumulation-order difference.  Also checks determinism.
+    {
+        build_forward_model();
+        R1LlmState st;
+        CHECK(r1_llm_init(&st, g_fmodel, g_arena, NULL), "T18 init forward model");
+        const uint32_t token = 3;
+        const int pos = 0;
+        transformer_forward(&st, token, pos, true);           // -> st.logits
+        float got[8], ref[8];
+        for (int i = 0; i < 8; i++) got[i] = st.logits[i];
+        ref_forward(&st, token, pos, ref);                    // scalar ground truth
+        int bad = 0;
+        for (int i = 0; i < 8; i++) if (!near_f(got[i], ref[i], 2e-3f)) bad++;
+        CHECK(bad == 0, "T18 forward==scalar ref (%d/8 mismatch) got0=%08x ref0=%08x", bad, fbits(got[0]), fbits(ref[0]));
+        transformer_forward(&st, token, pos, true);           // 2nd run
+        int det = 1;
+        for (int i = 0; i < 8; i++) if (fbits(st.logits[i]) != fbits(got[i])) det = 0;
+        CHECK(det, "T18 forward deterministic");
     }
 
     kprintf("[llm-engine] %s (%d checks, %d fail)\n",

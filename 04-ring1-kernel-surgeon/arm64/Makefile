@@ -144,11 +144,15 @@ test-linux-boot:
 # reference = the file's OWN scalar dequant (semantic ground truth); the NEON
 # dots must match within tolerance (4-lane accumulation order differs from
 # scalar -- tolerance, not bit-exactness).  Fixed-seed LCG synthetic data.
+# m132 adds T17 (arch-split attention/residual helpers vs scalar references:
+# QK score tolerance, VO-accum/residual bit-exact) and T18 (end-to-end
+# transformer_forward NEON vs a scalar reference forward on a synthetic Q4_K/Q6_K
+# model; pos=0 self-contained, tolerance for accumulation order).
 test-llm-engine:
 	$(CC) $(CFLAGS) -c ../hv/serial.c ../hv/boot_helpers.c ../hv/test_llm_engine.c
 	$(AS) $(ASFLAGS) ../hv/test_llm_engine_start.S -o test_llm_engine_start.o
 	$(CC) -nostdlib -Wl,--build-id=none -T linker.ld -o test_llm_engine.elf serial.o boot_helpers.o test_llm_engine.o test_llm_engine_start.o -lgcc
-	@out="$$(timeout 15 qemu-system-aarch64 -M virt -cpu $(QEMU_CPU) -m 512M -nographic -kernel test_llm_engine.elf 2>&1)"; printf '%s\n' "$$out" | grep -E 'llm-engine|^  '; printf '%s\n' "$$out" | grep -q '\[llm-engine\] PASS' && echo 'test-llm-engine: PASS -- ARM64 Q4_K/Q6_K dot + dequant + rmsnorm + fp16/sqrt + matmul + init/tokenizer (golden + tolerance)' || { echo 'test-llm-engine: FAIL'; exit 1; }
+	@out="$$(timeout 15 qemu-system-aarch64 -M virt -cpu $(QEMU_CPU) -m 512M -nographic -kernel test_llm_engine.elf 2>&1)"; printf '%s\n' "$$out" | grep -E 'llm-engine|^  '; printf '%s\n' "$$out" | grep -q '\[llm-engine\] PASS' && echo 'test-llm-engine: PASS -- ARM64 Q4_K/Q6_K dot + dequant + rmsnorm + fp16/sqrt + matmul + init/tokenizer + transformer_forward (golden + tolerance)' || { echo 'test-llm-engine: FAIL'; exit 1; }
 
 clean:
 	rm -f *.o kernel.elf test_serial.elf test_boot_helpers.elf test_smp.elf test_npt.elf test_fb.elf test_x86_decode.elf test_linux_boot.elf test_llm_engine.elf
