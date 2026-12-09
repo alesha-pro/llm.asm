@@ -52,4 +52,16 @@ void enable_avx2_cpu(void) {
     __asm__ volatile ("isb" ::: "memory");
 }
 
+/* m124: libgcc's lse-init.o constructor (init_have_lse_atomics) probes
+ * __getauxval(AT_HWCAP2) to detect FEAT_LSE at runtime.  The hv/ C atomics
+ * (smp.c) pull that object in through the __aarch64_ldadd / __aarch64_ldset
+ * outline helpers, and -nostdlib leaves no libc to answer __getauxval.
+ * Cortex-A72 (the v80 baseline) has no LSE, so a stub returning 0 ("no LSE
+ * atomics") is both correct and sufficient to link -- the outline helpers
+ * themselves are LL/SC loops and never consult the runtime flag. */
+unsigned long __getauxval(unsigned long type) {
+    (void) type;
+    return 0;
+}
+
 #endif /* __aarch64__ */

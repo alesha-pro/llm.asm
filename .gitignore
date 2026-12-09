@@ -25,6 +25,7 @@ test_math-a64
 kernel.elf
 test_serial.elf
 test_boot_helpers.elf
+test_smp.elf
 e2e_t*_out.txt
 e2e_t*_err.txt
 

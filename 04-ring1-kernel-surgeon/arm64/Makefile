@@ -9,7 +9,7 @@ CC      := aarch64-linux-gnu-gcc
 CFLAGS  := -ffreestanding -nostdlib -Wall -march=$(MARCH) -I../hv
 
 .PHONY: all qemu-run run verify verify-m2 verify-m3 qemu-run-el2 \
-	qemu-run-smp verify-smp test-serial test-boot-helpers clean
+	qemu-run-smp verify-smp test-serial test-boot-helpers test-smp clean
 all: kernel.elf
 
 boot.o: boot.S linker.ld
@@ -72,5 +72,21 @@ test-boot-helpers:
 	$(LD) -T linker.ld -o test_boot_helpers.elf serial.o boot_helpers.o test_boot_helpers.o test_boot_helpers_start.o
 	@out="$$(timeout 15 qemu-system-aarch64 -M virt -cpu $(QEMU_CPU) -m 512M -nographic -kernel test_boot_helpers.elf 2>&1)"; printf '%s\n' "$$out" | grep -E 'boot-helpers|enable_avx2|read_tsc|flush_host'; printf '%s\n' "$$out" | grep -q '\[boot-helpers\] PASS' && echo 'test-boot-helpers: PASS -- read_tsc(CNTVCT_EL0)/flush_host_tlb(TLBI)/enable_avx2_cpu(CPACR_EL1) verified' || { echo 'test-boot-helpers: FAIL'; exit 1; }
 
+# m124: ARM64 SMP worker-pool runtime test (smp.c PSCI CPU_ON + smp_arm64.S
+# secondary_entry + ap_c_entry job loop).  Builds the hv C SMP module with the
+# serial console + boot helpers + a bare-metal C test, runs under qemu -smp 2
+# (EL1, HVC PSCI conduit per 02 kernel.S), and checks that the secondary comes
+# online and a dispatched job runs on both cores.  The link goes through gcc
+# (not bare ld) with -lgcc because cortex-a72 is ARMv8.0 with no FEAT_LSE, so
+# gcc lowers the 64-bit atomics in smp.c to libgcc's __aarch64_ldadd/ldset
+# outline helpers; boot_helpers.c stubs the __getauxval that libgcc's
+# lse-init.o constructor would otherwise pull from libc.
+test-smp:
+	$(CC) $(CFLAGS) -c ../hv/serial.c ../hv/boot_helpers.c ../hv/smp.c ../hv/test_smp.c
+	$(AS) $(ASFLAGS) ../hv/smp_arm64.S -o smp_arm64.o
+	$(AS) $(ASFLAGS) ../hv/test_smp_start.S -o test_smp_start.o
+	$(CC) -nostdlib -Wl,--build-id=none -T linker.ld -o test_smp.elf serial.o boot_helpers.o smp.o smp_arm64.o test_smp.o test_smp_start.o -lgcc
+	@out="$$(timeout 15 qemu-system-aarch64 -M virt -cpu $(QEMU_CPU) -smp 2 -m 512M -nographic -kernel test_smp.elf 2>&1)"; printf '%s\n' "$$out" | grep -E '\[smp\]|r1_smp|counter='; printf '%s\n' "$$out" | grep -q '\[smp\] PASS' && echo 'test-smp: PASS -- PSCI CPU_ON secondary online + r1_smp_dispatch ran on both cores' || { echo 'test-smp: FAIL'; exit 1; }
+
 clean:
-	rm -f *.o kernel.elf test_serial.elf test_boot_helpers.elf
+	rm -f *.o kernel.elf test_serial.elf test_boot_helpers.elf test_smp.elf
