@@ -3,10 +3,14 @@
 // Zero libc, zero libm, runs identically in host unit tests and bare-metal Ring -1!
 // ============================================================================
 #include "llm_engine.h"
+#if defined(__x86_64__)
 #if !__STDC_HOSTED__
 #define _MM_MALLOC_H_INCLUDED
 #endif
 #include <immintrin.h>
+#elif defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 typedef struct __attribute__((packed)) {
     uint16_t d;
@@ -28,6 +32,7 @@ _Static_assert(sizeof(BlockQ6K) == 210, "BlockQ6K must be 210 bytes");
 // ============================================================================
 // Freestanding Math (zero libm)
 // ============================================================================
+#if defined(__x86_64__)
 static inline float fp16_to_fp32(uint16_t h) {
     return _cvtsh_ss(h);
 }
@@ -36,6 +41,44 @@ static inline float hv_sqrtf(float x) {
     __m128 v = _mm_set_ss(x);
     return _mm_cvtss_f32(_mm_sqrt_ss(v));
 }
+#elif defined(__aarch64__)
+/* m129: portable exact binary16 -> binary32, no FEAT_FP16 dependency
+ * (x86 uses F16C _cvtsh_ss; both are exact IEEE conversions, same output).
+ * Hand-checked anchors: 0x3C00->1.0, 0x6400->2.0, 0x7C00->inf, 0x7BFF->65504,
+ * 0x0001->2^-24 (min subnormal), 0x0400->2^-14 (min normal). */
+static inline float fp16_to_fp32(uint16_t h) {
+    uint32_t sign = (uint32_t)(h & 0x8000u) << 16;
+    uint32_t expo = (uint32_t)((h >> 10) & 0x1Fu);
+    uint32_t man  = (uint32_t)(h & 0x3FFu);
+    uint32_t u;
+    if (expo == 0) {
+        if (man == 0) {
+            u = sign;                                        /* +-0.0 */
+        } else {
+            /* subnormal: value = man * 2^-24; normalize into [1,2) */
+            int k = 31 - __builtin_clz(man);                 /* man in [1,1023] */
+            u = sign | ((uint32_t)(103 + k) << 23)
+              | ((man & ((1u << k) - 1u)) << (23 - k));
+        }
+    } else if (expo == 31) {
+        u = sign | 0x7F800000u | (man << 13);                /* inf / nan */
+    } else {
+        u = sign | ((expo + 112u) << 23) | (man << 13);      /* bias 127-15 */
+    }
+    float f;
+    __builtin_memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+/* IEEE-exact square root; bit-identical to x86 _mm_sqrt_ss.  NEON vsqrtq
+ * (4-lane; gcc folds the broadcast+extract to scalar fsqrt) -- __builtin_
+ * sqrtf would lower to a libm call under default errno semantics. */
+static inline float hv_sqrtf(float x) {
+    float32x4_t v = vdupq_n_f32(x);
+    v = vsqrtq_f32(v);
+    return vgetq_lane_f32(v, 0);
+}
+#endif
 
 static float hv_expf(float x) {
     if (x < -88.0f) return 0.0f;
@@ -100,6 +143,7 @@ static double hv_pow_d(double base, double exp_val) {
 // ============================================================================
 // AVX2 + FMA + F16C Quantized Dot Products (Q4_K & Q6_K)
 // ============================================================================
+#if defined(__x86_64__)
 static inline float hsum256_ps(__m256 v) {
     __m128 lo = _mm256_castps256_ps128(v);
     __m128 hi = _mm256_extractf128_ps(v, 1);
@@ -108,6 +152,17 @@ static inline float hsum256_ps(__m256 v) {
     s = _mm_hadd_ps(s, s);
     return _mm_cvtss_f32(s);
 }
+#elif defined(__aarch64__)
+/* m129: NEON 4-lane horizontal sum (pairwise vpadd).  Lane distribution
+ * differs from x86's 8-lane hsum256_ps, so last-ulp rounding differs from
+ * the x86 path -- kernel tests compare against the scalar reference with a
+ * tolerance, not bit-exactness. */
+static inline float hsum_f32x4(float32x4_t v) {
+    float32x2_t s = vpadd_f32(vget_low_f32(v), vget_high_f32(v));
+    s = vpadd_f32(s, s);
+    return vget_lane_f32(s, 0);
+}
+#endif
 
 static inline void get_scale_min_k4(int j, const uint8_t *q, uint8_t *d, uint8_t *m) {
     if (j < 4) {
@@ -119,6 +174,7 @@ static inline void get_scale_min_k4(int j, const uint8_t *q, uint8_t *d, uint8_t
     }
 }
 
+#if defined(__x86_64__)
 static float dot_q4_K_f32(const BlockQ4K *row, const float *x, int cols) {
     const int nb = cols >> 8; // cols / 256
     float sum = 0.0f;
@@ -168,6 +224,95 @@ static float dot_q4_K_f32(const BlockQ4K *row, const float *x, int cols) {
     return sum;
 }
 
+#elif defined(__aarch64__)
+/* m129: alignment-tolerant 16-byte load for the quantized byte arrays.
+ * The GGUF blocks live in packed structs whose row strides are not
+ * multiples of 16 (Q6_K row stride = 210 = 13*16 + 2), and 128-bit loads
+ * fault on unaligned addresses in the MMU-off hypervisor context (04
+ * boot.S runs flat, phys==virt; the 06 kernel's unaligned ld1 works only
+ * because it runs MMU-on).  Copy through an aligned stack temp --
+ * hv_memcpy is byte-wise, so any input alignment works.  The x86 path uses
+ * _mm_loadl_epi64/_mm256_loadu_ps (x86 has no alignment requirement);
+ * this is the ARM64 equivalent contract. */
+static inline uint8x16_t ldr16_u8(const void *p) {
+    uint8_t tmp[16] __attribute__((aligned(16)));
+    hv_memcpy(tmp, p, 16);
+    return vld1q_u8(tmp);
+}
+
+/* m129: NEON port -- 16-byte q steps (2 per 32-byte half) with the widening
+ * chain vmovl_u8 -> vmovl_u16 -> vcvtq_f32_u32.  Same element pairing as
+ * x86: lo nibbles of q[l+j] pair x[l+j], hi nibbles pair x[32+l+j]; same
+ * scale indexing via get_scale_min_k4 (portable C, shared). */
+static float dot_q4_K_f32(const BlockQ4K *row, const float *x, int cols) {
+    const int nb = cols >> 8;
+    float sum = 0.0f;
+
+    for (int i = 0; i < nb; i++) {
+        const float d   = fp16_to_fp32(row[i].d);
+        const float min = fp16_to_fp32(row[i].dmin);
+        const uint8_t *q = row[i].qs;
+        const float *xp = x + (i << 8);
+        int is = 0;
+
+        for (int j = 0; j < 256; j += 64) {
+            uint8_t sc1, m1, sc2, m2;
+            get_scale_min_k4(is + 0, row[i].scales, &sc1, &m1);
+            get_scale_min_k4(is + 1, row[i].scales, &sc2, &m2);
+            const float d1 = d * (float)sc1, dm1 = min * (float)m1;
+            const float d2 = d * (float)sc2, dm2 = min * (float)m2;
+
+            float32x4_t aq1 = vdupq_n_f32(0), ax1 = vdupq_n_f32(0);
+            float32x4_t aq2 = vdupq_n_f32(0), ax2 = vdupq_n_f32(0);
+
+            for (int l = 0; l < 32; l += 16) {
+                uint8x16_t q16  = ldr16_u8(q + l);
+                uint8x16_t lo16 = vandq_u8(q16, vdupq_n_u8(0x0F));
+                uint8x16_t hi16 = vandq_u8(vshrq_n_u8(q16, 4), vdupq_n_u8(0x0F));
+                uint16x8_t lo_a = vmovl_u8(vget_low_u8(lo16));
+                uint16x8_t lo_b = vmovl_u8(vget_high_u8(lo16));
+                uint16x8_t hi_a = vmovl_u8(vget_low_u8(hi16));
+                uint16x8_t hi_b = vmovl_u8(vget_high_u8(hi16));
+                float32x4_t flo0 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(lo_a)));
+                float32x4_t flo1 = vcvtq_f32_u32(vmovl_u16(vget_high_u16(lo_a)));
+                float32x4_t flo2 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(lo_b)));
+                float32x4_t flo3 = vcvtq_f32_u32(vmovl_u16(vget_high_u16(lo_b)));
+                float32x4_t fhi0 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(hi_a)));
+                float32x4_t fhi1 = vcvtq_f32_u32(vmovl_u16(vget_high_u16(hi_a)));
+                float32x4_t fhi2 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(hi_b)));
+                float32x4_t fhi3 = vcvtq_f32_u32(vmovl_u16(vget_high_u16(hi_b)));
+
+                aq1 = vfmaq_f32(aq1, flo0, vld1q_f32(xp + l));
+                aq1 = vfmaq_f32(aq1, flo1, vld1q_f32(xp + l + 4));
+                aq1 = vfmaq_f32(aq1, flo2, vld1q_f32(xp + l + 8));
+                aq1 = vfmaq_f32(aq1, flo3, vld1q_f32(xp + l + 12));
+                ax1 = vaddq_f32(ax1, vld1q_f32(xp + l));
+                ax1 = vaddq_f32(ax1, vld1q_f32(xp + l + 4));
+                ax1 = vaddq_f32(ax1, vld1q_f32(xp + l + 8));
+                ax1 = vaddq_f32(ax1, vld1q_f32(xp + l + 12));
+                aq2 = vfmaq_f32(aq2, fhi0, vld1q_f32(xp + 32 + l));
+                aq2 = vfmaq_f32(aq2, fhi1, vld1q_f32(xp + 32 + l + 4));
+                aq2 = vfmaq_f32(aq2, fhi2, vld1q_f32(xp + 32 + l + 8));
+                aq2 = vfmaq_f32(aq2, fhi3, vld1q_f32(xp + 32 + l + 12));
+                ax2 = vaddq_f32(ax2, vld1q_f32(xp + 32 + l));
+                ax2 = vaddq_f32(ax2, vld1q_f32(xp + 32 + l + 4));
+                ax2 = vaddq_f32(ax2, vld1q_f32(xp + 32 + l + 8));
+                ax2 = vaddq_f32(ax2, vld1q_f32(xp + 32 + l + 12));
+            }
+
+            sum += d1 * hsum_f32x4(aq1) - dm1 * hsum_f32x4(ax1)
+                 + d2 * hsum_f32x4(aq2) - dm2 * hsum_f32x4(ax2);
+
+            q  += 32;
+            xp += 64;
+            is += 2;
+        }
+    }
+    return sum;
+}
+#endif
+
+#if defined(__x86_64__)
 static float dot_q6_K_f32(const BlockQ6K *row, const float *x, int cols) {
     const int nb = cols >> 8;
     float sum = 0.0f;
@@ -231,6 +376,106 @@ static float dot_q6_K_f32(const BlockQ6K *row, const float *x, int cols) {
     return sum;
 }
 
+#elif defined(__aarch64__)
+/* m129: NEON port -- one 16-byte qh step replaces the x86 k=0/8 pair (same
+ * coverage: qh[loff..loff+15], ql[loff..loff+15] + ql[loff+32..loff+47]).
+ * h1..h4 extract the 2-bit qh fields, q1b..q4b reassemble 6-bit codes,
+ * -32 makes them signed; same scale indexing sc[half+0/2/4/6]. */
+#define WIDEN16_F32(v16, o0, o1, o2, o3) do { \
+    uint16x8_t a_ = vmovl_u8(vget_low_u8(v16)); \
+    uint16x8_t b_ = vmovl_u8(vget_high_u8(v16)); \
+    o0 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(a_))); \
+    o1 = vcvtq_f32_u32(vmovl_u16(vget_high_u16(a_))); \
+    o2 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(b_))); \
+    o3 = vcvtq_f32_u32(vmovl_u16(vget_high_u16(b_))); \
+} while (0)
+
+static float dot_q6_K_f32(const BlockQ6K *row, const float *x, int cols) {
+    const int nb = cols >> 8;
+    float sum = 0.0f;
+    const uint8x16_t  m_0f = vdupq_n_u8(0x0F);
+    const uint8x16_t  m_03 = vdupq_n_u8(0x03);
+    const float32x4_t v32  = vdupq_n_f32(32.0f);
+
+    for (int i = 0; i < nb; i++) {
+        const float d = fp16_to_fp32(row[i].d);
+        const uint8_t *ql = row[i].ql;
+        const uint8_t *qh = row[i].qh;
+        const int8_t  *sc = row[i].scales;
+        const float   *xp = x + (i << 8);
+        float bsum = 0.0f;
+
+        for (int n = 0; n < 256; n += 128) {
+            for (int half = 0; half < 2; half++) {
+                const int loff = half * 16;
+                float32x4_t a1 = vdupq_n_f32(0), a2 = vdupq_n_f32(0);
+                float32x4_t a3 = vdupq_n_f32(0), a4 = vdupq_n_f32(0);
+
+                uint8x16_t qhb  = ldr16_u8(qh + loff);
+                uint8x16_t ql_a = ldr16_u8(ql + loff);
+                uint8x16_t ql_b = ldr16_u8(ql + loff + 32);
+
+                uint8x16_t h1 = vshlq_n_u8(vandq_u8(qhb, m_03), 4);
+                uint8x16_t h2 = vshlq_n_u8(vandq_u8(vshrq_n_u8(qhb, 2), m_03), 4);
+                uint8x16_t h3 = vshlq_n_u8(vandq_u8(vshrq_n_u8(qhb, 4), m_03), 4);
+                uint8x16_t h4 = vshlq_n_u8(vandq_u8(vshrq_n_u8(qhb, 6), m_03), 4);
+
+                uint8x16_t q1b = vorrq_u8(vandq_u8(ql_a, m_0f), h1);
+                uint8x16_t q2b = vorrq_u8(vandq_u8(ql_b, m_0f), h2);
+                uint8x16_t q3b = vorrq_u8(vandq_u8(vshrq_n_u8(ql_a, 4), m_0f), h3);
+                uint8x16_t q4b = vorrq_u8(vandq_u8(vshrq_n_u8(ql_b, 4), m_0f), h4);
+
+                float32x4_t f1_0, f1_1, f1_2, f1_3;
+                float32x4_t f2_0, f2_1, f2_2, f2_3;
+                float32x4_t f3_0, f3_1, f3_2, f3_3;
+                float32x4_t f4_0, f4_1, f4_2, f4_3;
+                WIDEN16_F32(q1b, f1_0, f1_1, f1_2, f1_3);
+                WIDEN16_F32(q2b, f2_0, f2_1, f2_2, f2_3);
+                WIDEN16_F32(q3b, f3_0, f3_1, f3_2, f3_3);
+                WIDEN16_F32(q4b, f4_0, f4_1, f4_2, f4_3);
+                f1_0 = vsubq_f32(f1_0, v32); f1_1 = vsubq_f32(f1_1, v32);
+                f1_2 = vsubq_f32(f1_2, v32); f1_3 = vsubq_f32(f1_3, v32);
+                f2_0 = vsubq_f32(f2_0, v32); f2_1 = vsubq_f32(f2_1, v32);
+                f2_2 = vsubq_f32(f2_2, v32); f2_3 = vsubq_f32(f2_3, v32);
+                f3_0 = vsubq_f32(f3_0, v32); f3_1 = vsubq_f32(f3_1, v32);
+                f3_2 = vsubq_f32(f3_2, v32); f3_3 = vsubq_f32(f3_3, v32);
+                f4_0 = vsubq_f32(f4_0, v32); f4_1 = vsubq_f32(f4_1, v32);
+                f4_2 = vsubq_f32(f4_2, v32); f4_3 = vsubq_f32(f4_3, v32);
+
+                a1 = vfmaq_f32(a1, f1_0, vld1q_f32(xp + loff +  0));
+                a1 = vfmaq_f32(a1, f1_1, vld1q_f32(xp + loff +  4));
+                a1 = vfmaq_f32(a1, f1_2, vld1q_f32(xp + loff +  8));
+                a1 = vfmaq_f32(a1, f1_3, vld1q_f32(xp + loff + 12));
+                a2 = vfmaq_f32(a2, f2_0, vld1q_f32(xp + loff + 32));
+                a2 = vfmaq_f32(a2, f2_1, vld1q_f32(xp + loff + 36));
+                a2 = vfmaq_f32(a2, f2_2, vld1q_f32(xp + loff + 40));
+                a2 = vfmaq_f32(a2, f2_3, vld1q_f32(xp + loff + 44));
+                a3 = vfmaq_f32(a3, f3_0, vld1q_f32(xp + loff + 64));
+                a3 = vfmaq_f32(a3, f3_1, vld1q_f32(xp + loff + 68));
+                a3 = vfmaq_f32(a3, f3_2, vld1q_f32(xp + loff + 72));
+                a3 = vfmaq_f32(a3, f3_3, vld1q_f32(xp + loff + 76));
+                a4 = vfmaq_f32(a4, f4_0, vld1q_f32(xp + loff + 96));
+                a4 = vfmaq_f32(a4, f4_1, vld1q_f32(xp + loff + 100));
+                a4 = vfmaq_f32(a4, f4_2, vld1q_f32(xp + loff + 104));
+                a4 = vfmaq_f32(a4, f4_3, vld1q_f32(xp + loff + 108));
+
+                bsum += (float)sc[half + 0] * hsum_f32x4(a1)
+                      + (float)sc[half + 2] * hsum_f32x4(a2)
+                      + (float)sc[half + 4] * hsum_f32x4(a3)
+                      + (float)sc[half + 6] * hsum_f32x4(a4);
+            }
+            xp += 128;
+            ql += 64;
+            qh += 32;
+            sc += 8;
+        }
+        sum += d * bsum;
+    }
+    return sum;
+}
+#undef WIDEN16_F32
+#endif
+
 static void dequant_row_q4k(const BlockQ4K *row, float *dst, int cols) {
     const int nb = cols >> 8;
     for (int i = 0; i < nb; i++) {
@@ -279,6 +524,11 @@ static void dequant_row_q6k(const BlockQ6K *row, float *dst, int cols) {
         }
     }
 }
+
+#if defined(__x86_64__)
+/* m129: matmul/forward/init/tokenizer/generate stay x86 until the following
+ * waves; the ARM64 build carries the kernel layer only (the #elif block at
+ * EOF holds the NEON rmsnorm). */
 
 #define PREFILL_B 16
 
@@ -896,3 +1146,26 @@ int r1_llm_generate(R1LlmState *st, const char *system_msg, const char *user_msg
     if (gen_toks_out) *gen_toks_out = gen_cnt;
     return out_pos;
 }
+
+#elif defined(__aarch64__)
+
+/* m129: ARM64 kernel layer only.  The matmul/forward/init/tokenizer/generate
+ * stack (x86 region above) ports in the following waves -- they depend on
+ * this kernel layer plus the EL2 guest context (main.c re-architecture). */
+static void rmsnorm(float *out, const float *x, const float *w, int n, float eps) {
+    float32x4_t acc = vdupq_n_f32(0);
+    for (int i = 0; i < n; i += 4) {
+        float32x4_t vx = vld1q_f32(x + i);
+        acc = vfmaq_f32(acc, vx, vx);
+    }
+    float ss = hsum_f32x4(acc) / (float)n + eps;
+    float inv = 1.0f / hv_sqrtf(ss);
+    float32x4_t vinv = vdupq_n_f32(inv);
+    for (int i = 0; i < n; i += 4) {
+        float32x4_t vx = vld1q_f32(x + i);
+        float32x4_t vw = vld1q_f32(w + i);
+        vst1q_f32(out + i, vmulq_f32(vmulq_f32(vx, vinv), vw));
+    }
+}
+
+#endif /* __aarch64__ kernel layer */

@@ -30,6 +30,7 @@ test_npt.elf
 test_fb.elf
 test_x86_decode.elf
 test_linux_boot.elf
+test_llm_engine.elf
 e2e_t*_out.txt
 e2e_t*_err.txt
 

@@ -1,0 +1,257 @@
+// ============================================================================
+// hv/test_llm_engine.c -- m129: ARM64 kernel-layer test for llm_engine.c.
+//
+// Single-TU unit test: #includes llm_engine.c so the static kernel functions
+// (dot_q4_K_f32 / dot_q6_K_f32 / dequant_row_* / rmsnorm / fp16_to_fp32 /
+// hv_sqrtf / hsum_f32x4) are reachable.  The .c is NOT compiled separately.
+//
+// Reference = the file's OWN scalar dequant (dequant_row_q4k / q6k are the
+// semantic ground truth, portable C) + a scalar dot loop.  The NEON dots
+// must match the reference within tolerance (4-lane accumulation order
+// differs from scalar -- tolerance, not bit-exactness).  Golden tables
+// (fp16 / sqrt bits) are Python-generated from real IEEE semantics
+// (test_llm_engine_golden.h, #316: expectations come from a program).
+//
+// Synthetic data uses a fixed-seed LCG (deterministic -> reproducible).
+// ============================================================================
+#include "llm_engine.c"
+#include "test_llm_engine_golden.h"
+
+static int g_checks, g_fails;
+#define CHECK(cond, ...) do { g_checks++; if (!(cond)) { g_fails++; \
+    kprintf("  FAIL @line %d: ", __LINE__); kprintf(__VA_ARGS__); \
+    kprintf("\n"); } } while (0)
+
+static uint32_t fbits(float f) { uint32_t u; __builtin_memcpy(&u, &f, 4); return u; }
+
+// deterministic LCG (fixed seed -> reproducible synthetic blocks)
+static uint32_t g_rng = 0x1234ABCDu;
+static uint32_t rng_next(void) { g_rng = g_rng * 1664525u + 1013904223u; return g_rng; }
+static uint8_t  rng_u8(void)   { return (uint8_t)(rng_next() >> 16); }
+static float    rng_f(void)    { return ((float)(rng_next() >> 8) * (1.0f / 16777216.0f)) * 2.0f - 1.0f; }
+
+// fp16 bit pattern in a sane range: exponent field [10,18] -> [2^-17, 64)
+static uint16_t rng_fp16(void) {
+    uint32_t e = 10u + (rng_next() % 9u);
+    uint32_t m = rng_next() % 1024u;
+    return (uint16_t)((e << 10) | m);
+}
+
+static bool near_f(float a, float b, float rel) {
+    float d = a - b; if (d < 0.0f) d = -d;
+    float m = (a > b) ? a : b; if (m < 0.0f) m = -m;
+    float thr = rel * ((m > 1.0f) ? m : 1.0f);
+    return d <= thr;
+}
+
+// scalar reference dots via the file's own dequant (ground truth)
+static float ref_dot_q4_K(const BlockQ4K *rows, const float *x, int cols) {
+    float sum = 0.0f, tmp[256];
+    for (int i = 0; i < (cols >> 8); i++) {
+        dequant_row_q4k(&rows[i], tmp, 256);
+        for (int j = 0; j < 256; j++) sum += tmp[j] * x[(i << 8) + j];
+    }
+    return sum;
+}
+static float ref_dot_q6_K(const BlockQ6K *rows, const float *x, int cols) {
+    float sum = 0.0f, tmp[256];
+    for (int i = 0; i < (cols >> 8); i++) {
+        dequant_row_q6k(&rows[i], tmp, 256);
+        for (int j = 0; j < 256; j++) sum += tmp[j] * x[(i << 8) + j];
+    }
+    return sum;
+}
+static void ref_rmsnorm(float *out, const float *x, const float *w, int n, float eps) {
+    float ss = 0.0f;
+    for (int i = 0; i < n; i++) ss += x[i] * x[i];
+    ss = ss / (float)n + eps;
+    float inv = 1.0f / hv_sqrtf(ss);
+    for (int i = 0; i < n; i++) out[i] = (x[i] * inv) * w[i];
+}
+
+// synthetic data (static, self-filled by the LCG)
+#define T_NB   3                       /* blocks per dot test */
+#define T_COLS (T_NB * 256)
+static BlockQ4K g_q4[T_NB];
+static BlockQ6K g_q6[T_NB];
+static float    g_x[T_COLS];
+static float    g_xn[64], g_wn[64], g_on[64], g_oref[64];
+
+void test_llm_engine_main(void) {
+    enable_avx2_cpu();
+    kprintf("[llm-engine] ARM64 kernel-layer test (m129)\n");
+
+    // T1: fp16_to_fp32 golden table (Python-generated, exp classes covered)
+    for (int i = 0; i < G_FP16_N; i++) {
+        float got = fp16_to_fp32(G_FP16_IN[i]);
+        CHECK(fbits(got) == G_FP16_OUT_BITS[i],
+              "T1 fp16 0x%04x bits 0x%08x want 0x%08x",
+              (unsigned)G_FP16_IN[i], (unsigned)fbits(got), (unsigned)G_FP16_OUT_BITS[i]);
+    }
+
+    // T2: hv_sqrtf golden table (bit-exact vs Python correctly-rounded sqrt)
+    for (int i = 0; i < G_SQRT_N; i++) {
+        float got = hv_sqrtf(G_SQRT_IN[i]);
+        CHECK(fbits(got) == G_SQRT_OUT_BITS[i],
+              "T2 sqrt[%d] bits 0x%08x want 0x%08x",
+              i, (unsigned)fbits(got), (unsigned)G_SQRT_OUT_BITS[i]);
+    }
+
+    // T3: hsum_f32x4 exact sums (teeth: a lane-0-only sum would fail)
+    {
+        float v4[4]  = { 1.0f, 2.0f, 3.0f, 4.0f };
+        float v4b[4] = { 0.5f, 0.25f, 0.125f, 0.0625f };
+        CHECK(hsum_f32x4(vld1q_f32(v4))  == 10.0f,
+              "T3 hsum int bits 0x%08x want 0x41200000", (unsigned)fbits(hsum_f32x4(vld1q_f32(v4))));
+        CHECK(hsum_f32x4(vld1q_f32(v4b)) == 0.9375f,
+              "T3 hsum frac bits 0x%08x want 0x3F700000", (unsigned)fbits(hsum_f32x4(vld1q_f32(v4b))));
+    }
+
+    // T4: dot_q4_K zero blocks (scales=0, qs=0) -> dot exactly 0
+    for (int i = 0; i < T_NB; i++) {
+        g_q4[i].d = 0x3C00; g_q4[i].dmin = 0x3800;
+        hv_memset(g_q4[i].scales, 0, sizeof(g_q4[i].scales));
+        hv_memset(g_q4[i].qs, 0, sizeof(g_q4[i].qs));
+    }
+    for (int i = 0; i < T_COLS; i++) g_x[i] = rng_f();
+    {
+        float dot = dot_q4_K_f32(g_q4, g_x, T_COLS);
+        float ref = ref_dot_q4_K(g_q4, g_x, T_COLS);
+        CHECK(dot == 0.0f && ref == 0.0f,
+              "T4 q4_K zero dot 0x%08x ref 0x%08x want 0",
+              (unsigned)fbits(dot), (unsigned)fbits(ref));
+    }
+
+    // T5: dot_q4_K three rounds -- qs=0 (min path), full random, qs=0xFF (max)
+    for (int round = 0; round < 3; round++) {
+        for (int i = 0; i < T_NB; i++) {
+            g_q4[i].d = rng_fp16(); g_q4[i].dmin = rng_fp16();
+            for (int s = 0; s < 12; s++) g_q4[i].scales[s] = rng_u8();
+            if (round == 0) {
+                hv_memset(g_q4[i].qs, 0, 128);
+            } else if (round == 1) {
+                for (int s = 0; s < 128; s++) g_q4[i].qs[s] = rng_u8();
+            } else {
+                hv_memset(g_q4[i].qs, 0xFF, 128);
+            }
+        }
+        for (int i = 0; i < T_COLS; i++) g_x[i] = rng_f();
+        float dot = dot_q4_K_f32(g_q4, g_x, T_COLS);
+        float ref = ref_dot_q4_K(g_q4, g_x, T_COLS);
+        CHECK(near_f(dot, ref, 1e-3f),
+              "T5 q4_K round %d dot 0x%08x ref 0x%08x",
+              round, (unsigned)fbits(dot), (unsigned)fbits(ref));
+    }
+
+    // T6: dot_q6_K zero (sc=0, d=1) -> 0 exact; then same three rounds
+    for (int i = 0; i < T_NB; i++) {
+        g_q6[i].d = 0x3C00;
+        hv_memset(g_q6[i].ql, 0, 128);
+        hv_memset(g_q6[i].qh, 0, 64);
+        hv_memset(g_q6[i].scales, 0, 16);
+    }
+    {
+        float dot = dot_q6_K_f32(g_q6, g_x, T_COLS);
+        float ref = ref_dot_q6_K(g_q6, g_x, T_COLS);
+        CHECK(dot == 0.0f && ref == 0.0f,
+              "T6 q6_K zero dot 0x%08x ref 0x%08x want 0",
+              (unsigned)fbits(dot), (unsigned)fbits(ref));
+    }
+    for (int round = 0; round < 3; round++) {
+        for (int i = 0; i < T_NB; i++) {
+            g_q6[i].d = rng_fp16();
+            for (int s = 0; s < 16; s++) g_q6[i].scales[s] = (int8_t)rng_u8();
+            if (round == 0) {
+                hv_memset(g_q6[i].ql, 0, 128); hv_memset(g_q6[i].qh, 0, 64);
+            } else if (round == 1) {
+                for (int s = 0; s < 128; s++) g_q6[i].ql[s] = rng_u8();
+                for (int s = 0; s < 64; s++)  g_q6[i].qh[s] = rng_u8();
+            } else {
+                hv_memset(g_q6[i].ql, 0xFF, 128); hv_memset(g_q6[i].qh, 0xFF, 64);
+            }
+        }
+        for (int i = 0; i < T_COLS; i++) g_x[i] = rng_f();
+        float dot = dot_q6_K_f32(g_q6, g_x, T_COLS);
+        float ref = ref_dot_q6_K(g_q6, g_x, T_COLS);
+        CHECK(near_f(dot, ref, 1e-3f),
+              "T6 q6_K round %d dot 0x%08x ref 0x%08x",
+              round, (unsigned)fbits(dot), (unsigned)fbits(ref));
+    }
+
+    // T7: rmsnorm -- exact ones case, random vs scalar reference, eps teeth
+    for (int i = 0; i < 64; i++) { g_xn[i] = 1.0f; g_wn[i] = 1.0f; }
+    rmsnorm(g_on, g_xn, g_wn, 64, 0.0f);
+    {
+        bool all_one = true;
+        for (int i = 0; i < 64; i++) if (fbits(g_on[i]) != 0x3F800000u) all_one = false;
+        CHECK(all_one, "T7 rmsnorm ones-exact (ss=1, inv=1)");
+    }
+    for (int i = 0; i < 64; i++) { g_xn[i] = rng_f(); g_wn[i] = rng_f(); }
+    rmsnorm(g_on, g_xn, g_wn, 64, 1e-5f);
+    ref_rmsnorm(g_oref, g_xn, g_wn, 64, 1e-5f);
+    {
+        int bad = 0;
+        for (int i = 0; i < 64; i++) if (!near_f(g_on[i], g_oref[i], 1e-4f)) bad++;
+        CHECK(bad == 0, "T7 rmsnorm random %d/64 mismatch", bad);
+    }
+    {
+        rmsnorm(g_oref, g_xn, g_wn, 64, 1e-5f);   // save eps=1e-5 result
+        rmsnorm(g_on,   g_xn, g_wn, 64, 1e-2f);   // eps teeth: must differ
+        CHECK(fbits(g_on[0]) != fbits(g_oref[0]),
+              "T7 eps teeth out[0] 0x%08x == 0x%08x",
+              (unsigned)fbits(g_on[0]), (unsigned)fbits(g_oref[0]));
+    }
+
+    // T8: portable scalar helpers sanity (ride along unchanged; proves they
+    // compile+run on ARM64 and silences unused-static warnings)
+    CHECK(hv_expf(0.0f) == 1.0f, "T8 exp(0)");
+    CHECK(near_f(hv_expf(1.0f), 2.7182818f, 1e-5f), "T8 exp(1)");
+    { float s, c; hv_sincos_d(0.0, &s, &c);
+      CHECK(s == 0.0f && c == 1.0f, "T8 sincos(0)"); }
+    { float s, c; hv_sincos_d(1.5707963267948966, &s, &c);
+      CHECK(near_f(s, 1.0f, 1e-5f) && c < 1e-5f && c > -1e-5f, "T8 sincos(pi/2)"); }
+    CHECK(hv_log_d(1.0) == 0.0, "T8 log(1)");
+    CHECK(near_f((float)hv_log_d(2.718281828459045), 1.0f, 1e-5f), "T8 log(e)");
+    CHECK((float)hv_pow_d(2.0, 10.0) == 1024.0f, "T8 pow(2,10)");
+    CHECK((float)hv_pow_d(3.0, 0.0) == 1.0f, "T8 pow(3,0)");
+    {   // get_scale_min_k4 hand-checked samples (j<4 and j>=4 paths)
+        uint8_t q[12] = { 0x05, 0xC0, 0x00, 0x00, 0x0A, 0xC0, 0x00, 0x00,
+                          0x03, 0x12, 0x00, 0x00 };
+        uint8_t d, m;
+        get_scale_min_k4(0, q, &d, &m);
+        CHECK(d == 0x05 && m == 0x0A, "T8 scale_min j=0 d=%u m=%u want 5/10", d, m);
+        get_scale_min_k4(4, q, &d, &m);
+        CHECK(d == 0x03 && m == 0x00, "T8 scale_min j=4 d=%u m=%u want 3/0", d, m);
+        get_scale_min_k4(5, q, &d, &m);
+        CHECK(d == 0x32 && m == 0x31, "T8 scale_min j=5 d=%u m=%u want 50/49", d, m);
+    }
+
+    // T9: dequant direct hand-computed samples (nibble-order teeth)
+    {
+        BlockQ4K b;
+        b.d = 0x3C00; b.dmin = 0x0000;                 // d=1.0, min=0.0
+        hv_memset(b.scales, 0, 12);
+        b.scales[0] = 63; b.scales[1] = 63;            // sc1=sc2=63, m=0
+        hv_memset(b.qs, 0, 128); b.qs[0] = 0x21;       // lo nibble 1, hi nibble 2
+        float dst[256];
+        dequant_row_q4k(&b, dst, 256);
+        CHECK(dst[0] == 63.0f && dst[32] == 126.0f && dst[1] == 0.0f,
+              "T9 dequant q4k dst0=0x%08x dst32=0x%08x dst1=0x%08x want 63/126/0",
+              (unsigned)fbits(dst[0]), (unsigned)fbits(dst[32]), (unsigned)fbits(dst[1]));
+    }
+    {
+        BlockQ6K b;
+        b.d = 0x3C00;                                  // d=1.0
+        hv_memset(b.ql, 0, 128); hv_memset(b.qh, 0, 64);
+        hv_memset(b.scales, 0, 16); b.scales[0] = 2;
+        b.ql[0] = 0x05;    // q1 = (5 & 0xF) | ((0>>0)&3)<<4 = 5 -> 5-32 = -27
+        float dst[256];
+        dequant_row_q6k(&b, dst, 256);
+        CHECK(dst[0] == -54.0f,                        // 1.0 * 2 * (-27)
+              "T9 dequant q6k dst0=0x%08x want 0xc2580000 (-54)",
+              (unsigned)fbits(dst[0]));
+    }
+
+    kprintf("[llm-engine] %s (%d checks, %d fail)\n",
+            g_fails == 0 ? "PASS" : "FAIL", g_checks, g_fails);
+}

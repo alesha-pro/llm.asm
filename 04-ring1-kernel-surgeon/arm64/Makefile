@@ -9,7 +9,7 @@ CC      := aarch64-linux-gnu-gcc
 CFLAGS  := -ffreestanding -nostdlib -Wall -march=$(MARCH) -I../hv
 
 .PHONY: all qemu-run run verify verify-m2 verify-m3 qemu-run-el2 \
-	qemu-run-smp verify-smp test-serial test-boot-helpers test-smp test-npt test-fb test-x86-decode test-linux-boot clean
+	qemu-run-smp verify-smp test-serial test-boot-helpers test-smp test-npt test-fb test-x86-decode test-linux-boot test-llm-engine clean
 all: kernel.elf
 
 boot.o: boot.S linker.ld
@@ -137,5 +137,18 @@ test-linux-boot:
 	$(CC) -nostdlib -Wl,--build-id=none -T linker.ld -o test_linux_boot.elf linux_boot.o serial.o boot_helpers.o test_linux_boot.o test_linux_boot_start.o -lgcc
 	@out="$$(timeout 15 qemu-system-aarch64 -M virt -cpu $(QEMU_CPU) -m 512M -nographic -kernel test_linux_boot.elf 2>&1)"; printf '%s\n' "$$out" | grep -E 'linux-boot|LBOOT|^  '; printf '%s\n' "$$out" | grep -q '\[linux-boot\] PASS' && echo 'test-linux-boot: PASS -- ARM64 Image header + DTB /memory parse + guest init contract (real vmlinuz sample)' || { echo 'test-linux-boot: FAIL'; exit 1; }
 
+# m129: ARM64 llm_engine kernel-layer test.  test_llm_engine.c #includes
+# llm_engine.c (single TU -- the kernel functions are static), so the .c is
+# NOT compiled separately.  Golden tables (fp16/sqrt bits) are Python-generated
+# from real IEEE semantics (hv/test_llm_engine_golden.h, #316).  The dot
+# reference = the file's OWN scalar dequant (semantic ground truth); the NEON
+# dots must match within tolerance (4-lane accumulation order differs from
+# scalar -- tolerance, not bit-exactness).  Fixed-seed LCG synthetic data.
+test-llm-engine:
+	$(CC) $(CFLAGS) -c ../hv/serial.c ../hv/boot_helpers.c ../hv/test_llm_engine.c
+	$(AS) $(ASFLAGS) ../hv/test_llm_engine_start.S -o test_llm_engine_start.o
+	$(CC) -nostdlib -Wl,--build-id=none -T linker.ld -o test_llm_engine.elf serial.o boot_helpers.o test_llm_engine.o test_llm_engine_start.o -lgcc
+	@out="$$(timeout 15 qemu-system-aarch64 -M virt -cpu $(QEMU_CPU) -m 512M -nographic -kernel test_llm_engine.elf 2>&1)"; printf '%s\n' "$$out" | grep -E 'llm-engine|^  '; printf '%s\n' "$$out" | grep -q '\[llm-engine\] PASS' && echo 'test-llm-engine: PASS -- ARM64 Q4_K/Q6_K dot + dequant + rmsnorm + fp16/sqrt kernel layer (golden + tolerance)' || { echo 'test-llm-engine: FAIL'; exit 1; }
+
 clean:
-	rm -f *.o kernel.elf test_serial.elf test_boot_helpers.elf test_smp.elf test_npt.elf test_fb.elf test_x86_decode.elf test_linux_boot.elf
+	rm -f *.o kernel.elf test_serial.elf test_boot_helpers.elf test_smp.elf test_npt.elf test_fb.elf test_x86_decode.elf test_linux_boot.elf test_llm_engine.elf
