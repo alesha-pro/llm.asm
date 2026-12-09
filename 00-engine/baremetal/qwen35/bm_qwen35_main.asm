@@ -83,6 +83,7 @@ extern k_gemv_q8_b4,k_gemv_q5k_b4,k_gemv_q6k_b4,k_gemv_q8_b2,k_gemv_q5k_b2,k_gem
 %define ENV_OS_RUN          216
 %define ENV_PLE_BASE        224
 %define ENV_PLE_SIZE        232
+%define ENV_GPU_ALLOC_WEIGHTS 240
 
 ; Shared HUD metrics struct offsets (matches ui/tui_hud.inc)
 %define HM_CTX_POS          0
@@ -175,11 +176,12 @@ bm_qwen35_entry:
     call sys_write_str
     call graph_init
     call bm_extract_gguf_meta
+    call bm_plan_weights                ; may move routed experts to host RAM
 
     ; Auto-size max_seq (64K -> 32K -> 16K -> 8K -> 4K -> 2K) to exact free VRAM!
     mov rax,[bm_env_ptr]
     mov rbx,[rax+ENV_VRAM_FREE]
-    mov rcx,[data_bytes]
+    mov rcx,[wt_vram_bytes]             ; weight bytes that stay in VRAM
     add rcx,260*1024*1024               ; activations + DeltaNet + alignment headroom
     cmp byte [is_qwen4],0
     je .bm_q35_est
@@ -681,6 +683,183 @@ bm_prefill_ids:
     ret
 
 ; ============================================================================
+; Expert offload. When the weights do not fit in VRAM, the routed-expert stacks
+; (tensor.experts > 1) stay in host RAM and the GPU reads them over PCIe.
+; Placement works per 2 MiB chunk of the GGUF data section, so every kernel
+; keeps its base + expert * stride addressing: a chunk that holds any byte of a
+; non-expert tensor goes to VRAM, every other chunk maps the host pages in place.
+; ============================================================================
+%define WT_MAX_CHUNKS   32768               ; 64 GiB of weights
+%define WT_VRAM_RESERVE (2048*1024*1024)    ; IMMA views + activations + 2K KV
+
+; bm_plan_weights: fills wt_map/wt_vram_bytes; wt_offload=0 keeps the VRAM path.
+bm_plan_weights:
+    push rbx
+    push r12
+    push r14
+    push r15
+    mov rax,[data_bytes]
+    mov [wt_vram_bytes],rax
+    mov byte [wt_offload],0
+    mov r12,[data_base]
+    and r12d,0x1fffff                   ; data offset inside chunk 0
+    lea rcx,[r12+rax+0x1fffff]
+    shr rcx,21
+    mov [wt_chunks],rcx
+    cmp rcx,WT_MAX_CHUNKS
+    ja .done
+%ifndef BM_OFFLOAD_ALL_TEST
+    cmp qword [experts],0
+    je .done                            ; dense model: nothing to offload
+    mov rdx,[bm_env_ptr]
+    mov rbx,[rdx+ENV_VRAM_FREE]
+    mov rcx,WT_VRAM_RESERVE
+    add rax,rcx
+    cmp rax,rbx
+    jbe .done                           ; everything fits: keep the VRAM path
+%endif
+    lea rdi,[wt_map]
+    mov ecx,WT_MAX_CHUNKS/64
+    xor eax,eax
+    rep stosq
+    mov byte [wt_offload],1
+%ifndef BM_OFFLOAD_ALL_TEST                 ; test build: every chunk in host RAM
+    lea r15,[tensor_index]
+    mov r14,[tensor_count]
+.tl:
+    test r14,r14
+    jz .count
+    cmp dword [r15+tensor.experts],1
+    ja .tn                              ; routed-expert stack: host RAM
+    mov rax,[r15+tensor.bytes]
+    test rax,rax
+    jz .tn
+    mov rcx,[r15+tensor.offset]
+    add rcx,r12
+    lea rdx,[rcx+rax-1]
+    shr rcx,21
+    shr rdx,21
+.tb:
+    bts [wt_map],rcx
+    inc rcx
+    cmp rcx,rdx
+    jbe .tb
+.tn:
+    add r15,tensor_size
+    dec r14
+    jmp .tl
+.count:
+%endif
+    xor eax,eax
+    lea rsi,[wt_map]
+    mov ecx,WT_MAX_CHUNKS/64
+.pc:
+    popcnt rdx,[rsi]
+    add rax,rdx
+    add rsi,8
+    dec ecx
+    jnz .pc
+    shl rax,21
+    mov [wt_vram_bytes],rax
+.done:
+    pop r15
+    pop r14
+    pop r12
+    pop rbx
+    ret
+
+; bm_weights_place -> eax=1 when it mapped [weights] and uploaded the VRAM
+; chunks, 0 when the caller should take the plain VRAM upload path.
+bm_weights_place:
+    xor eax,eax
+    cmp byte [wt_offload],0
+    jne .go
+    ret
+.go:
+    push rbx
+    push rbp
+    push r12
+    push r13
+    push r14
+    push r15
+    mov rdi,[data_base]
+    mov rsi,[data_bytes]
+    lea rdx,[wt_map]
+    mov rax,[bm_env_ptr]
+    call [rax+ENV_GPU_ALLOC_WEIGHTS]
+    test rax,rax
+    jz fail_gpu
+    mov [weights],rax
+    mov rbp,[data_base]
+    mov r12,rbp
+    and r12,-0x200000                   ; host address of chunk 0
+    mov rbx,rax
+    mov rcx,rbp
+    and ecx,0x1fffff
+    sub rbx,rcx                         ; GPU VA of chunk 0
+    mov r15,rbp
+    add r15,[data_bytes]                ; host end of the data section
+    xor r14d,r14d
+.cl:
+    cmp r14,[wt_chunks]
+    jae .done
+    bt [wt_map],r14
+    jnc .cn
+    mov r13,r14
+    shl r13,21
+    lea rsi,[r12+r13]
+    lea rdi,[rbx+r13]
+    lea rdx,[rsi+0x200000]
+    cmp rsi,rbp                         ; clip chunk 0 to the data section
+    jae .lo
+    mov rax,rbp
+    sub rax,rsi
+    add rsi,rax
+    add rdi,rax
+.lo:
+    cmp rdx,r15                         ; clip the last chunk
+    jbe .hi
+    mov rdx,r15
+.hi:
+    sub rdx,rsi
+    push rdi
+    push rdx
+    mov rdi,[stage]
+    call stream_to_gpu
+    pop rdx
+    pop rdi
+    mov rsi,[stage]
+    call gpu_dma_copy
+.cn:
+    inc r14
+    jmp .cl
+.done:
+    lea rdi,[k_wt_offload]
+    call sys_write_str
+    mov rdi,[wt_vram_bytes]
+    shr rdi,20
+    call sys_print_u64
+    lea rdi,[k_wt_host]
+    call sys_write_str
+    mov rdi,[data_bytes]
+    sub rdi,[wt_vram_bytes]
+    jnc .hpos
+    xor edi,edi                         ; chunk rounding can exceed the data size
+.hpos:
+    shr rdi,20
+    call sys_print_u64
+    lea rdi,[k_wt_tail]
+    call sys_write_str
+    mov eax,1
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbp
+    pop rbx
+    ret
+
+; ============================================================================
 ; Bare-Metal Shims replacing nvrm.o & syscalls.o (ZERO Linux syscalls!)
 ; ============================================================================
 gpu_init:
@@ -864,6 +1043,9 @@ k_tok_tr_close: db '</tool_response>'
 newline:        db 10,0
 k_bm_open:      db 'M3-Engine: Parsing GGUF v3 header in RAM...',10,0
 k_bm_init:      db 'M3-Engine: Building graph geometry & BPE tokenizer...',10,0
+k_wt_offload:   db 'Expert offload: weights in VRAM ',0
+k_wt_host:      db ' MiB, routed experts in host RAM ',0
+k_wt_tail:      db ' MiB',10,0
 k_bm_upload:    db 'M3-Engine: Uploading weights -> RTX 3090 GDDR6X via 0xC7B5 DMA...',10,0
 k_bm_alloc:     db 'M3-Engine: Packing IMMA Q8 views, DeltaNet/KV states & decode graph...',10,0
 k_bm_ready:     db '*** BARE-METAL LLM ENGINE READY ON REAL RTX 3090 (ZERO LINUX!) ***',10,0
@@ -886,6 +1068,11 @@ use_imma:       resb 1
 no_think:       resb 1
 raw_mode:       resb 1
 alignb 8
+wt_map:         resq WT_MAX_CHUNKS/64   ; bit k = 1: weight chunk k lives in VRAM
+wt_chunks:      resq 1
+wt_vram_bytes:  resq 1
+wt_offload:     resb 1
+alignb 8
 gen_count:      resq 1
 prompt_text:    resq 1
 processed:      resq 1
@@ -893,6 +1080,7 @@ bm_model_name:  resb 64
 bm_model_arch:  resb 32
 bm_model_short: resb 24
 
+%define BM_WEIGHT_PLACEMENT             ; host_device.asm calls bm_weights_place
 ; Include the EXACT unmodified battle-tested Qwen3.5/3.6 MoE engine modules!
 %include "gguf_qwen35.asm"
 %include "host_device.asm"
