@@ -1,8 +1,76 @@
 #include "types.h"
 #include <stdarg.h>
 
+#if defined(__x86_64__)
 #define COM1 0x3F8
 
+void serial_init(void) {
+    outb(COM1 + 1, 0x00); // Disable interrupts
+    outb(COM1 + 3, 0x80); // Enable DLAB
+    outb(COM1 + 0, 0x01); // 115200 baud lo
+    outb(COM1 + 1, 0x00); // 115200 baud hi
+    outb(COM1 + 3, 0x03); // 8N1
+    outb(COM1 + 2, 0xC7); // FIFO
+    outb(COM1 + 4, 0x0B); // IRQs enabled, RTS/DSR set
+}
+
+void serial_putc(char c) {
+    if (c == '\n') {
+        while ((inb(COM1 + 5) & 0x20) == 0) {}
+        outb(COM1, '\r');
+    }
+    while ((inb(COM1 + 5) & 0x20) == 0) {}
+    outb(COM1, (uint8_t)c);
+}
+#elif defined(__aarch64__)
+/* m122: qemu virt PL011 -- the same UART0 (0x09000000) the EL2 boot.S writes
+ * to.  AArch64 has no port I/O, so this is plain MMIO.  PL011 r1p5 offsets:
+ * DR=0x00, FR=0x18 (TXFF bit5=0x20, RXFE bit4=0x10), IBRD=0x24, FBR=0x28,
+ * LCR_H=0x2C, CR=0x30.  Baud 115200 @ 24 MHz UARTCLKREF (qemu virt): the
+ * divisor 24e6/(16*115200)=13.02 -> IBRD=13, FBR=1.  (qemu's chardev emits
+ * regardless of baud -- boot.S prints with no init at all -- but a correct
+ * divisor keeps RX honest and the port faithful to the COM1 sequence.) */
+#define PL011_BASE 0x09000000UL
+/* m122: DR is a 32-bit access.  The asm probe in test_serial_start.S writes it
+ * with `str w12` and prints; the first C draft used a uint8_t (strb) and the
+ * port went silent -- qemu's PL011 model decodes the data register on word
+ * accesses, so match the probe's width.  FR/IBRD/FBR/LCRH/CR are word-wide. */
+#define PL011_DR   (*(volatile uint32_t *)(PL011_BASE + 0x00))
+#define PL011_FR   (*(volatile uint32_t *)(PL011_BASE + 0x18))
+#define PL011_IBRD (*(volatile uint32_t *)(PL011_BASE + 0x24))
+#define PL011_FBR  (*(volatile uint32_t *)(PL011_BASE + 0x28))
+#define PL011_LCRH (*(volatile uint32_t *)(PL011_BASE + 0x2C))
+#define PL011_CR   (*(volatile uint32_t *)(PL011_BASE + 0x30))
+
+void serial_init(void) {
+    PL011_CR = 0;            /* disable during reconfiguration */
+    PL011_IBRD = 13;         /* 115200 baud integer divisor */
+    PL011_FBR = 1;           /* fractional divisor */
+    PL011_LCRH = 0x070;      /* WLS=8bit (bits[6:5]=11 -> 0x60) | FEN (0x10)
+                              * = 8N1 + FIFO.  (0x330 -- the first guess -- set
+                              * WLS=01/6-bit and left TXE untested.) */
+    PL011_CR = 0x1801;       /* UARTEN | TXE(bit11) | RXE(bit12).  0x301 set
+                              * UARTEN|CTSE|RTSE but not TXE, so TX never ran. */
+}
+
+void serial_putc(char c) {
+    /* PL011 FR bit5 = TXFF (TX FIFO *Full*: 1 = full, wait).  NOTE the polarity
+     * is the OPPOSITE of x86 COM1 LSR bit5 = THRE (Transmit Holding *Empty*:
+     * 1 = empty, go) -- same bit position, inverted meaning.  The x86 code waits
+     * `while ((LSR & 0x20) == 0)`; here that inverts to a deadlock (an empty FIFO
+     * reads TXFF=0, so `== 0` spins forever and never writes).  Match boot.S's
+     * `tst w2,#0x20; b.ne` -- wait WHILE TXFF is set, write when clear. */
+    if (c == '\n') {
+        while ((PL011_FR & 0x20) != 0) { }   /* wait while TX FIFO full */
+        PL011_DR = '\r';
+    }
+    while ((PL011_FR & 0x20) != 0) { }
+    PL011_DR = (uint8_t)c;
+}
+#endif
+
+/* m122: portable freestanding mem/str (pure C, both arches -- were between the
+ * old COM1 block and serial_init; kept unguarded, they never touched I/O). */
 void *hv_memset(void *dst, int c, size_t n) {
     uint8_t *p = (uint8_t *)dst;
     while (n--) *p++ = (uint8_t)c;
@@ -46,25 +114,6 @@ int hv_strncmp(const char *a, const char *b, size_t n) {
             return (int)(uint8_t)a[i] - (int)(uint8_t)b[i];
     }
     return 0;
-}
-
-void serial_init(void) {
-    outb(COM1 + 1, 0x00); // Disable interrupts
-    outb(COM1 + 3, 0x80); // Enable DLAB
-    outb(COM1 + 0, 0x01); // 115200 baud lo
-    outb(COM1 + 1, 0x00); // 115200 baud hi
-    outb(COM1 + 3, 0x03); // 8N1
-    outb(COM1 + 2, 0xC7); // FIFO
-    outb(COM1 + 4, 0x0B); // IRQs enabled, RTS/DSR set
-}
-
-void serial_putc(char c) {
-    if (c == '\n') {
-        while ((inb(COM1 + 5) & 0x20) == 0) {}
-        outb(COM1, '\r');
-    }
-    while ((inb(COM1 + 5) & 0x20) == 0) {}
-    outb(COM1, (uint8_t)c);
 }
 
 void serial_puts(const char *s) {

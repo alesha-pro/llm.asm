@@ -4,6 +4,7 @@
 #include <stddef.h>
 #include <stdbool.h>
 
+#if defined(__x86_64__)
 static inline void outb(uint16_t port, uint8_t val) {
     __asm__ volatile ("outb %0, %1" : : "a"(val), "Nd"(port));
 }
@@ -15,6 +16,15 @@ static inline uint8_t inb(uint16_t port) {
 static inline void cpu_pause(void) {
     __asm__ volatile ("pause");
 }
+#elif defined(__aarch64__)
+/* m122: AArch64 has no port I/O -- the Ring -1 console is PL011 MMIO
+ * (serial.c).  outb/inb are x86-only and intentionally absent here; the few
+ * x86 callers (svm_asm, x86_decode) guard their own use.  cpu_pause maps to
+ * WFE's cousin YIELD (same "spin hint" intent, no architectural side effect). */
+static inline void cpu_pause(void) {
+    __asm__ volatile ("yield");
+}
+#endif
 
 void *hv_memset(void *dst, int c, size_t n);
 void *hv_memcpy(void *dst, const void *src, size_t n);

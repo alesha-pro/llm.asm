@@ -3,8 +3,13 @@
 # cortex-a72, the Pi 4 CPU).  Entry _start at 0x40080000 (linker.ld).
 include ../../shared/arm64/Makefile.defs
 
+# m122: C toolchain for the hv/serial.c port runtime test (the rest of this
+# Makefile is assembly-only, so Makefile.defs defines no CC).
+CC      := aarch64-linux-gnu-gcc
+CFLAGS  := -ffreestanding -nostdlib -Wall -march=$(MARCH) -I../hv
+
 .PHONY: all qemu-run run verify verify-m2 verify-m3 qemu-run-el2 \
-	qemu-run-smp verify-smp clean
+	qemu-run-smp verify-smp test-serial clean
 all: kernel.elf
 
 boot.o: boot.S linker.ld
@@ -44,5 +49,17 @@ qemu-run-smp: kernel.elf
 verify-smp: kernel.elf
 	bash tests/verify_smp.sh
 
+# m122: hv/serial.c AArch64 port runtime test.  Builds the hv C serial module
+# (PL011 MMIO serial_init/putc + the portable kprintf/hv_strlen/hv_strcmp core)
+# with a bare-metal C entry, runs it under qemu, and prints four kprintf lines.
+# The entry stub encodes two lessons -- see hv/test_serial.c: qemu -kernel
+# provides no usable SP, and kprintf's variadic prologue saves q0-q7 so FP/SIMD
+# must be enabled before any printf-family call.
+test-serial:
+	$(CC) $(CFLAGS) -c ../hv/serial.c ../hv/test_serial.c
+	$(AS) $(ASFLAGS) ../hv/test_serial_start.S -o test_serial_start.o
+	$(LD) -T linker.ld -o test_serial.elf serial.o test_serial.o test_serial_start.o
+	@out="$$(timeout 15 qemu-system-aarch64 -M virt -cpu $(QEMU_CPU) -m 512M -nographic -kernel test_serial.elf 2>&1)"; printf '%s\n' "$$out" | grep -E 'hv-serial|hex=|str='; printf '%s\n' "$$out" | grep -q '\[hv-serial\] DONE' && echo 'test-serial: PASS -- PL011 serial + kprintf(%x/%d/%u/%s/%5d) + hv_strlen/hv_strcmp verified' || { echo 'test-serial: FAIL'; exit 1; }
+
 clean:
-	rm -f *.o kernel.elf
+	rm -f *.o kernel.elf test_serial.elf
