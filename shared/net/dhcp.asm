@@ -226,11 +226,70 @@ recv_msg:
     jmp     .opt
 .done:
     mov     eax, r8d
+    cmp     eax, OFFER
+    je      .sane
+    cmp     eax, ACK
+    jne     .ret
+.sane:                                  ; an offer or an ACK must carry values we can use
+    mov     ecx, [rel r_ip]
+    call    addr_ok
+    test    eax, eax
+    jz      .none
+    mov     edx, [rel r_mask]
+    test    edx, edx
+    jz      .gw                         ; none given: the default mask is used
+    mov     eax, edx
+    bswap   eax
+    not     eax                         ; host bits: must be 2^k - 1, at least 2 of them
+    cmp     eax, 3
+    jb      .none
+    lea     ecx, [rax + 1]
+    test    ecx, eax
+    jnz     .none                       ; ones that are not contiguous
+.gw:
+    mov     ecx, [rel r_gw]
+    test    ecx, ecx
+    jz      .okmsg
+    call    addr_ok
+    test    eax, eax
+    jz      .nogw
+    mov     edx, [rel r_mask]
+    test    edx, edx
+    jnz     .m
+    mov     edx, 0x00FFFFFF             ; the default mask, as in bind_lease
+.m: mov     eax, [rel r_gw]
+    xor     eax, [rel r_ip]
+    test    eax, edx                    ; the gateway must be on our network
+    jnz     .nogw
+    mov     eax, [rel r_gw]
+    cmp     eax, [rel r_ip]
+    jne     .okmsg
+.nogw:
+    mov     dword [rel r_gw], 0         ; an unusable gateway is the same as none
+.okmsg:
+    mov     eax, r8d
+.ret:
     pop     rbx
     ret
 .none:
     xor     eax, eax
     pop     rbx
+    ret
+
+; addr_ok: ecx = address as in the packet (first octet in the low byte) -> eax = 1 if it can
+; be a host address: not 0, not broadcast, not loopback, not multicast or above
+addr_ok:
+    xor     eax, eax
+    test    ecx, ecx
+    jz      .no
+    cmp     ecx, -1
+    je      .no
+    cmp     cl, 127
+    je      .no
+    cmp     cl, 224
+    jae     .no
+    mov     eax, 1
+.no:
     ret
 
 ; ---------------------------------------------------------------------------
