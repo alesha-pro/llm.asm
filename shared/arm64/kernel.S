@@ -129,6 +129,10 @@ timer_ms:
 .globl print_u64_raw
 print_u64_raw:
     /* MSB-first decimal via stack buffer (16 bytes) */
+    stp     x20, xzr, [sp, #-16]!       /* m118: x20 is the digit counter and
+                                         * running quotient -- callee-saved; the
+                                         * 32-byte digit frame is allocated below
+                                         * the save, so no slot conflicts */
     sub     sp, sp, #32
     mov     x20, x0
     mov     x1, #10
@@ -152,10 +156,19 @@ print_u64_raw:
     ldrb    w3, [x4]
     add     w3, w3, #'0'
     mov     x0, #UART0
+    add     x0, x0, #0x18
+.pt_txff:
+    ldr     w2, [x0]               /* round-95 fix ported from 02: UARTFR --
+                                    * wait for TX space (PL011 silently DROPS a
+                                    * write when TXFF is set) */
+    tst     w2, #0x20              /* TXFF */
+    b.ne    .pt_txff
+    mov     x0, #UART0
     str     w3, [x0]
     b       .print_loop
 .print_done:
     add     sp, sp, #32
+    ldp     x20, xzr, [sp], #16
     ret
 
 .bss
@@ -237,6 +250,9 @@ irq_handler:
  * arm CNTV_CTL_EL0, then unmask IRQ at DAIF.
  * ====================================================================== */
 gic_init:
+    stp     x19, x20, [sp, #-16]!       /* m118: x19 = GICD/GICC base, x20 =
+                                         * UART0 base -- callee-saved; no call
+                                         * inside, so x30 needs no save */
     ldr     x19, =GICD
     mov     w0, #1
     str     w0, [x19, #GICD_CTLR]         /* enable distributor */
@@ -287,10 +303,16 @@ gic_init:
     msr     CNTV_CTL_EL0, x0
     /* unmask IRQ */
     msr     DAIFClr, #2
+    ldp     x19, x20, [sp], #16
     ret
 
 /* Wait up to ~5 s for the first timer IRQ; returns tick count in x0 */
 gic_wait_ticks:
+    stp     x19, x20, [sp, #-32]!       /* m118: x19-x22 callee-saved.  x19's
+                                         * `ldr x19, =1000` is dead (never read)
+                                         * but a pair save costs nothing extra
+                                         * and keeps the write intact */
+    stp     x21, x22, [sp, #16]
     ldr     x19, =1000
     mrs     x20, CNTFRQ_EL0               /* deadline: now + 5*freq */
     ldr     x21, =5
@@ -308,6 +330,8 @@ gic_wait_ticks:
 .gwt_done:
     ldr     x0, =g_timer_irqs
     ldr     x0, [x0]
+    ldp     x21, x22, [sp, #16]
+    ldp     x19, x20, [sp], #32
     ret
 
 kernel_main:
