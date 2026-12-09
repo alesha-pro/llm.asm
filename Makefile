@@ -41,6 +41,10 @@ endif
 # Portable defaults (override on CLI, e.g. make inference FAST_Q8=0)
 FAST_Q8 ?= 1
 AVX1    ?= 0
+# Runtime-dispatched 256-bit AVX-VNNI; AVX2 remains the fallback
+AVX_VNNI ?= 1
+TEST_K ?= 288
+REQUIRE_AVX_VNNI ?= 0
 # SSE2=1: x86-64 BASELINE build of the bare-metal OS only (`make os`): no AVX/AVX2/FMA/F16C/
 # SSSE3 at all, so it runs on any x86-64 CPU (Core 2, Athlon 64/Phenom, ...). Implies
 # FAST_Q8=1 and uses shared/matmul_sse2.asm. The Linux phases are not ported:
@@ -79,12 +83,12 @@ $(error CHAT_SESSIONS must be an integer from 1 to 4)
 endif
 
 # Stamp file tracks FAST_Q8 / AVX1 / SSE2 compile-time toggles so toggling rebuilds cleanly
-FAST_Q8_STAMP := $(BUILD)/.cfg_q8_$(FAST_Q8)_avx1_$(AVX1)_sse2_$(SSE2)
+FAST_Q8_STAMP := $(BUILD)/.cfg_q8_$(FAST_Q8)_avx1_$(AVX1)_sse2_$(SSE2)_avxvnni_$(AVX_VNNI)
 CHAT_SESSIONS_STAMP := $(BUILD)/.chat_sessions_$(CHAT_SESSIONS)
 
 # --- Shared x86-64 NASM modules ---
 SHARED_DIR := shared
-AFLAGS     := -f elf64 -DFAST_Q8=$(FAST_Q8) -DAVX1=$(AVX1) -I$(SHARED_DIR)/
+AFLAGS     := -f elf64 -DFAST_Q8=$(FAST_Q8) -DAVX1=$(AVX1) -DAVX_VNNI=$(AVX_VNNI) -I$(SHARED_DIR)/
 
 # --- Phase 1: Qwen3-0.6B Linux Inference Engine (12 KB static ELF) ---
 P1_DIR  := 01-qwen3-inference
@@ -131,7 +135,7 @@ OS_BUILD   := $(BUILD)/os$(OS_SUFFIX)
 OS_ELF64   := $(OS_BUILD)/asm-llm-os.elf64
 OS_ELF     := $(BUILD)/asm-llm-os$(OS_SUFFIX).elf
 OS_ISO     := $(BUILD)/asm-llm-os$(OS_SUFFIX).iso
-OS_AFLAGS  := -f elf64 -DBARE_METAL -DFAST_Q8=$(FAST_Q8) -DAVX1=$(AVX1) -DSSE2=$(SSE2) -DMAX_CHAT_SESSIONS=$(CHAT_SESSIONS) -DTLOG=$(TLOG) -I$(SHARED_DIR)/ -I$(P2_DIR)/
+OS_AFLAGS  := -f elf64 -DBARE_METAL -DFAST_Q8=$(FAST_Q8) -DAVX1=$(AVX1) -DAVX_VNNI=$(AVX_VNNI) -DSSE2=$(SSE2) -DMAX_CHAT_SESSIONS=$(CHAT_SESSIONS) -DTLOG=$(TLOG) -I$(SHARED_DIR)/ -I$(P2_DIR)/
 ifeq ($(MODEL_ARCH),qwen35)
 OS_AFLAGS  += -DQWEN35=1
 endif
@@ -172,7 +176,7 @@ TRAIN_OBJS := \
 	$(TRAIN_BUILD)/tui.o \
 	$(TRAIN_BUILD)/main.o
 
-.PHONY: all inference test-math test-q4 test-q8r check os os-qwen35 os-check os-iso os-iso-dual os-run isa-check train train-check check-all export-check qwen3-8b-check pretok-check long-prompt-check clean
+.PHONY: all inference test-math test-avx-vnni test-q4 test-q8r check os os-qwen35 os-check os-iso os-iso-dual os-run isa-check train train-check check-all export-check qwen3-8b-check pretok-check long-prompt-check clean
 
 all: inference $(TEST) os train
 
@@ -180,6 +184,21 @@ all: inference $(TEST) os train
 inference: $(TARGET)
 
 test-math: $(TEST)
+
+# Differentially compare the runtime-dispatched 256-bit VNNI kernel with AVX2.
+test-avx-vnni:
+	$(MAKE) --no-print-directory BUILD=$(BUILD)/avx2-k256 AVX_VNNI=0 TEST_K=256 REQUIRE_AVX_VNNI=0 test-math
+	$(MAKE) --no-print-directory BUILD=$(BUILD)/vnni-k256 AVX_VNNI=1 TEST_K=256 REQUIRE_AVX_VNNI=1 test-math
+	python3 scripts/test_math.py $(BUILD)/vnni-k256/test_math $(BUILD)/avx2-k256/test_math 256
+	$(MAKE) --no-print-directory BUILD=$(BUILD)/avx2-k288 AVX_VNNI=0 TEST_K=288 REQUIRE_AVX_VNNI=0 test-math
+	$(MAKE) --no-print-directory BUILD=$(BUILD)/vnni-k288 AVX_VNNI=1 TEST_K=288 REQUIRE_AVX_VNNI=1 test-math
+	python3 scripts/test_math.py $(BUILD)/vnni-k288/test_math $(BUILD)/avx2-k288/test_math 288
+	$(MAKE) --no-print-directory BUILD=$(BUILD)/avx2-k320 AVX_VNNI=0 TEST_K=320 REQUIRE_AVX_VNNI=0 test-math
+	$(MAKE) --no-print-directory BUILD=$(BUILD)/vnni-k320 AVX_VNNI=1 TEST_K=320 REQUIRE_AVX_VNNI=1 test-math
+	python3 scripts/test_math.py $(BUILD)/vnni-k320/test_math $(BUILD)/avx2-k320/test_math 320
+	$(MAKE) --no-print-directory BUILD=$(BUILD)/avx2-k352 AVX_VNNI=0 TEST_K=352 REQUIRE_AVX_VNNI=0 test-math
+	$(MAKE) --no-print-directory BUILD=$(BUILD)/vnni-k352 AVX_VNNI=1 TEST_K=352 REQUIRE_AVX_VNNI=1 test-math
+	python3 scripts/test_math.py $(BUILD)/vnni-k352/test_math $(BUILD)/avx2-k352/test_math 352
 
 $(BUILD):
 	mkdir -p $(BUILD)
@@ -199,7 +218,7 @@ $(BUILD)/main.o: $(P1_DIR)/main.asm $(SHARED_DIR)/constants.inc $(SHARED_DIR)/is
 $(BUILD)/pretok.o: $(SHARED_DIR)/unicode.inc
 
 $(BUILD)/test_math.o: $(P1_DIR)/test_math.asm $(SHARED_DIR)/constants.inc $(FAST_Q8_STAMP) | $(BUILD)
-	$(NASM) $(AFLAGS) $< -o $@
+	$(NASM) $(AFLAGS) -DTEST_K=$(TEST_K) -DREQUIRE_AVX_VNNI=$(REQUIRE_AVX_VNNI) $< -o $@
 
 $(TARGET): $(P1_OBJS)
 	$(LD) $(LDFLAGS) $(P1_OBJS) -o $@
