@@ -4507,6 +4507,9 @@ tc_parse_top:
     lea rdi,[k_tc_err_arrdim]
     jmp tc_error
 .g_d1_ok:
+    ; Bound the full constant before narrowing it to a stored dimension.
+    cmp rax,TC_DATA_STATIC_MAX
+    ja .g_datafull
     mov [rsp+8],eax
 .g_d1_cl:
     mov edi,']'
@@ -4521,6 +4524,8 @@ tc_parse_top:
     lea rdi,[k_tc_err_arrdim]
     jmp tc_error
 .g_d2_ok:
+    cmp rax,TC_DATA_STATIC_MAX
+    ja .g_datafull
     mov [rsp+12],eax
     mov edi,']'
     lea rsi,[k_tc_err_rbrack]
@@ -4542,15 +4547,22 @@ tc_parse_top:
     mov ecx,[rsp+12]
     test ecx,ecx
     jz .ga_nd2
-    imul eax,ecx
+    imul rax,rcx
 .ga_nd2:
-    imul eax,[rsp+16]
+    mov ecx,[rsp+16]
+    imul rax,rcx
+    cmp rax,TC_DATA_STATIC_MAX
+    ja .g_datafull
     mov r12d,eax                        ; total bytes
     mov edi,eax
     mov esi,[rsp+16]
     call tc_alloc_static
     mov ebx,eax                         ; static off
     jmp .g_add_sym
+
+.g_datafull:
+    lea rdi,[k_tc_err_datafull]
+    jmp tc_error
 
 .g_arr_init:
     call tc_next
@@ -4615,6 +4627,9 @@ tc_parse_top:
     mov edi,r14d
     mov esi,[rsp+12]
     call tc_init_brace_end
+    ; Both inputs are bounded, so the row end cannot wrap before this check.
+    cmp eax,TC_DATA_STATIC_MAX
+    ja .g_datafull
     mov [rsp+44],eax
     call tc_next
     jmp .gb_lp
@@ -4636,6 +4651,8 @@ tc_parse_top:
     inc dword [rsp+40]
 .gb_skip:
     inc r14d
+    cmp r14d,TC_DATA_STATIC_MAX
+    ja .g_datafull
     cmp dword [tc_tok],','
     jne .gb_chk_sub
     call tc_next
@@ -4668,10 +4685,10 @@ tc_parse_top:
     mov ecx,[rsp+12]
     test ecx,ecx
     jz .gb_nodiv
-    add eax,ecx
-    dec eax
+    add rax,rcx
+    dec rax
     xor edx,edx
-    div ecx
+    div rcx
 .gb_nodiv:
     test eax,eax
     jnz .gb_setd1
@@ -4682,10 +4699,16 @@ tc_parse_top:
     mov ecx,[rsp+12]
     test ecx,ecx
     jz .gb_nd2
-    imul eax,ecx
+    imul rax,rcx
 .gb_nd2:
+    ; Validate the full element and byte extents before narrowing or writing.
+    cmp rax,TC_DATA_STATIC_MAX
+    ja .g_datafull
     mov r13d,eax                        ; total elem count
-    imul eax,[rsp+16]
+    mov ecx,[rsp+16]
+    imul rax,rcx
+    cmp rax,TC_DATA_STATIC_MAX
+    ja .g_datafull
     mov r12d,eax                        ; total bytes
     mov edi,eax
     mov esi,[rsp+16]

@@ -333,6 +333,40 @@ def test_sparse_global_initializer_rows():
     print("PASS sparse global rows (39 layouts, slot 255 boundary, 256 values, strings)")
 
 
+def test_global_initializer_capacity():
+    # The static region is 24 KiB, with the first 16 bytes reserved.
+    capacity = 24576 - 16
+    rejected = []
+    for ctype, width in (("int", 4), ("unsigned char", 1)):
+        cols = capacity // (2 * width)
+        for rows, init in (("2", " = {{1}, {2}}"), ("", " = {{1}, {2}}"), ("2", "")):
+            code = f"""
+            {ctype} a[{rows}][{cols}]{init};
+            int main() {{
+                return sizeof(a) != {capacity}
+                    || a[0][0] != {1 if init else 0} || a[1][0] != {2 if init else 0}
+                    || a[0][{cols - 1}] != 0 || a[1][{cols - 1}] != 0;
+            }}
+            """
+            rc, out, err = run_c(code)
+            assert rc == 0 and main_ret(out) == 0, (ctype, rows, init, rc, out, err)
+            rejected.append(f"{ctype} a[{rows}][{cols + 1}]{init};")
+
+    rejected += [
+        "int a[24577] = {1};",
+        "int a[2][24577] = {{1}, {2}};",
+        "unsigned char a[128][256] = {{1}, {2}};",
+        "unsigned char a[][12288] = {{}, {}, {}};",
+        # Earlier globals and string literals also consume the static region.
+        "int prefix = 7; int a[2][3070] = {{1}, {2}};",
+        'char *a[2][3070] = {{"a"}, {"b"}};',
+    ]
+    for declaration in rejected:
+        rc, out, err = run_c(declaration + " int main() { return 0; }")
+        assert rc == 2 and "Static data buffer full" in out, (declaration, rc, out, err)
+    print("PASS global initializer capacity (6 valid boundary layouts, 12 rejections)")
+
+
 def test_interactive_calculator():
     code = r"""
     #include <os.h>
@@ -513,6 +547,7 @@ if __name__ == "__main__":
     test_partial_local_initializers()
     test_nested_initializer_rows()
     test_sparse_global_initializer_rows()
+    test_global_initializer_capacity()
     test_interactive_calculator()
     test_snake_game()
     test_diagnostics()
