@@ -5,8 +5,8 @@ UNAME_S := $(shell uname -s)
 UNAME_M := $(shell uname -m)
 
 #Default to using kvm if we are running on Linux and the architecture is x86_64.
-ifeq (($UNAME_S),Linux)
-	ifeq (($UNAME_M),x86_64)
+ifeq ($(UNAME_S),Linux)
+	ifeq ($(UNAME_M),x86_64)
 		QEMU_ACCEL := -enable-kvm -cpu host
 	endif
 endif
