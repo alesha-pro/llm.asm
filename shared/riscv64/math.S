@@ -519,3 +519,26 @@ dequant_row_q8_0:
     blt     s4, a2, .Ldq_lp
     ret
     .size   dequant_row_q8_0, .-dequant_row_q8_0
+
+/* long argmax_f32(const float *x a0, long n a1)  index of the max element.
+ * RV64GC scalar; used by the sampler / generation.  flt.s writes a GPR mask. */
+    .globl  argmax_f32
+    .type   argmax_f32, @function
+argmax_f32:
+    flw     ft0, 0(a0)                     /* best value */
+    li      t1, 0                          /* i */
+    li      t2, 0                          /* best index */
+.Lam_lp:
+    slli    t4, t1, 2
+    add     t5, a0, t4
+    flw     ft1, 0(t5)
+    flt.s   t3, ft0, ft1                   /* best < cur ? (GPR mask) */
+    beqz    t3, .Lam_next
+    mv      t2, t1
+    fsgnj.s ft0, ft1, ft1                  /* copy cur -> best */
+.Lam_next:
+    addi    t1, t1, 1
+    blt     t1, a1, .Lam_lp
+    mv      a0, t2
+    ret
+    .size   argmax_f32, .-argmax_f32
