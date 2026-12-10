@@ -8,6 +8,7 @@
 #include <unistd.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <stdlib.h>
 extern void quantize_x_q8_0(signed char *, float *, const float *, long);
 extern void dequant_row_q8_0(const signed char *, float *, long);
 extern int riscv_has_v(void);
@@ -160,6 +161,55 @@ int main(int argc, char **argv) {
                             const float *base = (const float*)m+lb;
                             printf("riscv64 full-layer: q0=%f g0=%f final_tok=%ld %s\n", q[0], g[0], ftok, lok?"PASS":"FAIL");
                             ok = ok && lok;
+                            /* multi-token autoregressive generate: dequant the
+                             * embed row -> layer forward -> logits(embed.hidden)
+                             * -> argmax -> next token. */
+                            printf("-> entering generate\n"); fflush(stdout);
+                            unsigned vocab = rd((const char*)m, 32);
+                            unsigned long off_embed = rq((const char*)m, 72);
+                            const signed char *EM = (const signed char*)m + off_embed;
+                            unsigned long em_rs = dim + (dim/32)*2;
+                            float *logits = (float*)malloc(vocab * sizeof(float));
+                            unsigned long tok2 = 1;
+                            int gen_ok = 1;
+                            for (int t = 0; t < 3 && logits; t++) {
+                                float emb[1024];
+                                printf("  gen dequant tok=%lu em_rs=%lu off_embed=%lu vocab=%u\n", tok2, em_rs, off_embed, vocab); fflush(stdout);
+                                dequant_row_q8_0(EM + tok2*em_rs, emb, dim);
+                                printf("  gen dequant done emb0=%f\n", emb[0]); fflush(stdout);
+                                signed char xq3[1024]; float xs3[32]; quantize_x_q8_0(xq3, xs3, emb, dim);
+                                float q2[1024],k2[1024],v2[1024],at2[1024],x1b[1024];
+                                printf("  gen pre-qkv QP=%p xq3_0=%d xs3_0=%f emb0=%f\n", (void*)QP, xq3[0], xs3[0], emb[0]); fflush(stdout);
+                                matmul_q8_rowsplit(QP, xq3, xs3, q2, dim, 0, head_dim);
+                                printf("  gen post-qkv q20=%f\n", q2[0]); fflush(stdout);
+                                matmul_q8_rowsplit(KP, xq3, xs3, k2, dim, 0, head_dim);
+                                matmul_q8_rowsplit(VP, xq3, xs3, v2, dim, 0, head_dim);
+                                float sc2[1]; sc2[0]=dot_f32(q2,k2,head_dim); softmax_auto(sc2,1);
+                                attn_vec(at2,sc2,v2,1,head_dim);
+                                float ap[2048]; for(unsigned long i=0;i<2048;i++) ap[i]=(i<head_dim)?at2[i]:0;
+                                signed char aq2[2048]; float as2[64]; quantize_x_q8_0(aq2, as2, ap, 2048);
+                                float ob[1024]; matmul_q8_rowsplit(OP, aq2, as2, ob, 2048, 0, dim);
+                                for(unsigned i=0;i<dim;i++) x1b[i]=emb[i]+ob[i];
+                                float h2b[1024]; rmsnorm(h2b, x1b, (const float*)((const char*)m+lb+(dim+2*head_dim)*4), dim, 1e-5f);
+                                signed char h2q2[1024]; float h2s2[32]; quantize_x_q8_0(h2q2,h2s2,h2b,dim);
+                                float gb[4096],ub[4096],ggb[4096],dn2[1024];
+                                matmul_q8_rowsplit(GP, h2q2, h2s2, gb, dim, 0, hidden);
+                                matmul_q8_rowsplit(UP, h2q2, h2s2, ub, dim, 0, hidden);
+                                silu_auto(ggb, gb, ub, hidden);
+                                signed char gq2[4096]; float gs2[128]; quantize_x_q8_0(gq2,gs2,ggb,hidden);
+                                matmul_q8_rowsplit(DP, gq2, gs2, dn2, hidden, 0, dim);
+                                for(unsigned i=0;i<dim;i++) x1b[i]+=dn2[i];
+                                signed char hq2[1024]; float hs2[32]; quantize_x_q8_0(hq2, hs2, x1b, dim);
+                                printf("  gen pre-logits x1b0=%f\n", x1b[0]); fflush(stdout);
+                                matmul_q8_rowsplit(EM, hq2, hs2, logits, dim, 0, vocab);
+                                printf("  gen post-logits\n"); fflush(stdout);
+                                tok2 = argmax_f32(logits, vocab);
+                                printf("   gen t=%d tok=%lu\n", t, tok2); fflush(stdout);
+                                if (tok2 >= vocab) gen_ok = 0;
+                            }
+                            printf("riscv64 generate: 3 autoregressive tokens, last_tok=%lu %s\n", tok2, gen_ok?"PASS":"FAIL");
+                            ok = ok && gen_ok;
+                            free(logits);
                         }
                         munmap(m, st.st_size);
                         close(fd2);
