@@ -1,0 +1,14 @@
+# m148 completion-evidence sweep 2026-12-10T20:56:20+08:00
+## 04-ring1 suite
+test-serial: PASS -- PL011 serial + kprintf(%x/%d/%u/%s/%5d) + hv_strlen/hv_strcmp verified
+test-boot-helpers: PASS -- read_tsc(CNTVCT_EL0)/flush_host_tlb(TLBI)/enable_avx2_cpu(CPACR_EL1) verified
+test-smp: PASS -- PSCI CPU_ON secondary online + r1_smp_dispatch ran on both cores
+test-npt: PASS -- stage-1 L1->L2->L3 walk + guest_read/write_gva + stage-2 npt_init arena punch-out
+test-fb: PASS -- fb_init defaults + fb_put_pixel/bounds clip + fb_fill_rect + fb_draw_border + FONT_8X16 glyph/str bit-exact
+test-x86-decode: PASS -- A64 fixed 4B length contract (window>=4 -> 4, else -1, content-independent)
+test-linux-boot: PASS -- ARM64 Image header + DTB /memory parse + guest init contract (real vmlinuz sample)
+test-llm-engine: PASS -- ARM64 Q4_K/Q6_K dot + dequant + rmsnorm + fp16/sqrt + matmul + init/tokenizer + transformer_forward + generate (golden + tolerance)
+## 01-qwen3 inference
+ALL PURE-ASM MATH & SIMD KERNEL UNIT TESTS PASSED!
+## 03-minigpt train
+39
