@@ -314,6 +314,14 @@ Each optimization group carries a compile-time bisect flag in `p20_flags.inc` (`
 - **Verification:** `tests/sass_emu.py`, `tests/sm120_sched_check.py` (0 issues), `tests/test_delta_wy.py`, `tests/check_p20..p23_prefill.py`, and `tests/check_d2..d8_decode.py`. Live RTX 5090 (`620.73.04`, `--bench`, median of 5 runs): `Qwen3.5-35B-A3B-Q4_K_M` reaches `20,357 tok/s` pp512 (`1.49x` llama.cpp) and `488.4 tok/s` tg128 (`1.66x` llama.cpp); `Qwen3.5-0.8B-Q4_K_M` reaches `76,744 tok/s` pp512 (`7.15x` baseline, `1.43x` llama.cpp) and `1,193.8 tok/s` tg128; 10/10 deterministic greedy, 0 Xids.
 
 
+
+### Bare-Metal Zero-OS UEFI M5 (`baremetal/m5/`, `make -C baremetal m5hw`)
+
+Cold-booting `bmb-m5hw` directly from UEFI on the RTX 5090 (no Linux, no Windows) fetches `Qwen3.5-35B-A3B-Q4_K_M` (22.02 GB) over LAN via UEFI SNP/iPXE, boots GSP-RM 610.43.02 through the FSP chain of trust, enables `PERF_BOOST_2X` P0 clocks, DMA-uploads weights into VRAM in `1,625 ms`, runs the SM120 `qwen35-moe` engine with VRAM-resident QMDs, `CWD_MEMBAR_TYPE=L1_NONE`, and Blackwell QMD v5 hardware PDL (`m5_bake_dec_pdl` in `bake_decode_pool`), serves OpenAI `/v1/chat/completions` on `:8080`, and cleanly unloads/halts GSP (`code 360`):
+
+- **Throughput (RTX 5090, Zero-OS UEFI):** `pp512 = 20,371.73 tok/s` (`+0.07%` vs Linux SM120 peak), `tg64 = 519.98 tok/s`, `tg128 = 514.04 tok/s` (`-0.45%` vs Linux `516.38`), LAN non-stream `535.6 tok/s`, LAN SSE `532.8 tok/s` (`tests/m3_check.py` PASS).
+- **Parity & Safety:** 32/32 bit-identical greedy tokens vs Linux SM120, `bmb_audit.py 9 --fw 610 --engine --blob` 0 failures, QEMU `m5sim` 6,663/6,663 VRAM QMDs / 0 sim errors, clean GSP unload (`MAILBOX0 80000000`, `CPUCTL 00000410`, `WPR2_HI 0/0`, `BUS_MASTER off`, `PCI cmd 0002`, 0 GPU faults, 0 Xids).
+
 ---
 
 ## 7. Remaining Work

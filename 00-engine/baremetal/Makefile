@@ -13,7 +13,7 @@ GGUF ?=
 ISO_OUT ?= build/llm-asm-$(TARGET).iso
 NVIDIA ?= build/open-gpu-kernel-modules-610.43.02
 
-.PHONY: all qwen35-efi iso media boot verify test-net clean fuzz fuzz-replay bmb-media bmb-blobs-test bmb bmb-audit netprobe bmnet bmload ehsim m3blob m3sim m3hw
+.PHONY: all qwen35-efi iso media boot verify test-net clean fuzz fuzz-replay bmb-media bmb-blobs-test bmb bmb-audit netprobe bmnet bmload ehsim m3blob m3sim m3hw m5blob m5sim m5hw
 
 all: build/BOOTX64.EFI build/libgpu.so
 
@@ -357,3 +357,92 @@ m3hw: m3blob
 	rm -f build/bmb-610-s9-m3hw/bmb.iso build/bmb-610-s9-m3hw/bmb.img
 	$(MAKE) bmb BMB_STEP=9 BMB_FW=610 BMB_TAG=-m3hw BMB_DEFS="-DBMB_ENGINE -DM3_SERVE_S=$(M3HW_SERVE_S) -Ibuild/bmload-m3hw/"
 	$(M3_SHA256) build/bmb-610-s9-m3hw/BOOTX64.EFI build/bmb-610-s9-m3hw/bmb.iso $(IPXE_EFI)
+
+# M5 engine blob (m5/): unmodified qwen35-moe engine (SASS_SM120) with our
+# VRAM-resident SM120 device layer (m5/m5_device.asm) + Blackwell QMD v5 PDL.
+M5B := build/m5blob
+M5_Q35 := ../kernels/sm86/qwen35-moe
+M5_NASM := nasm -Werror -f elf64 -DSASS_SM120 -I$(M5B)/ -I$(M5_Q35)/ -I$(M3_DENSE)/ -I$(M3_SHARED)/ -I../runtime/http-server/ -Im3/ -Im5/
+M5_SHARED_OBJS := syscalls tokenizer math
+
+m5blob: $(M5B)/m5_blob.bin
+
+$(M5B)/q8_imma.inc: $(M5_Q35)/base_kernels/kernels_prefill_sm86.asm
+	mkdir -p $(@D)
+	awk '/^; PREFILL KERNEL / { keep = ($$4 == "3:" || $$4 == "5:" || $$4 == "5A2:" || $$4 == "5B:") } keep { if ($$0 == "align 256") print "KERNEL_ALIGN"; else print; if ($$0 ~ /^k_[a-z0-9_]*:$$/) print "    L2_ENTRY" }' $< > $@
+
+$(M5B)/decode_quant.inc: $(M5_Q35)/base_kernels/kernels_q4k_dp4a_sm86.asm
+	mkdir -p $(@D)
+	awk '/^; KERNEL / { keep = ($$3 == "1:" || $$3 == "6:") } /^%macro EMIT_Q4K_DP4A_COMPUTE/ { macro = 1 } /^%macro EMIT_Q6K_DP4A_LD_A/ { keep = 1 } keep || macro { if ($$0 == "align 256") print "KERNEL_ALIGN"; else print; if ($$0 ~ /^k_[a-z0-9_]*:$$/) print "    L2_ENTRY" } /^%endmacro/ { macro = 0 }' $< > $@
+
+$(M5B)/swiglu_q8.inc: $(M3_DENSE)/kernels_prefill_sm86.asm
+	mkdir -p $(@D)
+	awk '/^; PREFILL KERNEL / { keep = ($$4 == "4:") } keep { if ($$0 == "align 256") print "KERNEL_ALIGN"; else print; if ($$0 ~ /^k_[a-z0-9_]*:$$/) print "    L2_ENTRY" }' $< > $@
+
+$(M5B)/kernels.o: $(M5_Q35)/kernels.asm $(wildcard $(M5_Q35)/kernels_*.asm $(M5_Q35)/*.inc) $(M5B)/swiglu_q8.inc $(M5B)/q8_imma.inc $(M5B)/decode_quant.inc $(M3_DENSE)/sass_sm86.inc
+	mkdir -p $(@D)
+	$(M5_NASM) $< -o $@
+
+$(M5B)/k_externs.inc: $(M5B)/kernels.o
+	$(M3_NM) -g --defined-only $< | awk '{print "extern " $$3}' > $@
+
+$(M5B)/nvrm.o: $(M3_DENSE)/nvrm.asm $(M3_DENSE)/nvrm_consts.inc $(M3_DENSE)/qmd_v5_table.inc m3/bm_syscall.mac
+	mkdir -p $(@D)
+	$(M5_NASM) -P m3/bm_syscall.mac $< -o $@
+
+$(M5B)/nvrm_weak.o: $(M5B)/nvrm.o
+	$(M3_OBJCOPY) $(addprefix -W ,$(M3_WEAK)) $< $@
+
+$(M5B)/%.o: $(M3_SHARED)/%.asm $(M3_SHARED)/constants.inc $(M3_SHARED)/isa.inc m3/bm_syscall.mac
+	mkdir -p $(@D)
+	$(M5_NASM) -P m3/bm_syscall.mac $< -o $@
+
+$(M5B)/pretok.o: $(M3_SHARED)/pretok.asm $(M3_SHARED)/unicode.inc $(M3_SHARED)/constants.inc m3/bm_syscall.mac
+	mkdir -p $(@D)
+	(cd $(M3_SHARED) && nasm -Werror -f elf64 -P $(CURDIR)/m3/bm_syscall.mac pretok.asm -o $(CURDIR)/$@)
+
+$(M5B)/bm_qwen35_main.o: m5/bm_qwen35_main.asm m5/m5_device.asm m3/m3_env.inc $(M5B)/k_externs.inc \
+		$(M3_SHARED)/constants.inc $(M3_DENSE)/nvrm_consts.inc $(M3_DENSE)/qmd_v5_table.inc \
+		$(wildcard $(M5_Q35)/host_*.asm $(M5_Q35)/gguf_*.asm $(M5_Q35)/*.inc)
+	mkdir -p $(@D)
+	$(M5_NASM) $< -o $@
+
+M5_OBJS := $(M5B)/bm_qwen35_main.o $(M5B)/kernels.o $(M5B)/nvrm_weak.o $(addprefix $(M5B)/,$(addsuffix .o,$(M5_SHARED_OBJS))) $(M5B)/pretok.o
+
+$(M5B)/m5_blob.elf: $(M5_OBJS)
+	$(M3_LD) -static -nostdlib -q -z noexecstack -z max-page-size=4096 \
+		-e bm_qwen35_entry -o $@ $(M5_OBJS)
+
+$(M5B)/m5_blob.bin: $(M5B)/m5_blob.elf m3/m3_blob.py
+	python3 m3/m3_blob.py $< $@
+	$(M3_OBJCOPY) -O binary -j .rodata $(M5B)/kernels.o $(M5B)/kernels_rodata.bin
+	$(M3_SHA256) $(M5B)/kernels_rodata.bin | sed 's#  .*# qwen35-moe kernels.o .rodata#'
+
+# M5 in QEMU (SIM only): synthetic 2-layer hybrid qwen35moe GGUF served over slirp
+M5SIM_SERVER ?= 10.0.2.2:8473
+M5SIM_SYNTH := build/m5sim/synth-qwen35-moe.gguf
+M5SIM_GGUF ?= $(M5SIM_SYNTH)
+$(M5SIM_SYNTH): tests/mk_synth_qwen35.py
+	python3 $< $@
+m5sim: m5blob $(M5SIM_GGUF)
+	$(MAKE) bmload BMLOAD_TAG=-m5sim BMLOAD_SERVER=$(M5SIM_SERVER) BMLOAD_FILES=$(M5SIM_GGUF) \
+		BMLOAD_DEFS="-DBM_M3SIM -DBM_M5 -DSIM_FB=0x20000000 -DWD_RUN_S=1800"
+build/bmload-m5sim/BOOTX64.EFI: $(M5B)/m5_blob.bin tests/m3_sim.inc tests/eh_simgpu.inc drivers/nvidia_gb20x/gb20x_eh.inc drivers/nvidia_gb20x/gb20x_m3.inc m3/m3_env.inc
+
+# M5 hardware image: BM-B S9 + PERF_BOOST + VRAM-resident qwen35-moe (35B-A3B).
+M5HW_SERVER ?= $(M3HW_SERVER)
+M5HW_SERVE_S ?= $(M3HW_SERVE_S)
+M5HW_MODEL ?= $(HOME)/models/Qwen3.5-35B-A3B-Q4_K_M.gguf
+m5hw: m5blob
+	grep -q bm_engine_fetch drivers/nvidia_gb20x/bmb.asm || { echo 'm5hw: bmb.asm missing engine hook'; exit 1; }
+	$(MAKE) build/bmload-m5hw/manifest.inc BMLOAD_TAG=-m5hw BMLOAD_SERVER=$(M5HW_SERVER) \
+		BMLOAD_FILES=$(M5HW_MODEL)
+	rm -f build/bmb-610-s9-m5hw/BOOTX64.EFI
+	$(MAKE) bmb BMB_STEP=9 BMB_FW=610 BMB_TAG=-m5hw BMB_DEFS="-DBMB_ENGINE -DBM_M5 -DM3_SERVE_S=$(M5HW_SERVE_S) -Ibuild/bmload-m5hw/"
+	python3 tests/bmb_audit.py 9 build/bmb-610-s9-m5hw/BOOTX64.EFI --engine build/bmload-m5hw --serve-s $(M5HW_SERVE_S) \
+		--blob $(M5B)/m5_blob.bin $(M5B)/m5_blob.elf bm_qwen35_entry
+	mmd -i build/bmb-610-s9-m5hw/optical/esp.img ::/EFI/NET
+	mcopy -i build/bmb-610-s9-m5hw/optical/esp.img $(IPXE_EFI) ::/EFI/NET/IPXE.EFI
+	rm -f build/bmb-610-s9-m5hw/bmb.iso build/bmb-610-s9-m5hw/bmb.img
+	$(MAKE) bmb BMB_STEP=9 BMB_FW=610 BMB_TAG=-m5hw BMB_DEFS="-DBMB_ENGINE -DBM_M5 -DM3_SERVE_S=$(M5HW_SERVE_S) -Ibuild/bmload-m5hw/"
+	$(M3_SHA256) build/bmb-610-s9-m5hw/BOOTX64.EFI build/bmb-610-s9-m5hw/bmb.iso $(IPXE_EFI)
