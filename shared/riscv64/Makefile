@@ -3,7 +3,7 @@
 # test_rmsv) need -cpu rv64,v=true.
 CC    := riscv64-linux-gnu-gcc
 QEMU  := qemu-riscv64
-BASE  := test_dot test_rms test_dotq8 test_matmul test_rope test_tiled test_sm test_silu test_dq test_am test_layer test_attn test_qx test_va test_exp test_relu test_layer2
+BASE  := test_dot test_rms test_dotq8 test_matmul test_rope test_tiled test_sm test_silu test_dq test_am test_layer test_attn test_qx test_va test_exp test_relu test_layer2 test_rs
 RVV   := test_dotv test_rmsv test_dqv test_vav test_smv test_slv test_isa test_dispatch
 TESTS := $(BASE) $(RVV)
 
