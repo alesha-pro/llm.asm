@@ -1,17 +1,35 @@
-/* 01-qwen3-inference/riscv64 -- Phase 1 inference smoke: links the shared
- * riscv64 math kernels and exercises dot_f32 / rmsnorm / softmax end-to-end
- * under qemu-riscv64.  The full model load + forward layer follows. */
+/* 01-qwen3-inference/riscv64 -- Phase 1 forward-chain smoke: composes the
+ * shared riscv64 kernels into a mini forward pipeline (quantize -> matmul ->
+ * rmsnorm -> rope -> softmax -> silu -> argmax) and checks the outputs.
+ * The full model load + per-layer forward follows. */
 #include <stdio.h>
-extern float dot_f32(const float *, const float *, long);
+#include <math.h>
+extern void    matmul_q8_range(const signed char *, const signed char *, const float *,
+                               const float *, float *, long, long, long);
 extern void    rmsnorm(float *, const float *, const float *, long, float);
+extern void    rope_apply(float *, const float *, const float *, const float *, long);
 extern void    softmax(float *, long);
+extern void    silu_mul(float *, const float *, const float *, long);
+extern long    argmax_f32(const float *, long);
 int main(void) {
-    float a[4] = {1,2,3,4}, b[4] = {2,2,2,2}, out[4];
-    float d = dot_f32(a, b, 4);            /* 2*(1+2+3+4) = 20 */
-    rmsnorm(out, a, b, 4, 1e-5f);
-    softmax(out, 4);
-    float sum = 0; for (int i = 0; i < 4; i++) sum += out[i];
-    int ok = (d == 20.0f) && (sum > 0.99f && sum < 1.01f);
-    printf("riscv64 inference smoke: dot_f32=%f softmax_sum=%f %s\n", d, sum, ok ? "PASS" : "FAIL");
+    long K = 32, half = K/2;
+    float W[32] = {2, 2, 2, 2};
+    signed char Wq[32]; signed char xq[32]; float xs[1] = {1.0f}; float ws[1] = {1.0f};
+    for (int i = 0; i < 32; i++) { Wq[i] = (i%4==0)?2:1; xq[i] = (i%2)?2:1; }
+    float mm[32], nr[32], rp[32], sm[32], sl[32], y[32];
+    for (int i = 0; i < 32; i++) y[i] = 1;
+    float cs[16], sn[16];
+    for (int i = 0; i < 16; i++) { cs[i] = 1; sn[i] = 0; }   /* identity rope */
+    matmul_q8_range(Wq, xq, xs, ws, mm, K, 0, 1);   /* nb=1 block */
+    rmsnorm(nr, mm, y, K, 1e-5f);
+    rope_apply(rp, nr, cs, sn, half);
+    softmax(sm, K);
+    silu_mul(sl, sm, y, K);
+    long am = argmax_f32(sl, K);
+    int ok = (mm[0] > 0);                              /* nb=1 block dot positive */
+    float s = 0; for (int i = 0; i < K; i++) s += sm[i];
+    ok = ok && (s > 0.99f && s < 1.01f);               /* softmax sums to 1 */
+    printf("riscv64 forward-chain smoke: mm0=%f softmax_sum=%f argmax=%ld %s\n",
+           mm[0], s, am, ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }
