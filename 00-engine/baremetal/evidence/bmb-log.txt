@@ -1,0 +1,987 @@
+BM-B RAM log image (plain S7, BMB_LOG): option A. Audits, QEMU proofs, images.
+Host: macOS arm64, NASM version 3.02 compiled on Jun 29 2026, QEMU emulator version 11.1.4 (TCG, q35), Homebrew edk2.
+Run from 00-engine/baremetal at 30102c8 on sm120-bmb. No NVIDIA device attached to any run; BMB_SIM builds
+answer BAR0 from the register model behind QEMU's edu device. Firmware blobs live only under build/.
+Why: the S7 probe's exit screen was readable after the GSP unload (ledger S7probe 07:12Z); GSP-RM takes
+BAR1 during B8 (15-bmb-s6r3-host-hang). Design: 09-bmb-design.md section 5.2.
+
+== Code key (hardware image, printed at B0 and again before B7) ==
+  S7 RAM log: from the B8 LOG line to the GSP unload the console is not used;
+  then the log replays page by page and a cold reset follows at B8 + T s.
+  T, if the console stays dark (picture frozen, then POST):
+    300 GSP_INIT_DONE result nonzero   320 no GSP_INIT_DONE in 10 s
+    340 other failure in B8            360 unload ok, GSP halted, BM off
+    380 unload reply result nonzero    400 no unload reply in 10 s
+    420 other failure after INIT_DONE  180 watchdog: stuck before replay
+    460-580 watchdog: stuck in the replay (T + 160). Codes 20 s apart:
+    take the largest code at or below R + 5 s.
+Marker line: B8 LOG: console unused from here until GSP is unloaded. Time this line.
+
+== Images: plain S7 reproducible from git; every other image byte-identical to its d1ad3fd build ==
+$ git archive 30102c8 00-engine | tar -x -C arch; cp build/bmb-fw-*/bmb-pins.inc into it
+  610 S2        644a147670f80a5bfbe7ac8a0dd875f77889b9a4e3bdcaf8b76c19f1ef4dda30  worktree build cmp identical; = d1ad3fd build
+  610 S3        21d9be3c988416dad3f95382e142862f25002b94feb411589b1ab68b49868d23  worktree build cmp identical; = d1ad3fd build
+  610 S4        667f80e084ef749ff76fe9367ab8bf1d6f1e4b885b67e33d2e9f4eae17d0e587  worktree build cmp identical; = d1ad3fd build
+  610 S6        233773b416d92d470661a5d79a22762584d2b0eeed2621bbce138a7348808aed  worktree build cmp identical; = d1ad3fd build
+  610 S7        ceeee0a4ede974d3aee9e021677049e3420eac2174300cea8487a6fc14cda37d  worktree build cmp identical; NEW (log image)
+  610 S6-probe  2798b0c86083d8aa85d18d2d249f3d5b394980bea8011c82df690ca27f513246  worktree build cmp identical; = d1ad3fd build
+  610 S7-probe  060ceae1ae8b26828d475d5072fc25bd0d3ac0478679a6723193f9e009d37702  worktree build cmp identical; = d1ad3fd build
+  570 S2        0a299ebaabf3b6522a907b1a490ae3f739a9962268f4975b7ee227b147ef94d2  worktree build cmp identical; = d1ad3fd build
+  570 S3        4c83c1ec6f2ad5e18f6459832a4d93db9149df0688cd9d9d8aed6ea30ecc0426  worktree build cmp identical; = d1ad3fd build
+  570 S4        d025cbc0b1eede8bbd98edf72ea8fc80f969ed800ec0a6841115ed7becc89b07  worktree build cmp identical; = d1ad3fd build
+The d1ad3fd builds are the EFIs in build/ before this change (610 S7 d8195d94, S7 probe 060ceae1, S6 probe
+2798b0c8, S6 233773b4); each still equals its d1ad3fd ledger hash.
+
+== Hardware images (make bmb TARGET=nvidia-gb20x BMB_FW=610 BMB_STEP=7 [BMB_PROBE=1]) ==
+  ceeee0a4ede974d3aee9e021677049e3420eac2174300cea8487a6fc14cda37d  build/bmb-610-s7/BOOTX64.EFI  (35328 bytes)
+  78a8f57738c3a0f1888020d0260d5ca607a9aa7a8f62577e92ef4ea22faf8df1  build/bmb-610-s7/bmb.iso  (105234432 bytes)
+  d7047cb31ad12c351179c34426518923b6b05cce451f75c3b86938edd5385854  build/bmb-610-s7/bmb.img  (106954752 bytes)
+  060ceae1ae8b26828d475d5072fc25bd0d3ac0478679a6723193f9e009d37702  build/bmb-610-s7-probe/BOOTX64.EFI  (35328 bytes)
+  ba7f37a0194b63160fc8137cd9d0ed009f6444d93ddc76cfceefacefd8ee61b3  build/bmb-610-s7-probe/bmb.iso  (105234432 bytes)
+  15bcfd953c43514eb7d747dfa70294b26746b84c63f8dbe3c6f4887d47c88563  build/bmb-610-s7-probe/bmb.img  (106954752 bytes)
+ISO -> esp.img equals optical/esp.img; \EFI\BOOT\BOOTX64.EFI in it equals the EFI above (both images).
+\BMB\* in the ESP = build/bmb-media-610/BMB/* (FMC 17a15ce8.., FMCHASH 80f2ccdf.., FMCPKEY af870e5d..,
+FMCSIG 9d66bb3c.., GSP.ELF 00da3fd9.., RMBOOT 146a4916.., RMDESC 6f4ecedad..), the pins B1 checks.
+The S7 probe EFI is unchanged (060ceae1); its ISO was rebuilt (xorriso/mkfs timestamps), so its hash moved
+from 0c6a0166 to the one above with the same ESP files.
+
+== Binary audit: plain S7 (RAM log) image, full output ==
+$ shasum -a 256 build/bmb-610-s7/BOOTX64.EFI
+ceeee0a4ede974d3aee9e021677049e3420eac2174300cea8487a6fc14cda37d  build/bmb-610-s7/BOOTX64.EFI  (35328 bytes)
+78a8f57738c3a0f1888020d0260d5ca607a9aa7a8f62577e92ef4ea22faf8df1  build/bmb-610-s7/bmb.iso  (105234432 bytes)
+d7047cb31ad12c351179c34426518923b6b05cce451f75c3b86938edd5385854  build/bmb-610-s7/bmb.img  (106954752 bytes)
+$ nasm -v
+NASM version 3.02 compiled on Jun 29 2026
+PASS image re-assembles byte-identical from source at BMB_STEP=7 BMB_FW=610 (no test seams)
+$ objdump -p (header)
+  AddressOfEntryPoint     0000000000001026
+  ImageBase               0000000180000000
+  SizeOfImage             0004a000
+  Subsystem               0000000a	(EFI application)
+  DllCharacteristics      00000140
+4993 instructions in .text
+PASS no IN/OUT/INS/OUTS in code (objdump)
+PASS no IN/OUT/INS/OUTS in code (ndisasm, 4729 instructions)
+PASS no privileged instructions in code []
+PASS single indirect call, inside efi_call: [('0x180001022', 'call rax')]
+PASS no indirect jumps []
+efi_call sites by object+slot (count):
+    4 BootServices+152
+   10 BootServices+248
+    3 BootServices+256
+    1 BootServices+312
+    1 BootServices+64
+    4 BootServices+72
+    3 ConIn+8
+    2 ConOut+48
+    2 ConOut+56
+    2 ConOut+8
+    2 File+16
+    1 File+32
+    1 File+64
+    1 File+8
+    1 PciIo+112
+    3 PciIo+120
+    1 PciIo+128
+    1 PciIo+16
+    1 PciIo+24
+    1 PciIo+48
+    1 PciIo+72
+    1 PciIo+80
+    1 PciIo+88
+    1 PciIo+96
+    1 RuntimeServices+104
+    1 SFS+8
+    1 TextInputEx+24
+PASS every efi_call resolves to a known object []
+PASS no efi_call outside the slot allow-list []
+PASS PciIo Mem.Write sites: [('0x180004578', 'gpu_wr32')] (S2/S3: none; S4+: one, in gpu_wr32)
+PASS Attributes only in ['bm_enable', 'bm_restore', 'bm_save'] with Get/Enable/Disable
+PASS bm_enable enables EFI_PCI_IO_ATTRIBUTE_BUS_MASTER (0x400) only
+PASS bm_restore disables EFI_PCI_IO_ATTRIBUTE_BUS_MASTER (0x400) only
+PASS File.Open read-only (1 sites)
+PASS RuntimeServices sites [('0x180003e7d', 'x1')] (ResetSystem in x1, S4+)
+PASS no other RuntimeServices access []
+PASS no ExitBootServices, LoadImage, StartImage or Exit
+allow-list table (.text, read-only): [('0x110080', '0x0', 0), ('0x110c00', '0x0', 0), ('0x8a1d58', '0x0', 4), ('0x8a1d5c', '0x0', 2), ('0x8f2ac0', '0x1000000', 0), ('0x8f2ac0', '0x2000000', 0), ('0x8f2ac4', '0x0', 1), ('0x8f2c00', '0x0', 0), ('0x8f2c04', '0x360', 0), ('0x8f2c80', '0x0', 0), ('0x8f2c84', '0x0', 0)]
+PASS allow-list equals the S7 inventory (11 entries)
+PASS allow-list sorted by offset
+PASS no allow-list entry in a design 2.2 deny range
+PASS flush register 0x8a1d58 outside every design 2.2 deny range []
+PASS flush register 0x8a1d5c outside every design 2.2 deny range []
+PASS flush flags (2 HI, 4 LO) only on 0x8A1D5C / 0x8A1D58, and those offsets only with them
+PASS gpu_wr32 reads the D11 device address (buf_dev+8*D11 = 0x180008c40) for the flush entries
+gpu_wr32 call sites (address, function, offset, value):
+   0x18000284f flush_program 0x8a1d5c None
+   0x180002863 flush_program 0x8a1d58 None
+   0x18000298e b4_cot 0x8f2ac0 0x1000000
+   0x1800029ae b4_cot 0x8f2ac4 data
+   0x1800029d1 b4_cot 0x8f2c04 0x360
+   0x1800029e5 b4_cot 0x8f2c00 0x0
+   0x180002a8f b4_cot 0x8f2ac0 0x2000000
+   0x180002bb8 fsp_ack 0x8f2c84 0x0
+   0x180002bc8 fsp_ack 0x8f2c80 0x0
+   0x180002fb5 b7_doorbell 0x110080 0x0
+   0x18000302f doorbell 0x110c00 0x0
+PASS every gpu_wr32 call site is on the S7 allow-list (11 sites)
+PASS S2/S3: no gpu_wr32 call sites
+PASS no SIM banner in the image
+PASS no DUMP strings in the image
+PASS no SIM messages in the image
+PASS no edu device id in the image
+PASS EFI_PCI_IO_PROTOCOL present
+PASS EFI_LOADED_IMAGE_PROTOCOL present
+PASS EFI_SIMPLE_FILE_SYSTEM_PROTOCOL present
+PASS EFI_FILE_INFO present
+PASS EFI_SIMPLE_TEXT_INPUT_EX_PROTOCOL present
+PASS EFI_BLOCK_IO_PROTOCOL absent
+PASS EFI_DISK_IO_PROTOCOL absent
+PASS EFI_GLOBAL_VARIABLE absent
+PASS no probe code in the image
+PASS RAM log marker in the image iff plain S7
+PASS RAM log code key in the image (LOG_BASE_S 260)
+PASS no probe-only function in the log image []
+PASS status, cls, puts, puts16, hold, x0 start with the quiet test []
+PASS x0 sends a silent X2 to x1 ['cmp byte ptr [rip + 0x35f39], 0x0 # 0x180039d08', 'jne 0x180003e31 <.text+0x2e31>']
+PASS x1 calls log_exit while silent
+PASS run: every way out of b8_init_done reaches b10_unload and bm_off {'b8_init_done': 46, 'log_b10_start': 57, 'b10_unload': 59, 'b11_reads': 63, 'bm_off': 69} []
+PASS B8 polls through probe_chk (turn count, heartbeat)
+PASS B10 polls count turns []
+PASS no 120 s watchdog re-arm after the marker []
+PASS log functions ['log_b10_start', 'log_b8_start', 'log_ent', 'log_exit', 'log_key', 'log_page', 'log_print', 'log_wait', 'probe_append', 'probe_chk', 'probe_tick', 'probe_watchdog'] call no GPU path {}
+PASS log functions call firmware only for SetWatchdogTimer and ReadKey [('log_exit', 'ConIn+8'), ('log_wait', 'ConIn+8'), ('probe_watchdog', 'BootServices+256')]
+PASS ConOut call sites only in ['cls', 'entry', 'puts', 'puts16', 'status']
+PASS watchdog 180 s at the B8 marker
+PASS replay watchdog = outcome + 160 s, less the counted wait
+PASS reset at LOG_BASE_S 260 + 20 s * code
+PASS: S7 fw 610, 0 failures
+
+== Binary audits: other images (digest and result lines) ==
+$ bmb_audit.py 2 build/bmb-610-s2/BOOTX64.EFI
+  644a147670f80a5b..
+  PASS: S2 fw 610, 0 failures
+$ bmb_audit.py 3 build/bmb-610-s3/BOOTX64.EFI
+  21d9be3c988416da..
+  PASS: S3 fw 610, 0 failures
+$ bmb_audit.py 4 build/bmb-610-s4/BOOTX64.EFI
+  667f80e084ef749f..
+  PASS: S4 fw 610, 0 failures
+$ bmb_audit.py 6 build/bmb-610-s6/BOOTX64.EFI
+  233773b416d92d47..
+  PASS: S6 fw 610, 0 failures
+$ bmb_audit.py 6 build/bmb-610-s6-probe/BOOTX64.EFI --probe
+  2798b0c86083d8aa..  PASS gpu_rd32 call sites equal the plain S6 image's (40 sites)
+  PASS gpu_wr32 call sites equal the plain S6 image's (11 sites)
+  PASS PciIo call sites equal the plain S6 image's (12 sites)
+  PASS: S6 fw 610 probe, 0 failures
+$ bmb_audit.py 7 build/bmb-610-s7-probe/BOOTX64.EFI --probe
+  060ceae1ae8b2682..  PASS gpu_rd32 call sites equal the plain S7 image's (42 sites)
+  PASS gpu_wr32 call sites equal the plain S7 image's (11 sites)
+  PASS PciIo call sites equal the plain S7 image's (12 sites)
+  PASS: S7 fw 610 probe, 0 failures
+$ bmb_audit.py 2 build/bmb-570-s2/BOOTX64.EFI
+  0a299ebaabf3b652..
+  PASS: S2 fw 570, 0 failures
+$ bmb_audit.py 3 build/bmb-570-s3/BOOTX64.EFI
+  4c83c1ec6f2ad5e1..
+  PASS: S3 fw 570, 0 failures
+$ bmb_audit.py 4 build/bmb-570-s4/BOOTX64.EFI
+  d025cbc0b1eede8b..
+  PASS: S4 fw 570, 0 failures
+
+== Negative audits, plain S7 (mutated source copy, each must fail; script bmba/neg.sh) ==
+  N1 run: B8 failure jumps straight to x1 (jz .log_unload -> jz x1)
+  FAIL run: every way out of b8_init_done reaches b10_unload and bm_off {'b8_init_done': 46, 'log_b10_start': 57, 'b10_unload': 59, 'b11_reads': 63, 'bm_off': 69} [('0x1800011dd', 'je 0x180003e35 <.text+0x2e35>')]
+  FAIL: S7 fw 610, 1 failures
+  N2 b10_unload re-arms the 120 s watchdog (%ifndef BMB_QUIET -> BMB_PROBE)
+  FAIL no 120 s watchdog re-arm after the marker ['b10_unload']
+  FAIL: S7 fw 610, 1 failures
+  N3 hold without the quiet test in the log image
+  FAIL status, cls, puts, puts16, hold, x0 start with the quiet test ['hold']
+  FAIL: S7 fw 610, 1 failures
+  N4 LOG_BASE_S 200 instead of 260
+  FAIL RAM log code key in the image (LOG_BASE_S 260)
+  FAIL reset at LOG_BASE_S 260 + 20 s * code
+  FAIL: S7 fw 610, 2 failures
+  N5 log_exit reads BAR0 (dump_gsp_state on the final screen)
+  FAIL log functions ['log_b10_start', 'log_b8_start', 'log_ent', 'log_exit', 'log_key', 'log_page', 'log_print', 'log_wait', 'probe_append', 'probe_chk', 'probe_tick', 'probe_watchdog'] call no GPU path {'log_exit': ['dump_gsp_state']}
+  FAIL: S7 fw 610, 1 failures
+  N6 run: B10 failure skips bus master off (jz .log_b12 -> jz x1)
+  FAIL run: every way out of b8_init_done reaches b10_unload and bm_off {'b8_init_done': 46, 'log_b10_start': 57, 'b10_unload': 59, 'b11_reads': 63, 'bm_off': 69} [('0x18000121e', 'je 0x180003e35 <.text+0x2e35>')]
+  FAIL: S7 fw 610, 1 failures
+
+== QEMU proof suite (tests/bmb_sim_suite.py) ==
+$ python3 tests/bmb_sim_suite.py
+  PASS nogpu-iso: returned after 69 s, exits=['X0'], bytes=11009, rc=-9 want X0 + 'No GB202'
+  PASS nogpu-img: returned after 70 s, exits=['X0'], bytes=11029, rc=-9 want X0 + 'No GB202'
+  PASS s2: returned after 13 s, exits=['X0'], bytes=10559, rc=-9 want X0 + 'S2 dry run done'
+  PASS s3: returned after 10 s, exits=['X0'], bytes=10688, rc=-9 want X0 + 'PCI command after restore 0003'
+  PASS s4: qemu-exit after 7 s, exits=['X1'], bytes=4780, rc=0 want X1 + 'S4 done', extra 6+1
+  PASS s6: qemu-exit after 7 s, exits=['X1'], bytes=5611, rc=0 want X1 + 'S6 done', extra 16+0
+  PASS iommu-s3: returned after 10 s, exits=['X0'], bytes=10688, rc=-9 want X0 + 'PCI command after restore 0003', vtd_dmar_enable events=0
+  PASS fault-1: returned after 13 s, exits=['X0'], bytes=8552, rc=-9 want X0 + 'FSP boot not complete after 5 s'
+  PASS fault-2: returned after 8 s, exits=['X0'], bytes=8615, rc=-9 want X0 + 'WPR2 already up'
+  PASS fault-3: qemu-exit after 12 s, exits=['X1'], bytes=4834, rc=0 want X1 + 'no FSP reply in 5 s'
+  PASS fault-4: qemu-exit after 7 s, exits=['X1'], bytes=4919, rc=0 want X1 + 'FSP reply rejected'
+  PASS fault-5: qemu-exit after 11 s, exits=['X1'], bytes=5191, rc=0 want X1 + 'target mask not released in 4 s'
+  PASS fault-6: qemu-exit after 11 s, exits=['X1'], bytes=5288, rc=0 want X1 + 'lockdown not released in 4 s'
+  PASS fault-7: qemu-exit after 7 s, exits=['X1'], bytes=5269, rc=0 want X1 + 'X1: FMC error'
+  PASS fault-12: returned after 10 s, exits=['X0'], bytes=9654, rc=-9 want X0 + 'sha256 MISMATCH'
+  PASS fault-13: returned after 8 s, exits=['X0'], bytes=8373, rc=-9 want X0 + 'memory decode on and bus master off'
+  PASS fault-14: returned after 8 s, exits=['X0'], bytes=8549, rc=-9 want X0 + 'architecture is not 0x1B'
+  PASS fault-15: qemu-exit after 7 s, exits=['X1'], bytes=4643, rc=0 want X1 + 'write refused by the allow-list'
+  PASS fault-19: returned after 11 s, exits=['X0'], bytes=11549, rc=-9 want X0 + 'X0: sysmem flush read-back differs; no FSP write made.', extra 5+5
+  PASS fault-20: returned after 10 s, exits=['X0'], bytes=11512, rc=-9 want X0 + 'X0: sysmem flush write refused by the allow-list; no FSP write made.', extra 3+6
+  PASS s7: qemu-exit after 105 s, exits=[], bytes=9037, rc=0, mark->end 100.3 s
+  PASS fault-8: qemu-exit after 65 s, exits=[], bytes=10699, rc=0, mark->end 60.1 s
+  PASS fault-9: qemu-exit after 85 s, exits=[], bytes=8206, rc=0, mark->end 80.1 s
+  PASS fault-16: qemu-exit after 85 s, exits=[], bytes=8140, rc=0, mark->end 80.1 s
+  PASS fault-17: qemu-exit after 45 s, exits=[], bytes=13578, rc=0, mark->end 40.1 s
+  FAIL fault-17-cap: qemu-exit after 45 s, exits=[], bytes=11596, rc=0, mark->end 40.1 s MISSED ["after the marker: 'page 4/5'"]
+  PASS log-overflow: qemu-exit after 45 s, exits=[], bytes=12995, rc=0, mark->end 40.1 s
+  PASS fault-10: qemu-exit after 145 s, exits=[], bytes=10298, rc=0, mark->end 140.1 s
+  PASS fault-11: qemu-exit after 165 s, exits=[], bytes=9459, rc=0, mark->end 160.1 s
+  PASS fault-18: qemu-exit after 125 s, exits=[], bytes=8778, rc=0, mark->end 120.1 s
+  PASS log-stuck-exit: qemu-exit after 265 s, exits=[], bytes=6465, rc=0, mark->end 260.2 s
+  PASS log-stuck-b8: qemu-exit after 185 s, exits=[], bytes=6345, rc=0, mark->end 180.0 s
+  PASS log-stuck-b10: qemu-exit after 185 s, exits=[], bytes=6385, rc=0, mark->end 180.0 s
+  PASS probe-pass: qemu-exit after 25 s, exits=[], bytes=5956, rc=0, mark->end 20.0 s
+  PASS probe-nonzero: qemu-exit after 45 s, exits=[], bytes=6716, rc=0, mark->end 40.0 s
+  PASS probe-timeout: qemu-exit after 65 s, exits=[], bytes=6055, rc=0, mark->end 60.1 s
+  PASS probe-errlog: qemu-exit after 85 s, exits=[], bytes=5715, rc=0, mark->end 80.0 s
+  PASS probe-stuck-exit: qemu-exit after 125 s, exits=[], bytes=5405, rc=0, mark->end 120.0 s
+  PASS probe-stuck-b8: qemu-exit after 245 s, exits=[], bytes=5405, rc=0, mark->end 240.0 s
+  PASS probe7-pass: qemu-exit after 105 s, exits=[], bytes=6813, rc=0, mark->end 100.2 s
+  PASS probe7-nonzero: qemu-exit after 45 s, exits=[], bytes=6941, rc=0, mark->end 40.0 s
+  PASS probe7-timeout: qemu-exit after 65 s, exits=[], bytes=6348, rc=0, mark->end 60.0 s
+  PASS probe7-errlog: qemu-exit after 85 s, exits=[], bytes=6031, rc=0, mark->end 80.0 s
+  PASS probe7-unload-nz: qemu-exit after 125 s, exits=[], bytes=6786, rc=0, mark->end 120.0 s
+  PASS probe7-unload-to: qemu-exit after 145 s, exits=[], bytes=6777, rc=0, mark->end 140.0 s
+  PASS probe7-not-halted: qemu-exit after 165 s, exits=[], bytes=6815, rc=0, mark->end 160.0 s
+  PASS probe7-stuck-exit: qemu-exit after 265 s, exits=[], bytes=5669, rc=0, mark->end 260.2 s
+  PASS probe7-stuck-b8: qemu-exit after 185 s, exits=[], bytes=5669, rc=0, mark->end 180.0 s
+  PASS probe7-stuck-b10: qemu-exit after 185 s, exits=[], bytes=5669, rc=0, mark->end 180.0 s
+  FAIL: 49 cases, 1 failures (fw 610)
+  Rerun after the check fix (never-list 'page 4/5' also matched the replay header 'RAM log from B8, page 4/5'; now 'records, page 4/', which the uncapped fault-17 log holds once and the capped one never):
+  $ python3 tests/bmb_sim_suite.py --only fault-17-cap
+  PASS fault-17-cap: qemu-exit after 45 s, exits=[], bytes=11596, rc=0, mark->end 40.1 s
+  PASS: 1 cases, 0 failures (fw 610)
+  Net: 610 49/49 PASS.
+$ python3 tests/bmb_sim_suite.py --fw 570
+  PASS nogpu-iso: returned after 69 s, exits=['X0'], bytes=11005, rc=-9 want X0 + 'No GB202'
+  PASS nogpu-img: returned after 69 s, exits=['X0'], bytes=11025, rc=-9 want X0 + 'No GB202'
+  PASS s2: returned after 13 s, exits=['X0'], bytes=10553, rc=-9 want X0 + 'S2 dry run done'
+  PASS s3: returned after 10 s, exits=['X0'], bytes=10682, rc=-9 want X0 + 'PCI command after restore 0003'
+  PASS s4: qemu-exit after 6 s, exits=['X1'], bytes=4774, rc=0 want X1 + 'S4 done', extra 6+1
+  PASS iommu-s3: returned after 9 s, exits=['X0'], bytes=10682, rc=-9 want X0 + 'PCI command after restore 0003', vtd_dmar_enable events=0
+  PASS: 6 cases, 0 failures (fw 570)
+Log cases build with -DBMB_LOG_BASE_S=0 (codes 40-160 s, as probe7) and BMB_HOLD_S=2 (pages flip every 2 s).
+probe7-* twins (s7, fault-10/11/18) are now the RAM log runs: the BAR0 count and hash from B8 on match.
+
+== Plain S7 hardware image in QEMU, no GPU (build/qemu/610-s7hw-nogpu.log) ==
+  BM-B S7 fw 610.43.02: GB202 GSP boot from UEFI boot services.
+  Never: ExitBootServices, cli/hlt, port I/O, PCI config writes, fan/clock/power/fuse/VBIOS.
+  Version table: fw 610.43.02 FRTS 01BC0000 pmuReserved 019A0000 nonWprHeap 00300000 gspFwHeap 08700000
+  Allowed MMIO writes: 110080=00000000 110C00=00000000 8A1D58=D11lo 8A1D5C=D11hi 8F2AC0=01000000 8F2AC0=02000000 8F2AC4=any 8F2C00=00000000 8F2C04=00000360 8F2C80=00000000 8F2C84=00000000
+  B0 preflight (reads only)
+  No GB202: no 10de display device with arch 0x1B.
+  BMB S7 P00 L0 F1 W0000 D00
+  Exit X0.
+  Holding for capture: any key ends it early.
+  BMB S7 P00 L0 F1 W0000 D00
+  BMB S7 P00 L0 F1 W0000 D00
+  BMB S7 P00 L0 F1 W0000 D00
+  BMB S7 P00 L0 F1 W0000 D00
+  BMB S7 P00 L0 F1 W0000 D00
+  ... (57 more lines)
+
+== B0 and B6-B8 screen with the code key (build/qemu/610-s7.log) ==
+  B6 ok: lockdown released, MAILBOX0 0, FMC_ERROR 0.
+  BMB S7 P06 L5 F0 W00E1 D00
+  S7 RAM log: from the B8 LOG line to the GSP unload the console is not used;
+  then the log replays page by page and a cold reset follows at B8 + T s.
+  T, if the console stays dark (picture frozen, then POST):
+    40 GSP_INIT_DONE result nonzero   60 no GSP_INIT_DONE in 10 s
+    80 other failure in B8            100 unload ok, GSP halted, BM off
+    120 unload reply result nonzero    140 no unload reply in 10 s
+    160 other failure after INIT_DONE  180 watchdog: stuck before replay
+    200-320 watchdog: stuck in the replay (T + 160). Codes 20 s apart:
+    take the largest code at or below R + 5 s.
+  B7 FALCON_OS and doorbell
+  RISC-V CPUCTL 00000080
+  SIM: GSP read SET_SYSTEM_INFO and SET_REGISTRY from the CMDQ.
+  B8 wait for GSP_INIT_DONE
+  B8 LOG: console unused from here until GSP is unloaded. Time this line.
+
+== Transcript: s7, pass: INIT_DONE 0, unload ok, X2, reset at 100 (base 0) (build/qemu/610-s7.log, from the marker) ==
+  B8 LOG: console unused from here until GSP is unloaded. Time this line.
+  
+  [ClearScreen]
+  BMB S7 P0C L7 F0 W00E4 D00
+  RAM log from B8, page 1/2; reset at B8+100 s
+  event 101C len 00000021 result 00000000 lockdown 01
+  event 101C len 00000021 result 00000000 lockdown 00
+  event 100C len 00000038 result 00000000 eng 00000000 size 00000010
+    50 4D 55 20 69 6E 69 74 3A 20 73 69 6D 20 6F 6B  |PMU init: sim ok|
+  event 1001 len 00000021 result 00000000
+  GSP_INIT_DONE result 00000000
+  B9 report
+   HWCFG2 00000000 CPUCTL 00000080 MAILBOX0 00000000 MAILBOX1 00000000
+   FMC_ERROR 00000000 BOOT_0 1B2000A1
+  WPR2_HI pfb 0x1FA828 00000000 hubmmu 0x88A828 0001FFE0
+  FSP scratch group 2: 00000000 00000000 00000000 00000000
+  CMDQ wptr 00000002 GSP rptr 00000002 STATQ wptr 00000004 CPU rptr 00000004
+  B10 unload
+  SIM: doorbell 2 (unload path).
+  event 002F len 00000028 result 00000000
+  unload reply result 00000000
+  MAILBOX0 80000000 suspended
+  RISC-V CPUCTL 00000010 halted
+  B10 ok: unload reply result 0, GSP suspended, RISC-V halted.
+  B11 post-unload reads
+   HWCFG2 00000000 CPUCTL 00000010 MAILBOX0 80000000 MAILBOX1 00000000
+  Any key: next page; else in 2 s.
+  [ClearScreen]
+  BMB S7 P0C L7 F0 W00E4 D00
+  RAM log from B8, page 2/2; reset at B8+100 s
+   FMC_ERROR 00000000 BOOT_0 1B2000A1
+  WPR2_HI pfb 0x1FA828 00000000 hubmmu 0x88A828 0001FFE0
+  FSP scratch group 2: 00000000 00000000 00000000 00000000
+  CMDQ wptr 00000003 GSP rptr 00000003 STATQ wptr 00000005 CPU rptr 00000005
+  Attributes Disable BUS_MASTER status 0000000000000000
+  PCI command after restore 0003
+  X2: GSP halted, bus master off; freeing buffers.
+  Any key: next page; else in 2 s.
+  [ClearScreen]
+  BMB S7 P0C L7 F0 W00E4 D00
+  LOG exit: unload ok, GSP halted, bus master off; wait 7 ms; reset B8+100 s
+  B10 unload
+  SIM: doorbell 2 (unload path).
+  event 002F len 00000028 result 00000000
+  unload reply result 00000000
+  MAILBOX0 80000000 suspended
+  RISC-V CPUCTL 00000010 halted
+  B10 ok: unload reply result 0, GSP suspended, RISC-V halted.
+  B11 post-unload reads
+   HWCFG2 00000000 CPUCTL 00000010 MAILBOX0 80000000 MAILBOX1 00000000
+   FMC_ERROR 00000000 BOOT_0 1B2000A1
+  WPR2_HI pfb 0x1FA828 00000000 hubmmu 0x88A828 0001FFE0
+  FSP scratch group 2: 00000000 00000000 00000000 00000000
+  CMDQ wptr 00000003 GSP rptr 00000003 STATQ wptr 00000005 CPU rptr 00000005
+  Attributes Disable BUS_MASTER status 0000000000000000
+  PCI command after restore 0003
+  X2: GSP halted, bus master off; freeing buffers.
+  SIM: BAR0 from B8: 27 accesses, hash E64CE600
+  RAM log 1291 B, 28 lines, 2 pages, 0 B dropped.
+  Cold reset in 95 s; any key resets now.
+
+== Transcript: fault-17, INIT_DONE 0x40 (the S6r2 hardware shape), dump, unload, reset at 40 (build/qemu/610-fault-17.log, from the marker) ==
+  B8 LOG: console unused from here until GSP is unloaded. Time this line.
+  
+  [ClearScreen]
+  BMB S7 P0C L5 F1 W00E4 D00
+  RAM log from B8, page 1/7; reset at B8+40 s
+  event 101C len 00000021 result 00000000 lockdown 01
+  event 101C len 00000021 result 00000000 lockdown 00
+  event 100C len 00000038 result 00000000 eng 00000000 size 00000010
+    50 4D 55 20 69 6E 69 74 3A 20 73 69 6D 20 6F 6B  |PMU init: sim ok|
+  event 100C len 00000050 result 00000000 eng 00000000 size 00000028
+    41 42 43 44 45 46 47 48 49 4A 4B 4C 4D 4E 4F 50  |ABCDEFGHIJKLMNOP|
+    51 52 53 54 55 56 57 58 59 5A 61 62 63 64 65 66  |QRSTUVWXYZabcdef|
+  event 1001 len 00000021 result 00000040
+  GSP_INIT_DONE result 00000040
+  B8: GSP-RM init failed, NV_STATUS 00000040
+   HWCFG2 8187A7F7 CPUCTL 00000010 MAILBOX0 80000000 MAILBOX1 00000000
+   FMC_ERROR 00000000 BOOT_0 1B2000A1
+  WPR2_HI pfb 0x1FA828 00000000 hubmmu 0x88A828 00000000
+  FSP scratch group 2: 00000000 00000000 00000000 00000000
+  CMDQ wptr 00000002 GSP rptr 00000002 STATQ wptr 00000005 CPU rptr 00000005
+  LIBOS put: INIT=C8 INTR=0 RM=16 MNOC=0 DBG=0 ROOT=0 RMON=0 KRNL=26
+  Log dump: 5 pages (KRNL 1 RM 1 INIT 3).
+  Any key: next page; else in 2 s.
+  [ClearScreen]
+  BMB S7 P0C L5 F1 W00E4 D00
+  RAM log from B8, page 2/7; reset at B8+40 s
+  LOGKRNL put 26, 38 qwords, 7 records, page 1/5
+  0000 3 3 134909A 134909A | 0106000000001D60 C0C4F6D00000
+  0006 3 3 1959974 1959974 | 0106000000001D60 C0C4F6DF5520
+  000C 3 3 1959974 1959974 | 0106000000001D60 C0C4F6E6F6E0
+  0012 3 3 195A096 195A096 | 0106000000001D60 C0C4F7509580
+  0018 3 3 14253EC 14253EC | 0106000000001D60 C0C4F75EFD40
+  001E 3 3 14253EC 14253EC | 0106000000001D60 C0C4F767EA20
+  0024 | 0102000000001C70 C0C4F783D7A0
+  Any key: next page; else in 2 s.
+  [ClearScreen]
+  BMB S7 P0C L5 F1 W00E4 D00
+  RAM log from B8, page 3/7; reset at B8+40 s
+  LOGRM put 16, 22 qwords, 4 records, page 2/5
+  0000 ? DEADBEEF00000001 7FAD000000000002 7FAD000000000003
+  0003 40 | 03030000002BAA48 C0C4F6D00100
+  0006 123456789ABCDEF FEDCBA9876543210 1111111111111111 2222222222222222
+      3333333333333333 4444444444444444 | 0308000000388400 C0C4F6D00200
+  000E 1A43 C97758 C7D328 1A430 | 0306000000388308 C0C4F7827960
+  0014 | 0302000000388200 C0C4F7827A20
+  Any key: next page; else in 2 s.
+  [ClearScreen]
+  BMB S7 P0C L5 F1 W00E4 D00
+  RAM log from B8, page 4/7; reset at B8+40 s
+  LOGINIT put C8, 200 qwords, 50 records, page 3/5
+  0000 1AEA000 1AEA000 | 0204000000003F68 C0C4F76B0000
+  0004 1AEA010 1AEA010 | 0204000000003F68 C0C4F76B00C0
+  0008 1AEA020 1AEA020 | 0204000000003F68 C0C4F76B0180
+  000C 1AEA030 1AEA030 | 0204000000003F68 C0C4F76B0240
+  0010 1AEA040 1AEA040 | 0204000000003F68 C0C4F76B0300
+  0014 1AEA050 1AEA050 | 0204000000003F68 C0C4F76B03C0
+  0018 1AEA060 1AEA060 | 0204000000003F68 C0C4F76B0480
+  001C 1AEA070 1AEA070 | 0204000000003F68 C0C4F76B0540
+  0020 1AEA080 1AEA080 | 0204000000003F68 C0C4F76B0600
+  0024 1AEA090 1AEA090 | 0204000000003F68 C0C4F76B06C0
+  0028 1AEA0A0 1AEA0A0 | 0204000000003F68 C0C4F76B0780
+  002C 1AEA0B0 1AEA0B0 | 0204000000003F68 C0C4F76B0840
+  0030 1AEA0C0 1AEA0C0 | 0204000000003F68 C0C4F76B0900
+  0034 1AEA0D0 1AEA0D0 | 0204000000003F68 C0C4F76B09C0
+  0038 1AEA0E0 1AEA0E0 | 0204000000003F68 C0C4F76B0A80
+  003C 1AEA0F0 1AEA0F0 | 0204000000003F68 C0C4F76B0B40
+  0040 1AEA100 1AEA100 | 0204000000003F68 C0C4F76B0C00
+  0044 1AEA110 1AEA110 | 0204000000003F68 C0C4F76B0CC0
+  0048 1AEA120 1AEA120 | 0204000000003F68 C0C4F76B0D80
+  004C 1AEA130 1AEA130 | 0204000000003F68 C0C4F76B0E40
+  Any key: next page; else in 2 s.
+  [ClearScreen]
+  BMB S7 P0C L5 F1 W00E4 D00
+  RAM log from B8, page 5/7; reset at B8+40 s
+  LOGINIT put C8, 200 qwords, 50 records, page 4/5
+  0050 1AEA140 1AEA140 | 0204000000003F68 C0C4F76B0F00
+  0054 1AEA150 1AEA150 | 0204000000003F68 C0C4F76B0FC0
+  0058 1AEA160 1AEA160 | 0204000000003F68 C0C4F76B1080
+  005C 1AEA170 1AEA170 | 0204000000003F68 C0C4F76B1140
+  0060 1AEA180 1AEA180 | 0204000000003F68 C0C4F76B1200
+  0064 1AEA190 1AEA190 | 0204000000003F68 C0C4F76B12C0
+  0068 1AEA1A0 1AEA1A0 | 0204000000003F68 C0C4F76B1380
+  006C 1AEA1B0 1AEA1B0 | 0204000000003F68 C0C4F76B1440
+  0070 1AEA1C0 1AEA1C0 | 0204000000003F68 C0C4F76B1500
+  0074 1AEA1D0 1AEA1D0 | 0204000000003F68 C0C4F76B15C0
+  0078 1AEA1E0 1AEA1E0 | 0204000000003F68 C0C4F76B1680
+  007C 1AEA1F0 1AEA1F0 | 0204000000003F68 C0C4F76B1740
+  0080 1AEA200 1AEA200 | 0204000000003F68 C0C4F76B1800
+  0084 1AEA210 1AEA210 | 0204000000003F68 C0C4F76B18C0
+  0088 1AEA220 1AEA220 | 0204000000003F68 C0C4F76B1980
+  008C 1AEA230 1AEA230 | 0204000000003F68 C0C4F76B1A40
+  0090 1AEA240 1AEA240 | 0204000000003F68 C0C4F76B1B00
+  0094 1AEA250 1AEA250 | 0204000000003F68 C0C4F76B1BC0
+  0098 1AEA260 1AEA260 | 0204000000003F68 C0C4F76B1C80
+  009C 1AEA270 1AEA270 | 0204000000003F68 C0C4F76B1D40
+  Any key: next page; else in 2 s.
+  [ClearScreen]
+  BMB S7 P0C L5 F1 W00E4 D00
+  RAM log from B8, page 6/7; reset at B8+40 s
+  LOGINIT put C8, 200 qwords, 50 records, page 5/5
+  00A0 1AEA280 1AEA280 | 0204000000003F68 C0C4F76B1E00
+  00A4 1AEA290 1AEA290 | 0204000000003F68 C0C4F76B1EC0
+  00A8 1AEA2A0 1AEA2A0 | 0204000000003F68 C0C4F76B1F80
+  00AC 1AEA2B0 1AEA2B0 | 0204000000003F68 C0C4F76B2040
+  00B0 1AEA2C0 1AEA2C0 | 0204000000003F68 C0C4F76B2100
+  00B4 1AEA2D0 1AEA2D0 | 0204000000003F68 C0C4F76B21C0
+  00B8 1AEA2E0 1AEA2E0 | 0204000000003F68 C0C4F76B2280
+  00BC 1AEA2F0 1AEA2F0 | 0204000000003F68 C0C4F76B2340
+  00C0 1AEA300 1AEA300 | 0204000000003F68 C0C4F76B2400
+  00C4 1AEA310 1AEA310 | 0204000000003F68 C0C4F76B24C0
+  B10 unload
+  SIM: doorbell 2 (unload path).
+  event 002F len 00000028 result 00000000
+  unload reply result 00000000
+  MAILBOX0 80000000 suspended
+  RISC-V CPUCTL 00000010 halted
+  B10 ok: unload reply result 0, GSP suspended, RISC-V halted.
+  B11 post-unload reads
+   HWCFG2 8187A7F7 CPUCTL 00000010 MAILBOX0 80000000 MAILBOX1 00000000
+   FMC_ERROR 00000000 BOOT_0 1B2000A1
+  Any key: next page; else in 2 s.
+  [ClearScreen]
+  BMB S7 P0C L5 F1 W00E4 D00
+  RAM log from B8, page 7/7; reset at B8+40 s
+  WPR2_HI pfb 0x1FA828 00000000 hubmmu 0x88A828 00000000
+  FSP scratch group 2: 00000000 00000000 00000000 00000000
+  CMDQ wptr 00000003 GSP rptr 00000003 STATQ wptr 00000006 CPU rptr 00000006
+  Attributes Disable BUS_MASTER status 0000000000000000
+  PCI command after restore 0003
+  Any key: next page; else in 2 s.
+  [ClearScreen]
+  BMB S7 P0C L5 F1 W00E4 D00
+  LOG exit: GSP_INIT_DONE result nonzero; wait 8 ms; reset B8+40 s
+  B10 unload
+  SIM: doorbell 2 (unload path).
+  event 002F len 00000028 result 00000000
+  unload reply result 00000000
+  MAILBOX0 80000000 suspended
+  RISC-V CPUCTL 00000010 halted
+  B10 ok: unload reply result 0, GSP suspended, RISC-V halted.
+  B11 post-unload reads
+   HWCFG2 8187A7F7 CPUCTL 00000010 MAILBOX0 80000000 MAILBOX1 00000000
+   FMC_ERROR 00000000 BOOT_0 1B2000A1
+  WPR2_HI pfb 0x1FA828 00000000 hubmmu 0x88A828 00000000
+  FSP scratch group 2: 00000000 00000000 00000000 00000000
+  CMDQ wptr 00000003 GSP rptr 00000003 STATQ wptr 00000006 CPU rptr 00000006
+  Attributes Disable BUS_MASTER status 0000000000000000
+  PCI command after restore 0003
+  SIM: BAR0 from B8: 27 accesses, hash 6B644A00
+  RAM log 5201 B, 100 lines, 7 pages, 0 B dropped.
+  Cold reset in 25 s; any key resets now.
+
+== Transcript: fault-8, no INIT_DONE in 10 s, unload, reset at 60 (build/qemu/610-fault-8.log, from the marker) ==
+  B8 LOG: console unused from here until GSP is unloaded. Time this line.
+  
+  [ClearScreen]
+  BMB S7 P0C L5 F1 W00E4 D00
+  RAM log from B8, page 1/4; reset at B8+60 s
+  X1: no GSP_INIT_DONE in 10 s.
+   HWCFG2 00000000 CPUCTL 00000080 MAILBOX0 00000000 MAILBOX1 00000000
+   FMC_ERROR 00000000 BOOT_0 1B2000A1
+  WPR2_HI pfb 0x1FA828 00000000 hubmmu 0x88A828 0001FFE0
+  FSP scratch group 2: 00000000 00000000 00000000 00000000
+  CMDQ wptr 00000002 GSP rptr 00000002 STATQ wptr 00000000 CPU rptr 00000000
+  LIBOS put: INIT=0 INTR=0 RM=0 MNOC=0 DBG=0 ROOT=0 RMON=0 KRNL=0
+  Log dump: 3 pages (KRNL 1 RM 1 INIT 1).
+  Any key: next page; else in 2 s.
+  [ClearScreen]
+  BMB S7 P0C L5 F1 W00E4 D00
+  RAM log from B8, page 2/4; reset at B8+60 s
+  LOGKRNL put 0, 0 qwords, 0 records, page 1/3
+  (empty)
+  Any key: next page; else in 2 s.
+  [ClearScreen]
+  BMB S7 P0C L5 F1 W00E4 D00
+  RAM log from B8, page 3/4; reset at B8+60 s
+  LOGRM put 0, 0 qwords, 0 records, page 2/3
+  (empty)
+  Any key: next page; else in 2 s.
+  [ClearScreen]
+  BMB S7 P0C L5 F1 W00E4 D00
+  RAM log from B8, page 4/4; reset at B8+60 s
+  LOGINIT put 0, 0 qwords, 0 records, page 3/3
+  (empty)
+  B10 unload
+  SIM: doorbell 2 (unload path).
+  event 002F len 00000028 result 00000000
+  unload reply result 00000000
+  MAILBOX0 80000000 suspended
+  RISC-V CPUCTL 00000010 halted
+  B10 ok: unload reply result 0, GSP suspended, RISC-V halted.
+  B11 post-unload reads
+   HWCFG2 00000000 CPUCTL 00000010 MAILBOX0 80000000 MAILBOX1 00000000
+   FMC_ERROR 00000000 BOOT_0 1B2000A1
+  WPR2_HI pfb 0x1FA828 00000000 hubmmu 0x88A828 0001FFE0
+  FSP scratch group 2: 00000000 00000000 00000000 00000000
+  CMDQ wptr 00000003 GSP rptr 00000003 STATQ wptr 00000001 CPU rptr 00000001
+  Attributes Disable BUS_MASTER status 0000000000000000
+  PCI command after restore 0003
+  Any key: next page; else in 2 s.
+  [ClearScreen]
+  BMB S7 P0C L5 F1 W00E4 D00
+  LOG exit: no GSP_INIT_DONE in 10 s; wait 10003 ms; reset B8+60 s
+  B10 unload
+  SIM: doorbell 2 (unload path).
+  event 002F len 00000028 result 00000000
+  unload reply result 00000000
+  MAILBOX0 80000000 suspended
+  RISC-V CPUCTL 00000010 halted
+  B10 ok: unload reply result 0, GSP suspended, RISC-V halted.
+  B11 post-unload reads
+   HWCFG2 00000000 CPUCTL 00000010 MAILBOX0 80000000 MAILBOX1 00000000
+   FMC_ERROR 00000000 BOOT_0 1B2000A1
+  WPR2_HI pfb 0x1FA828 00000000 hubmmu 0x88A828 0001FFE0
+  FSP scratch group 2: 00000000 00000000 00000000 00000000
+  CMDQ wptr 00000003 GSP rptr 00000003 STATQ wptr 00000001 CPU rptr 00000001
+  Attributes Disable BUS_MASTER status 0000000000000000
+  PCI command after restore 0003
+  SIM: BAR0 from B8: 27 accesses, hash E64CE600
+  RAM log 1215 B, 29 lines, 4 pages, 0 B dropped.
+  Cold reset in 41 s; any key resets now.
+
+== Transcript: fault-16, OS_ERROR_LOG in B8, unload, reset at 80 (build/qemu/610-fault-16.log, from the marker) ==
+  B8 LOG: console unused from here until GSP is unloaded. Time this line.
+  
+  [ClearScreen]
+  BMB S7 P0C L5 F1 W00E4 D00
+  RAM log from B8, page 1/1; reset at B8+80 s
+  event 1006 len 00000041 result 00000000
+   errString: sim os error log
+  B10 unload
+  SIM: doorbell 2 (unload path).
+  event 002F len 00000028 result 00000000
+  unload reply result 00000000
+  MAILBOX0 80000000 suspended
+  RISC-V CPUCTL 00000010 halted
+  B10 ok: unload reply result 0, GSP suspended, RISC-V halted.
+  B11 post-unload reads
+   HWCFG2 00000000 CPUCTL 00000010 MAILBOX0 80000000 MAILBOX1 00000000
+   FMC_ERROR 00000000 BOOT_0 1B2000A1
+  WPR2_HI pfb 0x1FA828 00000000 hubmmu 0x88A828 0001FFE0
+  FSP scratch group 2: 00000000 00000000 00000000 00000000
+  CMDQ wptr 00000003 GSP rptr 00000003 STATQ wptr 00000002 CPU rptr 00000002
+  Attributes Disable BUS_MASTER status 0000000000000000
+  PCI command after restore 0003
+  Any key: next page; else in 2 s.
+  [ClearScreen]
+  BMB S7 P0C L5 F1 W00E4 D00
+  LOG exit: other failure in B8; wait 4 ms; reset B8+80 s
+  B10 unload
+  SIM: doorbell 2 (unload path).
+  event 002F len 00000028 result 00000000
+  unload reply result 00000000
+  MAILBOX0 80000000 suspended
+  RISC-V CPUCTL 00000010 halted
+  B10 ok: unload reply result 0, GSP suspended, RISC-V halted.
+  B11 post-unload reads
+   HWCFG2 00000000 CPUCTL 00000010 MAILBOX0 80000000 MAILBOX1 00000000
+   FMC_ERROR 00000000 BOOT_0 1B2000A1
+  WPR2_HI pfb 0x1FA828 00000000 hubmmu 0x88A828 0001FFE0
+  FSP scratch group 2: 00000000 00000000 00000000 00000000
+  CMDQ wptr 00000003 GSP rptr 00000003 STATQ wptr 00000002 CPU rptr 00000002
+  Attributes Disable BUS_MASTER status 0000000000000000
+  PCI command after restore 0003
+  SIM: BAR0 from B8: 15 accesses, hash C7D22F2F
+  RAM log 698 B, 17 lines, 1 pages, 0 B dropped.
+  Cold reset in 77 s; any key resets now.
+
+== Transcript: fault-18, unload reply 0x65, bus master off anyway, reset at 120 (build/qemu/610-fault-18.log, from the marker) ==
+  B8 LOG: console unused from here until GSP is unloaded. Time this line.
+  
+  [ClearScreen]
+  BMB S7 P0C L6 F1 W00E4 D00
+  RAM log from B8, page 1/2; reset at B8+120 s
+  event 101C len 00000021 result 00000000 lockdown 01
+  event 101C len 00000021 result 00000000 lockdown 00
+  event 100C len 00000038 result 00000000 eng 00000000 size 00000010
+    50 4D 55 20 69 6E 69 74 3A 20 73 69 6D 20 6F 6B  |PMU init: sim ok|
+  event 1001 len 00000021 result 00000000
+  GSP_INIT_DONE result 00000000
+  B9 report
+   HWCFG2 00000000 CPUCTL 00000080 MAILBOX0 00000000 MAILBOX1 00000000
+   FMC_ERROR 00000000 BOOT_0 1B2000A1
+  WPR2_HI pfb 0x1FA828 00000000 hubmmu 0x88A828 0001FFE0
+  FSP scratch group 2: 00000000 00000000 00000000 00000000
+  CMDQ wptr 00000002 GSP rptr 00000002 STATQ wptr 00000004 CPU rptr 00000004
+  B10 unload
+  SIM: doorbell 2 (unload path).
+  event 002F len 00000028 result 00000065
+  unload reply result 00000065
+  MAILBOX0 80000000 suspended
+  RISC-V CPUCTL 00000010 halted
+  X1: unload did not complete.
+   HWCFG2 00000000 CPUCTL 00000010 MAILBOX0 80000000 MAILBOX1 00000000
+   FMC_ERROR 00000000 BOOT_0 1B2000A1
+  Any key: next page; else in 2 s.
+  [ClearScreen]
+  BMB S7 P0C L6 F1 W00E4 D00
+  RAM log from B8, page 2/2; reset at B8+120 s
+  WPR2_HI pfb 0x1FA828 00000000 hubmmu 0x88A828 0001FFE0
+  FSP scratch group 2: 00000000 00000000 00000000 00000000
+  CMDQ wptr 00000003 GSP rptr 00000003 STATQ wptr 00000005 CPU rptr 00000005
+  Attributes Disable BUS_MASTER status 0000000000000000
+  PCI command after restore 0003
+  Any key: next page; else in 2 s.
+  [ClearScreen]
+  BMB S7 P0C L6 F1 W00E4 D00
+  LOG exit: unload reply result nonzero; wait 7 ms; reset B8+120 s
+  B10 unload
+  SIM: doorbell 2 (unload path).
+  event 002F len 00000028 result 00000065
+  unload reply result 00000065
+  MAILBOX0 80000000 suspended
+  RISC-V CPUCTL 00000010 halted
+  X1: unload did not complete.
+   HWCFG2 00000000 CPUCTL 00000010 MAILBOX0 80000000 MAILBOX1 00000000
+   FMC_ERROR 00000000 BOOT_0 1B2000A1
+  WPR2_HI pfb 0x1FA828 00000000 hubmmu 0x88A828 0001FFE0
+  FSP scratch group 2: 00000000 00000000 00000000 00000000
+  CMDQ wptr 00000003 GSP rptr 00000003 STATQ wptr 00000005 CPU rptr 00000005
+  Attributes Disable BUS_MASTER status 0000000000000000
+  PCI command after restore 0003
+  SIM: BAR0 from B8: 27 accesses, hash E64CE600
+  RAM log 1188 B, 26 lines, 2 pages, 0 B dropped.
+  Cold reset in 115 s; any key resets now.
+
+== Transcript: fault-10, no unload reply in 10 s, reset at 140 (build/qemu/610-fault-10.log, from the marker) ==
+  B8 LOG: console unused from here until GSP is unloaded. Time this line.
+  
+  [ClearScreen]
+  BMB S7 P0C L6 F1 W00E4 D00
+  RAM log from B8, page 1/2; reset at B8+140 s
+  event 101C len 00000021 result 00000000 lockdown 01
+  event 101C len 00000021 result 00000000 lockdown 00
+  event 100C len 00000038 result 00000000 eng 00000000 size 00000010
+    50 4D 55 20 69 6E 69 74 3A 20 73 69 6D 20 6F 6B  |PMU init: sim ok|
+  event 1001 len 00000021 result 00000000
+  GSP_INIT_DONE result 00000000
+  B9 report
+   HWCFG2 00000000 CPUCTL 00000080 MAILBOX0 00000000 MAILBOX1 00000000
+   FMC_ERROR 00000000 BOOT_0 1B2000A1
+  WPR2_HI pfb 0x1FA828 00000000 hubmmu 0x88A828 0001FFE0
+  FSP scratch group 2: 00000000 00000000 00000000 00000000
+  CMDQ wptr 00000002 GSP rptr 00000002 STATQ wptr 00000004 CPU rptr 00000004
+  B10 unload
+  SIM: doorbell 2 (unload path).
+  B10: no unload reply in 10 s.
+  MAILBOX0 80000000 suspended
+  RISC-V CPUCTL 00000010 halted
+  X1: unload did not complete.
+   HWCFG2 00000000 CPUCTL 00000010 MAILBOX0 80000000 MAILBOX1 00000000
+   FMC_ERROR 00000000 BOOT_0 1B2000A1
+  WPR2_HI pfb 0x1FA828 00000000 hubmmu 0x88A828 0001FFE0
+  Any key: next page; else in 2 s.
+  [ClearScreen]
+  BMB S7 P0C L6 F1 W00E4 D00
+  RAM log from B8, page 2/2; reset at B8+140 s
+  FSP scratch group 2: 00000000 00000000 00000000 00000000
+  CMDQ wptr 00000003 GSP rptr 00000003 STATQ wptr 00000004 CPU rptr 00000004
+  Attributes Disable BUS_MASTER status 0000000000000000
+  PCI command after restore 0003
+  Any key: next page; else in 2 s.
+  [ClearScreen]
+  BMB S7 P0C L6 F1 W00E4 D00
+  LOG exit: no unload reply in 10 s; wait 10006 ms; reset B8+140 s
+  B10 unload
+  SIM: doorbell 2 (unload path).
+  B10: no unload reply in 10 s.
+  MAILBOX0 80000000 suspended
+  RISC-V CPUCTL 00000010 halted
+  X1: unload did not complete.
+   HWCFG2 00000000 CPUCTL 00000010 MAILBOX0 80000000 MAILBOX1 00000000
+   FMC_ERROR 00000000 BOOT_0 1B2000A1
+  WPR2_HI pfb 0x1FA828 00000000 hubmmu 0x88A828 0001FFE0
+  FSP scratch group 2: 00000000 00000000 00000000 00000000
+  CMDQ wptr 00000003 GSP rptr 00000003 STATQ wptr 00000004 CPU rptr 00000004
+  Attributes Disable BUS_MASTER status 0000000000000000
+  PCI command after restore 0003
+  SIM: BAR0 from B8: 27 accesses, hash E64CE600
+  RAM log 1149 B, 25 lines, 2 pages, 0 B dropped.
+  Cold reset in 125 s; any key resets now.
+
+== Transcript: fault-11, core never halts, reset at 160 (build/qemu/610-fault-11.log, from the marker) ==
+  B8 LOG: console unused from here until GSP is unloaded. Time this line.
+  
+  [ClearScreen]
+  BMB S7 P0C L6 F1 W00E4 D00
+  RAM log from B8, page 1/2; reset at B8+160 s
+  event 101C len 00000021 result 00000000 lockdown 01
+  event 101C len 00000021 result 00000000 lockdown 00
+  event 100C len 00000038 result 00000000 eng 00000000 size 00000010
+    50 4D 55 20 69 6E 69 74 3A 20 73 69 6D 20 6F 6B  |PMU init: sim ok|
+  event 1001 len 00000021 result 00000000
+  GSP_INIT_DONE result 00000000
+  B9 report
+   HWCFG2 00000000 CPUCTL 00000080 MAILBOX0 00000000 MAILBOX1 00000000
+   FMC_ERROR 00000000 BOOT_0 1B2000A1
+  WPR2_HI pfb 0x1FA828 00000000 hubmmu 0x88A828 0001FFE0
+  FSP scratch group 2: 00000000 00000000 00000000 00000000
+  CMDQ wptr 00000002 GSP rptr 00000002 STATQ wptr 00000004 CPU rptr 00000004
+  B10 unload
+  SIM: doorbell 2 (unload path).
+  event 002F len 00000028 result 00000000
+  unload reply result 00000000
+  MAILBOX0 80000000 suspended
+  RISC-V CPUCTL 00000080 not halted after 4 s
+  X1: unload did not complete.
+   HWCFG2 00000000 CPUCTL 00000080 MAILBOX0 80000000 MAILBOX1 00000000
+   FMC_ERROR 00000000 BOOT_0 1B2000A1
+  Any key: next page; else in 2 s.
+  [ClearScreen]
+  BMB S7 P0C L6 F1 W00E4 D00
+  RAM log from B8, page 2/2; reset at B8+160 s
+  WPR2_HI pfb 0x1FA828 00000000 hubmmu 0x88A828 0001FFE0
+  FSP scratch group 2: 00000000 00000000 00000000 00000000
+  CMDQ wptr 00000003 GSP rptr 00000003 STATQ wptr 00000005 CPU rptr 00000005
+  Attributes Disable BUS_MASTER status 0000000000000000
+  PCI command after restore 0003
+  Any key: next page; else in 2 s.
+  [ClearScreen]
+  BMB S7 P0C L6 F1 W00E4 D00
+  LOG exit: other failure after GSP_INIT_DONE 0; wait 4006 ms; reset B8+160 s
+  B10 unload
+  SIM: doorbell 2 (unload path).
+  event 002F len 00000028 result 00000000
+  unload reply result 00000000
+  MAILBOX0 80000000 suspended
+  RISC-V CPUCTL 00000080 not halted after 4 s
+  X1: unload did not complete.
+   HWCFG2 00000000 CPUCTL 00000080 MAILBOX0 80000000 MAILBOX1 00000000
+   FMC_ERROR 00000000 BOOT_0 1B2000A1
+  WPR2_HI pfb 0x1FA828 00000000 hubmmu 0x88A828 0001FFE0
+  FSP scratch group 2: 00000000 00000000 00000000 00000000
+  CMDQ wptr 00000003 GSP rptr 00000003 STATQ wptr 00000005 CPU rptr 00000005
+  Attributes Disable BUS_MASTER status 0000000000000000
+  PCI command after restore 0003
+  SIM: BAR0 from B8: 4026 accesses, hash 18E14D00
+  RAM log 1202 B, 26 lines, 2 pages, 0 B dropped.
+  Cold reset in 151 s; any key resets now.
+
+== Transcript: log-overflow, 8 KiB buffer: head kept, 477 B dropped, B10-B12 kept, reset at 40 (build/qemu/610-log-overflow.log, from the marker) ==
+  B8 LOG: console unused from here until GSP is unloaded. Time this line.
+  
+  [ClearScreen]
+  BMB S7 P0C L5 F1 W00E4 D00
+  RAM log from B8, page 1/6; reset at B8+40 s
+  event 101C len 00000021 result 00000000 lockdown 01
+  event 101C len 00000021 result 00000000 lockdown 00
+  event 100C len 00000038 result 00000000 eng 00000000 size 00000010
+    50 4D 55 20 69 6E 69 74 3A 20 73 69 6D 20 6F 6B  |PMU init: sim ok|
+  event 100C len 00000050 result 00000000 eng 00000000 size 00000028
+    41 42 43 44 45 46 47 48 49 4A 4B 4C 4D 4E 4F 50  |ABCDEFGHIJKLMNOP|
+    51 52 53 54 55 56 57 58 59 5A 61 62 63 64 65 66  |QRSTUVWXYZabcdef|
+  event 1001 len 00000021 result 00000040
+  GSP_INIT_DONE result 00000040
+  B8: GSP-RM init failed, NV_STATUS 00000040
+   HWCFG2 8187A7F7 CPUCTL 00000010 MAILBOX0 80000000 MAILBOX1 00000000
+   FMC_ERROR 00000000 BOOT_0 1B2000A1
+  WPR2_HI pfb 0x1FA828 00000000 hubmmu 0x88A828 00000000
+  FSP scratch group 2: 00000000 00000000 00000000 00000000
+  CMDQ wptr 00000002 GSP rptr 00000002 STATQ wptr 00000005 CPU rptr 00000005
+  LIBOS put: INIT=C8 INTR=0 RM=16 MNOC=0 DBG=0 ROOT=0 RMON=0 KRNL=26
+  Log dump: 5 pages (KRNL 1 RM 1 INIT 3).
+  Any key: next page; else in 2 s.
+  [ClearScreen]
+  BMB S7 P0C L5 F1 W00E4 D00
+  RAM log from B8, page 2/6; reset at B8+40 s
+  LOGKRNL put 26, 38 qwords, 7 records, page 1/5
+  0000 3 3 134909A 134909A | 0106000000001D60 C0C4F6D00000
+  0006 3 3 1959974 1959974 | 0106000000001D60 C0C4F6DF5520
+  000C 3 3 1959974 1959974 | 0106000000001D60 C0C4F6E6F6E0
+  0012 3 3 195A096 195A096 | 0106000000001D60 C0C4F7509580
+  0018 3 3 14253EC 14253EC | 0106000000001D60 C0C4F75EFD40
+  001E 3 3 14253EC 14253EC | 0106000000001D60 C0C4F767EA20
+  0024 | 0102000000001C70 C0C4F783D7A0
+  Any key: next page; else in 2 s.
+  [ClearScreen]
+  BMB S7 P0C L5 F1 W00E4 D00
+  RAM log from B8, page 3/6; reset at B8+40 s
+  LOGRM put 16, 22 qwords, 4 records, page 2/5
+  0000 ? DEADBEEF00000001 7FAD000000000002 7FAD000000000003
+  0003 40 | 03030000002BAA48 C0C4F6D00100
+  0006 123456789ABCDEF FEDCBA9876543210 1111111111111111 2222222222222222
+      3333333333333333 4444444444444444 | 0308000000388400 C0C4F6D00200
+  000E 1A43 C97758 C7D328 1A430 | 0306000000388308 C0C4F7827960
+  0014 | 0302000000388200 C0C4F7827A20
+  Any key: next page; else in 2 s.
+  [ClearScreen]
+  BMB S7 P0C L5 F1 W00E4 D00
+  RAM log from B8, page 4/6; reset at B8+40 s
+  LOGINIT put C8, 200 qwords, 50 records, page 3/5
+  0000 1AEA000 1AEA000 | 0204000000003F68 C0C4F76B0000
+  0004 1AEA010 1AEA010 | 0204000000003F68 C0C4F76B00C0
+  0008 1AEA020 1AEA020 | 0204000000003F68 C0C4F76B0180
+  000C 1AEA030 1AEA030 | 0204000000003F68 C0C4F76B0240
+  0010 1AEA040 1AEA040 | 0204000000003F68 C0C4F76B0300
+  0014 1AEA050 1AEA050 | 0204000000003F68 C0C4F76B03C0
+  0018 1AEA060 1AEA060 | 0204000000003F68 C0C4F76B0480
+  001C 1AEA070 1AEA070 | 0204000000003F68 C0C4F76B0540
+  0020 1AEA080 1AEA080 | 0204000000003F68 C0C4F76B0600
+  0024 1AEA090 1AEA090 | 0204000000003F68 C0C4F76B06C0
+  0028 1AEA0A0 1AEA0A0 | 0204000000003F68 C0C4F76B0780
+  002C 1AEA0B0 1AEA0B0 | 0204000000003F68 C0C4F76B0840
+  0030 1AEA0C0 1AEA0C0 | 0204000000003F68 C0C4F76B0900
+  0034 1AEA0D0 1AEA0D0 | 0204000000003F68 C0C4F76B09C0
+  0038 1AEA0E0 1AEA0E0 | 0204000000003F68 C0C4F76B0A80
+  003C 1AEA0F0 1AEA0F0 | 0204000000003F68 C0C4F76B0B40
+  0040 1AEA100 1AEA100 | 0204000000003F68 C0C4F76B0C00
+  0044 1AEA110 1AEA110 | 0204000000003F68 C0C4F76B0CC0
+  0048 1AEA120 1AEA120 | 0204000000003F68 C0C4F76B0D80
+  004C 1AEA130 1AEA130 | 0204000000003F68 C0C4F76B0E40
+  Any key: next page; else in 2 s.
+  [ClearScreen]
+  BMB S7 P0C L5 F1 W00E4 D00
+  RAM log from B8, page 5/6; reset at B8+40 s
+  LOGINIT put C8, 200 qwords, 50 records, page 4/5
+  0050 1AEA140 1AEA140 | 0204000000003F68 C0C4F76B0F00
+  0054 1AEA150 1AEA150 | 0204000000003F68 C0C4F76B0FC0
+  0058 1AEA160 1AEA160 | 0204000000003F68 C0C4F76B1080
+  005C 1AEA170 1AEA170 | 0204000000003F68 C0C4F76B1140
+  0060 1AEA180 1AEA180 | 0204000000003F68 C0C4F76B1200
+  0064 1AEA190 1AEA190 | 0204000000003F68 C0C4F76B12C0
+  0068 1AEA1A0 1AEA1A0 | 0204000000003F68 C0C4F76B1380
+  006C 1AEA1B0 1AEA1B0 | 0204000000003F68 C0C4F76B1440
+  0070 1AEA1C0 1AEA1C0 | 0204000000003F68 C0C4F76B1500
+  0074 1AEA1D0 1AEA1D0 | 0204000000003F68 C0C4F76B15C0
+  0078 1AEA1E0 1AEA1E0 | 0204000000003F68 C0C4F76B1680
+  007C 1AEA1F0 1AEA1F0 | 0204000000003F68 C0C4F76B1740
+  0080 1AEA200 1AEA200 | 0204000000003F68 C0C4F76B1800
+  0084 1AEA210 1AEA210 | 0204000000003F68 C0C4F76B18C0
+  0088 1AEA220 1AEA220 | 0204000000003F68 C0C4F76B1980
+  008C 1AEA230 1AEA230 | 0204000000003F68 C0C4F76B1A40
+  0090 1AEA240 1AEA240 | 0204000000003F68 C0C4F76B1B00
+  0094 1AEA250 1AEA250 | 0204000000003F68 C0C4F76B1BC0
+  0098 1AEA260 1AEA260 | 0204000000003F68 C0C4F76B1C80
+  009C 1AEA270 1AEA270 | 0204000000003F68 C0C4F76B1D40
+  Any key: next page; else in 2 s.
+  [ClearScreen]
+  BMB S7 P0C L5 F1 W00E4 D00
+  RAM log from B8, page 6/6; reset at B8+40 s
+  LOGINIT put C8, 200 qwords, 50 records, page 5/5
+  00A0 1AEA280 1AEA280 | 0204000000003F68 C0C4F76B1E00
+  
+  RAM log full before B10: 477 B dropped.
+  B10 unload
+  SIM: doorbell 2 (unload path).
+  event 002F len 00000028 result 00000000
+  unload reply result 00000000
+  MAILBOX0 80000000 suspended
+  RISC-V CPUCTL 00000010 halted
+  B10 ok: unload reply result 0, GSP suspended, RISC-V halted.
+  B11 post-unload reads
+   HWCFG2 8187A7F7 CPUCTL 00000010 MAILBOX0 80000000 MAILBOX1 00000000
+   FMC_ERROR 00000000 BOOT_0 1B2000A1
+  WPR2_HI pfb 0x1FA828 00000000 hubmmu 0x88A828 00000000
+  FSP scratch group 2: 00000000 00000000 00000000 00000000
+  CMDQ wptr 00000003 GSP rptr 00000003 STATQ wptr 00000006 CPU rptr 00000006
+  Attributes Disable BUS_MASTER status 0000000000000000
+  PCI command after restore 0003
+  Any key: next page; else in 2 s.
+  [ClearScreen]
+  BMB S7 P0C L5 F1 W00E4 D00
+  LOG exit: GSP_INIT_DONE result nonzero; wait 8 ms; reset B8+40 s
+  B10 unload
+  SIM: doorbell 2 (unload path).
+  event 002F len 00000028 result 00000000
+  unload reply result 00000000
+  MAILBOX0 80000000 suspended
+  RISC-V CPUCTL 00000010 halted
+  B10 ok: unload reply result 0, GSP suspended, RISC-V halted.
+  B11 post-unload reads
+   HWCFG2 8187A7F7 CPUCTL 00000010 MAILBOX0 80000000 MAILBOX1 00000000
+   FMC_ERROR 00000000 BOOT_0 1B2000A1
+  WPR2_HI pfb 0x1FA828 00000000 hubmmu 0x88A828 00000000
+  FSP scratch group 2: 00000000 00000000 00000000 00000000
+  CMDQ wptr 00000003 GSP rptr 00000003 STATQ wptr 00000006 CPU rptr 00000006
+  Attributes Disable BUS_MASTER status 0000000000000000
+  PCI command after restore 0003
+  SIM: BAR0 from B8: 27 accesses, hash 6B644A00
+  RAM log 4765 B, 93 lines, 6 pages, 477 B dropped.
+  Cold reset in 27 s; any key resets now.
+
+== Transcript: log-stuck-exit, stuck in log_exit before the replay: watchdog at 100 + 160 (build/qemu/610-log-stuck-exit.log, from the marker) ==
+  B8 LOG: console unused from here until GSP is unloaded. Time this line.
+
+== Transcript: log-stuck-b8, stuck in the first B8 poll turn: watchdog at 180 (build/qemu/610-log-stuck-b8.log, from the marker) ==
+  B8 LOG: console unused from here until GSP is unloaded. Time this line.
+
+== Hardware: RTX 5090 (GB202, 10DE:2B85 sub 2057), RTX 5090 test host, 2026-12-06 ==
+Image bmb-610-s7log.iso = build/bmb-610-s7/bmb.iso (78a8f577), served as a CD by the Comet KVM, booted from
+the F8 boot menu. Two runs, 03:42Z and 03:44Z, cold reset between them. Screen photos in the run ledger folder
+(bmb-hw/s7log/01..07). Both runs took the success path; run 2 transcript below, run 1 differs only in wait ms (988).
+B0: FSP up, WPR2 down, target mask held, queues idle. PCI command 0002 attributes 0300. BOOT_0 1B2000A1.
+Page 1/3: 101C lockdown 01/00 pairs, 100C eng F3D72200 size 10 and size 18, event 1001,
+  GSP_INIT_DONE result 00000000.
+Page 2/3: B9 report HWCFG2 818787F7 CPUCTL 000002A0 FMC_ERROR 0; WPR2_HI pfb 0x1FA828 07F4A200;
+  CMDQ wptr 2 = GSP rptr 2, STATQ wptr 11 = CPU rptr 11.
+  B10 unload: 100C size 20, 101C 01/00, 002F result 0; unload reply result 00000000;
+  MAILBOX0 80000000 suspended; RISC-V CPUCTL 00000410 halted.
+  B11: WPR2_HI pfb 0x1FA828 00000000 (WPR2 released), FMC_ERROR 0.
+Page 3/3: CMDQ 3/3, STATQ 15/15; Attributes Disable BUS_MASTER status 0; PCI command after restore 0002.
+Exit screen:
+  LOG exit: unload ok, GSP halted, bus master off; wait 992 ms; reset B8+360 s
+  X2: GSP halted, bus master off; freeing buffers.
+  RAM log 2370 B, 47 lines, 3 pages, 0 B dropped.
+  Cold reset in 350 s; any key resets now.
+A key press at the exit screen cold-reset the machine to POST both times; the next boot reached the
+F8 menu normally. Console came back after the unload on the success path; the failure paths are still
+proven in QEMU only.

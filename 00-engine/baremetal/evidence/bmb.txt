@@ -1,0 +1,1038 @@
+BM-B (bmb.asm): images, binary audit, oracle byte-compare and QEMU proofs
+Host: macOS arm64, NASM 3.02, clang (x86_64-unknown-linux-gnu target for the
+oracle), QEMU 11.1.4 (TCG, q35), Homebrew edk2-x86_64-code.fd / edk2-i386-vars.fd.
+Run from 00-engine/baremetal. No NVIDIA device was attached to any run: the
+hardware images see no 10de device; BMB_SIM test builds answer BAR0 from a
+register model behind QEMU's edu device (1234:11e8). Screen-control escapes
+and carriage returns are removed from transcripts and repeated status lines
+are collapsed.
+
+== Hardware images ==
+$ make bmb TARGET=nvidia-gb20x BMB_FW=<610|570> BMB_STEP=<2|3|4|6|7>
+BOOTX64.EFI rebuilds byte-identical from a clean `git archive HEAD 00-engine`
+export (all eight). bmb.iso and bmb.img do not: mkfs.fat writes a fresh volume
+serial (offset 0x43) and timestamps into the ESP, so their digests identify one
+build.
+
+== Binary audit: build/bmb-610-s2 (BMB_STEP=2, BMB_FW=610) ==
+$ python3 tests/bmb_audit.py 2 build/bmb-610-s2/BOOTX64.EFI
+$ shasum -a 256 build/bmb-610-s2/BOOTX64.EFI
+6531827ebf0a18d985f056ccc2bf65f35443e2b631a87518dff9e45fd6b0aa01  build/bmb-610-s2/BOOTX64.EFI  (25088 bytes)
+dd431b676e3a422751c804afddd7b8c5177e58f2ee4fd785b95cf6cf74c7b9b1  build/bmb-610-s2/bmb.iso  (105234432 bytes)
+40aaac747b37721057a09f184723b910bf195d7138a22a4f174ea067cc3a77b3  build/bmb-610-s2/bmb.img  (106954752 bytes)
+$ nasm -v
+NASM version 3.02 compiled on Jun 29 2026
+PASS image re-assembles byte-identical from source at BMB_STEP=2 BMB_FW=610 (no test seams)
+$ objdump -p (header)
+  AddressOfEntryPoint     0000000000001026
+  ImageBase               0000000180000000
+  SizeOfImage             00028000
+  Subsystem               0000000a	(EFI application)
+  DllCharacteristics      00000140
+2985 instructions in .text
+PASS no IN/OUT/INS/OUTS in code (objdump)
+PASS no IN/OUT/INS/OUTS in code (ndisasm, 2770 instructions)
+PASS no privileged instructions in code []
+PASS single indirect call, inside efi_call: [('0x180001022', 'call rax')]
+PASS no indirect jumps []
+efi_call sites by object+slot (count):
+    4 BootServices+152
+    2 BootServices+248
+    2 BootServices+256
+    1 BootServices+312
+    1 BootServices+64
+    4 BootServices+72
+    1 ConIn+8
+    1 ConOut+48
+    2 ConOut+56
+    2 ConOut+8
+    2 File+16
+    1 File+32
+    1 File+64
+    1 File+8
+    1 PciIo+112
+    1 PciIo+120
+    1 PciIo+128
+    1 PciIo+16
+    1 PciIo+48
+    1 PciIo+72
+    1 PciIo+80
+    1 PciIo+88
+    1 PciIo+96
+    1 SFS+8
+    1 TextInputEx+24
+PASS every efi_call resolves to a known object []
+PASS no efi_call outside the slot allow-list []
+PASS PciIo Mem.Write sites: [] (S2/S3: none; S4+: one, in gpu_wr32)
+PASS Attributes only in ['bm_save'] with Get/Enable/Set
+PASS bm_enable enables EFI_PCI_IO_ATTRIBUTE_BUS_MASTER (0x400) only
+PASS File.Open read-only (1 sites)
+PASS RuntimeServices sites [] (ResetSystem in x1, S4+)
+PASS no other RuntimeServices access []
+PASS no ExitBootServices, LoadImage, StartImage or Exit
+allow-list table (.text, read-only): empty
+PASS allow-list equals the S2 inventory (0 entries)
+PASS allow-list sorted by offset
+PASS no allow-list entry in a design 2.2 deny range
+gpu_wr32 call sites (address, function, offset, value):
+PASS every gpu_wr32 call site is on the S2 allow-list (0 sites)
+PASS S2/S3: no gpu_wr32 call sites
+PASS no SIM banner in the image
+PASS no DUMP strings in the image
+PASS no SIM messages in the image
+PASS no edu device id in the image
+PASS EFI_PCI_IO_PROTOCOL present
+PASS EFI_LOADED_IMAGE_PROTOCOL present
+PASS EFI_SIMPLE_FILE_SYSTEM_PROTOCOL present
+PASS EFI_FILE_INFO present
+PASS EFI_SIMPLE_TEXT_INPUT_EX_PROTOCOL present
+PASS EFI_BLOCK_IO_PROTOCOL absent
+PASS EFI_DISK_IO_PROTOCOL absent
+PASS EFI_GLOBAL_VARIABLE absent
+PASS: S2 fw 610, 0 failures
+
+== Binary audit: build/bmb-610-s3 (BMB_STEP=3, BMB_FW=610) ==
+$ python3 tests/bmb_audit.py 3 build/bmb-610-s3/BOOTX64.EFI
+$ shasum -a 256 build/bmb-610-s3/BOOTX64.EFI
+a107bd1e547367caf2726fbb8ef79fd6fadae63096690b2cef6ba9b8858ad5f0  build/bmb-610-s3/BOOTX64.EFI  (25088 bytes)
+91bee19419bf9d06a85424d214a6d943494d1de79b75e147f801129f022c4386  build/bmb-610-s3/bmb.iso  (105234432 bytes)
+3c1501138ba00ec4e7ba89c27807ebc36fb146fd6800052788ff6acbd2e5627a  build/bmb-610-s3/bmb.img  (106954752 bytes)
+$ nasm -v
+NASM version 3.02 compiled on Jun 29 2026
+PASS image re-assembles byte-identical from source at BMB_STEP=3 BMB_FW=610 (no test seams)
+$ objdump -p (header)
+  AddressOfEntryPoint     0000000000001026
+  ImageBase               0000000180000000
+  SizeOfImage             00028000
+  Subsystem               0000000a	(EFI application)
+  DllCharacteristics      00000140
+3053 instructions in .text
+PASS no IN/OUT/INS/OUTS in code (objdump)
+PASS no IN/OUT/INS/OUTS in code (ndisasm, 2842 instructions)
+PASS no privileged instructions in code []
+PASS single indirect call, inside efi_call: [('0x180001022', 'call rax')]
+PASS no indirect jumps []
+efi_call sites by object+slot (count):
+    4 BootServices+152
+    2 BootServices+248
+    2 BootServices+256
+    1 BootServices+312
+    1 BootServices+64
+    4 BootServices+72
+    1 ConIn+8
+    1 ConOut+48
+    2 ConOut+56
+    2 ConOut+8
+    2 File+16
+    1 File+32
+    1 File+64
+    1 File+8
+    1 PciIo+112
+    3 PciIo+120
+    1 PciIo+128
+    1 PciIo+16
+    1 PciIo+48
+    1 PciIo+72
+    1 PciIo+80
+    1 PciIo+88
+    1 PciIo+96
+    1 SFS+8
+    1 TextInputEx+24
+PASS every efi_call resolves to a known object []
+PASS no efi_call outside the slot allow-list []
+PASS PciIo Mem.Write sites: [] (S2/S3: none; S4+: one, in gpu_wr32)
+PASS Attributes only in ['bm_enable', 'bm_restore', 'bm_save'] with Get/Enable/Set
+PASS bm_enable enables EFI_PCI_IO_ATTRIBUTE_BUS_MASTER (0x400) only
+PASS File.Open read-only (1 sites)
+PASS RuntimeServices sites [] (ResetSystem in x1, S4+)
+PASS no other RuntimeServices access []
+PASS no ExitBootServices, LoadImage, StartImage or Exit
+allow-list table (.text, read-only): empty
+PASS allow-list equals the S3 inventory (0 entries)
+PASS allow-list sorted by offset
+PASS no allow-list entry in a design 2.2 deny range
+gpu_wr32 call sites (address, function, offset, value):
+PASS every gpu_wr32 call site is on the S3 allow-list (0 sites)
+PASS S2/S3: no gpu_wr32 call sites
+PASS no SIM banner in the image
+PASS no DUMP strings in the image
+PASS no SIM messages in the image
+PASS no edu device id in the image
+PASS EFI_PCI_IO_PROTOCOL present
+PASS EFI_LOADED_IMAGE_PROTOCOL present
+PASS EFI_SIMPLE_FILE_SYSTEM_PROTOCOL present
+PASS EFI_FILE_INFO present
+PASS EFI_SIMPLE_TEXT_INPUT_EX_PROTOCOL present
+PASS EFI_BLOCK_IO_PROTOCOL absent
+PASS EFI_DISK_IO_PROTOCOL absent
+PASS EFI_GLOBAL_VARIABLE absent
+PASS: S3 fw 610, 0 failures
+
+== Binary audit: build/bmb-610-s4 (BMB_STEP=4, BMB_FW=610) ==
+$ python3 tests/bmb_audit.py 4 build/bmb-610-s4/BOOTX64.EFI
+$ shasum -a 256 build/bmb-610-s4/BOOTX64.EFI
+c1389cb02df52297a6b72ad8d503590f1df9924a4996aca80a2eff1c8037e6ff  build/bmb-610-s4/BOOTX64.EFI  (29184 bytes)
+bf0faa22bb0d3f6ea04d2b447a2e6b5148997ecb8a96ca65fd0edbbf6b4bfaab  build/bmb-610-s4/bmb.iso  (105234432 bytes)
+0cceb713d01eccd86893bf8ec0c4714b4ddb95d10e24535a7aa3d4f49533af8c  build/bmb-610-s4/bmb.img  (106954752 bytes)
+$ nasm -v
+NASM version 3.02 compiled on Jun 29 2026
+PASS image re-assembles byte-identical from source at BMB_STEP=4 BMB_FW=610 (no test seams)
+$ objdump -p (header)
+  AddressOfEntryPoint     0000000000001026
+  ImageBase               0000000180000000
+  SizeOfImage             00029000
+  Subsystem               0000000a	(EFI application)
+  DllCharacteristics      00000140
+3542 instructions in .text
+PASS no IN/OUT/INS/OUTS in code (objdump)
+PASS no IN/OUT/INS/OUTS in code (ndisasm, 3293 instructions)
+PASS no privileged instructions in code []
+PASS single indirect call, inside efi_call: [('0x180001022', 'call rax')]
+PASS no indirect jumps []
+efi_call sites by object+slot (count):
+    4 BootServices+152
+    6 BootServices+248
+    2 BootServices+256
+    1 BootServices+312
+    1 BootServices+64
+    4 BootServices+72
+    1 ConIn+8
+    1 ConOut+48
+    2 ConOut+56
+    2 ConOut+8
+    2 File+16
+    1 File+32
+    1 File+64
+    1 File+8
+    1 PciIo+112
+    3 PciIo+120
+    1 PciIo+128
+    1 PciIo+16
+    1 PciIo+24
+    1 PciIo+48
+    1 PciIo+72
+    1 PciIo+80
+    1 PciIo+88
+    1 PciIo+96
+    1 RuntimeServices+104
+    1 SFS+8
+    1 TextInputEx+24
+PASS every efi_call resolves to a known object []
+PASS no efi_call outside the slot allow-list []
+PASS PciIo Mem.Write sites: [('0x180003372', 'gpu_wr32')] (S2/S3: none; S4+: one, in gpu_wr32)
+PASS Attributes only in ['bm_enable', 'bm_restore', 'bm_save'] with Get/Enable/Set
+PASS bm_enable enables EFI_PCI_IO_ATTRIBUTE_BUS_MASTER (0x400) only
+PASS File.Open read-only (1 sites)
+PASS RuntimeServices sites [('0x180002e22', 'x1')] (ResetSystem in x1, S4+)
+PASS no other RuntimeServices access []
+PASS no ExitBootServices, LoadImage, StartImage or Exit
+allow-list table (.text, read-only): [('0x8f2ac0', '0x1000000', 0), ('0x8f2ac0', '0x2000000', 0), ('0x8f2ac4', '0x0', 1), ('0x8f2c00', '0x0', 0), ('0x8f2c04', '0x360', 0), ('0x8f2c80', '0x0', 0), ('0x8f2c84', '0x0', 0)]
+PASS allow-list equals the S4 inventory (7 entries)
+PASS allow-list sorted by offset
+PASS no allow-list entry in a design 2.2 deny range
+gpu_wr32 call sites (address, function, offset, value):
+   0x180002759 b4_cot 0x8f2ac0 0x1000000
+   0x180002779 b4_cot 0x8f2ac4 data
+   0x18000279c b4_cot 0x8f2c04 0x360
+   0x1800027b0 b4_cot 0x8f2c00 0x0
+   0x18000285a b4_cot 0x8f2ac0 0x2000000
+   0x180002983 fsp_ack 0x8f2c84 0x0
+   0x180002993 fsp_ack 0x8f2c80 0x0
+PASS every gpu_wr32 call site is on the S4 allow-list (7 sites)
+PASS S2/S3: no gpu_wr32 call sites
+PASS no SIM banner in the image
+PASS no DUMP strings in the image
+PASS no SIM messages in the image
+PASS no edu device id in the image
+PASS EFI_PCI_IO_PROTOCOL present
+PASS EFI_LOADED_IMAGE_PROTOCOL present
+PASS EFI_SIMPLE_FILE_SYSTEM_PROTOCOL present
+PASS EFI_FILE_INFO present
+PASS EFI_SIMPLE_TEXT_INPUT_EX_PROTOCOL present
+PASS EFI_BLOCK_IO_PROTOCOL absent
+PASS EFI_DISK_IO_PROTOCOL absent
+PASS EFI_GLOBAL_VARIABLE absent
+PASS: S4 fw 610, 0 failures
+
+== Binary audit: build/bmb-610-s6 (BMB_STEP=6, BMB_FW=610) ==
+$ python3 tests/bmb_audit.py 6 build/bmb-610-s6/BOOTX64.EFI
+$ shasum -a 256 build/bmb-610-s6/BOOTX64.EFI
+ec8e28e7c002f48d09065609c8b714140167cfa300fde85735fd2c3ab9e343aa  build/bmb-610-s6/BOOTX64.EFI  (29184 bytes)
+9e44d4dc50fd58e4ac5691eb3925ce138eb2bd5d47b5f35ba46a89b508863608  build/bmb-610-s6/bmb.iso  (105234432 bytes)
+6fa2e828cba014e978594ee18bc58639be90e329bcb2de58e6c20a081136233a  build/bmb-610-s6/bmb.img  (106954752 bytes)
+$ nasm -v
+NASM version 3.02 compiled on Jun 29 2026
+PASS image re-assembles byte-identical from source at BMB_STEP=6 BMB_FW=610 (no test seams)
+$ objdump -p (header)
+  AddressOfEntryPoint     0000000000001026
+  ImageBase               0000000180000000
+  SizeOfImage             00029000
+  Subsystem               0000000a	(EFI application)
+  DllCharacteristics      00000140
+3786 instructions in .text
+PASS no IN/OUT/INS/OUTS in code (objdump)
+PASS no IN/OUT/INS/OUTS in code (ndisasm, 3539 instructions)
+PASS no privileged instructions in code []
+PASS single indirect call, inside efi_call: [('0x180001022', 'call rax')]
+PASS no indirect jumps []
+efi_call sites by object+slot (count):
+    4 BootServices+152
+    7 BootServices+248
+    2 BootServices+256
+    1 BootServices+312
+    1 BootServices+64
+    4 BootServices+72
+    1 ConIn+8
+    1 ConOut+48
+    2 ConOut+56
+    2 ConOut+8
+    2 File+16
+    1 File+32
+    1 File+64
+    1 File+8
+    1 PciIo+112
+    3 PciIo+120
+    1 PciIo+128
+    1 PciIo+16
+    1 PciIo+24
+    1 PciIo+48
+    1 PciIo+72
+    1 PciIo+80
+    1 PciIo+88
+    1 PciIo+96
+    1 RuntimeServices+104
+    1 SFS+8
+    1 TextInputEx+24
+PASS every efi_call resolves to a known object []
+PASS no efi_call outside the slot allow-list []
+PASS PciIo Mem.Write sites: [('0x18000377f', 'gpu_wr32')] (S2/S3: none; S4+: one, in gpu_wr32)
+PASS Attributes only in ['bm_enable', 'bm_restore', 'bm_save'] with Get/Enable/Set
+PASS bm_enable enables EFI_PCI_IO_ATTRIBUTE_BUS_MASTER (0x400) only
+PASS File.Open read-only (1 sites)
+PASS RuntimeServices sites [('0x18000322f', 'x1')] (ResetSystem in x1, S4+)
+PASS no other RuntimeServices access []
+PASS no ExitBootServices, LoadImage, StartImage or Exit
+allow-list table (.text, read-only): [('0x110080', '0x0', 0), ('0x110c00', '0x0', 0), ('0x8f2ac0', '0x1000000', 0), ('0x8f2ac0', '0x2000000', 0), ('0x8f2ac4', '0x0', 1), ('0x8f2c00', '0x0', 0), ('0x8f2c04', '0x360', 0), ('0x8f2c80', '0x0', 0), ('0x8f2c84', '0x0', 0)]
+PASS allow-list equals the S6 inventory (9 entries)
+PASS allow-list sorted by offset
+PASS no allow-list entry in a design 2.2 deny range
+gpu_wr32 call sites (address, function, offset, value):
+   0x180002799 b4_cot 0x8f2ac0 0x1000000
+   0x1800027b9 b4_cot 0x8f2ac4 data
+   0x1800027dc b4_cot 0x8f2c04 0x360
+   0x1800027f0 b4_cot 0x8f2c00 0x0
+   0x18000289a b4_cot 0x8f2ac0 0x2000000
+   0x1800029c3 fsp_ack 0x8f2c84 0x0
+   0x1800029d3 fsp_ack 0x8f2c80 0x0
+   0x180002dd5 b7_doorbell 0x110080 0x0
+   0x180002e4f doorbell 0x110c00 0x0
+PASS every gpu_wr32 call site is on the S6 allow-list (9 sites)
+PASS S2/S3: no gpu_wr32 call sites
+PASS no SIM banner in the image
+PASS no DUMP strings in the image
+PASS no SIM messages in the image
+PASS no edu device id in the image
+PASS EFI_PCI_IO_PROTOCOL present
+PASS EFI_LOADED_IMAGE_PROTOCOL present
+PASS EFI_SIMPLE_FILE_SYSTEM_PROTOCOL present
+PASS EFI_FILE_INFO present
+PASS EFI_SIMPLE_TEXT_INPUT_EX_PROTOCOL present
+PASS EFI_BLOCK_IO_PROTOCOL absent
+PASS EFI_DISK_IO_PROTOCOL absent
+PASS EFI_GLOBAL_VARIABLE absent
+PASS: S6 fw 610, 0 failures
+
+== Binary audit: build/bmb-610-s7 (BMB_STEP=7, BMB_FW=610) ==
+$ python3 tests/bmb_audit.py 7 build/bmb-610-s7/BOOTX64.EFI
+$ shasum -a 256 build/bmb-610-s7/BOOTX64.EFI
+5fb315fbc3f8d6368a17c0d2f18a5334887323654076eaa65efdcef92ec4af7d  build/bmb-610-s7/BOOTX64.EFI  (29184 bytes)
+7ed5155f36792ba4cbfa99fc47af13cb5e2fb29376810973aec724f5d660a025  build/bmb-610-s7/bmb.iso  (105234432 bytes)
+2c96c72d1153be02e3b282909290aafe77a659d647d4d959689f302792b898fc  build/bmb-610-s7/bmb.img  (106954752 bytes)
+$ nasm -v
+NASM version 3.02 compiled on Jun 29 2026
+PASS image re-assembles byte-identical from source at BMB_STEP=7 BMB_FW=610 (no test seams)
+$ objdump -p (header)
+  AddressOfEntryPoint     0000000000001026
+  ImageBase               0000000180000000
+  SizeOfImage             00029000
+  Subsystem               0000000a	(EFI application)
+  DllCharacteristics      00000140
+3899 instructions in .text
+PASS no IN/OUT/INS/OUTS in code (objdump)
+PASS no IN/OUT/INS/OUTS in code (ndisasm, 3655 instructions)
+PASS no privileged instructions in code []
+PASS single indirect call, inside efi_call: [('0x180001022', 'call rax')]
+PASS no indirect jumps []
+efi_call sites by object+slot (count):
+    4 BootServices+152
+   10 BootServices+248
+    2 BootServices+256
+    1 BootServices+312
+    1 BootServices+64
+    4 BootServices+72
+    1 ConIn+8
+    1 ConOut+48
+    2 ConOut+56
+    2 ConOut+8
+    2 File+16
+    1 File+32
+    1 File+64
+    1 File+8
+    1 PciIo+112
+    3 PciIo+120
+    1 PciIo+128
+    1 PciIo+16
+    1 PciIo+24
+    1 PciIo+48
+    1 PciIo+72
+    1 PciIo+80
+    1 PciIo+88
+    1 PciIo+96
+    1 RuntimeServices+104
+    1 SFS+8
+    1 TextInputEx+24
+PASS every efi_call resolves to a known object []
+PASS no efi_call outside the slot allow-list []
+PASS PciIo Mem.Write sites: [('0x18000395b', 'gpu_wr32')] (S2/S3: none; S4+: one, in gpu_wr32)
+PASS Attributes only in ['bm_enable', 'bm_restore', 'bm_save'] with Get/Enable/Set
+PASS bm_enable enables EFI_PCI_IO_ATTRIBUTE_BUS_MASTER (0x400) only
+PASS File.Open read-only (1 sites)
+PASS RuntimeServices sites [('0x18000340b', 'x1')] (ResetSystem in x1, S4+)
+PASS no other RuntimeServices access []
+PASS no ExitBootServices, LoadImage, StartImage or Exit
+allow-list table (.text, read-only): [('0x110080', '0x0', 0), ('0x110c00', '0x0', 0), ('0x8f2ac0', '0x1000000', 0), ('0x8f2ac0', '0x2000000', 0), ('0x8f2ac4', '0x0', 1), ('0x8f2c00', '0x0', 0), ('0x8f2c04', '0x360', 0), ('0x8f2c80', '0x0', 0), ('0x8f2c84', '0x0', 0)]
+PASS allow-list equals the S7 inventory (9 entries)
+PASS allow-list sorted by offset
+PASS no allow-list entry in a design 2.2 deny range
+gpu_wr32 call sites (address, function, offset, value):
+   0x1800027d9 b4_cot 0x8f2ac0 0x1000000
+   0x1800027f9 b4_cot 0x8f2ac4 data
+   0x18000281c b4_cot 0x8f2c04 0x360
+   0x180002830 b4_cot 0x8f2c00 0x0
+   0x1800028da b4_cot 0x8f2ac0 0x2000000
+   0x180002a03 fsp_ack 0x8f2c84 0x0
+   0x180002a13 fsp_ack 0x8f2c80 0x0
+   0x180002e15 b7_doorbell 0x110080 0x0
+   0x180002e8f doorbell 0x110c00 0x0
+PASS every gpu_wr32 call site is on the S7 allow-list (9 sites)
+PASS S2/S3: no gpu_wr32 call sites
+PASS no SIM banner in the image
+PASS no DUMP strings in the image
+PASS no SIM messages in the image
+PASS no edu device id in the image
+PASS EFI_PCI_IO_PROTOCOL present
+PASS EFI_LOADED_IMAGE_PROTOCOL present
+PASS EFI_SIMPLE_FILE_SYSTEM_PROTOCOL present
+PASS EFI_FILE_INFO present
+PASS EFI_SIMPLE_TEXT_INPUT_EX_PROTOCOL present
+PASS EFI_BLOCK_IO_PROTOCOL absent
+PASS EFI_DISK_IO_PROTOCOL absent
+PASS EFI_GLOBAL_VARIABLE absent
+PASS: S7 fw 610, 0 failures
+
+== Binary audit: build/bmb-570-s2 (BMB_STEP=2, BMB_FW=570) ==
+$ python3 tests/bmb_audit.py 2 build/bmb-570-s2/BOOTX64.EFI
+$ shasum -a 256 build/bmb-570-s2/BOOTX64.EFI
+a47b4d14f243075fc4ff309e4c9a6dc02492f99e6295c5b28e54ef53b12eee47  build/bmb-570-s2/BOOTX64.EFI  (25088 bytes)
+357312252114722c4bb85bb4767726010f567b01c8becaaba0982fb5b5adf8f5  build/bmb-570-s2/bmb.iso  (105234432 bytes)
+4eba855cf722a121de85f9e600bb17948949ebd81e4a3740863e125aa68c01cc  build/bmb-570-s2/bmb.img  (106954752 bytes)
+$ nasm -v
+NASM version 3.02 compiled on Jun 29 2026
+PASS image re-assembles byte-identical from source at BMB_STEP=2 BMB_FW=570 (no test seams)
+$ objdump -p (header)
+  AddressOfEntryPoint     0000000000001026
+  ImageBase               0000000180000000
+  SizeOfImage             00028000
+  Subsystem               0000000a	(EFI application)
+  DllCharacteristics      00000140
+2914 instructions in .text
+PASS no IN/OUT/INS/OUTS in code (objdump)
+PASS no IN/OUT/INS/OUTS in code (ndisasm, 2693 instructions)
+PASS no privileged instructions in code []
+PASS single indirect call, inside efi_call: [('0x180001022', 'call rax')]
+PASS no indirect jumps []
+efi_call sites by object+slot (count):
+    4 BootServices+152
+    2 BootServices+248
+    2 BootServices+256
+    1 BootServices+312
+    1 BootServices+64
+    4 BootServices+72
+    1 ConIn+8
+    1 ConOut+48
+    2 ConOut+56
+    2 ConOut+8
+    2 File+16
+    1 File+32
+    1 File+64
+    1 File+8
+    1 PciIo+112
+    1 PciIo+120
+    1 PciIo+128
+    1 PciIo+16
+    1 PciIo+48
+    1 PciIo+72
+    1 PciIo+80
+    1 PciIo+88
+    1 PciIo+96
+    1 SFS+8
+    1 TextInputEx+24
+PASS every efi_call resolves to a known object []
+PASS no efi_call outside the slot allow-list []
+PASS PciIo Mem.Write sites: [] (S2/S3: none; S4+: one, in gpu_wr32)
+PASS Attributes only in ['bm_save'] with Get/Enable/Set
+PASS bm_enable enables EFI_PCI_IO_ATTRIBUTE_BUS_MASTER (0x400) only
+PASS File.Open read-only (1 sites)
+PASS RuntimeServices sites [] (ResetSystem in x1, S4+)
+PASS no other RuntimeServices access []
+PASS no ExitBootServices, LoadImage, StartImage or Exit
+allow-list table (.text, read-only): empty
+PASS allow-list equals the S2 inventory (0 entries)
+PASS allow-list sorted by offset
+PASS no allow-list entry in a design 2.2 deny range
+gpu_wr32 call sites (address, function, offset, value):
+PASS every gpu_wr32 call site is on the S2 allow-list (0 sites)
+PASS S2/S3: no gpu_wr32 call sites
+PASS no SIM banner in the image
+PASS no DUMP strings in the image
+PASS no SIM messages in the image
+PASS no edu device id in the image
+PASS EFI_PCI_IO_PROTOCOL present
+PASS EFI_LOADED_IMAGE_PROTOCOL present
+PASS EFI_SIMPLE_FILE_SYSTEM_PROTOCOL present
+PASS EFI_FILE_INFO present
+PASS EFI_SIMPLE_TEXT_INPUT_EX_PROTOCOL present
+PASS EFI_BLOCK_IO_PROTOCOL absent
+PASS EFI_DISK_IO_PROTOCOL absent
+PASS EFI_GLOBAL_VARIABLE absent
+PASS: S2 fw 570, 0 failures
+
+== Binary audit: build/bmb-570-s3 (BMB_STEP=3, BMB_FW=570) ==
+$ python3 tests/bmb_audit.py 3 build/bmb-570-s3/BOOTX64.EFI
+$ shasum -a 256 build/bmb-570-s3/BOOTX64.EFI
+14c7f714409bb58f2138fda0fdf6a8bf867d9e32e52eecff01b454d90fd4fff7  build/bmb-570-s3/BOOTX64.EFI  (25088 bytes)
+b9418f1f27b38cbfb32ad6990e4ca03d7cae592c9319f84b040872f8a460048d  build/bmb-570-s3/bmb.iso  (105234432 bytes)
+d666f9f52c8a36b8e03c8684fefd2525c64e2d11772c089f3409acf18fa8aed7  build/bmb-570-s3/bmb.img  (106954752 bytes)
+$ nasm -v
+NASM version 3.02 compiled on Jun 29 2026
+PASS image re-assembles byte-identical from source at BMB_STEP=3 BMB_FW=570 (no test seams)
+$ objdump -p (header)
+  AddressOfEntryPoint     0000000000001026
+  ImageBase               0000000180000000
+  SizeOfImage             00028000
+  Subsystem               0000000a	(EFI application)
+  DllCharacteristics      00000140
+2986 instructions in .text
+PASS no IN/OUT/INS/OUTS in code (objdump)
+PASS no IN/OUT/INS/OUTS in code (ndisasm, 2765 instructions)
+PASS no privileged instructions in code []
+PASS single indirect call, inside efi_call: [('0x180001022', 'call rax')]
+PASS no indirect jumps []
+efi_call sites by object+slot (count):
+    4 BootServices+152
+    2 BootServices+248
+    2 BootServices+256
+    1 BootServices+312
+    1 BootServices+64
+    4 BootServices+72
+    1 ConIn+8
+    1 ConOut+48
+    2 ConOut+56
+    2 ConOut+8
+    2 File+16
+    1 File+32
+    1 File+64
+    1 File+8
+    1 PciIo+112
+    3 PciIo+120
+    1 PciIo+128
+    1 PciIo+16
+    1 PciIo+48
+    1 PciIo+72
+    1 PciIo+80
+    1 PciIo+88
+    1 PciIo+96
+    1 SFS+8
+    1 TextInputEx+24
+PASS every efi_call resolves to a known object []
+PASS no efi_call outside the slot allow-list []
+PASS PciIo Mem.Write sites: [] (S2/S3: none; S4+: one, in gpu_wr32)
+PASS Attributes only in ['bm_enable', 'bm_restore', 'bm_save'] with Get/Enable/Set
+PASS bm_enable enables EFI_PCI_IO_ATTRIBUTE_BUS_MASTER (0x400) only
+PASS File.Open read-only (1 sites)
+PASS RuntimeServices sites [] (ResetSystem in x1, S4+)
+PASS no other RuntimeServices access []
+PASS no ExitBootServices, LoadImage, StartImage or Exit
+allow-list table (.text, read-only): empty
+PASS allow-list equals the S3 inventory (0 entries)
+PASS allow-list sorted by offset
+PASS no allow-list entry in a design 2.2 deny range
+gpu_wr32 call sites (address, function, offset, value):
+PASS every gpu_wr32 call site is on the S3 allow-list (0 sites)
+PASS S2/S3: no gpu_wr32 call sites
+PASS no SIM banner in the image
+PASS no DUMP strings in the image
+PASS no SIM messages in the image
+PASS no edu device id in the image
+PASS EFI_PCI_IO_PROTOCOL present
+PASS EFI_LOADED_IMAGE_PROTOCOL present
+PASS EFI_SIMPLE_FILE_SYSTEM_PROTOCOL present
+PASS EFI_FILE_INFO present
+PASS EFI_SIMPLE_TEXT_INPUT_EX_PROTOCOL present
+PASS EFI_BLOCK_IO_PROTOCOL absent
+PASS EFI_DISK_IO_PROTOCOL absent
+PASS EFI_GLOBAL_VARIABLE absent
+PASS: S3 fw 570, 0 failures
+
+== Binary audit: build/bmb-570-s4 (BMB_STEP=4, BMB_FW=570) ==
+$ python3 tests/bmb_audit.py 4 build/bmb-570-s4/BOOTX64.EFI
+$ shasum -a 256 build/bmb-570-s4/BOOTX64.EFI
+dd1a0df10646fb6e0de77461fb8e30e42202aa2070d1599954f6021a0034ea4e  build/bmb-570-s4/BOOTX64.EFI  (29184 bytes)
+5a2b4defe06ab1a56f75c75f9047e721eff30cbddbbcbe9617e4a73289f60c51  build/bmb-570-s4/bmb.iso  (105234432 bytes)
+4124c2c8208895788b144243af5d3fa15f4c177823a856e2e331e318fc055641  build/bmb-570-s4/bmb.img  (106954752 bytes)
+$ nasm -v
+NASM version 3.02 compiled on Jun 29 2026
+PASS image re-assembles byte-identical from source at BMB_STEP=4 BMB_FW=570 (no test seams)
+$ objdump -p (header)
+  AddressOfEntryPoint     0000000000001026
+  ImageBase               0000000180000000
+  SizeOfImage             00029000
+  Subsystem               0000000a	(EFI application)
+  DllCharacteristics      00000140
+3465 instructions in .text
+PASS no IN/OUT/INS/OUTS in code (objdump)
+PASS no IN/OUT/INS/OUTS in code (ndisasm, 3216 instructions)
+PASS no privileged instructions in code []
+PASS single indirect call, inside efi_call: [('0x180001022', 'call rax')]
+PASS no indirect jumps []
+efi_call sites by object+slot (count):
+    4 BootServices+152
+    6 BootServices+248
+    2 BootServices+256
+    1 BootServices+312
+    1 BootServices+64
+    4 BootServices+72
+    1 ConIn+8
+    1 ConOut+48
+    2 ConOut+56
+    2 ConOut+8
+    2 File+16
+    1 File+32
+    1 File+64
+    1 File+8
+    1 PciIo+112
+    3 PciIo+120
+    1 PciIo+128
+    1 PciIo+16
+    1 PciIo+24
+    1 PciIo+48
+    1 PciIo+72
+    1 PciIo+80
+    1 PciIo+88
+    1 PciIo+96
+    1 RuntimeServices+104
+    1 SFS+8
+    1 TextInputEx+24
+PASS every efi_call resolves to a known object []
+PASS no efi_call outside the slot allow-list []
+PASS PciIo Mem.Write sites: [('0x180003372', 'gpu_wr32')] (S2/S3: none; S4+: one, in gpu_wr32)
+PASS Attributes only in ['bm_enable', 'bm_restore', 'bm_save'] with Get/Enable/Set
+PASS bm_enable enables EFI_PCI_IO_ATTRIBUTE_BUS_MASTER (0x400) only
+PASS File.Open read-only (1 sites)
+PASS RuntimeServices sites [('0x180002e22', 'x1')] (ResetSystem in x1, S4+)
+PASS no other RuntimeServices access []
+PASS no ExitBootServices, LoadImage, StartImage or Exit
+allow-list table (.text, read-only): [('0x8f2ac0', '0x1000000', 0), ('0x8f2ac0', '0x2000000', 0), ('0x8f2ac4', '0x0', 1), ('0x8f2c00', '0x0', 0), ('0x8f2c04', '0x360', 0), ('0x8f2c80', '0x0', 0), ('0x8f2c84', '0x0', 0)]
+PASS allow-list equals the S4 inventory (7 entries)
+PASS allow-list sorted by offset
+PASS no allow-list entry in a design 2.2 deny range
+gpu_wr32 call sites (address, function, offset, value):
+   0x180002759 b4_cot 0x8f2ac0 0x1000000
+   0x180002779 b4_cot 0x8f2ac4 data
+   0x18000279c b4_cot 0x8f2c04 0x360
+   0x1800027b0 b4_cot 0x8f2c00 0x0
+   0x18000285a b4_cot 0x8f2ac0 0x2000000
+   0x180002983 fsp_ack 0x8f2c84 0x0
+   0x180002993 fsp_ack 0x8f2c80 0x0
+PASS every gpu_wr32 call site is on the S4 allow-list (7 sites)
+PASS S2/S3: no gpu_wr32 call sites
+PASS no SIM banner in the image
+PASS no DUMP strings in the image
+PASS no SIM messages in the image
+PASS no edu device id in the image
+PASS EFI_PCI_IO_PROTOCOL present
+PASS EFI_LOADED_IMAGE_PROTOCOL present
+PASS EFI_SIMPLE_FILE_SYSTEM_PROTOCOL present
+PASS EFI_FILE_INFO present
+PASS EFI_SIMPLE_TEXT_INPUT_EX_PROTOCOL present
+PASS EFI_BLOCK_IO_PROTOCOL absent
+PASS EFI_DISK_IO_PROTOCOL absent
+PASS EFI_GLOBAL_VARIABLE absent
+PASS: S4 fw 570, 0 failures
+
+== Negative audits (must fail) ==
+$ python3 tests/bmb_audit.py 7 build/bmb-610-s7-sim/BOOTX64.EFI   # BMB_SIM test build
+FAIL image re-assembles byte-identical from source at BMB_STEP=7 BMB_FW=610 (no test seams)
+FAIL every efi_call resolves to a known object [('0x180001071', 'entry', '?180008418+48'), ('0x1800013c0', 'b0_preflight', '?180008420+248'), ('0x180001657', 'f
+FAIL no efi_call outside the slot allow-list [('0x180001071', 'entry', '?180008418+48'), ('0x1800013c0', 'b0_preflight', '?180008420+248'), ('0x180001657', 'fin
+FAIL PciIo Mem.Write sites: [] (S2/S3: none; S4+: one, in gpu_wr32)
+FAIL Attributes only in [] with Get/Enable/Set
+FAIL File.Open read-only (0 sites)
+FAIL RuntimeServices sites [] (ResetSystem in x1, S4+)
+FAIL allow-list equals the S7 inventory (9 entries)
+FAIL allow-list sorted by offset
+FAIL no SIM banner in the image
+FAIL no SIM messages in the image
+FAIL no edu device id in the image
+FAIL: S7 fw 610, 12 failures
+exit status 1
+$ python3 tests/bmb_audit.py 2 build/bmb-610-s4/BOOTX64.EFI   # S4 image audited as S2
+FAIL image re-assembles byte-identical from source at BMB_STEP=2 BMB_FW=610 (no test seams)
+FAIL every efi_call resolves to a known object [('0x180001071', 'entry', '?180007218+48'), ('0x18000133b', 'b0_preflight', '?180007220+248'), ('0x1800015d2', 'f
+FAIL no efi_call outside the slot allow-list [('0x180001071', 'entry', '?180007218+48'), ('0x18000133b', 'b0_preflight', '?180007220+248'), ('0x1800015d2', 'fin
+FAIL Attributes only in [] with Get/Enable/Set
+FAIL File.Open read-only (0 sites)
+FAIL: S2 fw 610, 5 failures
+exit status 1
+
+== Oracle byte-compare ==
+$ make TARGET=nvidia-gb20x BMB_FW=610 BMB_STEP=2 BMB_TAG=-sim-dump "BMB_DEFS=-DBMB_SIM -DBMB_DUMP -DBMB_HOLD_S=2" build/bmb-610-s2-sim-dump/bmb.iso
+$ python3 tests/bmb_qemu.py build/bmb-610-s2-sim-dump/bmb.iso build/qemu/610-s2-dump.log --edu
+$ python3 tests/bmb_reference.py 610 $OGKM610 build/bmb-media-610/BMB build/qemu/610-s2-dump.log
+PASS version table fwimage: 0x40+84226048
+PASS version table rmboot: 290816
+PASS version table rmdesc: 92
+PASS version table fmcparams: 88
+PASS version table rmargs: 152
+PASS version table appVersion: 0
+PASS version table cot size: 860
+PASS WPRMETA: 256 bytes
+PASS FMCPARAMS: 88 bytes
+PASS RMARGS: 152 bytes
+PASS LIBOSARGS: 288 bytes
+PASS LOG0: 24 bytes
+PASS END0: 8 bytes
+PASS LOG1: 24 bytes
+PASS END1: 8 bytes
+PASS LOG2: 24 bytes
+PASS END2: 8 bytes
+PASS LOG3: 24 bytes
+PASS END3: 8 bytes
+PASS LOG4: 24 bytes
+PASS END4: 8 bytes
+PASS LOG5: 24 bytes
+PASS END5: 8 bytes
+PASS LOG6: 24 bytes
+PASS END6: 8 bytes
+PASS LOG7: 24 bytes
+PASS END7: 8 bytes
+PASS RADIXROOT: 16 bytes
+PASS RADIXMID: 328 bytes
+PASS RADIXLEAF0: 16 bytes
+PASS RADIXLAST: 8 bytes
+PASS SIG: 32 bytes
+PASS QPTE: 16 bytes
+PASS QPTELAST: 8 bytes
+PASS CMDQHDR: 64 bytes
+PASS CMDQ0: 1024 bytes
+PASS CMDQ1: 256 bytes
+PASS COT: 868 bytes
+PASS: 31 regions, 0 failures, fw 610
+$ python3 tests/bmb_reference.py 570 $OGKM570 build/bmb-media-570/BMB build/qemu/570-s2-dump.log
+PASS version table fwimage: 0x40+63541248
+PASS version table rmboot: 200704
+PASS version table rmdesc: 84
+PASS version table fmcparams: 80
+PASS version table rmargs: 72
+PASS version table appVersion: 0
+PASS version table cot size: 860
+PASS WPRMETA: 256 bytes
+PASS FMCPARAMS: 80 bytes
+PASS RMARGS: 72 bytes
+PASS LIBOSARGS: 288 bytes
+PASS LOG0: 24 bytes
+PASS END0: 8 bytes
+PASS LOG1: 24 bytes
+PASS END1: 8 bytes
+PASS LOG2: 24 bytes
+PASS END2: 8 bytes
+PASS LOG3: 24 bytes
+PASS END3: 8 bytes
+PASS LOG4: 24 bytes
+PASS END4: 8 bytes
+PASS LOG5: 24 bytes
+PASS END5: 8 bytes
+PASS LOG6: 24 bytes
+PASS END6: 8 bytes
+PASS LOG7: 24 bytes
+PASS END7: 8 bytes
+PASS RADIXROOT: 16 bytes
+PASS RADIXMID: 248 bytes
+PASS RADIXLEAF0: 16 bytes
+PASS RADIXLAST: 8 bytes
+PASS SIG: 32 bytes
+PASS QPTE: 16 bytes
+PASS QPTELAST: 8 bytes
+PASS CMDQHDR: 64 bytes
+PASS COT: 868 bytes
+PASS: 29 regions, 0 failures, fw 570
+
+== QEMU proof suite ==
+$ python3 tests/bmb_sim_suite.py
+PASS nogpu-iso: returned after 69 s, exits=['X0'], bytes=11009, rc=-9 want X0 + 'No GB202'
+PASS nogpu-img: returned after 70 s, exits=['X0'], bytes=11029, rc=-9 want X0 + 'No GB202'
+PASS s2: returned after 13 s, exits=['X0'], bytes=10400, rc=-9 want X0 + 'S2 dry run done'
+PASS s3: returned after 10 s, exits=['X0'], bytes=10474, rc=-9 want X0 + 'PCI command after restore 0003'
+PASS s4: qemu-exit after 7 s, exits=['X1'], bytes=4235, rc=0 want X1 + 'S4 done'
+PASS s6: qemu-exit after 7 s, exits=['X1'], bytes=4641, rc=0 want X1 + 'S6 done'
+PASS s7: returned after 10 s, exits=['X2'], bytes=12791, rc=-9 want X2 + 'B10 ok'
+PASS iommu-s3: returned after 10 s, exits=['X0'], bytes=10474, rc=-9 want X0 + 'PCI command after restore 0003'
+PASS fault-1: returned after 13 s, exits=['X0'], bytes=8480, rc=-9 want X0 + 'FSP boot not complete after 5 s'
+PASS fault-2: returned after 8 s, exits=['X0'], bytes=8543, rc=-9 want X0 + 'WPR2 already up'
+PASS fault-3: qemu-exit after 12 s, exits=['X1'], bytes=3702, rc=0 want X1 + 'no FSP reply in 5 s'
+PASS fault-4: qemu-exit after 7 s, exits=['X1'], bytes=3787, rc=0 want X1 + 'FSP reply rejected'
+PASS fault-5: qemu-exit after 11 s, exits=['X1'], bytes=3985, rc=0 want X1 + 'target mask not released in 4 s'
+PASS fault-6: qemu-exit after 11 s, exits=['X1'], bytes=4138, rc=0 want X1 + 'lockdown not released in 4 s'
+PASS fault-7: qemu-exit after 7 s, exits=['X1'], bytes=4119, rc=0 want X1 + 'X1: FMC error'
+PASS fault-8: qemu-exit after 17 s, exits=['X1'], bytes=4553, rc=0 want X1 + 'no GSP_INIT_DONE in 10 s'
+PASS fault-9: qemu-exit after 7 s, exits=['X1'], bytes=4377, rc=0 want X1 + 'CPU sequencer refused'
+PASS fault-10: qemu-exit after 17 s, exits=['X1'], bytes=4674, rc=0 want X1 + 'unload timed out'
+PASS fault-11: qemu-exit after 11 s, exits=['X1'], bytes=4715, rc=0 want X1 + 'unload timed out'
+PASS fault-12: returned after 10 s, exits=['X0'], bytes=8891, rc=-9 want X0 + 'sha256 MISMATCH'
+PASS fault-13: returned after 8 s, exits=['X0'], bytes=8301, rc=-9 want X0 + 'memory decode on and bus master off'
+PASS fault-14: returned after 8 s, exits=['X0'], bytes=8477, rc=-9 want X0 + 'architecture is not 0x1B'
+PASS fault-15: qemu-exit after 7 s, exits=['X1'], bytes=3606, rc=0 want X1 + 'write refused by the allow-list'
+PASS fault-16: qemu-exit after 7 s, exits=['X1'], bytes=4281, rc=0 want X1 + 'event 1006'
+PASS: 24 cases, 0 failures (fw 610)
+$ python3 tests/bmb_sim_suite.py --fw 570
+PASS nogpu-iso: returned after 69 s, exits=['X0'], bytes=11005, rc=-9 want X0 + 'No GB202'
+PASS nogpu-img: returned after 69 s, exits=['X0'], bytes=11025, rc=-9 want X0 + 'No GB202'
+PASS s2: returned after 13 s, exits=['X0'], bytes=10394, rc=-9 want X0 + 'S2 dry run done'
+PASS s3: returned after 9 s, exits=['X0'], bytes=10468, rc=-9 want X0 + 'PCI command after restore 0003'
+PASS s4: qemu-exit after 6 s, exits=['X1'], bytes=4229, rc=0 want X1 + 'S4 done'
+PASS iommu-s3: returned after 9 s, exits=['X0'], bytes=10468, rc=-9 want X0 + 'PCI command after restore 0003', vtd_dmar_enable events=0
+PASS: 6 cases, 0 failures (fw 570)
+
+== Transcript: hardware S2 image, no NVIDIA device (build/qemu/610-nogpu-iso.log) ==
+BMB S2 P00 L0 F0 W0000 D00          
+BM-B S2 fw 610.43.02: GB202 GSP boot from UEFI boot services.
+Never: ExitBootServices, cli/hlt, port I/O, PCI config writes, fan/clock/power/fuse/VBIOS.
+LED self-test: alive blinks done, code sweep 0-7.
+Version table: fw 610.43.02 FRTS 01BC0000 pmuReserved 019A0000 nonWprHeap 00300000 gspFwHeap 08700000
+Allowed MMIO writes: none
+B0 preflight (reads only)
+No GB202: no 10de display device with arch 0x1B.
+BMB S2 P00 L0 F1 W0000 D00          
+Exit X0.
+Holding for capture: any key ends it early.
+BMB S2 P00 L0 F1 W0000 D00          
+Hold timed out.
+Returning EFI_SUCCESS to firmware.
+
+== Transcript: hardware S2 image, LED trace and key press (build/qemu/610-nogpu-iso-leds.log) ==
+$ python3 tests/bmb_qemu.py build/bmb-610-s2/bmb.iso build/qemu/610-nogpu-iso-leds.log --leds --key
+QEMU's ledstate byte is in PS/2 order (bit0 Scroll, bit1 Num, bit2 Caps); BM-B code bits are
+bit0 Num, bit1 Caps, bit2 Scroll, so the code sweep 0-7 shows as ledstate 0 2 4 6 1 3 5 7.
+BMB S2 P00 L0 F0 W0000 D00          
+BM-B S2 fw 610.43.02: GB202 GSP boot from UEFI boot services.
+Never: ExitBootServices, cli/hlt, port I/O, PCI config writes, fan/clock/power/fuse/VBIOS.
+ps2_set_ledstate 0x10456c428 ledstate 7
+ps2_set_ledstate 0x10456c428 ledstate 0
+ps2_set_ledstate 0x10456c428 ledstate 7
+ps2_set_ledstate 0x10456c428 ledstate 0
+ps2_set_ledstate 0x10456c428 ledstate 7
+ps2_set_ledstate 0x10456c428 ledstate 0
+LED self-test: alive blinks done, code sweep 0-7.
+ps2_set_ledstate 0x10456c428 ledstate 0
+ps2_set_ledstate 0x10456c428 ledstate 2
+ps2_set_ledstate 0x10456c428 ledstate 4
+ps2_set_ledstate 0x10456c428 ledstate 6
+ps2_set_ledstate 0x10456c428 ledstate 1
+ps2_set_ledstate 0x10456c428 ledstate 3
+ps2_set_ledstate 0x10456c428 ledstate 5
+ps2_set_ledstate 0x10456c428 ledstate 7
+ps2_set_ledstate 0x10456c428 ledstate 0
+Version table: fw 610.43.02 FRTS 01BC0000 pmuReserved 019A0000 nonWprHeap 00300000 gspFwHeap 08700000
+Allowed MMIO writes: none
+B0 preflight (reads only)
+No GB202: no 10de display device with arch 0x1B.
+BMB S2 P00 L0 F1 W0000 D00          
+Exit X0.
+Holding for capture: any key ends it early.
+ps2_set_ledstate 0x10456c428 ledstate 0
+BMB S2 P00 L0 F1 W0000 D00          
+ps2_set_ledstate 0x10456c428 ledstate 0
+BMB S2 P00 L0 F1 W0000 D00          
+Key pressed.
+Returning EFI_SUCCESS to firmware.
+
+== Transcript: SIM S7, whole chain to X2, PS/2 LED trace (build/qemu/610-s7.log) ==
+BMB S7 P00 L0 F0 W0000 D00          
+BM-B S7 fw 610.43.02: GB202 GSP boot from UEFI boot services.
+Never: ExitBootServices, cli/hlt, port I/O, PCI config writes, fan/clock/power/fuse/VBIOS.
+*** TEST BUILD: SIMULATED GPU, NOT FOR HARDWARE ***
+ps2_set_ledstate 0x1069027f8 ledstate 7
+ps2_set_ledstate 0x1069027f8 ledstate 0
+ps2_set_ledstate 0x1069027f8 ledstate 7
+ps2_set_ledstate 0x1069027f8 ledstate 0
+ps2_set_ledstate 0x1069027f8 ledstate 7
+ps2_set_ledstate 0x1069027f8 ledstate 0
+Version table: fw 610.43.02 FRTS 01BC0000 pmuReserved 019A0000 nonWprHeap 00300000 gspFwHeap 08700000
+Allowed MMIO writes: 110080=00000000 110C00=00000000 8F2AC0=01000000 8F2AC0=02000000 8F2AC4=any 8F2C00=00000000 8F2C04=00000360 8F2C80=00000000 8F2C84=00000000
+B0 preflight (reads only)
+GPU 0000:00:02.0 11E81234 rev 10 sub 11001AF4
+SIM: edu Attributes(Disable BUS_MASTER) status 0000000000000000
+PCI command 0003 attributes 0000000000004300
+BAR0 0000000081000000 len 0000000000100000
+FB 0000000000000000 len 0000000000000000 INST 0000000000000000 len 0000000000000000
+BOOT_0 1B2000A1 BOOT_42 1B2000A1 VRAM MiB 32768 FSP ucode 123
+I2CS 000000FF WPR2 pfb/hub 00000000/00000000 HWCFG2 BADF4100
+FSP queue 00000000/00000000 msgq 00000000/00000000 FMC_ERROR 00000000
+B0 ok: FSP up, WPR2 down, target mask held, queues idle.
+ps2_set_ledstate 0x1069027f8 ledstate 2
+BMB S7 P00 L1 F0 W0000 D00          
+B1 load and hash (no GPU access)
+\BMB\GSP.ELF bytes 84277400 sha256 ok
+\BMB\FMC.BIN bytes 287304 sha256 ok
+\BMB\FMCHASH.BIN bytes 48 sha256 ok
+\BMB\FMCSIG.BIN bytes 96 sha256 ok
+\BMB\FMCPKEY.BIN bytes 97 sha256 ok
+\BMB\RMBOOT.BIN bytes 290816 sha256 ok
+\BMB\RMDESC.BIN bytes 92 sha256 ok
+GSP.ELF sections ok: .fwimage, .fwversion 610.43.02, .fwsignature_gb20x at 000000000505706E
+B2 map and build (no GPU access)
+D1 FMC    pages 00047 host 000000007E056000 dev 000000007E056000
+D2 PARAMS pages 00001 host 000000007E8BA000 dev 000000007E8BA000
+D3 WPRMET pages 00001 host 000000007E8B9000 dev 000000007E8B9000
+D4 GSPELF pages 05061 host 0000000076F0B000 dev 0000000076F0B000
+D5 RADIX3 pages 0002B host 000000007E02B000 dev 000000007E02B000
+D6 SIGN   pages 00001 host 000000007E79A000 dev 000000007E79A000
+D7 RMBOOT pages 00047 host 000000007DFE4000 dev 000000007DFE4000
+D8 LIBOS  pages 000C5 host 000000007DF1F000 dev 000000007DF1F000
+D9 RMARGS pages 00001 host 000000007E0DF000 dev 000000007E0DF000
+D10 QUEUES pages 00081 host 000000007DE9E000 dev 000000007DE9E000
+IOMMU: device address == host address for all 10 buffers.
+COT v2 size 35C fmc 000000007E056000 frts vid 01BC0000/100000 bootargs 000000007E8BA000
+COT hash 6028614A.. pkey 048BF118.. sig 06CA1DBB
+WprMeta radix3 000000007E02B000 size 05053000 rmboot 000000007DFE4000 size 047000
+WprMeta code 0F200 data 00A00 manifest 00000 sig 000000007E79A000
+WprMeta nonWpr 00300000 heap 08700000 frts 00100000 vga 00020000 pmu 019A0000
+FMC params target 1 desc 000000007E8B9000 rmboot 1 rm target 1 bootargs 000000007DF1F000
+CMDQ write ptr 02 RPCs queued 02
+B3 bus master on (PciIo Attributes Enable)
+PCI command 0007
+ps2_set_ledstate 0x1069027f8 ledstate 4
+BMB S7 P03 L2 F0 W0000 D00          
+B4 COT to FSP
+SIM: FSP took a well-formed COT (217 dwords, tail 864).
+COT sent (217 dwords).
+FSP reply bytes 0014 C0000000 1510DE7E 00000000 00000014 00000000
+B4 ok: FSP accepted the COT.
+ps2_set_ledstate 0x1069027f8 ledstate 6
+BMB S7 P04 L3 F0 W00DF D00          
+B5 wait for target mask release
+ HWCFG2 00002000
+ps2_set_ledstate 0x1069027f8 ledstate 1
+BMB S7 P05 L4 F0 W00DF D00          
+B6 wait for lockdown release
+ MAILBOX0 00000000 FMC_ERROR 00000000
+WPR2_HI pfb 0x1FA828 00000000 hubmmu 0x88A828 0001FFE0
+B6 ok: lockdown released, MAILBOX0 0, FMC_ERROR 0.
+ps2_set_ledstate 0x1069027f8 ledstate 3
+BMB S7 P06 L5 F0 W00DF D00          
+B7 FALCON_OS and doorbell
+RISC-V CPUCTL 00000080
+SIM: GSP read SET_SYSTEM_INFO and SET_REGISTRY from the CMDQ.
+B8 wait for GSP_INIT_DONE
+event 100C len 00000028 result FFFFFFFF
+event 1001 len 00000028 result FFFFFFFF
+GSP_INIT_DONE result FFFFFFFF
+ps2_set_ledstate 0x1069027f8 ledstate 5
+BMB S7 P08 L6 F0 W00E1 D00          
+B9 report
+WPR2_HI pfb 0x1FA828 00000000 hubmmu 0x88A828 0001FFE0
+ MAILBOX0 00000000
+B10 unload
+event 002F len 00000028 result FFFFFFFF
+B10 ok: unload reply, MAILBOX0 0x80000000, RISC-V halted.
+B11 post-unload reads
+WPR2_HI pfb 0x1FA828 00000000 hubmmu 0x88A828 0001FFE0
+ FMC_ERROR 00000000 MAILBOX0 80000000 MAILBOX1 00000000 HWCFG2 00000000 BOOT_0 1B2000A1
+FSP scratch group 2: 00000000 00000000 00000000 00000000
+RISC-V CPUCTL 00000010
+PCI command after restore 0003
+ps2_set_ledstate 0x1069027f8 ledstate 7
+BMB S7 P0C L7 F0 W00E2 D00          
+X2: GSP halted, bus master off; freeing buffers.
+BMB S7 P0C L7 F0 W00E2 D00          
+Exit X2.
+Holding for capture: any key ends it early.
+ps2_set_ledstate 0x1069027f8 ledstate 7
+BMB S7 P0C L7 F0 W00E2 D00          
+ps2_set_ledstate 0x1069027f8 ledstate 7
+BMB S7 P0C L7 F0 W00E2 D00          
+ps2_set_ledstate 0x1069027f8 ledstate 7
+BMB S7 P0C L7 F0 W00E2 D00          
+ps2_set_ledstate 0x1069027f8 ledstate 7
+BMB S7 P0C L7 F0 W00E2 D00          
+Hold timed out.
+Returning EFI_SUCCESS to firmware.
+
+== Transcript: SIM S3 behind intel-iommu (build/qemu/610-iommu-s3.log) ==
+vtd_dmar_enable events: 0
+BMB S3 P00 L0 F0 W0000 D00          
+BM-B S3 fw 610.43.02: GB202 GSP boot from UEFI boot services.
+Never: ExitBootServices, cli/hlt, port I/O, PCI config writes, fan/clock/power/fuse/VBIOS.
+*** TEST BUILD: SIMULATED GPU, NOT FOR HARDWARE ***
+Version table: fw 610.43.02 FRTS 01BC0000 pmuReserved 019A0000 nonWprHeap 00300000 gspFwHeap 08700000
+Allowed MMIO writes: none
+B0 preflight (reads only)
+GPU 0000:00:02.0 11E81234 rev 10 sub 11001AF4
+SIM: edu Attributes(Disable BUS_MASTER) status 0000000000000000
+PCI command 0003 attributes 0000000000004300
+BAR0 0000000081000000 len 0000000000100000
+FB 0000000000000000 len 0000000000000000 INST 0000000000000000 len 0000000000000000
+BOOT_0 1B2000A1 BOOT_42 1B2000A1 VRAM MiB 32768 FSP ucode 123
+I2CS 000000FF WPR2 pfb/hub 00000000/00000000 HWCFG2 BADF4100
+FSP queue 00000000/00000000 msgq 00000000/00000000 FMC_ERROR 00000000
+B0 ok: FSP up, WPR2 down, target mask held, queues idle.
+BMB S3 P00 L1 F0 W0000 D00          
+B1 load and hash (no GPU access)
+\BMB\GSP.ELF bytes 84277400 sha256 ok
+\BMB\FMC.BIN bytes 287304 sha256 ok
+\BMB\FMCHASH.BIN bytes 48 sha256 ok
+\BMB\FMCSIG.BIN bytes 96 sha256 ok
+\BMB\FMCPKEY.BIN bytes 97 sha256 ok
+\BMB\RMBOOT.BIN bytes 290816 sha256 ok
+\BMB\RMDESC.BIN bytes 92 sha256 ok
+GSP.ELF sections ok: .fwimage, .fwversion 610.43.02, .fwsignature_gb20x at 000000000505706E
+B2 map and build (no GPU access)
+D1 FMC    pages 00047 host 000000007E058000 dev 000000007E058000
+D2 PARAMS pages 00001 host 000000007E8BA000 dev 000000007E8BA000
+D3 WPRMET pages 00001 host 000000007E8B9000 dev 000000007E8B9000
+D4 GSPELF pages 05061 host 0000000076F0B000 dev 0000000076F0B000
+D5 RADIX3 pages 0002B host 000000007E02D000 dev 000000007E02D000
+D6 SIGN   pages 00001 host 000000007E79A000 dev 000000007E79A000
+D7 RMBOOT pages 00047 host 000000007DFE6000 dev 000000007DFE6000
+D8 LIBOS  pages 000C5 host 000000007DF21000 dev 000000007DF21000
+D9 RMARGS pages 00001 host 000000007E0DF000 dev 000000007E0DF000
+D10 QUEUES pages 00081 host 000000007DEA0000 dev 000000007DEA0000
+IOMMU: device address == host address for all 10 buffers.
+COT v2 size 35C fmc 000000007E058000 frts vid 01BC0000/100000 bootargs 000000007E8BA000
+COT hash 6028614A.. pkey 048BF118.. sig 06CA1DBB
+WprMeta radix3 000000007E02D000 size 05053000 rmboot 000000007DFE6000 size 047000
+WprMeta code 0F200 data 00A00 manifest 00000 sig 000000007E79A000
+WprMeta nonWpr 00300000 heap 08700000 frts 00100000 vga 00020000 pmu 019A0000
+FMC params target 1 desc 000000007E8B9000 rmboot 1 rm target 1 bootargs 000000007DF21000
+CMDQ write ptr 02 RPCs queued 02
+B3 bus master on (PciIo Attributes Enable)
+PCI command 0007
+BMB S3 P03 L2 F0 W0000 D00          
+PCI command after restore 0003
+S3 done: bus master on then off through firmware.
+BMB S3 P03 L2 F0 W0000 D00          
+Exit X0.
+Holding for capture: any key ends it early.
+BMB S3 P03 L2 F0 W0000 D00          
+Hold timed out.
+Returning EFI_SUCCESS to firmware.

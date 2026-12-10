@@ -60,3 +60,7 @@ Build products are `build/BOOTX64.EFI`, `build/baremetal-m0.iso` and `build/bare
 | [Native verification](evidence/offline.txt) | Clang offsets, vendor wire helpers, full-record comparisons, real firmware reconstruction and UVM entry comparisons |
 
 The serial capture removes OVMF screen-control escapes and carriage returns. [Architecture and assembly interfaces](ARCHITECTURE.md)
+
+## GB202 GSP boot, M1 RM objects, and M2 channels (BM-B)
+
+`make bmb TARGET=nvidia-gb20x BMB_STEP=<2|3|4|6|7|8|9> [BMB_FW=610]` builds `build/bmb-<fw>-s<step>/BOOTX64.EFI` from `drivers/nvidia_gb20x/bmb.asm`, plus `bmb.iso` (El Torito) and `bmb.img` (GPT USB disk). Each step image enforces its own MMIO write allow-list audited by `tests/bmb_audit.py`. S7 boots GSP-RM through the FSP chain of trust, keeps a 64 KiB RAM log while BAR1 is virtual, and runs B10 GSP unload + B11 halt + B12 bus-master disable on every exit path. S8 (M1) allocates RM client/device/subdevice/VAS objects over GSP RPC. S9 (M2) allocates golden GR/CE context (`0xCE97`, server-RM reserved VA at 4 GB with PD4..PD0 in VRAM), user compute (`0xCEC0`) and copy (`0xCAB5`) channels, semaphores, and runs the SM120 hello kernel (`256/256` compute + `256/256` copy verified on RTX 5090, clean unload code 360, 0 Xids). [BM-B audits and QEMU transcripts](evidence/bmb.txt), [RAM log](evidence/bmb-log.txt).
