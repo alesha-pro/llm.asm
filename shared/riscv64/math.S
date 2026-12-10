@@ -542,3 +542,102 @@ argmax_f32:
     mv      a0, t2
     ret
     .size   argmax_f32, .-argmax_f32
+
+/* void quantize_x_q8_0(signed char *xq a0, float *xs a1, const float *x a2,
+ *                      long K a3)
+ * Per 32-elem block: amax=max|x|, scale=amax/127 (0 if amax==0),
+ * xq=clamp(round(x/scale),-127,127), xs[block]=scale.  RV64GC scalar.
+ * round = fcvt.w.s (RNE).  Loop state in s-registers. */
+    .globl  quantize_x_q8_0
+    .type   quantize_x_q8_0, @function
+quantize_x_q8_0:
+    addi    sp, sp, -48
+    sd      ra, 0(sp)
+    sd      s0, 8(sp)
+    sd      s1, 16(sp)
+    sd      s2, 24(sp)
+    sd      s3, 32(sp)
+    sd      s4, 40(sp)
+    mv      s0, a0
+    mv      s1, a1
+    mv      s2, a2
+    srli    s3, a3, 5
+    li      s4, 0
+.Lqx_blk:
+    slli    t0, s4, 5
+    add     t1, s2, t0
+    flw     ft0, 0(t1)
+    fabs.s  ft0, ft0
+    li      t2, 1
+.Lqx_amax:
+    slli    t3, t2, 2
+    add     t4, t1, t3
+    flw     ft1, 0(t4)
+    fabs.s  ft1, ft1
+    fmax.s  ft0, ft0, ft1
+    addi    t2, t2, 1
+    li      t5, 32
+    blt     t2, t5, .Lqx_amax
+    li      t3, 0x42fe0000
+    fmv.s.x ft2, t3
+    fdiv.s  ft2, ft0, ft2
+    li      t3, 0
+    fmv.s.x ft3, t3
+    feq.s   t4, ft0, ft3
+    bnez    t4, .Lqx_zero
+    slli    t4, s4, 2
+    add     t5, s1, t4
+    fsw     ft2, 0(t5)
+    li      t2, 0
+.Lqx_q:
+    slli    t3, t2, 2
+    add     t4, t1, t3
+    flw     ft1, 0(t4)
+    fdiv.s  ft1, ft1, ft2
+    fcvt.w.s t5, ft1
+    li      t6, 127
+    blt     t6, t5, .Lqx_hi
+    li      t6, -127
+    blt     t5, t6, .Lqx_lo
+    j       .Lqx_st
+.Lqx_hi:
+    li      t5, 127
+    j       .Lqx_st
+.Lqx_lo:
+    li      t5, -127
+.Lqx_st:
+    add     t3, t0, t2
+    add     t3, t3, s0
+    sb      t5, 0(t3)
+    addi    t2, t2, 1
+    li      t6, 32
+    blt     t2, t6, .Lqx_q
+    addi    s4, s4, 1
+    blt     s4, s3, .Lqx_blk
+    j       .Lqx_done
+.Lqx_zero:
+    fmv.s.x ft2, t3
+    slli    t4, s4, 2
+    add     t5, s1, t4
+    fsw     ft2, 0(t5)
+    li      t2, 0
+.Lqx_zeroq:
+    add     t3, t0, t2
+    add     t3, t3, s0
+    li      t4, 0
+    sb      t4, 0(t3)
+    addi    t2, t2, 1
+    li      t6, 32
+    blt     t2, t6, .Lqx_zeroq
+    addi    s4, s4, 1
+    blt     s4, s3, .Lqx_blk
+.Lqx_done:
+    ld      ra, 0(sp)
+    ld      s0, 8(sp)
+    ld      s1, 16(sp)
+    ld      s2, 24(sp)
+    ld      s3, 32(sp)
+    ld      s4, 40(sp)
+    addi    sp, sp, 48
+    ret
+    .size   quantize_x_q8_0, .-quantize_x_q8_0
