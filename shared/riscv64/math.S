@@ -939,3 +939,65 @@ softmax_v:
     ret
     .size   softmax_v, .-softmax_v
 .option pop
+
+.option push
+.option arch, +v
+/* void silu_v(float *out a0, const float *x a1, const float *y a2, long n a3)
+ * out[i] = x[i]*sigmoid(x[i])*y[i] = x*y/(1+exp(-x)).  Scalar exp pass
+ * (exp_f32) writes e into out[], then an RVV pass computes x*y/(1+e). */
+    .globl  silu_v
+    .type   silu_v, @function
+silu_v:
+    addi    sp, sp, -64
+    sd      ra, 0(sp)
+    sd      s0, 8(sp)
+    sd      s1, 16(sp)
+    sd      s2, 24(sp)
+    sd      s3, 32(sp)
+    sd      s4, 40(sp)
+    mv      s0, a0
+    mv      s1, a1
+    mv      s2, a2
+    mv      s3, a3
+    li      t4, 0x3f800000
+    fmv.s.x ft7, t4                        /* 1.0 */
+    li      s4, 0
+.Lsilv_exp:
+    slli    t2, s4, 2
+    add     t3, s1, t2
+    flw     fa0, 0(t3)
+    fneg.s  fa0, fa0
+    call    exp_f32
+    slli    t2, s4, 2                      /* recompute: exp_f32 clobbers t2 */
+    add     t4, s0, t2
+    fsw     fa0, 0(t4)                     /* out[i] = e = exp(-x) */
+    addi    s4, s4, 1
+    blt     s4, s3, .Lsilv_exp
+    li      s4, 0
+.Lsilv_cmp:
+    sub     t2, s3, s4
+    vsetvli t0, t2, e32, m1
+    slli    t5, s4, 2
+    add     t6, s1, t5
+    vle32.v v0, (t6)                       /* x */
+    add     t6, s2, t5
+    vle32.v v1, (t6)                       /* y */
+    add     t6, s0, t5
+    vle32.v v2, (t6)                       /* e */
+    vfadd.vf v3, v2, ft7                   /* 1+e */
+    vfmul.vv v4, v0, v1                    /* x*y */
+    vfdiv.vv v5, v4, v3                    /* x*y/(1+e) */
+    add     t6, s0, t5
+    vse32.v v5, (t6)
+    add     s4, s4, t0
+    blt     s4, s3, .Lsilv_cmp
+    ld      ra, 0(sp)
+    ld      s0, 8(sp)
+    ld      s1, 16(sp)
+    ld      s2, 24(sp)
+    ld      s3, 32(sp)
+    ld      s4, 40(sp)
+    addi    sp, sp, 64
+    ret
+    .size   silu_v, .-silu_v
+.option pop
