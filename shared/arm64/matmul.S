@@ -502,6 +502,11 @@ matmul_q8_0_range:
 .Lmm_row:
     add     x13, x24, x22                 /* s_cur */
     movi    v8.2d, #0
+    ldr     w8, [sp, #224]                /* m155: hoist is_fp16 flag to a
+                                             register per ROW (was a load per
+                                             block); x8 is free in the
+                                             single-row path (scale uses
+                                             x13/x26/x6, not x8) */
     mov     x2, xzr                       /* b */
     mov     x3, xzr                       /* byte off */
 .if ISA_SVE
@@ -597,8 +602,7 @@ matmul_q8_0_range:
 .endif
 .endif
     /* ---- combined scale f = s_w[b] * s_x[b] ---- */
-    ldr     w1, [sp, #224]
-    cbnz    w1, .Lmm_sc16
+    cbnz    w8, .Lmm_sc16                 /* m155: hoisted flag (x8) */
     ldr     s1, [x13, x2, lsl #2]         /* fp32 w scale */
     b       .Lmm_scok
 .Lmm_sc16:
