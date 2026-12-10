@@ -244,3 +244,40 @@ rmsnorm_v:
     ret
     .option pop
     .size   rmsnorm_v, .-rmsnorm_v
+
+/* void rope_apply(float *out a0, const float *x a1, const float *cs a2,
+ *                 const float *sn a3, long half a4)
+ * out[2i]   = x[2i]*cs[i] - x[2i+1]*sn[i]
+ * out[2i+1] = x[2i]*sn[i] + x[2i+1]*cs[i],  i in [0,half).
+ * RV64GC scalar; distinct temps ft0-ft7, no register reuse. */
+    .globl  rope_apply
+    .type   rope_apply, @function
+rope_apply:
+    li      t1, 0
+.Lrp_lp:
+    slli    t2, t1, 1
+    slli    t3, t1, 2
+    add     t4, a1, t2                     /* 2i (byte off for pair) */
+    slli    t4, t1, 3                      /* 2i*4 = i*8 pair byte offset */
+    add     t4, a1, t4
+    flw     ft0, 0(t4)                     /* x[2i] */
+    flw     ft1, 4(t4)                     /* x[2i+1] */
+    add     t5, a2, t3                     /* cs[i] */
+    flw     ft2, 0(t5)
+    add     t6, a3, t3                     /* sn[i] */
+    flw     ft3, 0(t6)
+    fmul.s  ft4, ft0, ft2                  /* x0*cs */
+    fmul.s  ft5, ft1, ft3                  /* x1*sn */
+    fsub.s  ft6, ft4, ft5                  /* out[2i] */
+    fmul.s  ft4, ft0, ft3                  /* x0*sn */
+    fmul.s  ft5, ft1, ft2                  /* x1*cs */
+    fadd.s  ft7, ft4, ft5                  /* out[2i+1] */
+    add     t4, a0, t2
+    slli    t2, t1, 3
+    add     t4, a0, t2
+    fsw     ft6, 0(t4)
+    fsw     ft7, 4(t4)
+    addi    t1, t1, 1
+    blt     t1, a4, .Lrp_lp
+    ret
+    .size   rope_apply, .-rope_apply
