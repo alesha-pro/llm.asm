@@ -3,8 +3,8 @@ CC   := riscv64-linux-gnu-gcc
 QEMU := qemu-riscv64
 SH   := ../../shared/riscv64
 all: asm-llm-rv
-asm-llm-rv: main.c $(SH)/math.S
-	$(CC) -static -O2 main.c $(SH)/math.S -lm -o $@
+asm-llm-rv: main.c $(SH)/math.S $(SH)/isa.c
+	$(CC) -static -O2 main.c $(SH)/math.S $(SH)/isa.c -lm -o $@
 run: asm-llm-rv
 	$(QEMU) ./asm-llm-rv
 clean:

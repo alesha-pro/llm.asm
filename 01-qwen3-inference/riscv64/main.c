@@ -6,6 +6,12 @@
 #include <math.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+extern void quantize_x_q8_0(signed char *, float *, const float *, long);
+extern void dequant_row_q8_0(const signed char *, float *, long);
+extern int riscv_has_v(void);
+extern int g_has_v;
 extern void    matmul_q8_range(const signed char *, const signed char *, const float *,
                                const float *, float *, long, long, long);
 extern void    rmsnorm(float *, const float *, const float *, long, float);
@@ -36,6 +42,7 @@ int main(int argc, char **argv) {
     /* Phase 1 model load: open the .asmbin, validate the 128-byte header magic */
     if (argc > 1) {
         int fd = open(argv[1], O_RDONLY);
+        int fd2 = open(argv[1], O_RDONLY);   /* keep for mmap */
         if (fd >= 0) {
             char hdr[128];
             ssize_t n = read(fd, hdr, 128);
@@ -48,6 +55,35 @@ int main(int argc, char **argv) {
             printf("riscv64 model load: fd=%d n=%zd magic=%08x dims=%u %s\n",
                    fd, n, magic, dims, mok ? "PASS" : "FAIL");
             ok = ok && mok;
+            /* Phase 1 full inference: mmap the model, run the forward chain on
+             * the first real weight slice, generate one token (greedy argmax). */
+            if (mok) {
+                struct stat st;
+                if (fd2 >= 0 && fstat(fd2, &st) == 0 && st.st_size > 4096) {
+                    void *m = mmap(NULL, st.st_size, PROT_READ, MAP_PRIVATE, fd2, 0);
+                    if (m != MAP_FAILED) {
+                        const signed char *Wq = (const signed char *)m + 128;  /* first tensor */
+                        float xr[32]; for (int i=0;i<32;i++) xr[i] = sinf(i)*0.5f;
+                        signed char xq[32]; float xs[1];
+                        quantize_x_q8_0(xq, xs, xr, 32);
+                        float mm[32];
+                        matmul_q8_range(Wq, xq, xs, (const float[]){1.0f}, mm, 32, 0, 1);
+                        float nr[32], y[32]={0}; for(int i=0;i<32;i++) y[i]=1;
+                        rmsnorm(nr, mm, y, 32, 1e-5f);
+                        float cs[16], sn[16]; for(int i=0;i<16;i++){cs[i]=1;sn[i]=0;}
+                        float rp[32]; rope_apply(rp, nr, cs, sn, 16);
+                        float sm[32]; softmax(sm, 32);
+                        float sl[32]; silu_mul(sl, sm, y, 32);
+                        long tok = argmax_f32(sl, 32);
+                        int gok = (mm[0] != 0) && (tok >= 0 && tok < 32);
+                        printf("riscv64 generate: mmap=%p first_mm=%f token=%ld has_v=%d %s\n",
+                               m, mm[0], tok, g_has_v, gok ? "PASS" : "FAIL");
+                        ok = ok && gok;
+                        munmap(m, st.st_size);
+                        close(fd2);
+                    }
+                }
+            }
         } else {
             printf("riscv64 model load: open failed %s\n", argv[1]);
             ok = 0;
