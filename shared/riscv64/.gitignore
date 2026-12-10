@@ -1,0 +1,11 @@
+# built test binaries (no extension); sources are test_*.c
+/test_dot
+/test_rms
+/test_dotq8
+/test_matmul
+/test_rope
+/test_tiled
+/test_sm
+/test_silu
+/test_dotv
+/test_rmsv
