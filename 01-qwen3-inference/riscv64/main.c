@@ -17,9 +17,12 @@ extern void    matmul_q8_range(const signed char *, const signed char *, const f
 extern void    rmsnorm(float *, const float *, const float *, long, float);
 extern void    rope_apply(float *, const float *, const float *, const float *, long);
 extern void    softmax(float *, long);
+extern void    softmax_auto(float *, long);
+extern void    silu_auto(float *, const float *, const float *, long);
 extern void    silu_mul(float *, const float *, const float *, long);
 extern long    argmax_f32(const float *, long);
 int main(int argc, char **argv) {
+    riscv_has_v();                       /* set g_has_v for the dispatch */
     long K = 32, half = K/2;
     float W[32] = {2, 2, 2, 2};
     signed char Wq[32]; signed char xq[32]; float xs[1] = {1.0f}; float ws[1] = {1.0f};
@@ -31,8 +34,8 @@ int main(int argc, char **argv) {
     matmul_q8_range(Wq, xq, xs, ws, mm, K, 0, 1);   /* nb=1 block */
     rmsnorm(nr, mm, y, K, 1e-5f);
     rope_apply(rp, nr, cs, sn, half);
-    softmax(sm, K);
-    silu_mul(sl, sm, y, K);
+    softmax_auto(sm, K);                 /* RVV when available */
+    silu_auto(sl, sm, y, K);
     long am = argmax_f32(sl, K);
     int ok = (mm[0] > 0);                              /* nb=1 block dot positive */
     float s = 0; for (int i = 0; i < K; i++) s += sm[i];
