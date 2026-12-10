@@ -188,3 +188,59 @@ dot_f32_v:
     ret
     .option pop
     .size   dot_f32_v, .-dot_f32_v
+
+/* void rmsnorm_v(float *out a0, const float *x a1, const float *w a2,
+ *                long n a3, float eps fa0)
+ * RVV (V) two-pass rmsnorm: pass1 sum(x^2) via vfmacc + vfredusum reduce,
+ * inv = 1/sqrt(mean+eps), pass2 out = w*x*inv.  Mirrors rmsnorm semantics.
+ * a1/a3 are consumed by pass1, so out/x/w/n are parked in temps first. */
+    .option push
+    .option arch, +v
+    .globl  rmsnorm_v
+    .type   rmsnorm_v, @function
+rmsnorm_v:
+    mv      t2, a3                         /* original n */
+    mv      t4, a0                         /* out */
+    mv      t5, a1                         /* x */
+    mv      t6, a2                         /* w */
+    li      t1, 0
+    vsetvli t0, a3, e32, m1, ta, ma
+    vmv.v.i v2, 0                          /* ss accumulator */
+.Lrv_ss:
+    vsetvli t0, a3, e32, m1, ta, ma
+    vle32.v v0, (a1)
+    vfmacc.vv v2, v0, v0                   /* ss += x*x */
+    slli    t3, t0, 2
+    add     a1, a1, t3
+    sub     a3, a3, t0
+    bnez    a3, .Lrv_ss
+    vmv.v.i v3, 0
+    vfredusum.vs v0, v2, v3                /* v0[0] = ss */
+    vfmv.f.s ft1, v0                       /* ss */
+    fcvt.s.l ft2, t2                       /* n as float */
+    fdiv.s  ft1, ft1, ft2                  /* mean */
+    fadd.s  ft1, ft1, fa0                  /* + eps */
+    fsqrt.s ft1, ft1
+    li      t1, 0x3f800000
+    fmv.s.x ft3, t1                        /* 1.0f */
+    fdiv.s  ft3, ft3, ft1                  /* inv_rms */
+    mv      a0, t4
+    mv      a1, t5
+    mv      a2, t6
+    mv      a3, t2
+.Lrv_sc:
+    vsetvli t0, a3, e32, m1, ta, ma
+    vle32.v v0, (a1)
+    vle32.v v1, (a2)
+    vfmul.vf v0, v0, ft3                   /* x * inv */
+    vfmul.vv v0, v0, v1                    /* * w */
+    vse32.v v0, (a0)
+    slli    t3, t0, 2
+    add     a0, a0, t3
+    add     a1, a1, t3
+    add     a2, a2, t3
+    sub     a3, a3, t0
+    bnez    a3, .Lrv_sc
+    ret
+    .option pop
+    .size   rmsnorm_v, .-rmsnorm_v
