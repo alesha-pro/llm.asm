@@ -37,3 +37,20 @@ void rmsnorm_auto(float *o, const float *x, const float *w, long n, float eps) {
 void vec_add_auto(float *o, const float *a, const float *b, long n) {
     if (g_has_v) vec_add_v(o, a, b, n); else vec_add(o, a, b, n);
 }
+
+extern void  softmax(float *, long);
+extern void  softmax_v(float *, long);
+extern void  silu_mul(float *, const float *, const float *, long);
+extern void  silu_v(float *, const float *, const float *, long);
+extern int   dot_q8(const signed char *, const signed char *, long);
+extern int   dot_q8_v(const signed char *, const signed char *, long);
+
+void softmax_auto(float *x, long n) {
+    if (g_has_v) softmax_v(x, n); else softmax(x, n);
+}
+void silu_auto(float *o, const float *x, const float *y, long n) {
+    if (g_has_v) silu_v(o, x, y, n); else silu_mul(o, x, y, n);
+}
+int dot_q8_auto(const signed char *W, const signed char *x, long K) {
+    return g_has_v ? dot_q8_v(W, x, K) : dot_q8(W, x, K);
+}
