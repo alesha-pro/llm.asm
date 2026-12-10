@@ -696,3 +696,23 @@ attn_vec:
     addi    sp, sp, 64
     ret
     .size   attn_vec, .-attn_vec
+
+/* void vec_add(float *out a0, const float *a a1, const float *b a2, long n a3)
+ * out[i] = a[i] + b[i]  (residual / elementwise add).  RV64GC scalar. */
+    .globl  vec_add
+    .type   vec_add, @function
+vec_add:
+    li      t1, 0
+.Lva_lp:
+    slli    t2, t1, 2
+    add     t3, a1, t2
+    add     t4, a2, t2
+    flw     ft1, 0(t3)
+    flw     ft2, 0(t4)
+    fadd.s  ft1, ft1, ft2
+    add     t5, a0, t2
+    fsw     ft1, 0(t5)
+    addi    t1, t1, 1
+    blt     t1, a3, .Lva_lp
+    ret
+    .size   vec_add, .-vec_add
