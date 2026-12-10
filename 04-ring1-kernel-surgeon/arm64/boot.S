@@ -505,6 +505,53 @@ el2_vectors:
 /* HVC round-trip handler: decode ESR_EL2, report, ERET to ELR_EL2.
  * ESR_EL2.EC (bits[31:26]) == 0x16 (0b010110) => HVC64 from AArch64. */
 el2_sync:
+    /* Capy #2: save the COMPLETE guest state at vector entry, BEFORE the
+     * m136 diagnostics / boot-proof write_cstr / dispatch below -- those call
+     * helpers that clobber x0-x30 (and NEON v8-v31), so saving later stored
+     * the clobbered regs and hv_guest_exit saw a corrupted guest frame. */
+    /* --- Save guest GP frame (x0-x30 + SP_EL1) into El2GuestGp --- */
+    str     x30, [sp, #-16]!           /* park guest x30 (x30 is the base) */
+    adrp    x30, el2_guest_gp
+    add     x30, x30, :lo12:el2_guest_gp
+    stp     x0, x1, [x30, #0]
+    stp     x2, x3, [x30, #16]
+    stp     x4, x5, [x30, #32]
+    stp     x6, x7, [x30, #48]
+    str     x8, [x30, #64]
+    str     x9, [x30, #72]
+    stp     x10, x11, [x30, #80]
+    stp     x12, x13, [x30, #96]
+    stp     x14, x15, [x30, #112]
+    stp     x16, x17, [x30, #128]
+    stp     x18, x19, [x30, #144]
+    stp     x20, x21, [x30, #160]
+    stp     x22, x23, [x30, #176]
+    stp     x24, x25, [x30, #192]
+    stp     x26, x27, [x30, #208]
+    stp     x28, x29, [x30, #224]
+    mrs     x1, SP_EL1                 /* guest kernel stack */
+    str     x1, [x30, #248]
+    ldr     x1, [sp], #16              /* guest x30 */
+    str     x1, [x30, #240]
+    /* --- Save guest FP bank (v0-v31) --- */
+    adrp    x0, el2_guest_fp
+    add     x0, x0, :lo12:el2_guest_fp
+    stp     q0, q1, [x0, #0]
+    stp     q2, q3, [x0, #32]
+    stp     q4, q5, [x0, #64]
+    stp     q6, q7, [x0, #96]
+    stp     q8, q9, [x0, #128]
+    stp     q10, q11, [x0, #160]
+    stp     q12, q13, [x0, #192]
+    stp     q14, q15, [x0, #224]
+    stp     q16, q17, [x0, #256]
+    stp     q18, q19, [x0, #288]
+    stp     q20, q21, [x0, #320]
+    stp     q22, q23, [x0, #352]
+    stp     q24, q25, [x0, #384]
+    stp     q26, q27, [x0, #416]
+    stp     q28, q29, [x0, #448]
+    stp     q30, q31, [x0, #480]
     /* m136 debug: first 16 sync traps — which EL did they come from?
      * (CurrentEL: 0x0=EL0 0x4=EL1 0x8=EL2).  Tells us whether the real
      * guest is trapping at all and down the EL1 or EL2 dispatch path. */
@@ -566,49 +613,7 @@ el2_sync:
  * variadic prologue and NEON struct copies in the fault path can touch
  * v8-v31 outside that wrap, so the vector handler owns the bank. ----- */
 .sync_guest_dispatch:
-    /* --- Save guest GP frame (x0-x30 + SP_EL1) into El2GuestGp --- */
-    str     x30, [sp, #-16]!           /* park guest x30 (x30 is the base) */
-    adrp    x30, el2_guest_gp
-    add     x30, x30, :lo12:el2_guest_gp
-    stp     x0, x1, [x30, #0]
-    stp     x2, x3, [x30, #16]
-    stp     x4, x5, [x30, #32]
-    stp     x6, x7, [x30, #48]
-    str     x8, [x30, #64]
-    str     x9, [x30, #72]
-    stp     x10, x11, [x30, #80]
-    stp     x12, x13, [x30, #96]
-    stp     x14, x15, [x30, #112]
-    stp     x16, x17, [x30, #128]
-    stp     x18, x19, [x30, #144]
-    stp     x20, x21, [x30, #160]
-    stp     x22, x23, [x30, #176]
-    stp     x24, x25, [x30, #192]
-    stp     x26, x27, [x30, #208]
-    stp     x28, x29, [x30, #224]
-    mrs     x1, SP_EL1                 /* guest kernel stack */
-    str     x1, [x30, #248]
-    ldr     x1, [sp], #16              /* guest x30 */
-    str     x1, [x30, #240]
-    /* --- Save guest FP bank (v0-v31) --- */
-    adrp    x0, el2_guest_fp
-    add     x0, x0, :lo12:el2_guest_fp
-    stp     q0, q1, [x0, #0]
-    stp     q2, q3, [x0, #32]
-    stp     q4, q5, [x0, #64]
-    stp     q6, q7, [x0, #96]
-    stp     q8, q9, [x0, #128]
-    stp     q10, q11, [x0, #160]
-    stp     q12, q13, [x0, #192]
-    stp     q14, q15, [x0, #224]
-    stp     q16, q17, [x0, #256]
-    stp     q18, q19, [x0, #288]
-    stp     q20, q21, [x0, #320]
-    stp     q22, q23, [x0, #352]
-    stp     q24, q25, [x0, #384]
-    stp     q26, q27, [x0, #416]
-    stp     q28, q29, [x0, #448]
-    stp     q30, q31, [x0, #480]
+
     /* --- Save trap registers into El2TrapInfo --- */
     adrp    x0, el2_trap_info
     add     x0, x0, :lo12:el2_trap_info

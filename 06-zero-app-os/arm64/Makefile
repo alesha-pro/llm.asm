@@ -39,10 +39,15 @@ kernel.elf: boot.o kernel.o zapp_llm.o uasm.o zapp_smp.o zapp_ai.o drivers.o fra
 # m139: attach the Qwen3-0.6B Q8_0 model (nvdimm_probes[5]=0x80000000) so
 # zapp_ai runs the real AI instead of lightweight-sandbox mode; -m 2G gives
 # DRAM [0x40000000,0xC0000000) to hold kernel + arena + 614 MiB model.
+# Capy #13: zapp_llm_init only accepts the .zappm layout (ZAPP5M01 magic), NOT
+# the .asmbin (ASML) the qwen3 export produces -- the default loader file falls
+# back to "No MiniCPM5-2B .zappm attached".  Override MODEL= with a real
+# exported .zappm to enable AI (or convert the .asmbin first).
+MODEL ?= ../../models/qwen3-0.6b-q8_0.asmbin
 qemu-run: kernel.elf
 	timeout 120 qemu-system-aarch64 -M virt -cpu $(QEMU_CPU) -m 2G -nographic \
 	  -kernel kernel.elf \
-	  -device loader,file=../../models/qwen3-0.6b-q8_0.asmbin,addr=0x80000000
+	  -device loader,file=$(MODEL),addr=0x80000000
 
 run: qemu-run
 

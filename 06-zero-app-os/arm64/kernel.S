@@ -5021,6 +5021,15 @@ el0_exit:
     adrp  x0, msg_fault_nl
     add   x0, x0, :lo12:msg_fault_nl
     bl    write_cstr
+    /* Capy #14: a frame160 generated program that data-aborts must unwind to
+     * the frame160 caller, NOT fault_resume (the boot self-test continuation
+     * that overwrites user code with the stack-probe program and re-enters
+     * EL0, reporting the SVC as a successful exit).  Check g_frame160_active
+     * BEFORE the sandbox check. */
+    adrp  x9, g_frame160_active
+    add   x9, x9, :lo12:g_frame160_active
+    ldr   x10, [x9]
+    cbnz  x10, .el0_frame160_fault
     /* m8c: general sandbox run in flight? -> sandbox_fault_resume
      * (unwind to sandbox_run's caller, not the m4f EL0 re-entry) */
     adrp  x9, g_sandbox_active
@@ -5028,6 +5037,9 @@ el0_exit:
     ldr   x10, [x9]
     cbnz  x10, .el0_sandbox_fault
     ldr   x0, =fault_resume
+    b     .el0_unwind
+.el0_frame160_fault:
+    ldr   x0, =frame160_resume
     b     .el0_unwind
 .el0_sandbox_fault:
     ldr   x0, =sandbox_fault_resume

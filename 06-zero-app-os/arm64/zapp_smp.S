@@ -211,9 +211,10 @@ zapp_ap_c_entry:
     stp   x19, x20, [sp, #-16]!
     stp   x21, x22, [sp, #-16]!
 
-    /* CPACR_EL1.FPEN — firmware resets trap FP/NEON; BSP boot.S set this for
-     * CPU0 only (02-baremetal secondary_entry parity). */
-    mov   x0, #(3 << 20)
+    /* CPACR_EL1 FPEN + ZEN — firmware resets trap FP/NEON/SVE; BSP boot.S set
+     * FPEN for CPU0 only.  Capy #7: workers can receive SVE jobs, so enable
+     * ZEN here too (02-baremetal secondary_entry parity). */
+    mov   x0, #(3 << 20 | 3 << 16)
     msr   CPACR_EL1, x0
     isb
 

@@ -2513,7 +2513,8 @@ secondary_entry:
      * FP/NEON (EC=0x07) and VBAR_EL1=0; the worker's matmul is NEON, so
      * enable FP/NEON + point VBAR at the shared vector table BEFORE the
      * first matmul, else a trap vectors to garbage at 0 and hangs. */
-    mov     x0, #(3 << 20)
+    mov     x0, #(3 << 20 | 3 << 16)        /* Capy #7: FPEN + ZEN (worker
+                                               SVE jobs must not trap) */
     msr     CPACR_EL1, x0
     isb
     adrp    x0, vector_table

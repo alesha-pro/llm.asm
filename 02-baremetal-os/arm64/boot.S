@@ -248,8 +248,10 @@ _start:
     isb
 
 
-    /* enable FP/NEON at EL1 (CPACR_EL1.FPEN=0b11; reset default traps: EC=0x07) */
-    mov     x0, #(3 << 20)
+    /* enable FP/NEON + SVE at EL1 (CPACR_EL1.FPEN=0b11 bits[21:20],
+     * ZEN=0b11 bits[17:16]; Capy #7: ZEN was left clear so the ISA=v88 SVE
+     * kernels trapped at EL1 even on an SVE-capable CPU) */
+    mov     x0, #(3 << 20 | 3 << 16)
     msr     CPACR_EL1, x0
     isb
 
