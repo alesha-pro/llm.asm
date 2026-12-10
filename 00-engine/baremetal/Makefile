@@ -13,7 +13,7 @@ GGUF ?=
 ISO_OUT ?= build/llm-asm-$(TARGET).iso
 NVIDIA ?= build/open-gpu-kernel-modules-610.43.02
 
-.PHONY: all qwen35-efi iso media boot verify test-net clean fuzz fuzz-replay
+.PHONY: all qwen35-efi iso media boot verify test-net clean fuzz fuzz-replay bmb-media bmb-blobs-test bmb bmb-audit
 
 all: build/BOOTX64.EFI build/libgpu.so
 
@@ -48,6 +48,70 @@ qwen35-efi: build/BOOTX64_QWEN35.EFI
 iso: build/BOOTX64_QWEN35.EFI
 	@if [ -z "$(GGUF)" ]; then echo "Usage: make iso GGUF=/path/to/model.gguf [PLE_GGUF=/path/to/ple.gguf] [TARGET=nvidia-ga10x] [ISO_OUT=out.iso]"; exit 1; fi
 	bash qwen35/pack_iso.sh "$(GGUF)" "$(ISO_OUT)" build/BOOTX64_QWEN35.EFI build/GSP.DAT "$(PLE_GGUF)"
+
+
+# BM-B firmware inputs (GB202 GSP boot, see drivers/nvidia_gb20x). The blobs
+# come from the user's own downloads and are written under build/ only.
+BMB_FW ?= 610
+BMB_OGKM ?= $(NVIDIA)
+BMB_GSP ?= $(GSP_FIRMWARE)
+BMB_RUN ?=
+BMB_MEDIA := build/bmb-media-$(BMB_FW)
+
+bmb-media: $(BMB_MEDIA)/stamp
+
+$(BMB_MEDIA)/stamp: tests/bmb_blobs.py
+	rm -rf $(BMB_MEDIA)
+	python3 $< media $(BMB_FW) "$(BMB_OGKM)" "$(BMB_GSP)" $(BMB_MEDIA) $(BMB_RUN)
+	touch $@
+
+build/bmb-fw-$(BMB_FW)/bmb-pins.inc: tests/bmb_blobs.py
+	mkdir -p $(@D)
+	python3 $< pins $(BMB_FW) $@
+
+# BM-B UEFI app, one image per step: make bmb BMB_STEP=<2|3|4|6|7|8|9> [BMB_FW=570].
+BMB_STEP ?= 2
+BMB_DEFS ?=
+BMB_TAG ?=
+BMB_PROBE ?=
+ifeq ($(BMB_PROBE),1)
+BMB_PROBE_DEF := -DBMB_PROBE=1
+BMB_PROBE_TAG := -probe
+BMB_AUDIT_FLAGS := --probe
+endif
+BMB_OUT := build/bmb-$(BMB_FW)-s$(BMB_STEP)$(BMB_PROBE_TAG)$(BMB_TAG)
+BMB_SRC := drivers/nvidia_gb20x/bmb.asm $(wildcard drivers/nvidia_gb20x/*.inc) efi_header.inc \
+	drivers/nvidia_ga10x/r610_rpc.asm drivers/nvidia_ga10x/radix3.asm drivers/nvidia_ga10x/r610_structs.inc
+
+bmb: $(BMB_OUT)/bmb.iso $(BMB_OUT)/bmb.img
+
+$(BMB_OUT)/BOOTX64.EFI: $(BMB_SRC) build/bmb-fw-$(BMB_FW)/bmb-pins.inc
+	mkdir -p $(@D)
+	nasm -Werror -Ibuild/bmb-fw-$(BMB_FW)/ -DBMB_STEP=$(BMB_STEP) -DBMB_FW=$(BMB_FW) $(BMB_PROBE_DEF) $(BMB_DEFS) -f bin $< -o $@
+
+$(BMB_OUT)/optical/esp.img: $(BMB_OUT)/BOOTX64.EFI $(BMB_MEDIA)/stamp
+	mkdir -p $(@D)
+	rm -f $@
+	truncate -s 100M $@
+	mkfs.fat -F 32 -n BMB $@ >/dev/null
+	mmd -i $@ ::/EFI ::/EFI/BOOT ::/BMB
+	mcopy -i $@ $< ::/EFI/BOOT/
+	mcopy -i $@ $(BMB_MEDIA)/BMB/* ::/BMB/
+
+$(BMB_OUT)/bmb.iso: $(BMB_OUT)/optical/esp.img
+	xorriso -as mkisofs -quiet -V BMB -e esp.img -no-emul-boot -o $@ $(BMB_OUT)/optical
+
+$(BMB_OUT)/bmb.img: $(BMB_OUT)/optical/esp.img
+	rm -f $@
+	truncate -s 102M $@
+	sgdisk -o -n 1:2048:+100M -t 1:ef00 -c 1:BMB $@ >/dev/null
+	dd if=$< of=$@ bs=1M seek=1 conv=notrunc status=none
+
+bmb-audit: $(BMB_OUT)/BOOTX64.EFI
+	python3 tests/bmb_audit.py $(BMB_STEP) $< $(BMB_AUDIT_FLAGS)
+
+bmb-blobs-test:
+	python3 tests/test_bmb_blobs.py "$(BMB_OGKM)" $(BMB_OGKM620) $(BMB_OGKM570)
 
 build/%.o: $(DRV_DIR)/%.asm $(DRV_DIR)/r610_structs.inc | build
 	nasm -Wall -Werror -f elf64 $< -o $@

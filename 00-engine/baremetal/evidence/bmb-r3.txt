@@ -1,0 +1,504 @@
+BM-B r3 (sysmem flush page, full LIBOS log dump): audits, QEMU proofs, images
+Host: macOS arm64, NASM 3.02, QEMU 11.1.4 (TCG, q35), Homebrew edk2.
+Run from 00-engine/baremetal at 632d000. No NVIDIA device attached to any run;
+BMB_SIM builds answer BAR0 from the register model behind QEMU's edu device.
+Screen-control escapes and CRs removed, repeated status lines collapsed.
+
+== Register sequence sources ==
+OG610 = open-gpu-kernel-modules-610.43.02, NV = torvalds/linux master (fetched 2026-12-06).
+  OG610 src/common/inc/swref/published/blackwell/gb10b/dev_fbhub.h:27-34  LO 0x008a1d58 mask 0xffffff00, HI 0x008a1d5c mask 0x000fffff, both fields 31:0
+  OG610 src/nvidia/generated/g_kern_mem_sys_nvoc.c:545  GB202 (else branch) -> kmemsysProgramSysmemFlushBuffer_GB10B
+  OG610 src/nvidia/generated/g_kern_mem_sys_nvoc.c:575  GB202 -> kmemsysGetFlushSysmemBufferAddrShift_GB10B
+  OG610 src/nvidia/src/kernel/gpu/mem_sys/arch/blackwell/kern_mem_sys_gb10b.c:39-64  HI = NvU64_HI32(addr) & 0xfffff, then LO = NvU64_LO32(addr); GPU_FLD_WR_DRF_NUM on a 31:0 field (g_gpu_access_nvoc.h:320) = full write
+  OG610 .../kern_mem_sys_gb10b.c:74-90  AssertSysmemFlushBufferValid: LO == 0 && HI == 0 -> NV_ERR_INVALID_STATE
+  OG610 .../kern_mem_sys_gb10b.c:100-108  shift = ctz(0xffffff00) = 8; used only as alignment, kern_mem_sys_ga100.c:110-118 (memdescCreate 4 KiB, align 1<<8)
+  OG610 src/nvidia/src/kernel/gpu/mem_sys/kern_mem_sys.c:92-99 (GSP client inits it in ConstructEngine), :273-274 (StatePreLoad program + assert)
+  NV drivers/gpu/drm/nouveau/nvkm/subdev/fb/gb202.c:10-21  wr32 HI upper_32_bits, then LO lower_32_bits; fb/base.c:280-288 alloc_page(__GFP_ZERO|GFP_DMA32) + dma_map_page
+  tinygrad 2e59495: no reference to 0x8a1d58/0x8a1d5c (grep of the whole tree, 0 hits)
+
+== Binary audits ==
+$ python3 tests/bmb_audit.py 2 build/bmb-610-s2/BOOTX64.EFI
+644a147670f80a5bfbe7ac8a0dd875f77889b9a4e3bdcaf8b76c19f1ef4dda30  build/bmb-610-s2/BOOTX64.EFI  (26112 bytes)
+PASS no efi_call outside the slot allow-list []
+PASS PciIo Mem.Write sites: [] (S2/S3: none; S4+: one, in gpu_wr32)
+allow-list table (.text, read-only): empty
+PASS allow-list equals the S2 inventory (0 entries)
+PASS allow-list sorted by offset
+PASS no allow-list entry in a design 2.2 deny range
+PASS flush flags (2 HI, 4 LO) only on 0x8A1D5C / 0x8A1D58, and those offsets only with them
+PASS gpu_wr32 reads the D11 device address (buf_dev+8*D11 = 0x180006840) for the flush entries
+gpu_wr32 call sites (address, function, offset, value):
+PASS every gpu_wr32 call site is on the S2 allow-list (0 sites)
+PASS S2/S3: no gpu_wr32 call sites
+PASS: S2 fw 610, 0 failures
+
+$ python3 tests/bmb_audit.py 3 build/bmb-610-s3/BOOTX64.EFI
+21d9be3c988416dad3f95382e142862f25002b94feb411589b1ab68b49868d23  build/bmb-610-s3/BOOTX64.EFI  (30208 bytes)
+PASS no efi_call outside the slot allow-list []
+PASS PciIo Mem.Write sites: [] (S2/S3: none; S4+: one, in gpu_wr32)
+allow-list table (.text, read-only): empty
+PASS allow-list equals the S3 inventory (0 entries)
+PASS allow-list sorted by offset
+PASS no allow-list entry in a design 2.2 deny range
+PASS flush flags (2 HI, 4 LO) only on 0x8A1D5C / 0x8A1D58, and those offsets only with them
+PASS gpu_wr32 reads the D11 device address (buf_dev+8*D11 = 0x180007840) for the flush entries
+gpu_wr32 call sites (address, function, offset, value):
+PASS every gpu_wr32 call site is on the S3 allow-list (0 sites)
+PASS S2/S3: no gpu_wr32 call sites
+PASS: S3 fw 610, 0 failures
+
+$ python3 tests/bmb_audit.py 4 build/bmb-610-s4/BOOTX64.EFI
+667f80e084ef749ff76fe9367ab8bf1d6f1e4b885b67e33d2e9f4eae17d0e587  build/bmb-610-s4/BOOTX64.EFI  (30208 bytes)
+PASS no efi_call outside the slot allow-list []
+PASS PciIo Mem.Write sites: [('0x18000360b', 'gpu_wr32')] (S2/S3: none; S4+: one, in gpu_wr32)
+allow-list table (.text, read-only): [('0x8a1d58', '0x0', 4), ('0x8a1d5c', '0x0', 2), ('0x8f2ac0', '0x1000000', 0), ('0x8f2ac0', '0x2000000', 0), ('0x8f2ac4', '0x0', 1), ('0x8f2c00', '0x0', 0), ('0x8f2c04', '0x360', 0), ('0x8f2c80', '0x0', 0), ('0x8f2c84', '0x0', 0)]
+PASS allow-list equals the S4 inventory (9 entries)
+PASS allow-list sorted by offset
+PASS no allow-list entry in a design 2.2 deny range
+PASS flush register 0x8a1d58 outside every design 2.2 deny range []
+PASS flush register 0x8a1d5c outside every design 2.2 deny range []
+PASS flush flags (2 HI, 4 LO) only on 0x8A1D5C / 0x8A1D58, and those offsets only with them
+PASS gpu_wr32 reads the D11 device address (buf_dev+8*D11 = 0x180007840) for the flush entries
+gpu_wr32 call sites (address, function, offset, value):
+   0x18000277a flush_program 0x8a1d5c None
+   0x18000278e flush_program 0x8a1d58 None
+   0x1800028b9 b4_cot 0x8f2ac0 0x1000000
+   0x1800028d9 b4_cot 0x8f2ac4 data
+   0x1800028fc b4_cot 0x8f2c04 0x360
+   0x180002910 b4_cot 0x8f2c00 0x0
+   0x1800029ba b4_cot 0x8f2ac0 0x2000000
+   0x180002ae3 fsp_ack 0x8f2c84 0x0
+   0x180002af3 fsp_ack 0x8f2c80 0x0
+PASS every gpu_wr32 call site is on the S4 allow-list (9 sites)
+PASS S2/S3: no gpu_wr32 call sites
+PASS: S4 fw 610, 0 failures
+
+$ python3 tests/bmb_audit.py 6 build/bmb-610-s6/BOOTX64.EFI
+233773b416d92d470661a5d79a22762584d2b0eeed2621bbce138a7348808aed  build/bmb-610-s6/BOOTX64.EFI  (34304 bytes)
+PASS no efi_call outside the slot allow-list []
+PASS PciIo Mem.Write sites: [('0x180004225', 'gpu_wr32')] (S2/S3: none; S4+: one, in gpu_wr32)
+allow-list table (.text, read-only): [('0x110080', '0x0', 0), ('0x110c00', '0x0', 0), ('0x8a1d58', '0x0', 4), ('0x8a1d5c', '0x0', 2), ('0x8f2ac0', '0x1000000', 0), ('0x8f2ac0', '0x2000000', 0), ('0x8f2ac4', '0x0', 1), ('0x8f2c00', '0x0', 0), ('0x8f2c04', '0x360', 0), ('0x8f2c80', '0x0', 0), ('0x8f2c84', '0x0', 0)]
+PASS allow-list equals the S6 inventory (11 entries)
+PASS allow-list sorted by offset
+PASS no allow-list entry in a design 2.2 deny range
+PASS flush register 0x8a1d58 outside every design 2.2 deny range []
+PASS flush register 0x8a1d5c outside every design 2.2 deny range []
+PASS flush flags (2 HI, 4 LO) only on 0x8A1D5C / 0x8A1D58, and those offsets only with them
+PASS gpu_wr32 reads the D11 device address (buf_dev+8*D11 = 0x180008840) for the flush entries
+gpu_wr32 call sites (address, function, offset, value):
+   0x1800027be flush_program 0x8a1d5c None
+   0x1800027d2 flush_program 0x8a1d58 None
+   0x1800028fd b4_cot 0x8f2ac0 0x1000000
+   0x18000291d b4_cot 0x8f2ac4 data
+   0x180002940 b4_cot 0x8f2c04 0x360
+   0x180002954 b4_cot 0x8f2c00 0x0
+   0x1800029fe b4_cot 0x8f2ac0 0x2000000
+   0x180002b27 fsp_ack 0x8f2c84 0x0
+   0x180002b37 fsp_ack 0x8f2c80 0x0
+   0x180002f24 b7_doorbell 0x110080 0x0
+   0x180002f9e doorbell 0x110c00 0x0
+PASS every gpu_wr32 call site is on the S6 allow-list (11 sites)
+PASS S2/S3: no gpu_wr32 call sites
+PASS: S6 fw 610, 0 failures
+
+$ python3 tests/bmb_audit.py 7 build/bmb-610-s7/BOOTX64.EFI
+d8195d94b1fe3bee8592b2117bc825f5cc4873b5c39c4c25d1f0287c89f4785a  build/bmb-610-s7/BOOTX64.EFI  (34304 bytes)
+PASS no efi_call outside the slot allow-list []
+PASS PciIo Mem.Write sites: [('0x1800044b7', 'gpu_wr32')] (S2/S3: none; S4+: one, in gpu_wr32)
+allow-list table (.text, read-only): [('0x110080', '0x0', 0), ('0x110c00', '0x0', 0), ('0x8a1d58', '0x0', 4), ('0x8a1d5c', '0x0', 2), ('0x8f2ac0', '0x1000000', 0), ('0x8f2ac0', '0x2000000', 0), ('0x8f2ac4', '0x0', 1), ('0x8f2c00', '0x0', 0), ('0x8f2c04', '0x360', 0), ('0x8f2c80', '0x0', 0), ('0x8f2c84', '0x0', 0)]
+PASS allow-list equals the S7 inventory (11 entries)
+PASS allow-list sorted by offset
+PASS no allow-list entry in a design 2.2 deny range
+PASS flush register 0x8a1d58 outside every design 2.2 deny range []
+PASS flush register 0x8a1d5c outside every design 2.2 deny range []
+PASS flush flags (2 HI, 4 LO) only on 0x8A1D5C / 0x8A1D58, and those offsets only with them
+PASS gpu_wr32 reads the D11 device address (buf_dev+8*D11 = 0x180008840) for the flush entries
+gpu_wr32 call sites (address, function, offset, value):
+   0x1800027fe flush_program 0x8a1d5c None
+   0x180002812 flush_program 0x8a1d58 None
+   0x18000293d b4_cot 0x8f2ac0 0x1000000
+   0x18000295d b4_cot 0x8f2ac4 data
+   0x180002980 b4_cot 0x8f2c04 0x360
+   0x180002994 b4_cot 0x8f2c00 0x0
+   0x180002a3e b4_cot 0x8f2ac0 0x2000000
+   0x180002b67 fsp_ack 0x8f2c84 0x0
+   0x180002b77 fsp_ack 0x8f2c80 0x0
+   0x180002f64 b7_doorbell 0x110080 0x0
+   0x180002fde doorbell 0x110c00 0x0
+PASS every gpu_wr32 call site is on the S7 allow-list (11 sites)
+PASS S2/S3: no gpu_wr32 call sites
+PASS: S7 fw 610, 0 failures
+
+$ python3 tests/bmb_audit.py 2 build/bmb-570-s2/BOOTX64.EFI
+0a299ebaabf3b6522a907b1a490ae3f739a9962268f4975b7ee227b147ef94d2  build/bmb-570-s2/BOOTX64.EFI  (26112 bytes)
+PASS no efi_call outside the slot allow-list []
+PASS PciIo Mem.Write sites: [] (S2/S3: none; S4+: one, in gpu_wr32)
+allow-list table (.text, read-only): empty
+PASS allow-list equals the S2 inventory (0 entries)
+PASS allow-list sorted by offset
+PASS no allow-list entry in a design 2.2 deny range
+PASS flush flags (2 HI, 4 LO) only on 0x8A1D5C / 0x8A1D58, and those offsets only with them
+PASS gpu_wr32 reads the D11 device address (buf_dev+8*D11 = 0x180006840) for the flush entries
+gpu_wr32 call sites (address, function, offset, value):
+PASS every gpu_wr32 call site is on the S2 allow-list (0 sites)
+PASS S2/S3: no gpu_wr32 call sites
+PASS: S2 fw 570, 0 failures
+
+$ python3 tests/bmb_audit.py 3 build/bmb-570-s3/BOOTX64.EFI
+4c83c1ec6f2ad5e18f6459832a4d93db9149df0688cd9d9d8aed6ea30ecc0426  build/bmb-570-s3/BOOTX64.EFI  (26112 bytes)
+PASS no efi_call outside the slot allow-list []
+PASS PciIo Mem.Write sites: [] (S2/S3: none; S4+: one, in gpu_wr32)
+allow-list table (.text, read-only): empty
+PASS allow-list equals the S3 inventory (0 entries)
+PASS allow-list sorted by offset
+PASS no allow-list entry in a design 2.2 deny range
+PASS flush flags (2 HI, 4 LO) only on 0x8A1D5C / 0x8A1D58, and those offsets only with them
+PASS gpu_wr32 reads the D11 device address (buf_dev+8*D11 = 0x180006840) for the flush entries
+gpu_wr32 call sites (address, function, offset, value):
+PASS every gpu_wr32 call site is on the S3 allow-list (0 sites)
+PASS S2/S3: no gpu_wr32 call sites
+PASS: S3 fw 570, 0 failures
+
+$ python3 tests/bmb_audit.py 4 build/bmb-570-s4/BOOTX64.EFI
+d025cbc0b1eede8bbd98edf72ea8fc80f969ed800ec0a6841115ed7becc89b07  build/bmb-570-s4/BOOTX64.EFI  (30208 bytes)
+PASS no efi_call outside the slot allow-list []
+PASS PciIo Mem.Write sites: [('0x18000360b', 'gpu_wr32')] (S2/S3: none; S4+: one, in gpu_wr32)
+allow-list table (.text, read-only): [('0x8a1d58', '0x0', 4), ('0x8a1d5c', '0x0', 2), ('0x8f2ac0', '0x1000000', 0), ('0x8f2ac0', '0x2000000', 0), ('0x8f2ac4', '0x0', 1), ('0x8f2c00', '0x0', 0), ('0x8f2c04', '0x360', 0), ('0x8f2c80', '0x0', 0), ('0x8f2c84', '0x0', 0)]
+PASS allow-list equals the S4 inventory (9 entries)
+PASS allow-list sorted by offset
+PASS no allow-list entry in a design 2.2 deny range
+PASS flush register 0x8a1d58 outside every design 2.2 deny range []
+PASS flush register 0x8a1d5c outside every design 2.2 deny range []
+PASS flush flags (2 HI, 4 LO) only on 0x8A1D5C / 0x8A1D58, and those offsets only with them
+PASS gpu_wr32 reads the D11 device address (buf_dev+8*D11 = 0x180007840) for the flush entries
+gpu_wr32 call sites (address, function, offset, value):
+   0x18000277a flush_program 0x8a1d5c None
+   0x18000278e flush_program 0x8a1d58 None
+   0x1800028b9 b4_cot 0x8f2ac0 0x1000000
+   0x1800028d9 b4_cot 0x8f2ac4 data
+   0x1800028fc b4_cot 0x8f2c04 0x360
+   0x180002910 b4_cot 0x8f2c00 0x0
+   0x1800029ba b4_cot 0x8f2ac0 0x2000000
+   0x180002ae3 fsp_ack 0x8f2c84 0x0
+   0x180002af3 fsp_ack 0x8f2c80 0x0
+PASS every gpu_wr32 call site is on the S4 allow-list (9 sites)
+PASS S2/S3: no gpu_wr32 call sites
+PASS: S4 fw 570, 0 failures
+
+== Negative audits (must fail) ==
+FAIL image re-assembles byte-identical from source at BMB_STEP=2 BMB_FW=610 (no test seams)
+FAIL every efi_call resolves to a known object [('0x180001071', 'entry', '?180007618+48'), ('0x18000134e', 'b0_preflight', '?180007620+248'), ('0x1800015f6', 'find_gpu', '?180007620+312'), ('0x18000163a', 'find_gpu', '?180007620+152'), ('0x1800016c2', 'find_gpu', '?180007640+112'), ('0x1800017b3', 'read_bars', '?180007620+72'), ('0x1800017d9', 'read_bars', '?180007620+72'), ('0x180001810', 'read_bars', '?180007640+128'), ('0x18000186a', 'read_bars', '?180007620+72'), ('0x180001b7b', 'map_all', '?180007640+88'), ('0x180001c27', 'free_all', '?180007640+72'), ('0x180001cce', 'open_volume', '?180007640+80'), ('0x180001d09', 'open_volume', '?180007640+96'), ('0x180001d35', 'load_file', '?180007620+152'), ('0x180001d66', 'load_file', '?180007620+152'), ('0x180001d82', 'load_file', '?1800076b0+8'), ('0x180001dac', 'load_file', '?1800076b8+16'), ('0x180001ddf', 'load_file', '?1800076b8+8'), ('0x180001e18', 'load_file', '?1800076c0+64'), ('0x180001e69', 'load_file', '?1800076c0+32'), ('0x180001f08', 'check_elf', '?1800076c0+16'), ('0x180002894', 'led_selftest', '?180007620+248'), ('0x18000294b', 'print_version', '?180007620+248'), ('0x180002b71', 'dump_fsp_scratch', '?180007620+248'), ('0x180002c41', 'gpu_wr32', '?180007620+248'), ('0x180002f0d', 'build_sysinfo', '?180007620+256'), ('0x180002f6d', 'build_sysinfo', '?180007608+88+104'), ('0x180002fac', 'build_sysinfo', '?180007610+8'), ('0x18000301e', 'build_queues', '?180007620+256'), ('0x180003051', 'build_queues', '?180007618+56'), ('0x180003113', 'build_wpr_meta', '?180007618+56'), ('0x180003141', 'build_wpr_meta', '?180007620+152'), ('0x1800031ab', 'build_fmc_params', '?180007628+24'), ('0x18000339a', 'sha256_block', '?180007618+8'), ('0x1800033b8', 'sha256_block', '?180007618+8'), ('0x18000355d', 'system_info', '?180007640+16'), ('0x18000360b', 'rm_control', '?180007640+24'), ('0x180003699', 'hs_binary_event', '?180007640+48'), ('0x1800036be', 'hs_binary_event', '?180007640+120'), ('0x1800036db', 'rpc_wire', '?180007640+120'), ('0x1800036f8', 'rpc_wire', '?180007640+120'), ('0x180003712', 'rpc_wire', '?180007620+248'), ('0x180003757', 'xor_fold', '?180007620+64'), ('0x1800037c0', 'rpc_validate', '?180007620+72')]
+FAIL no efi_call outside the slot allow-list [('0x180001071', 'entry', '?180007618+48'), ('0x18000134e', 'b0_preflight', '?180007620+248'), ('0x1800015f6', 'find_gpu', '?180007620+312'), ('0x18000163a', 'find_gpu', '?180007620+152'), ('0x1800016c2', 'find_gpu', '?180007640+112'), ('0x1800017b3', 'read_bars', '?180007620+72'), ('0x1800017d9', 'read_bars', '?180007620+72'), ('0x180001810', 'read_bars', '?180007640+128'), ('0x18000186a', 'read_bars', '?180007620+72'), ('0x180001b7b', 'map_all', '?180007640+88'), ('0x180001c27', 'free_all', '?180007640+72'), ('0x180001cce', 'open_volume', '?180007640+80'), ('0x180001d09', 'open_volume', '?180007640+96'), ('0x180001d35', 'load_file', '?180007620+152'), ('0x180001d66', 'load_file', '?180007620+152'), ('0x180001d82', 'load_file', '?1800076b0+8'), ('0x180001dac', 'load_file', '?1800076b8+16'), ('0x180001ddf', 'load_file', '?1800076b8+8'), ('0x180001e18', 'load_file', '?1800076c0+64'), ('0x180001e69', 'load_file', '?1800076c0+32'), ('0x180001f08', 'check_elf', '?1800076c0+16'), ('0x180002894', 'led_selftest', '?180007620+248'), ('0x18000294b', 'print_version', '?180007620+248'), ('0x180002b71', 'dump_fsp_scratch', '?180007620+248'), ('0x180002c41', 'gpu_wr32', '?180007620+248'), ('0x180002f0d', 'build_sysinfo', '?180007620+256'), ('0x180002f6d', 'build_sysinfo', '?180007608+88+104'), ('0x180002fac', 'build_sysinfo', '?180007610+8'), ('0x18000301e', 'build_queues', '?180007620+256'), ('0x180003051', 'build_queues', '?180007618+56'), ('0x180003113', 'build_wpr_meta', '?180007618+56'), ('0x180003141', 'build_wpr_meta', '?180007620+152'), ('0x1800031ab', 'build_fmc_params', '?180007628+24'), ('0x18000339a', 'sha256_block', '?180007618+8'), ('0x1800033b8', 'sha256_block', '?180007618+8'), ('0x18000355d', 'system_info', '?180007640+16'), ('0x18000360b', 'rm_control', '?180007640+24'), ('0x180003699', 'hs_binary_event', '?180007640+48'), ('0x1800036be', 'hs_binary_event', '?180007640+120'), ('0x1800036db', 'rpc_wire', '?180007640+120'), ('0x1800036f8', 'rpc_wire', '?180007640+120'), ('0x180003712', 'rpc_wire', '?180007620+248'), ('0x180003757', 'xor_fold', '?180007620+64'), ('0x1800037c0', 'rpc_validate', '?180007620+72')]
+FAIL Attributes only in [] with Get/Enable/Disable
+FAIL File.Open read-only (0 sites)
+FAIL: S2 fw 610, 5 failures
+rc=1 expected
+FAIL: S7 fw 610, 15 failures
+
+== QEMU proof suite ==
+$ python3 tests/bmb_sim_suite.py --fw 610
+PASS nogpu-iso: returned after 70 s, exits=['X0'], bytes=11009, rc=-9 want X0 + 'No GB202'
+PASS nogpu-img: returned after 70 s, exits=['X0'], bytes=11029, rc=-9 want X0 + 'No GB202'
+PASS s2: returned after 13 s, exits=['X0'], bytes=10559, rc=-9 want X0 + 'S2 dry run done'
+PASS s3: returned after 10 s, exits=['X0'], bytes=10688, rc=-9 want X0 + 'PCI command after restore 0003'
+PASS s4: qemu-exit after 7 s, exits=['X1'], bytes=4780, rc=0 want X1 + 'S4 done', extra 6+1
+PASS s6: qemu-exit after 7 s, exits=['X1'], bytes=5611, rc=0 want X1 + 'S6 done', extra 16+0
+PASS s7: returned after 10 s, exits=['X2'], bytes=14011, rc=-9 want X2 + 'B10 ok', extra 11+0
+PASS iommu-s3: returned after 10 s, exits=['X0'], bytes=10688, rc=-9 want X0 + 'PCI command after restore 0003', vtd_dmar_enable events=0
+PASS fault-1: returned after 13 s, exits=['X0'], bytes=8506, rc=-9 want X0 + 'FSP boot not complete after 5 s'
+PASS fault-2: returned after 8 s, exits=['X0'], bytes=8569, rc=-9 want X0 + 'WPR2 already up'
+PASS fault-3: qemu-exit after 12 s, exits=['X1'], bytes=4189, rc=0 want X1 + 'no FSP reply in 5 s'
+PASS fault-4: qemu-exit after 7 s, exits=['X1'], bytes=4274, rc=0 want X1 + 'FSP reply rejected'
+PASS fault-5: qemu-exit after 11 s, exits=['X1'], bytes=4546, rc=0 want X1 + 'target mask not released in 4 s'
+PASS fault-6: qemu-exit after 11 s, exits=['X1'], bytes=4643, rc=0 want X1 + 'lockdown not released in 4 s'
+PASS fault-7: qemu-exit after 7 s, exits=['X1'], bytes=4624, rc=0 want X1 + 'X1: FMC error'
+PASS fault-8: qemu-exit after 23 s, exits=['X1'], bytes=6104, rc=0 want X1 + 'no GSP_INIT_DONE in 10 s', extra 6+1
+PASS fault-9: qemu-exit after 7 s, exits=['X1'], bytes=4922, rc=0 want X1 + 'CPU sequencer refused'
+PASS fault-10: qemu-exit after 17 s, exits=['X1'], bytes=5924, rc=0 want X1 + 'B10: no unload reply in 10 s.', extra 4+1
+PASS fault-11: qemu-exit after 11 s, exits=['X1'], bytes=5978, rc=0 want X1 + 'RISC-V CPUCTL 00000080 not halted after 4 s', extra 3+1
+PASS fault-12: returned after 10 s, exits=['X0'], bytes=9009, rc=-9 want X0 + 'sha256 MISMATCH'
+PASS fault-13: returned after 8 s, exits=['X0'], bytes=8327, rc=-9 want X0 + 'memory decode on and bus master off'
+PASS fault-14: returned after 8 s, exits=['X0'], bytes=8503, rc=-9 want X0 + 'architecture is not 0x1B'
+PASS fault-15: qemu-exit after 7 s, exits=['X1'], bytes=3998, rc=0 want X1 + 'write refused by the allow-list'
+PASS fault-16: qemu-exit after 7 s, exits=['X1'], bytes=4856, rc=0 want X1 + 'event 1006', extra 1+0
+PASS fault-17: qemu-exit after 17 s, exits=['X1'], bytes=10619, rc=0 want X1 + 'B8: GSP-RM init failed, NV_STATUS 00000040', extra 28+6
+PASS fault-18: qemu-exit after 7 s, exits=['X1'], bytes=5964, rc=0 want X1 + 'unload reply result 00000065', extra 3+1
+PASS fault-19: returned after 10 s, exits=['X0'], bytes=10904, rc=-9 want X0 + 'X0: sysmem flush read-back differs; no FSP write made.', extra 5+5
+PASS fault-20: returned after 10 s, exits=['X0'], bytes=10867, rc=-9 want X0 + 'X0: sysmem flush write refused by the allow-list; no FSP write made.', extra 3+6
+PASS fault-17-cap: qemu-exit after 13 s, exits=['X1'], bytes=8460, rc=0 want X1 + 'B8: GSP-RM init failed, NV_STATUS 00000040', extra 17+2
+PASS: 29 cases, 0 failures (fw 610)
+$ python3 tests/bmb_sim_suite.py --fw 570
+PASS nogpu-iso: returned after 69 s, exits=['X0'], bytes=11005, rc=-9 want X0 + 'No GB202'
+PASS nogpu-img: returned after 69 s, exits=['X0'], bytes=11025, rc=-9 want X0 + 'No GB202'
+PASS s2: returned after 13 s, exits=['X0'], bytes=10553, rc=-9 want X0 + 'S2 dry run done'
+PASS s3: returned after 10 s, exits=['X0'], bytes=10682, rc=-9 want X0 + 'PCI command after restore 0003'
+PASS s4: qemu-exit after 6 s, exits=['X1'], bytes=4774, rc=0 want X1 + 'S4 done', extra 6+1
+PASS iommu-s3: returned after 10 s, exits=['X0'], bytes=10682, rc=-9 want X0 + 'PCI command after restore 0003', vtd_dmar_enable events=0
+PASS: 6 cases, 0 failures (fw 570)
+
+== Transcript: SIM S6, B0 to exit (build/qemu/610-s6.log; D1-D11 and sha256 lines omitted) ==
+B0 preflight (reads only)
+GPU 0000:00:02.0 11E81234 rev 10 sub 11001AF4
+SIM: edu Attributes(Disable BUS_MASTER) status 0000000000000000
+PCI command 0003 attributes 0000000000004300
+BAR0 0000000081000000 len 0000000000100000
+FB 0000000000000000 len 0000000000000000 INST 0000000000000000 len 0000000000000000
+BOOT_0 1B2000A1 BOOT_42 1B2000A1 VRAM MiB 32768 FSP ucode 123
+I2CS 000000FF WPR2 pfb/hub 00000000/00000000 HWCFG2 BADF4100
+FSP queue 00000000/00000000 msgq 00000000/00000000 FMC_ERROR 00000000
+FLUSH B0 lo 00000000 hi 00000000
+FSP scratch group 2: 00000000 00000000 00000000 00000000
+B0 ok: FSP up, WPR2 down, target mask held, queues idle.
+BMB S6 P00 L1 F0 W0000 D00          
+B1 load and hash (no GPU access)
+GSP.ELF sections ok: .fwimage, .fwversion 610.43.02, .fwsignature_gb20x at 000000000505706E
+B2 map and build (no GPU access)
+IOMMU: device address == host address for all 11 buffers.
+COT v2 size 35C fmc 000000007E045000 frts vid 01BC0000/100000 bootargs 000000007E8BA000
+COT hash 6028614A.. pkey 048BF118.. sig 06CA1DBB
+WprMeta radix3 000000007E01A000 size 05053000 rmboot 000000007DFD3000 size 047000
+WprMeta code 0F200 data 00A00 manifest 00000 sig 000000007E79A000
+WprMeta nonWpr 00300000 heap 08700000 frts 00100000 vga 00020000 pmu 019A0000
+FMC params target 1 desc 000000007E8B9000 rmboot 1 rm target 1 bootargs 000000007DF0E000
+CMDQ write ptr 02 RPCs queued 02
+B3 bus master on (PciIo Attributes Enable)
+PCI command 0007
+BMB S6 P03 L2 F0 W0000 D00          
+B4 sysmem flush page: HI 0x8A1D5C then LO 0x8A1D58 = D11 device address
+FLUSH wrote     lo 7E0DE000 hi 00000000
+FLUSH read back lo 7E0DE000 hi 00000000
+FLUSH ok: read-back equals the D11 device address.
+B4 COT to FSP
+SIM: flush page programmed HI then LO with the D11 device address before the first FSP write.
+SIM: FSP took a well-formed COT (217 dwords, tail 864).
+COT sent (217 dwords).
+FSP reply bytes 0014 C0000000 1510DE7E 00000000 00000014 00000000
+B4 ok: FSP accepted the COT.
+BMB S6 P04 L3 F0 W00E1 D00          
+B5 wait for target mask release
+ HWCFG2 00002000
+BMB S6 P05 L4 F0 W00E1 D00          
+B6 wait for lockdown release
+ MAILBOX0 00000000 FMC_ERROR 00000000
+WPR2_HI pfb 0x1FA828 00000000 hubmmu 0x88A828 0001FFE0
+FSP scratch group 2: 00000000 00000000 00000000 00000000
+B6 ok: lockdown released, MAILBOX0 0, FMC_ERROR 0.
+BMB S6 P06 L5 F0 W00E1 D00          
+B7 FALCON_OS and doorbell
+RISC-V CPUCTL 00000080
+SIM: GSP read SET_SYSTEM_INFO and SET_REGISTRY from the CMDQ.
+B8 wait for GSP_INIT_DONE
+event 101C len 00000021 result 00000000 lockdown 01
+event 101C len 00000021 result 00000000 lockdown 00
+event 100C len 00000038 result 00000000 eng 00000000 size 00000010
+  50 4D 55 20 69 6E 69 74 3A 20 73 69 6D 20 6F 6B  |PMU init: sim ok|
+event 1001 len 00000021 result 00000000
+GSP_INIT_DONE result 00000000
+BMB S6 P08 L6 F0 W00E3 D00          
+B9 report
+ HWCFG2 00000000 CPUCTL 00000080 MAILBOX0 00000000 MAILBOX1 00000000
+ FMC_ERROR 00000000 BOOT_0 1B2000A1
+WPR2_HI pfb 0x1FA828 00000000 hubmmu 0x88A828 0001FFE0
+FSP scratch group 2: 00000000 00000000 00000000 00000000
+CMDQ wptr 00000002 GSP rptr 00000002 STATQ wptr 00000004 CPU rptr 00000004
+S6 done: GSP-RM INIT_DONE. No unload in S6.
+BMB S6 P09 L6 F0 W00E3 D00          
+Exit X1: GPU state may have changed; cold reset after the hold.
+Holding for capture: any key ends it early.
+Hold timed out.
+ResetSystem(EfiResetCold).
+
+== Transcript: fault 19, flush read-back differs (build/qemu/610-fault-19.log) ==
+B3 bus master on (PciIo Attributes Enable)
+PCI command 0007
+BMB S7 P03 L2 F0 W0000 D00          
+B4 sysmem flush page: HI 0x8A1D5C then LO 0x8A1D58 = D11 device address
+FLUSH wrote     lo 7E0DE000 hi 00000000
+FLUSH read back lo 7E0DE100 hi 00000000
+X0: sysmem flush read-back differs; no FSP write made.
+Attributes Disable BUS_MASTER status 0000000000000000
+PCI command after restore 0003
+BMB S7 P04 L2 F1 W0002 D00          
+Exit X0.
+Holding for capture: any key ends it early.
+Hold timed out.
+Returning EFI_SUCCESS to firmware.
+
+== Transcript: fault 20, flush write with a wrong value (build/qemu/610-fault-20.log) ==
+B3 bus master on (PciIo Attributes Enable)
+PCI command 0007
+BMB S7 P03 L2 F0 W0000 D00          
+B4 sysmem flush page: HI 0x8A1D5C then LO 0x8A1D58 = D11 device address
+DENIED write +8A1D58=7E0DF000
+X0: sysmem flush write refused by the allow-list; no FSP write made.
+Attributes Disable BUS_MASTER status 0000000000000000
+PCI command after restore 0003
+BMB S7 P04 L2 F1 W0000 D01          
+Exit X0.
+Holding for capture: any key ends it early.
+Hold timed out.
+Returning EFI_SUCCESS to firmware.
+
+== Transcript: fault 17, init failure and full log dump (build/qemu/610-fault-17.log) ==
+B8 wait for GSP_INIT_DONE
+event 101C len 00000021 result 00000000 lockdown 01
+event 101C len 00000021 result 00000000 lockdown 00
+event 100C len 00000038 result 00000000 eng 00000000 size 00000010
+  50 4D 55 20 69 6E 69 74 3A 20 73 69 6D 20 6F 6B  |PMU init: sim ok|
+event 100C len 00000050 result 00000000 eng 00000000 size 00000028
+  41 42 43 44 45 46 47 48 49 4A 4B 4C 4D 4E 4F 50  |ABCDEFGHIJKLMNOP|
+  51 52 53 54 55 56 57 58 59 5A 61 62 63 64 65 66  |QRSTUVWXYZabcdef|
+event 1001 len 00000021 result 00000040
+GSP_INIT_DONE result 00000040
+B8: GSP-RM init failed, NV_STATUS 00000040
+ HWCFG2 8187A7F7 CPUCTL 00000010 MAILBOX0 80000000 MAILBOX1 00000000
+ FMC_ERROR 00000000 BOOT_0 1B2000A1
+WPR2_HI pfb 0x1FA828 00000000 hubmmu 0x88A828 00000000
+FSP scratch group 2: 00000000 00000000 00000000 00000000
+CMDQ wptr 00000002 GSP rptr 00000002 STATQ wptr 00000005 CPU rptr 00000005
+LIBOS put: INIT=C8 INTR=0 RM=16 MNOC=0 DBG=0 ROOT=0 RMON=0 KRNL=26
+Log dump: 5 pages (KRNL 1 RM 1 INIT 3), hold 2 s each, key = next page.
+Holding for capture: any key ends it early.
+BMB S7 P08 L5 F1 W00E3 D00          
+Hold timed out.
+LOGKRNL put 26, 38 qwords, 7 records, page 1/5
+0000 3 3 134909A 134909A | 0106000000001D60 C0C4F6D00000
+0006 3 3 1959974 1959974 | 0106000000001D60 C0C4F6DF5520
+000C 3 3 1959974 1959974 | 0106000000001D60 C0C4F6E6F6E0
+0012 3 3 195A096 195A096 | 0106000000001D60 C0C4F7509580
+0018 3 3 14253EC 14253EC | 0106000000001D60 C0C4F75EFD40
+001E 3 3 14253EC 14253EC | 0106000000001D60 C0C4F767EA20
+0024 | 0102000000001C70 C0C4F783D7A0
+Holding for capture: any key ends it early.
+Hold timed out.
+LOGRM put 16, 22 qwords, 4 records, page 2/5
+0000 ? DEADBEEF00000001 7FAD000000000002 7FAD000000000003
+0003 40 | 03030000002BAA48 C0C4F6D00100
+0006 123456789ABCDEF FEDCBA9876543210 1111111111111111 2222222222222222
+    3333333333333333 4444444444444444 | 0308000000388400 C0C4F6D00200
+000E 1A43 C97758 C7D328 1A430 | 0306000000388308 C0C4F7827960
+0014 | 0302000000388200 C0C4F7827A20
+Holding for capture: any key ends it early.
+Hold timed out.
+LOGINIT put C8, 200 qwords, 50 records, page 3/5
+0000 1AEA000 1AEA000 | 0204000000003F68 C0C4F76B0000
+0004 1AEA010 1AEA010 | 0204000000003F68 C0C4F76B00C0
+0008 1AEA020 1AEA020 | 0204000000003F68 C0C4F76B0180
+000C 1AEA030 1AEA030 | 0204000000003F68 C0C4F76B0240
+0010 1AEA040 1AEA040 | 0204000000003F68 C0C4F76B0300
+0014 1AEA050 1AEA050 | 0204000000003F68 C0C4F76B03C0
+0018 1AEA060 1AEA060 | 0204000000003F68 C0C4F76B0480
+001C 1AEA070 1AEA070 | 0204000000003F68 C0C4F76B0540
+0020 1AEA080 1AEA080 | 0204000000003F68 C0C4F76B0600
+0024 1AEA090 1AEA090 | 0204000000003F68 C0C4F76B06C0
+0028 1AEA0A0 1AEA0A0 | 0204000000003F68 C0C4F76B0780
+002C 1AEA0B0 1AEA0B0 | 0204000000003F68 C0C4F76B0840
+0030 1AEA0C0 1AEA0C0 | 0204000000003F68 C0C4F76B0900
+0034 1AEA0D0 1AEA0D0 | 0204000000003F68 C0C4F76B09C0
+0038 1AEA0E0 1AEA0E0 | 0204000000003F68 C0C4F76B0A80
+003C 1AEA0F0 1AEA0F0 | 0204000000003F68 C0C4F76B0B40
+0040 1AEA100 1AEA100 | 0204000000003F68 C0C4F76B0C00
+0044 1AEA110 1AEA110 | 0204000000003F68 C0C4F76B0CC0
+0048 1AEA120 1AEA120 | 0204000000003F68 C0C4F76B0D80
+004C 1AEA130 1AEA130 | 0204000000003F68 C0C4F76B0E40
+Holding for capture: any key ends it early.
+Hold timed out.
+LOGINIT put C8, 200 qwords, 50 records, page 4/5
+0050 1AEA140 1AEA140 | 0204000000003F68 C0C4F76B0F00
+0054 1AEA150 1AEA150 | 0204000000003F68 C0C4F76B0FC0
+0058 1AEA160 1AEA160 | 0204000000003F68 C0C4F76B1080
+005C 1AEA170 1AEA170 | 0204000000003F68 C0C4F76B1140
+0060 1AEA180 1AEA180 | 0204000000003F68 C0C4F76B1200
+0064 1AEA190 1AEA190 | 0204000000003F68 C0C4F76B12C0
+0068 1AEA1A0 1AEA1A0 | 0204000000003F68 C0C4F76B1380
+006C 1AEA1B0 1AEA1B0 | 0204000000003F68 C0C4F76B1440
+0070 1AEA1C0 1AEA1C0 | 0204000000003F68 C0C4F76B1500
+0074 1AEA1D0 1AEA1D0 | 0204000000003F68 C0C4F76B15C0
+0078 1AEA1E0 1AEA1E0 | 0204000000003F68 C0C4F76B1680
+007C 1AEA1F0 1AEA1F0 | 0204000000003F68 C0C4F76B1740
+0080 1AEA200 1AEA200 | 0204000000003F68 C0C4F76B1800
+0084 1AEA210 1AEA210 | 0204000000003F68 C0C4F76B18C0
+0088 1AEA220 1AEA220 | 0204000000003F68 C0C4F76B1980
+008C 1AEA230 1AEA230 | 0204000000003F68 C0C4F76B1A40
+0090 1AEA240 1AEA240 | 0204000000003F68 C0C4F76B1B00
+0094 1AEA250 1AEA250 | 0204000000003F68 C0C4F76B1BC0
+0098 1AEA260 1AEA260 | 0204000000003F68 C0C4F76B1C80
+009C 1AEA270 1AEA270 | 0204000000003F68 C0C4F76B1D40
+Holding for capture: any key ends it early.
+Hold timed out.
+LOGINIT put C8, 200 qwords, 50 records, page 5/5
+00A0 1AEA280 1AEA280 | 0204000000003F68 C0C4F76B1E00
+00A4 1AEA290 1AEA290 | 0204000000003F68 C0C4F76B1EC0
+00A8 1AEA2A0 1AEA2A0 | 0204000000003F68 C0C4F76B1F80
+00AC 1AEA2B0 1AEA2B0 | 0204000000003F68 C0C4F76B2040
+00B0 1AEA2C0 1AEA2C0 | 0204000000003F68 C0C4F76B2100
+00B4 1AEA2D0 1AEA2D0 | 0204000000003F68 C0C4F76B21C0
+00B8 1AEA2E0 1AEA2E0 | 0204000000003F68 C0C4F76B2280
+00BC 1AEA2F0 1AEA2F0 | 0204000000003F68 C0C4F76B2340
+00C0 1AEA300 1AEA300 | 0204000000003F68 C0C4F76B2400
+00C4 1AEA310 1AEA310 | 0204000000003F68 C0C4F76B24C0
+Exit X1: GPU state may have changed; cold reset after the hold.
+Holding for capture: any key ends it early.
+Hold timed out.
+ResetSystem(EfiResetCold).
+
+== Transcript: fault-17-cap, DUMP_MAX_PAGES=3 (build/qemu/610-fault-17-cap.log) ==
+Log dump: 3 pages (KRNL 1 RM 1 INIT 1), hold 2 s each, key = next page.
+Holding for capture: any key ends it early.
+BMB S7 P08 L5 F1 W00E3 D00          
+Hold timed out.
+LOGKRNL put 26, 38 qwords, 7 records, page 1/3
+0000 3 3 134909A 134909A | 0106000000001D60 C0C4F6D00000
+0006 3 3 1959974 1959974 | 0106000000001D60 C0C4F6DF5520
+000C 3 3 1959974 1959974 | 0106000000001D60 C0C4F6E6F6E0
+0012 3 3 195A096 195A096 | 0106000000001D60 C0C4F7509580
+0018 3 3 14253EC 14253EC | 0106000000001D60 C0C4F75EFD40
+001E 3 3 14253EC 14253EC | 0106000000001D60 C0C4F767EA20
+0024 | 0102000000001C70 C0C4F783D7A0
+Holding for capture: any key ends it early.
+Hold timed out.
+LOGRM put 16, 22 qwords, 4 records, page 2/3
+0000 ? DEADBEEF00000001 7FAD000000000002 7FAD000000000003
+0003 40 | 03030000002BAA48 C0C4F6D00100
+0006 123456789ABCDEF FEDCBA9876543210 1111111111111111 2222222222222222
+    3333333333333333 4444444444444444 | 0308000000388400 C0C4F6D00200
+000E 1A43 C97758 C7D328 1A430 | 0306000000388308 C0C4F7827960
+0014 | 0302000000388200 C0C4F7827A20
+Holding for capture: any key ends it early.
+Hold timed out.
+LOGINIT put C8, 200 qwords, 50 records, page 3/3, oldest 30 lines cut
+0078 1AEA1E0 1AEA1E0 | 0204000000003F68 C0C4F76B1680
+007C 1AEA1F0 1AEA1F0 | 0204000000003F68 C0C4F76B1740
+0080 1AEA200 1AEA200 | 0204000000003F68 C0C4F76B1800
+0084 1AEA210 1AEA210 | 0204000000003F68 C0C4F76B18C0
+0088 1AEA220 1AEA220 | 0204000000003F68 C0C4F76B1980
+008C 1AEA230 1AEA230 | 0204000000003F68 C0C4F76B1A40
+0090 1AEA240 1AEA240 | 0204000000003F68 C0C4F76B1B00
+0094 1AEA250 1AEA250 | 0204000000003F68 C0C4F76B1BC0
+0098 1AEA260 1AEA260 | 0204000000003F68 C0C4F76B1C80
+009C 1AEA270 1AEA270 | 0204000000003F68 C0C4F76B1D40
+00A0 1AEA280 1AEA280 | 0204000000003F68 C0C4F76B1E00
+00A4 1AEA290 1AEA290 | 0204000000003F68 C0C4F76B1EC0
+00A8 1AEA2A0 1AEA2A0 | 0204000000003F68 C0C4F76B1F80
+00AC 1AEA2B0 1AEA2B0 | 0204000000003F68 C0C4F76B2040
+00B0 1AEA2C0 1AEA2C0 | 0204000000003F68 C0C4F76B2100
+00B4 1AEA2D0 1AEA2D0 | 0204000000003F68 C0C4F76B21C0
+00B8 1AEA2E0 1AEA2E0 | 0204000000003F68 C0C4F76B2280
+00BC 1AEA2F0 1AEA2F0 | 0204000000003F68 C0C4F76B2340
+00C0 1AEA300 1AEA300 | 0204000000003F68 C0C4F76B2400
+00C4 1AEA310 1AEA310 | 0204000000003F68 C0C4F76B24C0
+Exit X1: GPU state may have changed; cold reset after the hold.
+Holding for capture: any key ends it early.
+Hold timed out.
+ResetSystem(EfiResetCold).
+
+== Hardware images (610) ==
+$ make bmb TARGET=nvidia-gb20x BMB_FW=610 BMB_STEP=<4|6|7>; shasum -a 256
+667f80e084ef749ff76fe9367ab8bf1d6f1e4b885b67e33d2e9f4eae17d0e587  build/bmb-610-s4/BOOTX64.EFI  (30208 bytes)
+e83a773fcd19ad726781352c56538ee0251daa275af1c7b02cdda31db7c855a0  build/bmb-610-s4/bmb.iso  (105234432 bytes)
+233773b416d92d470661a5d79a22762584d2b0eeed2621bbce138a7348808aed  build/bmb-610-s6/BOOTX64.EFI  (34304 bytes)
+4f0501d8910002e92a237893e6fca09547b6751c046f898825666ad2404057a3  build/bmb-610-s6/bmb.iso  (105234432 bytes)
+d8195d94b1fe3bee8592b2117bc825f5cc4873b5c39c4c25d1f0287c89f4785a  build/bmb-610-s7/BOOTX64.EFI  (34304 bytes)
+51e48283e35f56a57db16bb1ffa02a6a53af66bce4c5a3a7719b4946383d9ad6  build/bmb-610-s7/bmb.iso  (105234432 bytes)
+BOOTX64.EFI S4/S6/S7 re-assemble byte-identical from a git archive HEAD export (cmp, 0 differences);
+bmb.iso digests identify this build only (FAT volume serial and timestamps).
