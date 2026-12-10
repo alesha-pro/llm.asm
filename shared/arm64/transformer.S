@@ -91,10 +91,15 @@ model_init:
     stp     x25, x26, [sp, #48]
     stp     x27, x28, [sp, #64]
     stp     x29, x30, [sp, #80]
-    /* m160: cache the runtime dotprod capability for the matmul dispatch */
+    /* m160: cache the runtime dotprod capability for the matmul dispatch.
+     * cpu_check_dotprod clobbers x0 (which holds the model path here), so
+     * park the path in x20 across the call and restore it for sys_openat_ro.
+     * (Caught by the qemu-user model-load test: openat(AT_FDCWD, NULL).) */
+    mov     x20, x0
     bl      cpu_check_dotprod
     adrl    x9, g_has_dotprod
     str     w0, [x9]
+    mov     x0, x20
     adrl    x19, g_ctx
     mov     x22, x1                         /* max_seq_override */
 
