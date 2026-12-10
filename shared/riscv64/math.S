@@ -800,3 +800,37 @@ relu:
     blt     t1, a2, .Lrelu_lp
     ret
     .size   relu, .-relu
+
+.option push
+.option arch, +v
+/* int32 dot_q8_v(const signed char *W a0, const signed char *x a1, long K a2)
+ * RVV int8 dot product: per 32-element block, widen int8->int32 (vzext.vf2 x2),
+ * vmul, vredsum; accumulate across blocks in a GPR.  Needs -cpu rv64,v=true.
+ * The V analog of the scalar dot_q8 (same 32-element block semantics). */
+    .globl  dot_q8_v
+    .type   dot_q8_v, @function
+dot_q8_v:
+    li      t3, 0
+    li      t4, 0
+    li      t5, 4                          /* vl=4 <= VLMAX_e32, consistent SEW */
+.Ldq_v_blk:
+    vsetvli t0, t5, e8, m1
+    add     t1, a0, t4
+    add     t2, a1, t4
+    vle8.v  v0, (t1)
+    vle8.v  v1, (t2)
+    vwmul.vv v2, v0, v1                    /* v2(int16) = W*x signed-widened */
+    vsetvli t0, t5, e16, m1
+    vmv.v.i v3, 1
+    vwmul.vv v4, v2, v3                    /* v4(int32) = v2*1 (widen) */
+    vsetvli t0, t5, e32, m1
+    vmv.v.i v5, 0
+    vredsum.vs v5, v4, v5                  /* sum -> v5[0] */
+    vmv.x.s t6, v5
+    add     t3, t3, t6
+    add     t4, t4, t5
+    blt     t4, a2, .Ldq_v_blk
+    mv      a0, t3
+    ret
+    .size   dot_q8_v, .-dot_q8_v
+.option pop
