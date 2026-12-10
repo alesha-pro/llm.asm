@@ -903,25 +903,18 @@ softmax_v:
     fsw     fa0, 0(t3)
     addi    s3, s3, 1
     blt     s3, s1, .Lsmv_exp
-    /* --- sum pass (RVV vredsum) --- */
+    /* --- sum pass: scalar fadd loop (the RVV vredsum lane-extraction gave
+          ~1e30 instead of ~1 on qemu 10.0.13 V; scalar is correct + simple) --- */
     li      t1, 0
     li      t4, 0
-    fmv.s.x ft2, t4                        /* sum = 0 scalar seed */
-    fmv.x.w t5, ft2
-    li      t6, 0
+    fmv.s.x ft2, t4                        /* sum = 0 */
 .Lsmv_sum:
-    sub     t2, s1, t6
-    vsetvli t0, t2, e32, m1
-    slli    t3, t6, 2
-    add     t4, s0, t3
-    vle32.v v0, (t4)
-    vmv.v.i v1, 0
-    vredsum.vs v1, v0, v1                  /* chunk sum -> v1[0] */
-    vmv.x.s t3, v1
-    fmv.s.x ft3, t3                         /* reinterpret bits (NOT fcvt.s.w) */
-    fadd.s  ft2, ft2, ft3
-    add     t6, t6, t0
-    blt     t6, s1, .Lsmv_sum
+    slli    t2, t1, 2
+    add     t3, s0, t2
+    flw     ft1, 0(t3)
+    fadd.s  ft2, ft2, ft1
+    addi    t1, t1, 1
+    blt     t1, s1, .Lsmv_sum
     /* --- normalize (RVV vfmul) --- */
     li      t4, 0x3f800000
     fmv.s.x ft3, t4
