@@ -49,13 +49,20 @@ kernel.elf: boot.o $(HV_C_OBJS) smp_arm64.o linker.ld
 # m137: + initramfs at GUEST_INITRD_PA and root.ext4 as a virtio-blk disk so
 # the guest (DTB linux,initrd-* + bootargs init=/jev-init root=/dev/vda)
 # reaches userspace; timeout raised for the longer boot.
+# m138: + virtio-9p workspace share (05-ebpf-jev/) so /jev-init's
+# modprobe 9pnet_virtio (from rootfs /lib/modules) + mount 9p workspace
+# succeeds and testbed/guest-run.sh is reachable at /work/testbed/;
+# jev_job=boot makes guest-run.sh exit 0 early -> JEV_GUEST_SUCCESS.
+# timeout raised for the TCG-slow switch_root path.
 qemu-run-hv: kernel.elf
-	timeout 150 qemu-system-aarch64 -M virt,virtualization=on -cpu $(QEMU_CPU) \
+	timeout 600 qemu-system-aarch64 -M virt,virtualization=on -cpu $(QEMU_CPU) \
 	  -smp 2 -m 512M -nographic -kernel kernel.elf \
 	  -device loader,file=../../05-ebpf-jev/testbed/vmlinuz,addr=0x41000000 \
 	  -device loader,file=../../05-ebpf-jev/testbed/initrd,addr=0x5A000000 \
 	  -drive file=../../05-ebpf-jev/testbed/root.ext4,format=raw,if=none,id=hd0,snapshot=on \
-	  -device virtio-blk-device,drive=hd0
+	  -device virtio-blk-device,drive=hd0 \
+	  -fsdev local,id=jev,path=../../05-ebpf-jev,security_model=none \
+	  -device virtio-9p-device,fsdev=jev,mount_tag=workspace
 
 qemu-run: kernel.elf
 	timeout 15 qemu-system-aarch64 -M virt -cpu $(QEMU_CPU) -m 512M -nographic \

@@ -616,6 +616,36 @@ static uint64_t fdt_build_synth(void) {
     p = fdt_prop_str(p, o_serial0, "/pl011@9000000");
     p = fdt_endn(p);
 
+    /* m138: virtio-mmio transports for the guest's virtio-blk (root.ext4) and
+     * virtio-9p (workspace) devices.  qemu -device virtio-*-device attach to
+     * the virtio-mmio buses in DECREASING-base order (hw/arm/virt.c
+     * create_virtio_devices: first -device -> highest bus), so blk -> i=31
+     * (0x0a003e00, SPI 16+31=47) and 9p -> i=30 (0x0a003c00, SPI 46).  Node
+     * format replicates create_fdt (compatible/reg/interrupts/dma-coherent,
+     * SPI type 0 + EDGE_LO_HI flag 4); interrupt-parent is inherited from the
+     * root's <&gic>.  Without these nodes the synth DTB described no virtio
+     * device, the guest's virtio_mmio driver never bound, /dev/vda never
+     * appeared, and the initramfs init panicked ("ALERT! /dev/vda does not
+     * exist") into the panic=1 reboot loop. */
+    {
+        const uint32_t blk_reg[4] = {0, 0x0a003e00u, 0, 0x200u};
+        const uint32_t blk_irq[3] = {0, 47, 4};
+        const uint32_t p9_reg[4]  = {0, 0x0a003c00u, 0, 0x200u};
+        const uint32_t p9_irq[3]  = {0, 46, 4};
+        p = fdt_node(p, "virtio_mmio@0a003e00");
+        p = fdt_prop_str(p, o_compat, "virtio,mmio");
+        p = fdt_prop_u32(p, o_reg, blk_reg, 4);
+        p = fdt_prop_u32(p, o_intr, blk_irq, 3);
+        p = fdt_prop_empty(p, o_dmacoh);
+        p = fdt_endn(p);
+        p = fdt_node(p, "virtio_mmio@0a003c00");
+        p = fdt_prop_str(p, o_compat, "virtio,mmio");
+        p = fdt_prop_u32(p, o_reg, p9_reg, 4);
+        p = fdt_prop_u32(p, o_intr, p9_irq, 3);
+        p = fdt_prop_empty(p, o_dmacoh);
+        p = fdt_endn(p);
+    }
+
     /* /chosen */
     p = fdt_node(p, "chosen");
     p = fdt_prop_str(p, o_stdout, "/pl011@9000000");
