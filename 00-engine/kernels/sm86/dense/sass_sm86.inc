@@ -847,6 +847,16 @@
 %endmacro
 
 
+; SM120 Programmatic Dependent Launch (PDL): PREEXIT (launch_dependents) and ACQBULK (wait)
+%macro S_PREEXIT 0-1 CTRL_ALU(1)
+    dq 0x000000000000782d
+    dq (%1)
+%endmacro
+%macro S_ACQBULK 0-1 CTRL_ALU(1)
+    dq 0x000000000000782e
+    dq (%1)
+%endmacro
+
 %macro S_INIT_L2_POLICIES 0
     S_UMOV_I            8, 0                                ; UR8:UR9 L2::evict_first
     S_UMOV_I            9, 0x12f00000

@@ -6211,6 +6211,13 @@ KERNEL k_flash256_half_4w
 %endif
 
 
+%ifndef NO_D8_PDL
+%define D8_PREEXIT S_PREEXIT
+%define D8_ACQBULK S_ACQBULK
+%else
+%define D8_PREEXIT D6_NO_OP
+%define D8_ACQBULK D6_NO_OP
+%endif
 
 ; ============================================================================
 ; [GHI] D2 decode pack (SM120 only). Every kernel below is bisect-toggleable from
@@ -6660,6 +6667,8 @@ KERNEL k_rmsnorm_swiglu_heads_q8_1
 
 %macro ATTN_GATE_256_Q8 2
 KERNEL %1
+    D8_ACQBULK          CTRL_ALU(1)
+    D8_PREEXIT          CTRL_ALU(1)
     D6_L2_INIT
     S_S2R               R0, SR_TID_X,   CTRL_WR(0, 1)
     S_S2R               R2, SR_CTAID_X, CTRL_WR(1, 1)       ; q_h
@@ -9296,6 +9305,7 @@ KERNEL %1
     XLDG_E_128          R44, R56, 4096, CTRL_WR(3, 1)
     XLDG_E_128          R48, R56, 2048, CTRL_WR(3, 1)
     XLDG_E_128          R52, R56, 6144, CTRL_WR(3, 1)
+    D8_ACQBULK          CTRL_ALU(1)
     XLDG_E_128          R24, R8, 0,    CTRL_WR(2, 1)
     XLDG_E_128          R28, R8, 4096, CTRL_WR(2, 1)
     XLDG_E_128          R32, R8, 2048, CTRL_WR(2, 1)
@@ -9661,6 +9671,7 @@ KERNEL k_gemv_q8_dp4a_k2048_l1
     WLDG_E_U16          R24, R10, 0,    CTRL_WR(0, 1)
     D6_Q8_W32           R40, R44, R6, 1024, CTRL_WR(1, 1)
     WLDG_E_U16          R25, R10, 64,   CTRL_WR(1, 1)
+    D8_ACQBULK          CTRL_ALU(1)
     XLDG_E_128          R32, R30, 0,    CTRL_WR(2, 1)
     XLDG_E_128          R36, R30, 16,   CTRL_WR(2, 1)
     XLDG_E              R26, R2,  0,    CTRL_WR(2, 1)
@@ -10177,6 +10188,8 @@ KERNEL k_delta128_conv4_dec
 ;   grid = (hvalue, 1, 1), block = 128, regs = 42, shmem = 1024
 ;   c0 as k_rmsnorm_swiglu_heads_q8_1; 0x198 u64 sqkv_va, 0x1a0 u64 hist_va
 KERNEL k_rmsnorm_swiglu_heads_q8_1_cs
+    D8_ACQBULK          CTRL_ALU(1)
+    D8_PREEXIT          CTRL_ALU(1)
     D6_L2_INIT
     S_S2R               R0, SR_TID_X,   CTRL_WR(0, 1)
     S_S2R               R1, SR_CTAID_X, CTRL_WR(1, 1)       ; head
@@ -10279,6 +10292,7 @@ KERNEL k_rmsnorm_swiglu_heads_q8_1_cs
 ; ============================================================================
 KERNEL k_matvec_q6_k_q8_1_argmax
     D6_L2_INIT
+    D8_ACQBULK          CTRL_ALU(1)
     S_S2R               R0, SR_TID_X, CTRL_WR(0, 4)
     S_S2R               R1, SR_CTAID_X, CTRL_WR(1, 4)
     S_MOV_C0            R2,  0x178, CTRL_ALU(1)             ; M
@@ -11020,6 +11034,7 @@ KERNEL %1
     S_LOP3_R            R3, R2, R3, LOP3_AND, CTRL_ALU(1)   ; kh
     S_IMAD_WIDE_U32_I   R16, R9, 4, R16, CTRL_ALU(5)        ; state_ptr
     XLDG_E_128          R4, R16, 0, CTRL_WR(5, 1)           ; S[0..3] (bar 5)
+    D8_ACQBULK          CTRL_ALU(1)
     S_IMAD_I            R26, R3, 32, R0, CTRL_ALU(1)        ; g = kh*32 + lane
     S_IMAD_WIDE_U32_I   R18, R1, 4, R18, CTRL_ALU(1)        ; out_ptr
     S_IMAD_WIDE_U32_I   R8,  R1, 4,  R20, CTRL_ALU(1)       ; v x: sqkv + v_idx*4 (+16384)
@@ -11480,6 +11495,7 @@ KERNEL %1
     WLDG_E_U16          R24, R42, 0,    CTRL_WR(0, 1)
     WLDG_E_U16          R25, R42, 64,   CTRL_WR(0, 1)
     D6_Q8_W32           R4,  R8,  R40, 1024, CTRL_WR(1, 1)
+    D8_ACQBULK          CTRL_ALU(1)
     XLDG_E              R28, R44, 0, CTRL_WR(4, 1), PRED_NP6 ; y[row] after ACQBULK
     XLDG_E_128          R32, R30, 0,    CTRL_WR(2, 1)
     XLDG_E_128          R36, R30, 16,   CTRL_WR(2, 1)
@@ -11594,6 +11610,8 @@ D5_K4096_W2 k_gemv_q8_dp4a_k4096_2w_l2, 1
 %endmacro
 
 KERNEL k_norm_quant256_l2el
+    D8_ACQBULK          CTRL_ALU(1)
+    D8_PREEXIT          CTRL_ALU(1)
     D6_L2_INIT
     S_S2R               R0, SR_TID_X, CTRL_WR(0, 1)
     S_MOV_C0            R4, 0x160, CTRL_ALU(1)          ; x_va
@@ -12046,6 +12064,7 @@ D5_GU_BAL k_moe_gu_shared_dp4a_bal_rank, 1
 %macro D7_GU_Q8 2
 KERNEL %1
     D6_L2_INIT
+    D8_ACQBULK          CTRL_ALU(1)
     S_S2R               R0, SR_TID_X,   CTRL_WR(0, 1)
     S_S2R               R1, SR_CTAID_X, CTRL_WR(1, 1)
     S_S2R               R2, SR_CTAID_Y, CTRL_WR(2, 2)
@@ -12242,6 +12261,7 @@ D7_GU_Q8 k_moe_gu_q8out_rank, 1
 %macro D7_MOE_DOWN_Q8 2
 KERNEL %1
     D6_L2_INIT
+    D8_ACQBULK          CTRL_ALU(1)
     S_S2R               R0, SR_TID_X, CTRL_WR(0, 1)
     S_S2R               R1, SR_CTAID_X, CTRL_WR(1, 1)
     S_MOV_C0            R54, 0x160, CTRL_ALU(1)         ; w_va
