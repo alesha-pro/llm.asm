@@ -491,3 +491,31 @@ silu_mul:
     addi    sp, sp, 48
     ret
     .size   silu_mul, .-silu_mul
+
+/* void dequant_row_q8_0(const signed char *W a0, float *out a1, long K a2)
+ * q8_0 row layout = K int8 bytes followed by nb=(K/32) float scales.
+ * out[i] = (float)W[i] * scales[i/32].  RV64GC scalar. */
+    .globl  dequant_row_q8_0
+    .type   dequant_row_q8_0, @function
+dequant_row_q8_0:
+    mv      s0, a0                         /* W */
+    mv      s1, a1                         /* out */
+    add     s2, a0, a2                     /* scales = W + K */
+    srli    s3, a2, 5                      /* nb */
+    li      s4, 0                          /* i */
+.Ldq_lp:
+    srai    t0, s4, 5                      /* i/32 */
+    slli    t1, t0, 2
+    add     t2, s2, t1
+    flw     ft1, 0(t2)                     /* scale */
+    add     t3, s0, s4
+    lb      t4, 0(t3)                      /* int8 */
+    fcvt.s.l ft2, t4                       /* -> float */
+    fmul.s  ft2, ft2, ft1
+    slli    t5, s4, 2
+    add     t5, s1, t5
+    fsw     ft2, 0(t5)
+    addi    s4, s4, 1
+    blt     s4, a2, .Ldq_lp
+    ret
+    .size   dequant_row_q8_0, .-dequant_row_q8_0
