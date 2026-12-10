@@ -804,3 +804,103 @@ q8_xq:  .space 16384
     .align 6
 .globl q8_xs                     /* q8_0 x-scales f32[K/32] — exported for m4h test / zapp_llm */
 q8_xs:  .space 2048
+
+
+    .text
+/* ---- m159: Q8B-style row tiling for PREFILL (B prompt vectors), arm64.
+ * matmul_q8_tiled(W a0, X a1, xs a2, ws a3, out a4, K a5, rows a6, B a7):
+ *   out[b*rows+row] = sum_blk dot32(W[row][blk], X[b][blk]) * ws[blk] * xs[b*nb+blk].
+ * Row-OUTER / B-inner keeps each W row hot in L1 across all B tokens (W streamed
+ * ~once for the whole prefill instead of B times).  Inline sshll/smlal 32B int8
+ * dot (baseline v80, no dotprod).  Mirrors shared/riscv64 matmul_q8_tiled. ---- */
+    .globl  matmul_q8_tiled
+    .type   matmul_q8_tiled, @function
+matmul_q8_tiled:
+    stp     x19, x20, [sp, #-112]!
+    stp     x21, x22, [sp, #16]
+    stp     x23, x24, [sp, #32]
+    stp     x25, x26, [sp, #48]
+    stp     x27, x28, [sp, #64]
+    stp     x29, x30, [sp, #80]
+    mov     x19, x0                         /* W */
+    mov     x20, x1                         /* X (B*K) */
+    mov     x21, x2                         /* xs (B*nb) */
+    mov     x22, x3                         /* ws (nb) */
+    mov     x23, x4                         /* out (B*rows) */
+    mov     x24, x5                         /* K */
+    mov     x25, x6                         /* rows */
+    mov     x26, x7                         /* B */
+    lsr     x27, x24, #5                    /* nb */
+    cbz     x26, .Lqt_done
+    mov     x28, xzr                        /* row */
+.Lqt_row:
+    mov     x11, xzr                        /* b */
+.Lqt_b:
+    mov     x12, xzr                        /* blk */
+    movi    v16.2d, #0                      /* sum accumulator (v16 lane0 = s16) */
+.Lqt_blk:
+    mov     x9, x28
+    mul     x9, x9, x24
+    add     x10, x19, x9                    /* Wrow (recomputed: no call clobbers here) */
+    mov     x9, x11
+    mul     x9, x9, x24
+    add     x14, x20, x9
+    lsl     x15, x12, #5
+    add     x14, x14, x15                   /* X[b][blk] */
+    lsl     x15, x12, #5
+    add     x16, x10, x15                   /* Wrow[blk] */
+    ld1     {v0.16b, v1.16b}, [x16]
+    ld1     {v2.16b, v3.16b}, [x14]
+    sshll   v4.8h, v0.8b, #0
+    sshll2  v5.8h, v0.16b, #0
+    sshll   v6.8h, v2.8b, #0
+    sshll2  v7.8h, v2.16b, #0
+    sshll   v8.8h, v1.8b, #0
+    sshll2  v9.8h, v1.16b, #0
+    sshll   v10.8h, v3.8b, #0
+    sshll2  v11.8h, v3.16b, #0
+    movi    v12.2d, #0
+    smlal   v12.4s, v4.4h, v6.4h
+    smlal2  v12.4s, v4.8h, v6.8h
+    smlal   v12.4s, v5.4h, v7.4h
+    smlal2  v12.4s, v5.8h, v7.8h
+    smlal   v12.4s, v8.4h, v10.4h
+    smlal2  v12.4s, v8.8h, v10.8h
+    smlal   v12.4s, v9.4h, v11.4h
+    smlal2  v12.4s, v9.8h, v11.8h
+    addv    s13, v12.4s
+    fmov    w0, s13                         /* int32 block dot */
+    lsl     x15, x12, #2
+    add     x16, x22, x15
+    ldr     s1, [x16]                       /* ws[blk] */
+    madd    x15, x11, x27, x12              /* b*nb+blk */
+    lsl     x15, x15, #2
+    add     x16, x21, x15
+    ldr     s2, [x16]                       /* xs[b*nb+blk] */
+    fmul    s1, s1, s2
+    scvtf   s3, w0
+    fmul    s3, s3, s1
+    fadd    v16.4s, v16.4s, v3.4s           /* sum += dot*ws*xs (lane0) */
+    add     x12, x12, #1
+    cmp     x12, x27
+    blt     .Lqt_blk
+    madd    x15, x11, x25, x28              /* b*rows+row */
+    lsl     x15, x15, #2
+    add     x16, x23, x15
+    str     s16, [x16]
+    add     x11, x11, #1
+    cmp     x11, x26
+    blt     .Lqt_b
+    add     x28, x28, #1
+    cmp     x28, x25
+    blt     .Lqt_row
+.Lqt_done:
+    ldp     x29, x30, [sp, #80]
+    ldp     x27, x28, [sp, #64]
+    ldp     x25, x26, [sp, #48]
+    ldp     x23, x24, [sp, #32]
+    ldp     x21, x22, [sp, #16]
+    ldp     x19, x20, [sp]
+    add     sp, sp, #112
+    ret
+    .size   matmul_q8_tiled, .-matmul_q8_tiled
