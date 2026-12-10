@@ -316,6 +316,12 @@ jobs:
             --model "$MODEL" --ram "$RAM" \
             --log "build/ci-logs/samp-$SIZE.log"
 
+      - name: Network test (NET=1 on a virtio-net card, DHCP lease from QEMU, /net output)
+        if: matrix.size == '0.6b' && matrix.quant == 'q8_0'
+        run: |
+          python3 scripts/test_qemu_boot.py net --accel kvm --kernel build/asm-llm-os-net.elf \
+            --model "$MODEL" --ram "$RAM" --log "build/ci-logs/net-$SIZE.log"
+
       - name: Build the GRUB ISO and boot it
         if: matrix.size == '0.6b' && matrix.quant == 'q8_0'
         run: |

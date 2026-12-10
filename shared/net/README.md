@@ -82,3 +82,9 @@ QEMU models virtio-net (`virtio-net-pci`, and other PCI cards, with
 (`-netdev socket,udp=127.0.0.1:7001,localaddr=127.0.0.1:7002`) lets a script send raw Ethernet frames
 and check the replies, which is how ARP, ICMP and bulk transfers were checked. There is no QEMU model of
 the RTL8168 or of the Intel I2xx parts.
+
+CI boots the `NET=1` kernel in QEMU on a virtio-net card with user-mode networking and checks the lease and the
+`/net` output over serial (`scripts/test_qemu_boot.py net`). The virtio queue-size checks (a device that offers
+fewer than 16 receive or 8 transmit entries) cannot be tested: QEMU's `rx_queue_size` and `tx_queue_size` start
+at 256. They, the 64-bit BAR path (SeaBIOS puts the BARs below 4 GiB) and out-of-order transmit completion
+were checked by reading the code only.
