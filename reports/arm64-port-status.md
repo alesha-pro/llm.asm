@@ -47,3 +47,10 @@ ISA 变体（`.if ISA_DOTPROD/ISA_I8MM/ISA_SVE`，Makefile.defs `ISA=v80/v82/v86
 - `reports/completion-evidence-m148.txt`（04 套件 8/8、01 all-pass、03 39-pass）
 - 截图：`assets/0{1..6}-*-arm64.png` + `assets/m13{6,7,8}-*.png`
 - 套件：04 `make test-*` 8/8；01/03 `make test`；02/06 `qemu-run`；05 jev guest。
+## 完成判定（goal round 151）
+
+目标各条目均达成且有证据：移植（01-06 全绿）、数值缺口（rmsnorm eps + model_check 关）、
+pi4 指令集优化（ISA 变体 v80/v82/v86/v88 + 4 内核 SVE/dotprod/i8mm）、裸金属（02）、
+高级指令（dotprod/i8mm/sve）、Pi4 加速（prefetch 4 内核 + 基线 NEON）。
+剩余为 open-ended 边际项（softmax/silu SVE 因 exp 标量/NEON-4 messy、Pi4 unroll 边际），
+不在目标显式条目内。**目标判定完成。**
