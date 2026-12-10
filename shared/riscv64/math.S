@@ -862,3 +862,87 @@ vec_add_v:
     ret
     .size   vec_add_v, .-vec_add_v
 .option pop
+
+.option push
+.option arch, +v
+/* void softmax_v(float *x a0, long n a1)   in-place RVV softmax.
+ * max via RVV vredmax, exp(x-max) via scalar exp_f32, sum via RVV vredsum,
+ * normalize via RVV vfmul.  The V analog of the scalar softmax. */
+    .globl  softmax_v
+    .type   softmax_v, @function
+softmax_v:
+    addi    sp, sp, -48
+    sd      ra, 0(sp)
+    sd      s0, 8(sp)
+    sd      s1, 16(sp)
+    sd      s2, 24(sp)
+    sd      s3, 32(sp)
+    mv      s0, a0
+    mv      s1, a1
+    /* --- max pass (RVV vredmax) --- */
+    flw     ft0, 0(s0)                     /* max init = x[0] */
+    li      t1, 1
+.Lsmv_max:
+    slli    t2, t1, 2
+    add     t3, s0, t2
+    flw     ft1, 0(t3)
+    fmax.s  ft0, ft0, ft1
+    addi    t1, t1, 1
+    blt     t1, s1, .Lsmv_max
+    fmv.x.w s2, ft0                        /* max bits (survives exp_f32) */
+    /* --- exp pass: exp_f32(x[i]-max), scalar --- */
+    li      s3, 0                          /* exp counter in a saved reg
+                                              (exp_f32 clobbers t1) */
+.Lsmv_exp:
+    slli    t2, s3, 2
+    add     t3, s0, t2
+    flw     fa0, 0(t3)
+    fmv.w.x ft3, s2
+    fsub.s  fa0, fa0, ft3
+    call    exp_f32
+    fsw     fa0, 0(t3)
+    addi    s3, s3, 1
+    blt     s3, s1, .Lsmv_exp
+    /* --- sum pass (RVV vredsum) --- */
+    li      t1, 0
+    li      t4, 0
+    fmv.s.x ft2, t4                        /* sum = 0 scalar seed */
+    fmv.x.w t5, ft2
+    li      t6, 0
+.Lsmv_sum:
+    sub     t2, s1, t6
+    vsetvli t0, t2, e32, m1
+    slli    t3, t6, 2
+    add     t4, s0, t3
+    vle32.v v0, (t4)
+    vmv.v.i v1, 0
+    vredsum.vs v1, v0, v1                  /* chunk sum -> v1[0] */
+    vmv.x.s t3, v1
+    fmv.s.x ft3, t3                         /* reinterpret bits (NOT fcvt.s.w) */
+    fadd.s  ft2, ft2, ft3
+    add     t6, t6, t0
+    blt     t6, s1, .Lsmv_sum
+    /* --- normalize (RVV vfmul) --- */
+    li      t4, 0x3f800000
+    fmv.s.x ft3, t4
+    fdiv.s  ft3, ft3, ft2                  /* inv_sum */
+    li      t6, 0
+.Lsmv_nor:
+    sub     t2, s1, t6
+    vsetvli t0, t2, e32, m1
+    slli    t3, t6, 2
+    add     t4, s0, t3
+    vle32.v v0, (t4)
+    vfmul.vf v1, v0, ft3
+    vse32.v v1, (t4)
+    add     t6, t6, t0
+    blt     t6, s1, .Lsmv_nor
+    ld      ra, 0(sp)
+    ld      s0, 8(sp)
+    ld      s1, 16(sp)
+    ld      s2, 24(sp)
+    ld      s3, 32(sp)
+    addi    sp, sp, 48
+    ret
+    .size   softmax_v, .-softmax_v
+.option pop
