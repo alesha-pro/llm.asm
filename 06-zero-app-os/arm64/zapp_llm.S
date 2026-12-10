@@ -376,7 +376,11 @@ zapp_llm_init:
     mov     x8, #64
     ARENA_ALLOC x19, ST_BXB2, x23, x8
 
-    /* bq: PREFILL_B * dim * 4  (== bx size, x8) */
+    /* bq: PREFILL_B * dim * 4 -- recompute the bx size; x8 was clobbered to
+     * the 64-byte bxb2 placeholder above (Capy #10) */
+    mov     x8, x10
+    mov     x9, #PREFILL_B
+    mul     x8, x8, x9
     ARENA_ALLOC x19, ST_BQ, x23, x8
 
     /* bk, bv: PREFILL_B * kv_dim * 4 */
@@ -396,7 +400,11 @@ zapp_llm_init:
     mov     x8, #64
     ARENA_ALLOC x19, ST_BHB2, x23, x8
 
-    /* x_pack: PREFILL_B * dim * 4 (== bx size, x8) */
+    /* x_pack: PREFILL_B * dim * 4 -- recompute (x8 was the 64-byte bhb2
+     * placeholder above, Capy #10) */
+    mov     x8, x10
+    mov     x9, #PREFILL_B
+    mul     x8, x8, x9
     ARENA_ALLOC x19, ST_X_PACK, x23, x8
 
     /* q8_buf: ((ffn_dim >> 8) + 1) * BLOCK_Q8K_SIZE */
@@ -5466,7 +5474,10 @@ zapp_llm_generate_raw:
     mul     x9, x9, x11
     lsl     x9, x9, #1
     add     x9, x9, x8
-    str     x9, [sp, #240]                /* hmm: cache byte offset -- see below */
+    str     x9, [sp, #224]                /* KV cache byte offset -- Capy #12:
+                                             sp+240 holds td_base (reloaded at
+                                             .Lgr_pf_attn); this offset went there
+                                             and clobbered the live descriptor ptr */
 
     ldr     x0, [x19, #ST_K_CACHE]
     add     x0, x0, x9
