@@ -137,7 +137,7 @@ int main(int argc, char **argv) {
                             attn_vec(attn,sc,v,1,head_dim);
                             for(unsigned i=0;i<head_dim;i++) x1[i]=xr2[i]+attn[i];   /* o-proj skipped */
                             float h2[1024], y2[1024]={0}; for(unsigned i=0;i<1024;i++) y2[i]=1;
-                            rmsnorm(h2, x1, (const float*)m+lb+(dim+2*head_dim)*4, dim, 1e-5f);
+                            rmsnorm(h2, x1, (const float*)((const char*)m+lb+(dim+2*head_dim)*4), dim, 1e-5f);
                             signed char h2q[1024]; float h2s[32]; quantize_x_q8_0(h2q,h2s,h2,dim);
                             float g[4096],u[4096],gg[4096],dn[1024];   /* hidden=3072 fits 4096 */
                             matmul_q8_rowsplit(GP, h2q, h2s, g, dim, 0, hidden);
@@ -148,6 +148,8 @@ int main(int argc, char **argv) {
                             for(unsigned i=0;i<dim;i++) x1[i]+=dn[i];
                             long ftok = argmax_f32(x1, dim);
                             int lok = (q[0]!=0)&&(g[0]!=0);
+                            const float *pw = (const float*)m+lb+(dim+2*head_dim)*4;
+                            const float *base = (const float*)m+lb;
                             printf("riscv64 full-layer: q0=%f g0=%f final_tok=%ld %s\n", q[0], g[0], ftok, lok?"PASS":"FAIL");
                             ok = ok && lok;
                         }
