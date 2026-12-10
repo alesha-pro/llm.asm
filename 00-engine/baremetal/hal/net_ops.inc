@@ -52,6 +52,7 @@ net_match_pci_id:
     pop rbx
     ret
 
+%ifndef NET_SNP_DRIVER
 ; Resolve the selected controller's BAR and dispatch table before enabling it.
 net_init:
     mov rdi,[net_pci_record]
@@ -111,3 +112,5 @@ net_tx_send:                            ; rdi=src, esi=length -> eax=1 queued or
     net_dispatch NET_OPS_TX_SEND
 net_link_status:                        ; eax=1 link up or 0
     net_dispatch NET_OPS_LINK_STATUS
+
+%endif
