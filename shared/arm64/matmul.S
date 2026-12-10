@@ -576,16 +576,24 @@ matmul_q8_0_range:
     sshll   v12.8h, v3.8b, #0
     sshll2  v13.8h, v3.16b, #0
     movi    v14.2d, #0
+    movi    v16.2d, #0                /* m151: 2nd accumulator (v16 temp, dead
+                                         by the bl h2f below) -- splits the
+                                         8-deep smlal dependency chain into two
+                                         4-deep chains for A72 ILP (jpr5 il16
+                                         interleave idea, 2-way) */
     smlal   v14.4s, v4.4h, v6.4h
     smlal2  v14.4s, v4.8h, v6.8h
     smlal   v14.4s, v5.4h, v7.4h
     smlal2  v14.4s, v5.8h, v7.8h
-    smlal   v14.4s, v10.4h, v12.4h
-    smlal2  v14.4s, v10.8h, v12.8h
-    smlal   v14.4s, v11.4h, v13.4h
-    smlal2  v14.4s, v11.8h, v13.8h
+    smlal   v16.4s, v10.4h, v12.4h
+    smlal2  v16.4s, v10.8h, v12.8h
+    smlal   v16.4s, v11.4h, v13.4h
+    smlal2  v16.4s, v11.8h, v13.8h
     addv    s15, v14.4s
-    fmov    w0, s15                       /* exact int32 block dot */
+    addv    s16, v16.4s
+    fmov    w0, s15
+    fmov    w1, s16
+    add     w0, w0, w1                /* exact int32 block dot */
 .endif
 .endif
     /* ---- combined scale f = s_w[b] * s_x[b] ---- */
