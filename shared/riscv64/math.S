@@ -641,3 +641,58 @@ quantize_x_q8_0:
     addi    sp, sp, 48
     ret
     .size   quantize_x_q8_0, .-quantize_x_q8_0
+
+/* void attn_vec(float *out a0, const float *scores a1, const float *v a2,
+ *               long n a3, long dim a4)
+ * out[i] = sum_j scores[j] * v[j*dim+i]  (post-softmax attention weighting).
+ * RV64GC scalar; composes with dot_f32 + softmax for the attention head. */
+    .globl  attn_vec
+    .type   attn_vec, @function
+attn_vec:
+    addi    sp, sp, -64
+    sd      ra, 0(sp)
+    sd      s0, 8(sp)
+    sd      s1, 16(sp)
+    sd      s2, 24(sp)
+    sd      s3, 32(sp)
+    sd      s4, 40(sp)
+    sd      s5, 48(sp)
+    mv      s0, a0
+    mv      s1, a1
+    mv      s2, a2
+    mv      s3, a3
+    mv      s4, a4
+    li      s5, 0                          /* i */
+.Lav_i:
+    li      t0, 0
+    fmv.s.x ft0, t0                        /* acc = 0 */
+    li      t1, 0                          /* j */
+.Lav_j:
+    slli    t2, t1, 2
+    add     t3, s1, t2
+    flw     ft1, 0(t3)                     /* scores[j] */
+    mv      t4, s5
+    mul     t5, t1, s4
+    add     t4, t4, t5                     /* j*dim+i */
+    slli    t4, t4, 2
+    add     t4, s2, t4
+    flw     ft2, 0(t4)                     /* v[j*dim+i] */
+    fmul.s  ft3, ft1, ft2
+    fadd.s  ft0, ft0, ft3
+    addi    t1, t1, 1
+    blt     t1, s3, .Lav_j
+    slli    t5, s5, 2
+    add     t5, s0, t5
+    fsw     ft0, 0(t5)
+    addi    s5, s5, 1
+    blt     s5, s4, .Lav_i
+    ld      ra, 0(sp)
+    ld      s0, 8(sp)
+    ld      s1, 16(sp)
+    ld      s2, 24(sp)
+    ld      s3, 32(sp)
+    ld      s4, 40(sp)
+    ld      s5, 48(sp)
+    addi    sp, sp, 64
+    ret
+    .size   attn_vec, .-attn_vec
