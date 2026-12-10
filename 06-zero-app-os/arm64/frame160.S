@@ -48,6 +48,9 @@ print_eval_fault:
     mov   x29, sp
     mov   x19, x0
     mov   x20, x1
+    adrp  x0, hud_flt160               /* m141: HUD fault banner (x86 hud_flt160) */
+    add   x0, x0, :lo12:hud_flt160
+    bl    serial_write_cstr
 
     adrp  x0, s_ev_flt
     add   x0, x0, :lo12:s_ev_flt
@@ -117,6 +120,9 @@ print_eval_timeout:
     mov   x29, sp
     mov   x19, x0
     mov   x20, x1
+    adrp  x0, hud_to160                /* m141: HUD timeout banner (x86 hud_to160) */
+    add   x0, x0, :lo12:hud_to160
+    bl    serial_write_cstr
 
     adrp  x0, s_ev_to
     add   x0, x0, :lo12:s_ev_to
@@ -1131,3 +1137,20 @@ ev_line_buf:     .space 512
 ev_src_buf:      .space ASM_SRC_MAX
     .balign 8
 g_fb160_prev:    .space FB160_BYTES
+
+/* m141: frame160 HUD status messages + HUD scratch buffer (x86
+ * src/frame160.asm:876-881, kernel.asm:1212-1214,1337).  Serial-printed at the
+ * matching eval points so the ARM64 demos carry the same HUD status the x86
+ * draws on the framebuffer; hud_buf is the 256-byte HUD line scratch. */
+    .section .rodata
+    .balign 4
+hud_run160:   .asciz "RUNNING [Ring 3 | 160x120 -> 6x 960x720] | 5-primitive bare ABI | ESC/Q = abort\n"
+hud_ok160:    .asciz "FRAME160 EXIT OK -> kernel alive, shell ready\n"
+hud_abort160: .asciz "FRAME160 ABORT (ESC/Q) -> kernel alive, shell ready\n"
+hud_abi160:   .asciz "FRAME160 ABI ERR (eax not 0 or 1) -> caught, kernel alive\n"
+hud_flt160:   .asciz "FRAME160 FAULT (#PF/#UD/#DE) -> last good frame preserved, see serial!\n"
+hud_to160:    .asciz "FRAME160 TIMEOUT (>150 ms/frame) -> preempted, kernel alive!\n"
+
+    .section .bss
+    .balign 16
+hud_buf:      .space 256

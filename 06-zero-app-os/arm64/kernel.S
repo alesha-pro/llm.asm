@@ -3849,6 +3849,9 @@ full_resume:
 
 
 
+    adrp  x0, hud_ready_msg             /* m141: HUD ready banner (x86 hud_ready_msg) */
+    add   x0, x0, :lo12:hud_ready_msg
+    bl    write_cstr
     b       .m8_test                  /* m8: interactive shell (was halt) */
 .m7_asm_fail:
     adrp    x0, msg_m7_asm_fail
@@ -5829,6 +5832,10 @@ msg_el0_ok:   .asciz "EL0 sandbox run OK (user svc #0 -> el0_exit -> resume)\n"
 msg_fault:    .asciz "user data abort, FAR="
 msg_fault_nl: .asciz "\n"
 msg_recovery: .asciz "trap-recovery OK (user fault unwound to kernel)\n"
+/* m141: HUD ready/run banners (x86 kernel.asm:1212-1214). */
+hud_ready_msg: .asciz "ZERO-APP OS [Stage 1] | Ring 3 Sandbox + APIC 1kHz + uasm | 1024x768x32 | READY\n"
+hud_run_pfx:   .asciz "RUNNING [Ring 3]: "
+hud_run_sfx:   .asciz "  |  ESC = abort  |  5-primitive bare ABI (0 widgets)\n"
 msg_full_ok:   .asciz "full-user-mode OK (user ran with stack, write verified)\n"
 msg_full_fail: .asciz "full-user-mode FAIL (stack write mismatch)\n"
 msg_m7_ok:        .asciz "sandbox frame160 mandelbrot OK (uasm e2e)\n"
