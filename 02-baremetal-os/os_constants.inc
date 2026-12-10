@@ -63,7 +63,7 @@
 %define FB_GRID_W           (VGA_COLS * 8)  ; 640 px at scale 1
 %define FB_GRID_H           (VGA_ROWS * 16) ; 400 px at scale 1
 %define FB_MAX_SCALE        2               ; bounds full-redraw cost on 4K panels
-%define FB_MAP_LIMIT        0x100000000     ; boot.asm identity-maps 0..4 GiB
+%define FB_MB1_LIMIT        0x100000000     ; legacy framebuffer limit
 %define FB_BLANK_CELL       0x0720          ; space on black: a cleared framebuffer
 
 ; VGA Color Attributes (bg<<4 | fg)

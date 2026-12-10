@@ -1,5 +1,5 @@
 ; ============================================================================
-; os/fbcon.asm — Linear framebuffer text console (UEFI GOP via GRUB Multiboot 1)
+; os/fbcon.asm — Linear framebuffer text console (native UEFI or GRUB)
 ;
 ; GRUB on UEFI has no VGA text mode, so the 80x25 console at 0xB8000 shows
 ; nothing. The Multiboot header asks for EGA text first; GRUB-EFI then falls
@@ -12,9 +12,11 @@
 ; ============================================================================
 
 %include "os_constants.inc"
+%include "uefi_handoff.inc"
 
 extern g_mb_magic
 extern g_mb_info
+extern g_boot_path
 extern g_vga_base
 
 global fb_init
@@ -25,7 +27,7 @@ global g_fb_on
 section .text
 
 ; void fb_init(void)
-; Enables framebuffer mode if GRUB passed a usable framebuffer. Preserves
+; Enables framebuffer mode if the loader passed a usable framebuffer. Preserves
 ; callee-saved registers (SysV).
 fb_init:
     push    rbx
@@ -59,11 +61,11 @@ fb_init:
     cmp     r9d, FB_GRID_H
     jb      .done
     mov     eax, r8d                    ; pitch must hold a full row of pixels
-    imul    eax, [rel fb_bpp_bytes]
-    cmp     r10d, eax
+    mov     ecx, [rel fb_bpp_bytes]
+    imul    rax, rcx
+    cmp     r10, rax
     jb      .done
 
-    ; Framebuffer must sit inside the 0..4 GiB identity map built in boot.asm
     mov     rdi, [rsi + MBI_FB_ADDR]
     test    rdi, rdi
     jz      .done
@@ -72,9 +74,13 @@ fb_init:
     mov     rbx, rax
     add     rax, rdi
     jc      .done
-    mov     rdx, FB_MAP_LIMIT
+    ; Native UEFI leaves the flag set only after mapping the full span.
+    cmp     dword [rel g_boot_path], BOOT_PATH_UEFI
+    je      .mapped
+    mov     rdx, FB_MB1_LIMIT
     cmp     rax, rdx
     ja      .done
+.mapped:
 
     ; scale = min(width / 640, height / 400), clamped to 1..FB_MAX_SCALE
     xor     edx, edx

@@ -8,7 +8,7 @@
 ;      for Local APIC MMIO), enables PAE + EFER.LME + CR0.PG, loads 64-bit GDT,
 ;      and far-jumps to 64-bit Long Mode.
 ;   2b. UEFI path: BOOTX64.EFI (uefi_loader.asm) enters uefi_entry64 already in
-;      long mode; it builds the same identity map and joins at long_mode_start.
+;      long mode; it adds the optional GOP framebuffer to the identity map.
 ;   3. 64-bit long_mode_start records initial RDTSC, installs minimal exception
 ;      IDT, verifies CPUID (AVX2+FMA+F16C, or AVX+SSSE3+SSE4.1 with AVX1=1), enables SSE/AVX/OSXSAVE/XCR0=7/MXCSR, and
 ;      enters kernel_main.
@@ -236,7 +236,7 @@ long_mode_start:
 ; In:  64-bit long mode, firmware page tables/GDT, interrupts in any state,
 ;      RDI = handoff struct (uefi_handoff.inc, below 4 GiB).
 ; Out: same machine state as the Multiboot path at long_mode_start: our own
-;      16 GiB identity map, our GDT, zeroed .bss, g_mb_magic/g_mb_info pointing
+;      16 GiB RAM map plus GOP, our GDT, zeroed .bss, g_mb_magic/g_mb_info pointing
 ;      at the loader-synthesized MB1 info block, plus the 64-bit model
 ;      base/size in g_uefi_model_base/size.
 ; The firmware stack is abandoned; no stack is used before bsp_stack_top.
@@ -281,8 +281,9 @@ uefi_entry64:
     mov     [rel g_uefi_rsdp], rax
     mov     dword [rel g_boot_path], BOOT_PATH_UEFI
 
-    ; Build the same 16 GiB identity map as the 32-bit path
+    ; Build the same RAM map as the 32-bit path, plus the GOP framebuffer
     call    build_identity_map64
+    call    map_uefi_framebuffer
 
     ; Drop firmware global TLB entries (CR4.PGE off), then switch CR3
     mov     rax, cr4
@@ -346,6 +347,88 @@ build_identity_map64:
     inc     ecx
     cmp     ecx, 8192
     jb      .pd
+    ret
+
+; Identity-map only the 2 MiB pages touched by the framebuffer. Reject a
+; span we cannot map by clearing the flag in the loader-owned MB1 block.
+map_uefi_framebuffer:
+    mov     esi, [rel g_mb_info]
+    test    dword [rsi + MBI_FLAGS], MBI_FLAG_FRAMEBUFFER
+    jz      .done
+    mov     r8, [rsi + MBI_FB_ADDR]
+    test    r8, r8
+    jz      .reject
+    mov     eax, [rsi + MBI_FB_PITCH]
+    mov     r9d, [rsi + MBI_FB_HEIGHT]
+    imul    r9, rax
+    test    r9, r9
+    jz      .reject
+    cmp     r9, UEFI_FB_MAX_SPAN
+    ja      .reject
+    add     r9, r8
+    jc      .reject
+    dec     r9                         ; inclusive last byte
+
+    ; The identity address must fit both the CPU's physical address width
+    ; and the lower canonical half of our four-level page tables.
+    push    rbx
+    mov     eax, 0x80000000
+    cpuid
+    mov     ecx, 36                     ; fallback when the width leaf is absent
+    cmp     eax, 0x80000008
+    jb      .have_width
+    mov     eax, 0x80000008
+    cpuid
+    movzx   ecx, al
+.have_width:
+    pop     rbx
+    mov     eax, 47
+    cmp     ecx, eax
+    cmova   ecx, eax
+    mov     rax, r9
+    shr     rax, cl
+    jnz     .reject
+
+    and     r8, -0x200000
+    and     r9, -0x200000
+    lea     rdi, [rel fb_pdpts]
+    lea     r10, [rel fb_pds]
+    lea     r11, [rel pml4_table]
+.page:
+    mov     rax, r8
+    shr     rax, 39
+    mov     rdx, [r11 + rax * 8]
+    test    rdx, rdx
+    jnz     .have_pdpt
+    lea     rdx, [rdi + 3]
+    mov     [r11 + rax * 8], rdx
+    add     rdi, 4096
+.have_pdpt:
+    and     rdx, -4096
+    mov     rax, r8
+    shr     rax, 30
+    and     eax, 511
+    mov     rcx, [rdx + rax * 8]
+    test    rcx, rcx
+    jnz     .have_pd
+    lea     rcx, [r10 + 3]
+    mov     [rdx + rax * 8], rcx
+    add     r10, 4096
+.have_pd:
+    and     rcx, -4096
+    mov     eax, r8d
+    shr     eax, 21
+    and     eax, 511
+    lea     rdx, [r8 + 0x9B]             ; same UC flags as the APIC MMIO pages
+    mov     [rcx + rax * 8], rdx
+    cmp     r8, r9
+    je      .done
+    add     r8, 0x200000
+    jmp     .page
+
+.reject:
+    and     dword [rsi + MBI_FLAGS], ~MBI_FLAG_FRAMEBUFFER
+.done:
     ret
 
 ; ----------------------------------------------------------------------------
@@ -665,6 +748,12 @@ alignb 4096
 pml4_table:     resb 4096
 pdpt_table:     resb 4096
 pd_tables:      resb 16 * 4096           ; 16 x 512 x 2 MiB = 16 GiB identity map
+; The bounded GOP span can cross at most one 1 GiB or 512 GiB boundary.
+%if UEFI_FB_MAX_SPAN > (1 << 30)
+    %error "UEFI framebuffer span needs more page directories"
+%endif
+fb_pdpts:       resb 2 * 4096
+fb_pds:         resb 2 * 4096
 
 alignb 16
 idt64:          resb 32 * 16

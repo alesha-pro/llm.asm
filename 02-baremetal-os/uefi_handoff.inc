@@ -9,9 +9,8 @@
 ;   uefi_entry64 in 64-bit long mode with RDI = handoff struct (< 4 GiB).
 ;
 ; The handoff region also contains a synthesized Multiboot-1-format info block
-; (cmdline + memory map converted from the final UEFI map) so that the
-; existing kernel code paths (parse_cmdline, mem_init, highmem_test) run
-; unchanged. The MB1 module fields are NOT used: the model base/size are
+; (cmdline, memory map converted from the final UEFI map, and optional GOP
+; framebuffer). The MB1 module fields are NOT used: the model base/size are
 ; passed as full 64-bit values in the handoff struct.
 ; ============================================================================
 
@@ -54,6 +53,7 @@
 
 ; --- Physical address policy (must match boot.asm identity map + mem_init) ---
 %define UEFI_MAP_LIMIT          0x400000000         ; 16 GiB identity-mapped by boot.asm
+%define UEFI_FB_MAX_SPAN        (128 << 20)         ; pitch * height, enough for 8K UHD
 %define UEFI_HEAP_FLOOR         0x00200000          ; mem_init minimum heap floor
 %define UEFI_HEAP_MIN           0x01000000          ; mem_init requires >= 16 MiB region
 

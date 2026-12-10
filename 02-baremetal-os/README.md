@@ -116,6 +116,16 @@ qemu-system-x86_64 -enable-kvm -cpu host -m 2G -smp 16 \
 
 UEFI has no VGA text mode. On a UEFI boot GRUB hands the kernel the firmware's GOP framebuffer (`gfxpayload=keep`), and `fbcon.asm` draws the same 80x25 colour console on it: 8x16 cells from the public-domain font8x8 glyphs, scaled 2x on screens of at least 1280x800, centred. 24 and 32 bpp direct-RGB modes below 4 GiB are supported. Other modes, or no framebuffer, fall back to the serial console. BIOS boots are unchanged and keep real VGA text mode. To see the screen under OVMF, drop `-nographic` and add `-serial stdio`. On a UEFI board the firmware's USB-to-PS/2 emulation is usually off, so the kernel drives a USB keyboard on an xHCI controller itself (`shared/usb/usb2ps2.asm` on top of `shared/usb/xhci.asm`: boot-protocol keyboards, no hubs, devices present at boot) and feeds the same scancode path as the i8042. A PS/2 keyboard and COM1 serial work as before; a board with no COM1 is handled.
 
+The native `BOOTX64.EFI` loader built by `scripts/mkuefi.sh` passes the active
+32 bpp RGB or BGR GOP mode to the kernel. The kernel maps only the 2 MiB pages
+covering the framebuffer, including addresses above 16 GiB. The framebuffer
+span (`pitch * height`) must fit in 128 MiB and within the CPU's physical
+address range and the kernel's identity address space. The serial console
+works even when GOP is unavailable or the mode is unsupported.
+
+The native loader accepts Qwen3 `.asmbin` v1, v2, and v4. Use a Q4-capable
+kernel for v4. The native loader does not support Qwen3.5 v3.
+
 ### Option C: Deploying on Proxmox VE (0 GB Disk VM)
 
 Because the entire OS and model live inside the ISO and run out of RAM, the VM needs **zero hard disks**.

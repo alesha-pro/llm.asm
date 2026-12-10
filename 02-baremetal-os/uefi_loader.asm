@@ -24,7 +24,7 @@
 ;      the ctx length the kernel will use, and check them against the UEFI
 ;      memory map BEFORE allocating and AGAIN after allocating the weights
 ;   5. AllocatePages (below the kernel's 16 GiB identity map) and read chunks
-;   6. Final memory map -> ExitBootServices -> convert map to MB1 format
+;   6. Save active GOP mode, get final memory map, and exit boot services
 ;   7. Jump to uefi_entry64 with RDI = handoff
 ;
 ; ABI: UEFI x64 (Microsoft): RCX, RDX, R8, R9, stack; 32 B shadow space,
@@ -54,6 +54,7 @@ default rel
 %define BS_EXIT_BOOT_SERVICES   232
 %define BS_STALL                248
 %define BS_SET_WATCHDOG         256
+%define BS_LOCATE_PROTOCOL      320
 %define LI_DEVICE_HANDLE        24
 %define SFS_OPEN_VOLUME         8
 %define FILE_OPEN               8
@@ -64,6 +65,17 @@ default rel
 %define MD_TYPE                 0
 %define MD_PHYS_START           8
 %define MD_NUM_PAGES            24
+%define GOP_MODE                24
+%define GOP_MODE_INFO           8
+%define GOP_MODE_INFO_SIZE      16
+%define GOP_FRAMEBUFFER_BASE    24
+%define GOP_FRAMEBUFFER_SIZE    32
+%define GOP_INFO_WIDTH          4
+%define GOP_INFO_HEIGHT         8
+%define GOP_INFO_FORMAT         12
+%define GOP_INFO_SCANLINE       32
+%define GOP_INFO_SIZE           36
+%define GOP_PIXEL_BGR           1         ; the two standard 32-bit layouts are RGB=0, BGR=1
 
 %define ALLOC_ANY               0
 %define ALLOC_MAX_ADDRESS       1
@@ -362,7 +374,8 @@ efi_main:
     call    print_hex
     PRINT   s_crlf
 
-    ; ---- 6. ExitBootServices (retry on stale map key) ----------------------
+    ; ---- 6. GOP and ExitBootServices (retry on stale map key) --------------
+    call    fill_gop
     call    get_mmap
     DIE_IF_ERR s_e_mmap
     mov     r12d, 8
@@ -824,6 +837,8 @@ validate_header:
     cmp     eax, ASMBIN_VERSION
     je      .ver_ok
     cmp     eax, ASMBIN_VERSION_V2
+    je      .ver_ok
+    cmp     eax, ASMBIN_VERSION_V4
     jne     .bad
 .ver_ok:
     ; Header file_size must equal the concatenated chunks (catches a missing
@@ -1066,6 +1081,73 @@ fill_handoff:
     mov     [rcx + MBI_CMDLINE], eax
     lea     rax, [rdx + HO_OFF_MB_MMAP]
     mov     [rcx + MBI_MMAP_ADDR], eax
+    ret
+
+; Copy the active direct-color GOP mode into the synthesized MB1 block.
+fill_gop:
+    sub     rsp, 0x28
+    lea     rcx, [rel guid_gop]
+    xor     edx, edx
+    lea     r8, [rsp + 0x20]
+    mov     qword [r8], 0
+    mov     rax, [rel g_bs]
+    call    [rax + BS_LOCATE_PROTOCOL]
+    test    rax, rax
+    js      .done
+    mov     r8, [rsp + 0x20]
+    test    r8, r8
+    jz      .done
+    mov     r8, [r8 + GOP_MODE]
+    test    r8, r8
+    jz      .done
+    cmp     qword [r8 + GOP_MODE_INFO_SIZE], GOP_INFO_SIZE
+    jb      .done
+    mov     r9, [r8 + GOP_MODE_INFO]
+    test    r9, r9
+    jz      .done
+    mov     r10d, [r9 + GOP_INFO_FORMAT]
+    cmp     r10d, GOP_PIXEL_BGR        ; bitmask and BLT-only modes fall back to serial
+    ja      .done
+
+    mov     edx, [r9 + GOP_INFO_WIDTH]
+    mov     ecx, [r9 + GOP_INFO_HEIGHT]
+    cmp     edx, FB_GRID_W
+    jb      .done
+    cmp     ecx, FB_GRID_H
+    jb      .done
+    mov     eax, [r9 + GOP_INFO_SCANLINE]
+    cmp     eax, edx
+    jb      .done
+    cmp     eax, 0x3FFFFFFF            ; pitch must fit the 32-bit MB1 field
+    ja      .done
+    shl     eax, 2
+    mov     r11d, eax
+    imul    r11, rcx
+    cmp     r11, [r8 + GOP_FRAMEBUFFER_SIZE]
+    ja      .done
+    mov     r8, [r8 + GOP_FRAMEBUFFER_BASE]
+    test    r8, r8
+    jz      .done
+
+    mov     r9, [rel g_handoff]
+    add     r9, HO_OFF_MBI
+    mov     [r9 + MBI_FB_ADDR], r8
+    mov     [r9 + MBI_FB_PITCH], eax
+    mov     [r9 + MBI_FB_WIDTH], edx
+    mov     [r9 + MBI_FB_HEIGHT], ecx
+    mov     byte [r9 + MBI_FB_BPP], 32
+    mov     byte [r9 + MBI_FB_TYPE], MBI_FB_TYPE_RGB
+    shl     r10d, 4                    ; red at bit 0 (RGB) or bit 16 (BGR)
+    mov     [r9 + MBI_FB_RED_POS], r10b
+    xor     r10b, 16
+    mov     [r9 + MBI_FB_BLUE_POS], r10b
+    mov     byte [r9 + MBI_FB_GREEN_POS], 8
+    mov     byte [r9 + MBI_FB_RED_SIZE], 8
+    mov     byte [r9 + MBI_FB_GREEN_SIZE], 8
+    mov     byte [r9 + MBI_FB_BLUE_SIZE], 8
+    or      dword [r9 + MBI_FLAGS], MBI_FLAG_FRAMEBUFFER
+.done:
+    add     rsp, 0x28
     ret
 
 ; ----------------------------------------------------------------------------
@@ -1465,6 +1547,10 @@ guid_acpi20:        dd 0x8868E871
 guid_acpi10:        dd 0xEB9D2D30
                     dw 0x2D88, 0x11D3
                     db 0x9A, 0x16, 0x00, 0x90, 0x27, 0x3F, 0xC1, 0x4D
+
+guid_gop:           dd 0x9042A9DE
+                    dw 0x23DC, 0x4A38
+                    db 0x96, 0xFB, 0x7A, 0xDE, 0xD0, 0x80, 0x51, 0x6A
 
 hexdigits:          db '0123456789ABCDEF'
 
