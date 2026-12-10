@@ -61,3 +61,23 @@ rmsnorm:
     blt     t1, a3, .Lrn_sc
     ret
     .size   rmsnorm, .-rmsnorm
+
+/* int dot_q8(const int8_t *a a0, const int8_t *b a1, long n a2)
+ * sum(a[i]*b[i]) as int32 -- the int8 matmul primitive.  RV64GC scalar. */
+    .globl  dot_q8
+    .type   dot_q8, @function
+dot_q8:
+    li      t1, 0                 /* i */
+    li      t2, 0                 /* sum */
+.Ld8_lp:
+    add     t3, a0, t1
+    add     t4, a1, t1
+    lb      a4, 0(t3)
+    lb      a5, 0(t4)
+    mul     a4, a4, a5            /* signed byte product */
+    add     t2, t2, a4
+    addi    t1, t1, 1
+    blt     t1, a2, .Ld8_lp
+    mv      a0, t2
+    ret
+    .size   dot_q8, .-dot_q8
