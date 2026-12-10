@@ -13,7 +13,7 @@ GGUF ?=
 ISO_OUT ?= build/llm-asm-$(TARGET).iso
 NVIDIA ?= build/open-gpu-kernel-modules-610.43.02
 
-.PHONY: all qwen35-efi iso media boot verify test-net clean fuzz fuzz-replay bmb-media bmb-blobs-test bmb bmb-audit netprobe bmnet bmload
+.PHONY: all qwen35-efi iso media boot verify test-net clean fuzz fuzz-replay bmb-media bmb-blobs-test bmb bmb-audit netprobe bmnet bmload ehsim m3blob m3sim m3hw
 
 all: build/BOOTX64.EFI build/libgpu.so
 
@@ -279,3 +279,81 @@ fuzz: build/fuzz_http build/fuzz_json build/fuzz_dhcp
 clean:
 	rm -rf build
 	$(MAKE) -C qwen35 clean
+
+# QEMU proof of the GB20x engine HAL (tests/eh_sim.asm, SIM only, edu device)
+ehsim: build/ehsim/boot.iso
+
+build/ehsim/BOOTX64.EFI: tests/eh_sim.asm tests/eh_simgpu.inc efi_header.inc drivers/nvidia_gb20x/gb20x_eh.inc drivers/nvidia_ga10x/r610_rpc.asm
+	mkdir -p $(@D)
+	nasm -Werror -f bin $< -o $@
+
+# M3 engine blob (m3/): unmodified dense engine (SASS_SM120) linked
+# position-independent with m3/bm_dense_main.asm on the GB20x engine HAL.
+M3B := build/m3blob
+M3_DENSE := ../kernels/sm86/dense
+M3_SHARED := ../../shared
+M3_NASM := nasm -Werror -f elf64 -DSASS_SM120 -I$(M3_DENSE)/ -I$(M3_SHARED)/ -I../runtime/http-server/ -Im3/
+ifeq ($(shell uname -s),Linux)
+M3_LD ?= ld
+M3_OBJCOPY ?= objcopy
+M3_NM ?= nm
+M3_SHA256 ?= sha256sum
+else
+M3_DOCKER ?= docker run --rm -v $(HOME):$(HOME) -w $(CURDIR) llmasm-audit
+M3_LD ?= $(M3_DOCKER) x86_64-linux-gnu-ld
+M3_OBJCOPY ?= $(M3_DOCKER) x86_64-linux-gnu-objcopy
+M3_NM ?= $(M3_DOCKER) x86_64-linux-gnu-nm
+M3_SHA256 ?= shasum -a 256
+endif
+M3_ENGINE := sampling nvrm kernels_sm86 gguf_loader tokenizer_gguf gpu_model
+M3_SHARED_OBJS := syscalls tokenizer pretok math
+M3_WEAK := gpu_init gpu_alloc gpu_submit_compute gpu_submit_copy gpu_wait_u64 gpu_dma_copy
+
+m3blob: $(M3B)/m3_blob.bin
+
+$(M3B)/%.o: $(M3_DENSE)/%.asm m3/bm_syscall.mac
+	mkdir -p $(@D)
+	$(M3_NASM) -P m3/bm_syscall.mac $< -o $@
+$(M3B)/%.o: $(M3_SHARED)/%.asm m3/bm_syscall.mac
+	mkdir -p $(@D)
+	$(M3_NASM) -P m3/bm_syscall.mac $< -o $@
+$(M3B)/bm_dense_main.o: m3/bm_dense_main.asm m3/m3_env.inc
+	mkdir -p $(@D)
+	$(M3_NASM) $< -o $@
+$(M3B)/nvrm_weak.o: $(M3B)/nvrm.o
+	$(M3_OBJCOPY) $(addprefix -W ,$(M3_WEAK)) $< $@
+
+M3_OBJS := $(M3B)/bm_dense_main.o $(M3B)/nvrm_weak.o $(addprefix $(M3B)/,$(addsuffix .o,$(filter-out nvrm,$(M3_ENGINE)) $(M3_SHARED_OBJS)))
+
+$(M3B)/m3_blob.elf: $(M3_OBJS)
+	$(M3_LD) -static -nostdlib -q -z noexecstack -z max-page-size=4096 \
+		-e bm_dense_entry -o $@ $(M3_OBJS)
+
+$(M3B)/m3_blob.bin: $(M3B)/m3_blob.elf m3/m3_blob.py
+	python3 m3/m3_blob.py $< $@
+	$(M3_OBJCOPY) -O binary -j .rodata $(M3B)/kernels_sm86.o $(M3B)/kernels_rodata.bin
+	$(M3_SHA256) $(M3B)/kernels_rodata.bin | sed 's#  .*# kernels_sm86.o .rodata#'
+
+# M3 in QEMU (tests/m3_sim.inc, SIM only)
+M3SIM_SERVER ?= 10.0.2.2:8472
+m3sim: m3blob
+	$(MAKE) bmload BMLOAD_TAG=-m3sim BMLOAD_SERVER=$(M3SIM_SERVER) BMLOAD_FILES=$(HOME)/models/Qwen3-0.6B-Q8_0.gguf \
+		BMLOAD_DEFS="-DBM_M3SIM -DWD_RUN_S=1800"
+build/bmload-m3sim/BOOTX64.EFI: $(M3B)/m3_blob.bin tests/m3_sim.inc tests/eh_simgpu.inc drivers/nvidia_gb20x/gb20x_eh.inc drivers/nvidia_gb20x/gb20x_m3.inc m3/m3_env.inc
+
+# M3 hardware image: BM-B S9 + GB20x HAL + dense engine + OpenAI HTTP API
+M3HW_SERVER ?= 10.0.2.2:8471
+M3HW_SERVE_S ?= 1800
+M3HW_MODEL ?= $(HOME)/models/Qwen3-0.6B-Q8_0.gguf
+m3hw: m3blob
+	grep -q bm_engine_fetch drivers/nvidia_gb20x/bmb.asm || { echo 'm3hw: bmb.asm missing engine hook'; exit 1; }
+	$(MAKE) build/bmload-m3hw/manifest.inc BMLOAD_TAG=-m3hw BMLOAD_SERVER=$(M3HW_SERVER) \
+		BMLOAD_FILES=$(M3HW_MODEL)
+	rm -f build/bmb-610-s9-m3hw/BOOTX64.EFI
+	$(MAKE) bmb BMB_STEP=9 BMB_FW=610 BMB_TAG=-m3hw BMB_DEFS="-DBMB_ENGINE -DM3_SERVE_S=$(M3HW_SERVE_S) -Ibuild/bmload-m3hw/"
+	python3 tests/bmb_audit.py 9 build/bmb-610-s9-m3hw/BOOTX64.EFI --engine build/bmload-m3hw --serve-s $(M3HW_SERVE_S)
+	mmd -i build/bmb-610-s9-m3hw/optical/esp.img ::/EFI/NET
+	mcopy -i build/bmb-610-s9-m3hw/optical/esp.img $(IPXE_EFI) ::/EFI/NET/IPXE.EFI
+	rm -f build/bmb-610-s9-m3hw/bmb.iso build/bmb-610-s9-m3hw/bmb.img
+	$(MAKE) bmb BMB_STEP=9 BMB_FW=610 BMB_TAG=-m3hw BMB_DEFS="-DBMB_ENGINE -DM3_SERVE_S=$(M3HW_SERVE_S) -Ibuild/bmload-m3hw/"
+	$(M3_SHA256) build/bmb-610-s9-m3hw/BOOTX64.EFI build/bmb-610-s9-m3hw/bmb.iso $(IPXE_EFI)

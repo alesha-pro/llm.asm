@@ -110,6 +110,11 @@
 %error "BMB_DUMP is a QEMU test seam and needs BMB_SIM"
 %endif
 %endif
+%ifdef BMB_ENGINE
+%if BMB_STEP != 9
+%error "BMB_ENGINE (M3, gb20x_m3_bmb.inc) is an S9 image"
+%endif
+%endif
 
 %include "drivers/nvidia_gb20x/bmb_version.inc"
 %define GUEST 1
@@ -384,6 +389,11 @@ run:
     call b0_preflight
     test eax,eax
     jz x0
+%ifdef BMB_ENGINE
+    call bm_engine_fetch                ; M3: model into RAM while the console works
+    test eax,eax
+    jz x0                               ; no model: stop before any GPU step
+%endif
 %ifdef BMB_PROBE
     call probe_key
 %elifdef BMB_LOG
@@ -2936,6 +2946,9 @@ x0:
     jne x1                              ; silent X2: exit screen, then the reset
 %endif
 %endif
+%ifdef BMB_ENGINE
+    call m3b_net_stop                   ; SNP Shutdown/Stop if M3 started it (x1 too)
+%endif
 %ifdef BMB_SIM
 %if BMB_STEP >= 7
     call sim_trace_report
@@ -2971,6 +2984,9 @@ x0:
 ; X1: FSP has acted. Never free memory the GPU may still DMA to. Hold for
 ; capture, then a cold platform reset.
 x1:
+%ifdef BMB_ENGINE
+    call m3b_net_stop
+%endif
 %ifdef BMB_QUIET
     cmp byte [quiet],0
     je .loud
@@ -3503,6 +3519,9 @@ print_flush:
 %endif
 %include "drivers/nvidia_ga10x/r610_rpc.asm"
 %include "drivers/nvidia_ga10x/radix3.asm"
+%ifdef BMB_ENGINE
+%include "drivers/nvidia_gb20x/gb20x_m3_bmb.inc"   ; M3: net, loader, engine HAL, blob loader
+%endif
 
 ; Allowed BAR0 writes for this step (section 2.1). In .text, so read-only
 ; at run time; sorted by offset. dd offset, dd value, dd flags (ALLOW_ANY = any
@@ -3895,6 +3914,9 @@ BMB_RM_DATA
 %if BMB_STEP >= 9
 BMB_M2_DATA
 %endif
+%ifdef BMB_ENGINE
+M3B_DATA
+%endif
 align 512, db 0
 data_end:
 absolute data_end
@@ -4026,5 +4048,8 @@ BMB_M2_BSS
 %imacro reserve_align 1
     resb (-($-image)) & (%1-1)
 %endmacro
+%ifdef BMB_ENGINE
+M3B_BSS
+%endif
 reserve_align 4096
 virtual_end:
