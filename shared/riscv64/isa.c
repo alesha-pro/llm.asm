@@ -18,3 +18,22 @@ int riscv_has_v(void) {
     g_has_v = (r == 0) && ((p.value & (1L << 2)) != 0);   /* RISCV_HWPROBE_IMA_V */
     return g_has_v;
 }
+
+/* ---- runtime dispatch wrappers: pick the RVV kernel when g_has_v, else the
+ * scalar one.  The forward/inference call these instead of a fixed variant. ---- */
+extern float dot_f32(const float *, const float *, long);
+extern float dot_f32_v(const float *, const float *, long);
+extern void  rmsnorm(float *, const float *, const float *, long, float);
+extern void  rmsnorm_v(float *, const float *, const float *, long, float);
+extern void  vec_add(float *, const float *, const float *, long);
+extern void  vec_add_v(float *, const float *, const float *, long);
+
+float dot_f32_auto(const float *a, const float *b, long n) {
+    return g_has_v ? dot_f32_v(a, b, n) : dot_f32(a, b, n);
+}
+void rmsnorm_auto(float *o, const float *x, const float *w, long n, float eps) {
+    if (g_has_v) rmsnorm_v(o, x, w, n, eps); else rmsnorm(o, x, w, n, eps);
+}
+void vec_add_auto(float *o, const float *a, const float *b, long n) {
+    if (g_has_v) vec_add_v(o, a, b, n); else vec_add(o, a, b, n);
+}

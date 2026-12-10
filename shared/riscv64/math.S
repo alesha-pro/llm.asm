@@ -184,7 +184,7 @@ dot_f32_v:
     bnez    a2, .Ldv_lp
     vmv.v.i v3, 0
     vfredusum.vs v0, v2, v3                /* gas: dest is a vector reg; v0[0]=sum+v3[0] */
-    vfmv.f.s ft0, v0                       /* extract lane0 -> return */
+    vfmv.f.s fa0, v0                       /* return in fa0(f10), the float-return reg */
     ret
     .option pop
     .size   dot_f32_v, .-dot_f32_v
