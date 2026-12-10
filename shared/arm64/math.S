@@ -473,13 +473,17 @@ rmsnorm_avx2:
      * reduces the squares; inv = 1/sqrt(mean+eps); pass 2 writes out = w*x*inv.
      * Only caller-saved z0-z3/x16 are touched (v8 still saved by the prologue). */
     cntw     x16
-    lsl      x16, x16, #2                /* x16 = VL bytes */
+    lsr      x16, x16, #2                /* x16 = VL ELEMENTS (Capy #6: whilelt
+                                           p1.s increments 1/lane, so walk by
+                                           element index, not bytes) */
+    lsr      x3, x2, #2                  /* x3 = n element count (was byte end) */
+    mov      x4, xzr                     /* element index */
     mov      z1.s, #0
 .Lrnv_ss:
     cmp      x4, x3
     b.hs     .Lrnv_red
     whilelt  p1.s, x4, x3
-    ld1w     z0.s, p1/z, [x4]
+    ld1w     z0.s, p1/z, [x20, x4, lsl #2]
     fmla     z1.s, p1/m, z0.s, z0.s
     add      x4, x4, x16
     b        .Lrnv_ss
@@ -499,21 +503,17 @@ rmsnorm_avx2:
     dup      z2.s, w8                     /* SVE broadcast: inv to ALL z2.s lanes
                                              (NEON v2.4s only fills 128 bits, zeroing
                                              the upper z2 at VL>128 -- Capy #5) */
-    mov      x4, x20
-    mov      x5, x19
-    mov      x6, x21
+    mov      x4, xzr                     /* element index for pass 2 */
 .Lrnv_sc:
     cmp      x4, x3
     b.hs     .Lrn_done
     whilelt  p1.s, x4, x3
-    ld1w     z0.s, p1/z, [x4]
-    ld1w     z3.s, p1/z, [x6]
+    ld1w     z0.s, p1/z, [x20, x4, lsl #2]
+    ld1w     z3.s, p1/z, [x21, x4, lsl #2]
     fmul     z0.s, z0.s, z2.s
     fmul     z0.s, z0.s, z3.s
-    st1w     z0.s, p1, [x5]
+    st1w     z0.s, p1, [x19, x4, lsl #2]
     add      x4, x4, x16
-    add      x5, x5, x16
-    add      x6, x6, x16
     b        .Lrnv_sc
 .else
     movi    v1.2d, #0
