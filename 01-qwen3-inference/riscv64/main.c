@@ -135,7 +135,15 @@ int main(int argc, char **argv) {
                             matmul_q8_rowsplit(VP, xq2, xs2, v, dim, 0, head_dim);
                             float sc[1]; sc[0]=dot_f32(q,k,head_dim); softmax_auto(sc,1);
                             attn_vec(attn,sc,v,1,head_dim);
-                            for(unsigned i=0;i<head_dim;i++) x1[i]=xr2[i]+attn[i];   /* o-proj skipped */
+                            /* o-proj: pad attn (head_dim) to n_heads*head_dim so the
+                             * o_proj row stride matches, matmul -> o (dim), residual */
+                            unsigned long qdim = (unsigned long)n_heads*head_dim;
+                            float attn_pad[2048]; for(unsigned long i=0;i<qdim;i++) attn_pad[i]=(i<head_dim)?attn[i]:0;
+                            signed char aq[2048]; float as[64];
+                            quantize_x_q8_0(aq, as, attn_pad, qdim);
+                            float o[1024];
+                            matmul_q8_rowsplit(OP, aq, as, o, qdim, 0, dim);
+                            for(unsigned i=0;i<dim;i++) x1[i]=xr2[i]+o[i];
                             float h2[1024], y2[1024]={0}; for(unsigned i=0;i<1024;i++) y2[i]=1;
                             rmsnorm(h2, x1, (const float*)((const char*)m+lb+(dim+2*head_dim)*4), dim, 1e-5f);
                             signed char h2q[1024]; float h2s[32]; quantize_x_q8_0(h2q,h2s,h2,dim);
