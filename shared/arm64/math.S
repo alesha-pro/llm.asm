@@ -496,7 +496,9 @@ rmsnorm_avx2:
     fmov     s0, #1.0
     fdiv     s1, s0, s1                  /* inv_rms */
     fmov     w8, s1                       /* inv bits -> w8 */
-    dup      v2.4s, w8                    /* broadcast inv to all lanes (v2==z2) */
+    dup      z2.s, w8                     /* SVE broadcast: inv to ALL z2.s lanes
+                                             (NEON v2.4s only fills 128 bits, zeroing
+                                             the upper z2 at VL>128 -- Capy #5) */
     mov      x4, x20
     mov      x5, x19
     mov      x6, x21

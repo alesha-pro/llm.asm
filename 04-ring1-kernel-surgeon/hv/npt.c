@@ -4,6 +4,13 @@
 #define HV_ARENA_END     0x00400000ULL
 #define LLM_ARENA_START  0x70000000ULL
 #define LLM_ARENA_END    0x74000000ULL
+/* Capy #1 (HIGH): the linked HV image sits at 0x40080000 (linker.ld), OUTSIDE
+ * HV_ARENA (0x200000..0x400000), so the identity stage-2 map left the EL2 code/
+ * state/data guest-writable.  Protect the whole linked image instead, derived
+ * from the linker's kernel_end symbol. */
+#define HV_IMG_START     0x40080000ULL
+extern char kernel_end[];                 /* linker.ld: end of the HV image */
+#define HV_IMG_END       ((uint64_t)(uintptr_t)kernel_end)
 
 #if defined(__x86_64__)
 #define PT_P   (1ULL << 0)
@@ -46,7 +53,8 @@ uint64_t npt_init(uint64_t fb_addr, uint64_t fb_size) {
         for (uint64_t i = 0; i < 512; i++) {
             uint64_t pa = (g << 30) | (i << 21);
             if ((pa >= HV_ARENA_START && pa < HV_ARENA_END) ||
-                (pa >= LLM_ARENA_START && pa < LLM_ARENA_END)) {
+                (pa >= LLM_ARENA_START && pa < LLM_ARENA_END) ||
+                (pa >= HV_IMG_START && pa < HV_IMG_END)) {
                 npt_pd[g][i] = 0; // Isolated Ring -1 memory: UNMAPPED from Linux!
             } else {
                 npt_pd[g][i] = pa | PT_P | PT_W | PT_U | PT_PS;

@@ -62,9 +62,10 @@ h2f:
     fmov    s0, w0
     ret
 .Lh2f_inf:
-    orr     x0, x14, x0                   /* mant | 0x7C00 */
-    lsl     x0, x0, #13
-    orr     x0, x0, x15
+    lsl     x0, x14, #13                  /* mantissa << 13 */
+    orr     x0, x0, #0x7F800000           /* binary32 inf/NaN exponent (all ones),
+                                             NOT the half 0x7C00<<13=0x0f800000 -- Capy #16 */
+    orr     x0, x0, x15                   /* sign */
     fmov    s0, w0
     ret
 .Lh2f_e0:

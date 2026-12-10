@@ -166,7 +166,8 @@ jobs:
         run: |
           for isa in v82 v86 v88; do
             make -C 03-minigpt-train/arm64 clean >/dev/null
-            make -C 03-minigpt-train/arm64 test_model-a64 ISA=${isa}
-            make -C 01-qwen3-inference/arm64 all ISA=${isa}
+            make -C 01-qwen3-inference/arm64 clean >/dev/null   # Capy #15: phase-1
+            make -C 03-minigpt-train/arm64 test_model-a64 ISA=${isa}   # .isa-stamp is
+            make -C 01-qwen3-inference/arm64 all ISA=${isa}     # v80 from the earlier
           done
           echo "ISA matrix OK"

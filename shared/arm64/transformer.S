@@ -476,7 +476,8 @@ model_check:
     b.eq    .mc_v2
     ldr     w10, [x30, #HDR_FLAGS]
     tst     w10, #HDR_FLAG_FP16_SCALES
-    b.eq    .mc_v2
+    b.ne    .mc_v2                 /* Capy #4: v1 + FP16 flag SET -> fp16 sizing
+                                      (was b.eq, i.e. flag CLEAR -> fp16, reversed) */
     mov     x9, #3
     b       .mc_sh
 .mc_v2:

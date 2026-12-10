@@ -1612,7 +1612,8 @@ load_checkpoint:
     add     x19, x19, :lo12:g_trn
     bl      sys_openat_ro
     cmp     x0, #0
-    b.lt    .Llc_fail
+    b.lt    .Llc_nofd               /* Capy #9: open failed -- no fd, but the
+                                       statbuf is already reserved; drop it */
     mov     x20, x0
     mov     x0, x20
     mov     x1, sp
@@ -1705,6 +1706,13 @@ load_checkpoint:
     add     sp, sp, #160
     mov     x0, x20
     bl      sys_close
+.Llc_nofd:                         /* Capy #9: open-failure path -- statbuf was
+                                       reserved (sub sp,#160) before sys_openat_ro,
+                                       so remove it before the epilogue (no fd to
+                                       close); .Llc_fail bypassed this and left sp
+                                       displaced, crashing the epilogue restore */
+    add     sp, sp, #160
+    b       .Llc_fail
 .Llc_fail:
     mov     x0, #-1
 .Llc_ret:

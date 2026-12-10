@@ -432,7 +432,9 @@ bool hv_guest_exit(El2GuestGp *gp, El2TrapInfo *trap) {
                 gp->x[0] = 1;
             }
         }
-        trap->pc += 4;   // HVC/SVC is 4 bytes; boot.S writes this back to ELR_EL2
+        /* Capy #3: for HVC/SVC the hardware already puts the FOLLOWING
+         * instruction in ELR_EL2, so do NOT add 4 (that skipped a guest
+         * instruction).  Leave the HW return PC unchanged. */
         return false;
     }
 
