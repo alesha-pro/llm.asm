@@ -478,7 +478,8 @@ silu_mul:
     fadd.s  ft5, ft5, fa0                  /* 1 + e */
     fmul.s  ft3, ft3, ft4                  /* x*y */
     fdiv.s  ft3, ft3, ft5
-    add     t6, s0, t2
+    slli    t6, s4, 2                      /* recompute: exp_f32 clobbers t2 */
+    add     t6, s0, t6
     fsw     ft3, 0(t6)
     addi    s4, s4, 1
     blt     s4, s3, .Lsl_lp
