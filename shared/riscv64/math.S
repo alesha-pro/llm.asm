@@ -281,3 +281,101 @@ rope_apply:
     blt     t1, a4, .Lrp_lp
     ret
     .size   rope_apply, .-rope_apply
+
+/* ---- m158: Q8B-style row tiling (B prompt vectors).
+ * matmul_q8_tiled(W, X, xs, ws, out, K, rows, B):
+ *   out[b*rows+row] = sum_blk dot_q8(W[row][blk], X[b][blk]) * ws[blk] * xs[b*nb+blk].
+ * Row-OUTER / B-inner keeps each W row hot in L1 across all B tokens.
+ * dot_q8 clobbers a0-a5/t0-t6 (incl. t1), so Wrow is RECOMPUTED from s-registers
+ * inside the block loop, and all loop state lives in saved s-registers. ---- */
+    .globl  matmul_q8_tiled
+    .type   matmul_q8_tiled, @function
+matmul_q8_tiled:
+    addi    sp, sp, -112
+    sd      ra,   0(sp)
+    sd      s0,   8(sp)
+    sd      s1,  16(sp)
+    sd      s2,  24(sp)
+    sd      s3,  32(sp)
+    sd      s4,  40(sp)
+    sd      s5,  48(sp)
+    sd      s6,  56(sp)
+    sd      s7,  64(sp)
+    sd      s8,  72(sp)
+    sd      s9,  80(sp)
+    sd      s10, 88(sp)
+    sd      s11, 96(sp)
+    mv      s0, a0                         /* W */
+    mv      s1, a1                         /* X (B*K) */
+    mv      s2, a2                         /* xs (B*nb) */
+    mv      s3, a3                         /* ws (nb) */
+    mv      s4, a4                         /* out (B*rows) */
+    mv      s5, a5                         /* K */
+    mv      s6, a6                         /* rows */
+    mv      s7, a7                         /* B */
+    srli    s8, s5, 5                      /* nb */
+    beqz    s7, .Lqt_done
+    li      s9, 0                          /* row */
+.Lqt_row:
+    li      s10, 0                         /* b */
+.Lqt_b:
+    li      s11, 0                         /* blk */
+    li      t2, 0
+    fmv.s.x ft0, t2                        /* sum = 0.0 */
+.Lqt_blk:
+    mv      t0, s9                         /* Wrow recomputed per block */
+    mul     t0, t0, s5
+    add     t1, s0, t0
+    mv      t0, s10
+    mul     t0, t0, s5
+    add     t3, s1, t0
+    slli    t4, s11, 5
+    add     t3, t3, t4                     /* X[b][blk] */
+    slli    t4, s11, 5
+    add     t5, t1, t4                     /* Wrow[blk] */
+    mv      a0, t5
+    mv      a1, t3
+    li      a2, 32
+    call    dot_q8
+    fcvt.s.l ft1, a0                       /* dot -> float */
+    slli    t4, s11, 2
+    add     t5, s3, t4
+    flw     ft2, 0(t5)                     /* ws[blk] */
+    mv      t0, s10
+    mul     t0, t0, s8
+    add     t0, t0, s11
+    slli    t0, t0, 2
+    add     t5, s2, t0
+    flw     ft3, 0(t5)                     /* xs[b*nb+blk] */
+    fmul.s  ft2, ft2, ft3
+    fmul.s  ft1, ft1, ft2
+    fadd.s  ft0, ft0, ft1
+    addi    s11, s11, 1
+    blt     s11, s8, .Lqt_blk
+    mv      t0, s10
+    mul     t0, t0, s6
+    add     t0, t0, s9
+    slli    t0, t0, 2
+    add     t5, s4, t0
+    fsw     ft0, 0(t5)                     /* out[b*rows+row] */
+    addi    s10, s10, 1
+    blt     s10, s7, .Lqt_b
+    addi    s9, s9, 1
+    blt     s9, s6, .Lqt_row
+.Lqt_done:
+    ld      ra,   0(sp)
+    ld      s0,   8(sp)
+    ld      s1,  16(sp)
+    ld      s2,  24(sp)
+    ld      s3,  32(sp)
+    ld      s4,  40(sp)
+    ld      s5,  48(sp)
+    ld      s6,  56(sp)
+    ld      s7,  64(sp)
+    ld      s8,  72(sp)
+    ld      s9,  80(sp)
+    ld      s10, 88(sp)
+    ld      s11, 96(sp)
+    addi    sp, sp, 112
+    ret
+    .size   matmul_q8_tiled, .-matmul_q8_tiled
