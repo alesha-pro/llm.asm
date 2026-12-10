@@ -1631,6 +1631,10 @@ ga102_run_m3:
     mov eax,0x003fb950
     mov [foreground],eax
     say k_ui_banner1
+    call gpu_display_name
+    mov rdi,rax
+    call puts
+    call nl
     mov eax,0x008b949e
     mov [foreground],eax
     say k_ui_banner2

@@ -62,3 +62,52 @@ gpu_match_pci_id:
     xor eax,eax
     pop rbx
     ret
+
+; rax = matched PCI table entry. Cache its display strings after a successful probe.
+gpu_set_display:
+    lea rsi,[gpu_pci_id_table]
+    mov edx,[rax+GPU_PCI_NAME_OFF]
+    add rdx,rsi
+    mov [gpu_name_ptr],rdx
+    mov edx,[rax+GPU_PCI_ARCH_OFF]
+    add rdx,rsi
+    mov [gpu_arch_ptr],rdx
+    mov edx,[rax+GPU_PCI_TDP_OFF]
+    add rdx,rsi
+    mov [gpu_tdp_ptr],rdx
+    ret
+
+; rax = probed GPU name or a neutral label before a GPU is identified.
+gpu_display_name:
+    mov rax,[gpu_name_ptr]
+    test rax,rax
+    jnz .done
+    lea rax,[k_gpu_unidentified]
+.done:
+    ret
+k_gpu_unidentified: db "Unidentified GPU",0
+
+; rax = usable capacity, rcx = used, rdx = remaining in the OS arena (MiB).
+; Zero capacity means telemetry is not ready. This is not free VRAM for other clients.
+gpu_vram_mib:
+    mov rax,[m1_usable_fb]
+    shr rax,20
+    xor ecx,ecx
+    xor edx,edx
+    test rax,rax
+    jz .done
+    mov rdx,[m2_vram_limit]
+    test rdx,rdx
+    jz .unknown
+    sub rdx,[m2_vram_cur]
+    cmovb rdx,rcx
+    shr rdx,20
+    cmp rdx,rax
+    cmova rdx,rax
+    mov rcx,rax
+    sub rcx,rdx
+.done:
+    ret
+.unknown:
+    xor eax,eax
+    ret

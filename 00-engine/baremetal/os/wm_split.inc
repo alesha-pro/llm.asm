@@ -510,22 +510,16 @@ wm_draw_topbar:
     call http_buf_u64
     lea rsi,[k_tb_bar]
     call http_buf_puts
-    ; VRAM used / total GiB (rounded)
-    mov r12,[m1_usable_fb]
-    shr r12,20
+    ; VRAM used / usable GiB (rounded)
+    call gpu_vram_mib
+    mov r12,rax
     test r12,r12
     jnz .tb_vr
-    mov r12,24576
+    lea rsi,[k_tb_vram_na]
+    call http_buf_puts
+    jmp .tb_tps
 .tb_vr:
-    mov rax,[m2_vram_limit]
-    sub rax,[m2_vram_cur]
-    shr rax,20
-    mov r13,r12
-    sub r13,rax
-    jns .tb_uok
-    xor r13d,r13d
-.tb_uok:
-    mov rax,r13
+    mov rax,rcx
     add rax,512
     shr rax,10                          ; used GiB
     call http_buf_u64
@@ -537,6 +531,7 @@ wm_draw_topbar:
     call http_buf_u64
     lea rsi,[k_tb_g_bar]
     call http_buf_puts
+.tb_tps:
     mov rax,[q35_hud_metrics+HM_CUR_TPS10]
     call http_buf_fixed1
     lea rsi,[k_tb_ts]
@@ -1980,18 +1975,11 @@ tc_os_call:
     mov eax,[hud_temp_c]
     jmp .ret
 .do_vused:
-    mov rax,[m1_usable_fb]
-    shr rax,20
-    mov rcx,[m2_vram_limit]
-    sub rcx,[m2_vram_cur]
-    shr rcx,20
-    sub rax,rcx
-    jns .ret
-    xor eax,eax
+    call gpu_vram_mib
+    mov rax,rcx
     jmp .ret
 .do_vtot:
-    mov rax,[m1_usable_fb]
-    shr rax,20
+    call gpu_vram_mib
     jmp .ret
 .do_tps:
     mov rax,[q35_hud_metrics+HM_CUR_TPS10]

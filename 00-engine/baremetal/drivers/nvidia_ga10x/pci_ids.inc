@@ -38,21 +38,21 @@ gpu_pci_id_table:
     GPU_SKU 0x10de, 0x2504, 1, k_sku_3060,   k_tdp_170w
     dd 0, 0, 0, 0, 0, 0
 
-k_sku_3090:    db ` GPU 0 :: RTX 3090 GA102 `,0
-k_sku_3090ti:  db ` GPU 0 :: RTX 3090 Ti GA102 `,0
-k_sku_3080ti:  db ` GPU 0 :: RTX 3080 Ti GA102 `,0
-k_sku_3080_12: db ` GPU 0 :: RTX 3080 12G GA102 `,0
-k_sku_3080:    db ` GPU 0 :: RTX 3080 GA102 `,0
-k_sku_a6000:   db ` GPU 0 :: RTX A6000 GA102 `,0
-k_sku_a5000:   db ` GPU 0 :: RTX A5000 GA102 `,0
-k_sku_a4500:   db ` GPU 0 :: RTX A4500 GA102 `,0
-k_sku_a40:     db ` GPU 0 :: NVIDIA A40 GA102 `,0
-k_sku_3070ti:  db ` GPU 0 :: RTX 3070 Ti GA104 `,0
-k_sku_3070:    db ` GPU 0 :: RTX 3070 GA104 `,0
-k_sku_3060ti:  db ` GPU 0 :: RTX 3060 Ti GA104 `,0
-k_sku_a4000:   db ` GPU 0 :: RTX A4000 GA104 `,0
-k_sku_3060:    db ` GPU 0 :: RTX 3060 GA106 `,0
-k_sku_generic: db ` GPU 0 :: NVIDIA GA10x `,0
+k_sku_3090:    db `RTX 3090 GA102`,0
+k_sku_3090ti:  db `RTX 3090 Ti GA102`,0
+k_sku_3080ti:  db `RTX 3080 Ti GA102`,0
+k_sku_3080_12: db `RTX 3080 12G GA102`,0
+k_sku_3080:    db `RTX 3080 GA102`,0
+k_sku_a6000:   db `RTX A6000 GA102`,0
+k_sku_a5000:   db `RTX A5000 GA102`,0
+k_sku_a4500:   db `RTX A4500 GA102`,0
+k_sku_a40:     db `NVIDIA A40 GA102`,0
+k_sku_3070ti:  db `RTX 3070 Ti GA104`,0
+k_sku_3070:    db `RTX 3070 GA104`,0
+k_sku_3060ti:  db `RTX 3060 Ti GA104`,0
+k_sku_a4000:   db `RTX A4000 GA104`,0
+k_sku_3060:    db `RTX 3060 GA106`,0
+k_sku_generic: db `NVIDIA GA10x`,0
 
 k_arch_sm86:   db `ARCH : Ampere SM86 | GSP R610`,0
 k_tdp_450w:    db `(BOOST 2X | 450W)`,0

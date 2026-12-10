@@ -978,17 +978,9 @@ agent_exec_tool:
     call http_buf_u64
     lea rsi,[k_io_vu]
     call http_buf_puts
-    mov r12,[m1_usable_fb]
-    shr r12,20
-    mov rax,[m2_vram_limit]
-    sub rax,[m2_vram_cur]
-    shr rax,20
-    mov r13,r12
-    sub r13,rax
-    jns .io_vuok
-    xor r13d,r13d
-.io_vuok:
-    mov rax,r13
+    call gpu_vram_mib
+    mov r12,rax
+    mov rax,rcx
     call http_buf_u64
     lea rsi,[k_io_vt]
     call http_buf_puts
@@ -2490,6 +2482,10 @@ os_main_run:
     call wm_chat_puts
     lea rdi,[k_os_ban1]
     call wm_chat_puts
+    call gpu_display_name
+    mov rdi,rax
+    call wm_chat_puts
+    call wm_chat_nl
     mov edi,CTAG_MUTED
     call wm_chat_set_tag
     lea rdi,[k_os_ban2]

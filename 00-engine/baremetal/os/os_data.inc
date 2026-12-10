@@ -254,6 +254,7 @@ k_tb_gpu:        db 'GPU ',0
 k_tb_cp:         db 'C P',0
 k_tb_bar:        db ' | ',0
 k_tb_g_bar:      db 'G | ',0
+k_tb_vram_na:    db 'VRAM n/a | ',0
 k_tb_ts:         db ' t/s',0
 k_tb_8080:       db ':8080',0
 k_tb_offline:    db 'OFFLINE',0
@@ -264,7 +265,7 @@ k_tab_f3_pre:    db 'F3:',0
 k_tab_f3_none:   db 'APP',0
 k_foc_chat:      db 'FOCUS:CHAT',0
 k_foc_app:       db 'FOCUS:APP ',0
-k_rhdr_hud:      db 'GPU HUD :: nvtop (RTX 3090 GA102)',0
+k_rhdr_hud:      db 'GPU HUD :: nvtop',0
 k_rhdr_apps:     db 'APPS :: RAM-FS [1-9 / Enter]',0
 k_rhdr_app_pre:  db 'APP :: ',0
 k_rhdr_app_c:    db ' [C] ',0
@@ -347,7 +348,7 @@ k_q4_eff_low:    db 'Reasoning effort is set to low.',10,0
 k_q4_eff_high:   db 'Reasoning effort is set to high.',10,0
 k_q4_eff_xhigh:  db 'Reasoning effort is set to xhigh.',10,0
 k_agent_sys_prompt:
-db 'You are llm.asm, a self-evolving bare-metal OS running directly on RTX 3090 (Zero Linux).',10
+db 'You are llm.asm, a self-evolving bare-metal OS running directly on an NVIDIA GPU (Zero Linux).',10
 db 'Left pane = Chat. Right pane (464x664 px) = HUD / Apps / Live C App.',10
 db 'To call a tool, output ONLY:',10
 db '<tool_call>',10
@@ -473,7 +474,7 @@ k_io_port:         db '","port":8080,"apps":[',0
 
 ; TUI OS interactive strings & commands
 k_os_ban0:         db 'llm.asm OS :: ',0
-k_os_ban1:         db ' Online (RTX 3090)',10,0
+k_os_ban1:         db ' Online on ',0
 k_os_ban2:         db 'Self-Evolving Ring-0 OS | 64K FP16 KV | C Compiler | TAB:Focus F1-F3:Pane',10,0
 k_os_smoke:        db 'Explain in two short sentences what a GPU is.',0
 k_os_you:          db 'You> ',0

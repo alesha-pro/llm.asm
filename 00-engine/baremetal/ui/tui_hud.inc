@@ -1002,11 +1002,8 @@ tui_draw_hud_cards:
     call fb_box
     mov edi,812
     mov esi,94
-    mov rdx,[gpu_name_ptr]
-    test rdx,rdx
-    jnz .c1_nm
-    lea rdx,[k_hud_c1]
-.c1_nm:
+    call gpu_display_name
+    mov rdx,rax
     mov ecx,[os_theme+TH_ACCENT]
     mov r8d,[os_theme+TH_BG_CANVAS]
     call fb_text1x
@@ -1090,7 +1087,7 @@ tui_draw_hud_cards:
     mov r8d,[os_theme+TH_BG_CANVAS]
     call fb_text1x
 
-    ; Card 3: GDDR6X MEMORY (y=372..487, h=116)
+    ; Card 3: GPU MEMORY (y=372..487, h=116)
     mov edi,HUD_X
     mov esi,372
     mov edx,HUD_W
@@ -1317,21 +1314,21 @@ tui_hud_refresh_cards:
     mov r8d,[os_theme+TH_BG_PANEL]
     call fb_text1x
 
-    ; === Card 3: GDDR6X VRAM ===
-    mov r13,[m1_usable_fb]
-    shr r13,20
+    ; === Card 3: usable VRAM ===
+    call gpu_vram_mib
+    mov r13,rax
+    mov r15,rcx
+    mov r14,rdx
     test r13,r13
     jnz .vr_nz
-    mov r13,24576
+    mov edi,HUD_IN_X
+    mov esi,386
+    lea rdx,[k_hud_vram_na]
+    mov ecx,[os_theme+TH_MUTED]
+    mov r8d,[os_theme+TH_BG_PANEL]
+    call fb_text1x
+    jmp .inference
 .vr_nz:
-    mov r14,[m2_vram_limit]
-    sub r14,[m2_vram_cur]
-    shr r14,20
-    mov r15,r13
-    sub r15,r14
-    jns .vr_ok
-    xor r15d,r15d
-.vr_ok:
     mov rax,r15
     imul rax,100
     xor edx,edx
@@ -1531,6 +1528,7 @@ tui_hud_refresh_cards:
     mov r8d,[os_theme+TH_BG_PANEL]
     call fb_text1x
 
+.inference:
     ; === Card 4: BIG 2x tok/s + Sparkline + 64K Context ===
     mov edi,HUD_IN_X
     mov esi,505

@@ -19,7 +19,7 @@ GGUF ?=
 ISO_OUT ?= build/llm-asm-$(TARGET).iso
 NVIDIA ?= build/open-gpu-kernel-modules-610.43.02
 
-.PHONY: all qwen35-efi iso media boot verify test-net clean fuzz fuzz-replay
+.PHONY: all qwen35-efi iso media boot verify test-net test-gpu-display clean fuzz fuzz-replay
 
 all: build/BOOTX64.EFI build/libgpu.so
 
@@ -96,7 +96,14 @@ build/test_rtl8168h: tests/native_rtl8168h.asm $(NET_DEPS) | build
 test-net: build/test_rtl8168h
 	$<
 
-verify: build/libgpu.so build/native build/test_tiny_c build/native_http_sec test-net
+build/test_gpu_display: tests/native_gpu_display.asm hal/gpu_ops.inc drivers/nvidia_ga10x/pci_ids.inc | build
+	nasm -Werror -f elf64 $< -o build/test_gpu_display.o
+	ld -z noexecstack -o $@ build/test_gpu_display.o
+
+test-gpu-display: build/test_gpu_display
+	$<
+
+verify: build/libgpu.so build/native build/test_tiny_c build/native_http_sec test-net test-gpu-display
 	build/native "$(FIRMWARE)"
 	PYTHONDONTWRITEBYTECODE=1 python3 tests/verify.py "$(FIRMWARE)" "$(NVIDIA)" "$(TARGET)"
 	PYTHONDONTWRITEBYTECODE=1 python3 tests/test_tiny_c.py build/test_tiny_c
