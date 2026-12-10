@@ -379,3 +379,68 @@ matmul_q8_tiled:
     addi    sp, sp, 112
     ret
     .size   matmul_q8_tiled, .-matmul_q8_tiled
+
+/* void softmax(float *x a0, long n a1)   in-place softmax(x), 3 passes:
+ * (1) max -> exp(x-max) via libc expf (arg+ret in fa0==f10, stored back),
+ * (2) sum (no call, so ft2 is safe), (3) normalize.  Max parked in s2 bits
+ * because expf clobbers t/a/ft regs. */
+    .globl  softmax
+    .type   softmax, @function
+softmax:
+    addi    sp, sp, -32
+    sd      ra, 0(sp)
+    sd      s0, 8(sp)
+    sd      s1, 16(sp)
+    sd      s2, 24(sp)
+    mv      s0, a0
+    mv      s1, a1
+    flw     ft0, 0(s0)
+    li      t1, 1
+.Lsm_max:
+    slli    t2, t1, 2
+    add     t3, s0, t2
+    flw     ft1, 0(t3)
+    fmax.s  ft0, ft0, ft1
+    addi    t1, t1, 1
+    blt     t1, s1, .Lsm_max
+    fmv.x.w s2, ft0                        /* max bits, survives expf */
+    li      t1, 0
+.Lsm_exp:
+    slli    t2, t1, 2
+    add     t3, s0, t2
+    flw     fa0, 0(t3)
+    fmv.w.x ft3, s2
+    fsub.s  fa0, fa0, ft3                  /* x - max (arg in fa0) */
+    call    expf                           /* ret in fa0 */
+    fsw     fa0, 0(t3)
+    addi    t1, t1, 1
+    blt     t1, s1, .Lsm_exp
+    li      t4, 0
+    fmv.s.x ft2, t4                        /* sum = 0 (no call here) */
+    li      t1, 0
+.Lsm_sum:
+    slli    t2, t1, 2
+    add     t3, s0, t2
+    flw     ft1, 0(t3)
+    fadd.s  ft2, ft2, ft1
+    addi    t1, t1, 1
+    blt     t1, s1, .Lsm_sum
+    li      t4, 0x3f800000
+    fmv.s.x ft3, t4
+    fdiv.s  ft3, ft3, ft2                  /* inv_sum */
+    li      t1, 0
+.Lsm_nor:
+    slli    t2, t1, 2
+    add     t3, s0, t2
+    flw     ft1, 0(t3)
+    fmul.s  ft1, ft1, ft3
+    fsw     ft1, 0(t3)
+    addi    t1, t1, 1
+    blt     t1, s1, .Lsm_nor
+    ld      ra, 0(sp)
+    ld      s0, 8(sp)
+    ld      s1, 16(sp)
+    ld      s2, 24(sp)
+    addi    sp, sp, 32
+    ret
+    .size   softmax, .-softmax
