@@ -160,3 +160,31 @@ matmul_q8_range:
     addi    sp, sp, 96
     ret
     .size   matmul_q8_range, .-matmul_q8_range
+
+/* float dot_f32_v(const float *a a0, const float *b a1, long n a2)
+ * RVV (V extension) vl-agnostic f32 dot -- the RISC-V analogue of the arm64
+ * SVE/NEON dot variants.  Accumulates with vfmacc.vv, reduces with vfredusum. */
+    .option push
+    .option arch, +v
+    .globl  dot_f32_v
+    .type   dot_f32_v, @function
+dot_f32_v:
+    li      t1, 0
+    vsetvli t0, a2, e32, m1, ta, ma       /* vl = min(n, VLMAX) */
+    vmv.v.i v2, 0                          /* accumulator = 0 */
+.Ldv_lp:
+    vsetvli t0, a2, e32, m1, ta, ma
+    vle32.v v0, (a0)
+    vle32.v v1, (a1)
+    vfmacc.vv v2, v0, v1                   /* acc += a*b (vl lanes) */
+    slli    t3, t0, 2
+    add     a0, a0, t3
+    add     a1, a1, t3
+    sub     a2, a2, t0
+    bnez    a2, .Ldv_lp
+    vmv.v.i v3, 0
+    vfredusum.vs v0, v2, v3                /* gas: dest is a vector reg; v0[0]=sum+v3[0] */
+    vfmv.f.s ft0, v0                       /* extract lane0 -> return */
+    ret
+    .option pop
+    .size   dot_f32_v, .-dot_f32_v
