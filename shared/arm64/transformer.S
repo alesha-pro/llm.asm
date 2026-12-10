@@ -51,6 +51,7 @@
     .extern matmul_set_fp16, dequant_row_q8_0
     .extern sys_openat_wr, sys_close
     .extern tp_matmul_q8_0, tp_gqa_attn
+    .extern cpu_check_dotprod
 
     .macro adrl reg, sym
     adrp    \reg, \sym
@@ -90,6 +91,10 @@ model_init:
     stp     x25, x26, [sp, #48]
     stp     x27, x28, [sp, #64]
     stp     x29, x30, [sp, #80]
+    /* m160: cache the runtime dotprod capability for the matmul dispatch */
+    bl      cpu_check_dotprod
+    adrl    x9, g_has_dotprod
+    str     w0, [x9]
     adrl    x19, g_ctx
     mov     x22, x1                         /* max_seq_override */
 

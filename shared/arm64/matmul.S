@@ -557,21 +557,15 @@ matmul_q8_0_range:
 .else
     ld1     {v0.16b, v1.16b}, [x10]       /* xq 32B */
     ld1     {v2.16b, v3.16b}, [x11]       /* w  32B */
-.if ISA_DOTPROD
-    /* FEAT_DotProd (wave 3f): two SDOTs replace the eight SSHLL + eight
-       SMLAL of the portable path for the 32-byte int8 block dot — one
-       instruction per 4x4 int8 product-sum on A76+ silicon.  Verified
-       against the sshll path under qemu-user -cpu cortex-a76 (test_math
-       matmul_q8_0 golden, wave 3f); the earlier "qemu sdot bug" note was
-       a cortex-a72-profile SIGILL misattribution.  The v80 baseline build
-       keeps the portable SSHLL+SMLAL path so one codebase stays safe on
-       Cortex-A72 / RPi4. */
-    movi    v14.2d, #0
-    sdot    v14.4s, v0.16b, v2.16b
-    sdot    v14.4s, v1.16b, v3.16b
-    addv    s15, v14.4s
-    fmov    w0, s15                       /* exact int32 block dot */
-.else
+    /* m160: RUNTIME dotprod dispatch -- one binary, best path per CPU.
+     * g_has_dotprod is set once at model_init from cpu_check_dotprod();
+     * 0 (default / v80 baseline / tests) takes the portable sshll path,
+     * 1 (A76+) takes the SDOT path.  The SDOT path is assembled under
+     * .arch_extension dotprod so a v80 build still contains it. */
+    adrp    x9, g_has_dotprod
+    add     x9, x9, :lo12:g_has_dotprod
+    ldr     w9, [x9]
+    cbnz    w9, .Lmm_blk_sdot
     sshll   v4.8h, v0.8b, #0
     sshll2  v5.8h, v0.16b, #0
     sshll   v6.8h, v2.8b, #0
@@ -599,7 +593,19 @@ matmul_q8_0_range:
     fmov    w0, s15
     fmov    w1, s16
     add     w0, w0, w1                /* exact int32 block dot */
-.endif
+    b       .Lmm_blk_dotdone
+.Lmm_blk_sdot:
+    .arch_extension dotprod
+    /* FEAT_DotProd: two SDOTs replace the eight SSHLL + eight SMLAL of the
+       portable path for the 32-byte int8 block dot.  Runtime-selected via
+       g_has_dotprod so one v80-built binary uses SDOT on A76+ and sshll on
+       A72 (same code, one branch). */
+    movi    v14.2d, #0
+    sdot    v14.4s, v0.16b, v2.16b
+    sdot    v14.4s, v1.16b, v3.16b
+    addv    s15, v14.4s
+    fmov    w0, s15                       /* exact int32 block dot */
+.Lmm_blk_dotdone:
 .endif
     /* ---- combined scale f = s_w[b] * s_x[b] ---- */
     cbnz    w8, .Lmm_sc16                 /* m155: hoisted flag (x8) */
@@ -791,6 +797,11 @@ mm_c:
     .float 5.9604644775390625e-8
 
     .section .bss
+    .globl  g_has_dotprod              /* m160: runtime dotprod dispatch flag,
+                                           set once at model_init from
+                                           cpu_check_dotprod(); 0 = sshll path */
+g_has_dotprod:
+    .space  4
     .align 6
 g_fp16_scales: .space 8
     .align 6
@@ -816,12 +827,16 @@ q8_xs:  .space 2048
     .globl  matmul_q8_tiled
     .type   matmul_q8_tiled, @function
 matmul_q8_tiled:
-    stp     x19, x20, [sp, #-112]!
+    stp     x19, x20, [sp, #-160]!
     stp     x21, x22, [sp, #16]
     stp     x23, x24, [sp, #32]
     stp     x25, x26, [sp, #48]
     stp     x27, x28, [sp, #64]
     stp     x29, x30, [sp, #80]
+    stp     q8, q9,  [sp, #96]           /* m160: the inline dot clobbers
+                                             v8-v13 (callee-saved); save them */
+    stp     q10, q11, [sp, #112]
+    stp     q12, q13, [sp, #128]
     mov     x19, x0                         /* W */
     mov     x20, x1                         /* X (B*K) */
     mov     x21, x2                         /* xs (B*nb) */
@@ -896,11 +911,14 @@ matmul_q8_tiled:
     blt     .Lqt_row
 .Lqt_done:
     ldp     x29, x30, [sp, #80]
+    ldp     q12, q13, [sp, #128]
+    ldp     q10, q11, [sp, #112]
+    ldp     q8, q9,  [sp, #96]
     ldp     x27, x28, [sp, #64]
     ldp     x25, x26, [sp, #48]
     ldp     x23, x24, [sp, #32]
     ldp     x21, x22, [sp, #16]
     ldp     x19, x20, [sp]
-    add     sp, sp, #112
+    add     sp, sp, #160
     ret
     .size   matmul_q8_tiled, .-matmul_q8_tiled
