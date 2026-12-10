@@ -33,12 +33,12 @@ ifeq ($(UNAME_S),Darwin)
     $(patsubst %/,%,$(dir $(shell command -v ld.lld 2>/dev/null))) \
   )
   LLD_BIN := $(firstword \
-        $(wildcard /opt/homebrew/opt/lld/bin) \
-        $(wildcard /usr/local/opt/lld/bin) \
+	$(wildcard /opt/homebrew/opt/lld/bin) \
+	$(wildcard /usr/local/opt/lld/bin) \
     $(wildcard $(LLVM_BIN)) \
     $(patsubst %/,%,$(dir $(shell command -v ld.lld 2>/dev/null))) \
   )
-  OS_LD   := $(if $(shell command -v ld.lld 2>/dev/null),ld.lld,ld.lld)
+  OS_LD   := $(if $(shell command -v ld.lld 2>/dev/null),ld.lld,mold)
   OBJCOPY := $(if $(LLVM_BIN),$(LLVM_BIN)/llvm-objcopy,llvm-objcopy)
   LD      := $(if $(shell command -v mold 2>/dev/null),mold,$(OS_LD))
 else
