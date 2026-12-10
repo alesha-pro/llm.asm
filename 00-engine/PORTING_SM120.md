@@ -2,7 +2,7 @@
 
 Validated on an NVIDIA GeForce RTX 5090 (`GB202`, 32 GB, driver `620.73.04` open kernel module, Ubuntu 26.04 kernel `7.0.0-30`) with zero `libc`, zero `libcuda.so`, zero `nvcc` and zero `ptxas` at build or run time. `nvdisasm` and `ptxas` from CUDA `13.1` were used offline only, to check encodings and to read reference schedules.
 
-Scope: `bin/asm-llm-gpu` (dense Qwen3 engine, Q8_0 and Q4_K_M) and the `q4k/test_q4k_bench` kernel suite. `qwen35`, `multi-arch` and the bare-metal UEFI driver are not ported.
+Scope: `bin/asm-llm-gpu` (dense Qwen3 engine, Q8_0 and Q4_K_M), the `q4k/test_q4k_bench` kernel suite and `qwen35` (Qwen3.5 hybrid and MoE, section 6). `multi-arch` and the bare-metal UEFI driver are not ported.
 
 Unlike Ada, Blackwell is not binary compatible with the SM86 pack. The pack keeps one source and is re-encoded at build time:
 
@@ -10,7 +10,7 @@ Unlike Ada, Blackwell is not binary compatible with the SM86 pack. The pack keep
 make TARGET=nvidia-gb20x          # passes SASS_DEFINES=-DSASS_SM120 to kernels/sm86/dense
 ```
 
-A build for one ISA refuses to run on the other. `nvrm.asm` is shared by every Linux binary, so `gpu_init` attaches only the compute and copy classes its build runs on: `0xCEC0`/`0xCAB5` with `-DSASS_SM120`, `0xC9C0` or `0xC7C0` with `0xC7B5` without it. Any other GPU fails at that step, before anything is submitted, with a message naming the `make` line to use. `qwen35` and `multi-arch` never get `-DSASS_SM120`, so they fail the same way on a 5090, and `make TARGET=nvidia-gb20x` does not build them.
+A build for one ISA refuses to run on the other. `nvrm.asm` is shared by every Linux binary, so `gpu_init` attaches only the compute and copy classes its build runs on: `0xCEC0`/`0xCAB5` with `-DSASS_SM120`, `0xC9C0` or `0xC7C0` with `0xC7B5` without it. Any other GPU fails at that step, before anything is submitted, with a message naming the `make` line to use. `multi-arch` never gets `-DSASS_SM120`, so it fails the same way on a 5090. `make TARGET=nvidia-gb20x` builds neither `multi-arch` nor `qwen35`; build `qwen35` with `make -C kernels/sm86/qwen35-moe SASS_DEFINES=-DSASS_SM120`.
 
 ---
 
@@ -262,10 +262,54 @@ The last three rows come from one session, in which the previous row measured 71
 
 ---
 
-## 6. Remaining Work
+## 6. `qwen35-moe` Pack
+
+```sh
+make -C kernels/sm86/qwen35-moe SASS_DEFINES=-DSASS_SM120
+```
+
+The pack keeps its SM86 schedules. An SM120 build differs only in the changes below, each gated by `SASS_SM120` or a macro that is a no-op on SM86 (`PAD120`, `RB120`, `WB120`). Every SM86 object and `qwen35` is byte-identical to the build before them, `.rodata` included.
+
+- **Build:** the pack's `Makefile` passes `SASS_DEFINES` to every `nasm` call. `build/sass.flags` rebuilds `main.o`, `kernels.o` and `nvrm.o` when the defines change, as in dense.
+- **Encodings (section 2):** the pack's own `S_LDG_E_U8` uses the URZ descriptor, and `S_IMIN_U32_R` emits `VIMNMX.U32`. Both are checked with `nvdisasm -b SM120`.
+- **QMD v05 (section 4):** `host_device.asm` allocates a BAR-mapped v05 shadow pool beside `qmd_pool` (4 MiB), `dec_pool` (2 MiB) and, in `host_qwen4.asm`, the MTP verify block. `qmd5_sync` runs `gpu_qmd_to_v5` over the written slots after `flush_graph` and both bakes, and again on the slots that `run_decode_pool` and `run_static_pool` patch. Submit adds the shadow delta to the root.
+- **3.2:** 41 ALU-to-ALU pairs padded with `PAD120`. The fault that found them: `k_conv4_l2_fused`'s loop counter (`IADD3` -> `ISETP` at 4 cycles) read the old count, so the loop did not end. The GPU raised Xid 31 (MMU read fault) on every run.
+- **3.6:** `CCTL.IVALL` at the entry of every prefill GEMM: the 64x64 HMMA setup (Q8_0, F32, Q5_K, Q6_K, BF16), the grouped MoE gate/up, down and IQ4_XS GEMMs, and the three Q8_0 IMMA tiles. It is applied as in dense; no failing repro was run on this pack.
+- **3.7 and 3.8:** read barriers on the `STS` before each reduction `BAR.SYNC` (norms, head norms, attention merge, argmax, router, MoE bucket scans, GEMM transposes) and on loop-carried `STG`/`LDG` registers, with the wait placed before the overwrite. `audit_sass.py --sm120` went from 1,084 late reads in 37 kernels to 0.
+- **3.9:** `k_moe_scatter_add`'s loop guard issued 8 cycles after its `ISETP`; it now issues 13 cycles after.
+
+```sh
+cd kernels/sm86/qwen35-moe
+objcopy -O binary -j .rodata build/kernels.o /tmp/q35.bin
+nvdisasm -b SM120 -raw /tmp/q35.bin > /dev/null
+python3 ../dense/audit_sass.py build/kernels.o build/qwen35 --sm120
+build/qwen35 -m Qwen3.5-0.8B-Q8_0.gguf --gpu 0 -p "Name the capital of France." --no-think -n 24
+build/qwen35 -m Qwen3.5-0.8B-Q8_0.gguf --gpu 0 --bench
+```
+
+Live RTX 5090 results (unsloth `Qwen3.5-0.8B-GGUF` `6ab4614` Q8_0 and Q4_K_M, `Qwen3.5-35B-A3B-GGUF` `bc014a1` Q4_K_M):
+
+- **Static checks:** `nvdisasm -b SM120` 0 errors over 127 kernels (28,332 slots). `audit_sass.py --sm120` and the guard audit from #167: zero late register reads, zero guards under 13 cycles.
+- **Answers:** all three models give `The capital of France is **Paris**.` with `--no-think`.
+- **Token parity** against llama.cpp `45b8962` CPU (`llama-server`, greedy, same input IDs, 32 tokens): 0.8B Q8_0 thinking and no-think 32/32, 0.8B Q4_K_M no-think 32/32 and thinking 26/32. The 35B no-think matches 32/32, thinking 21/32. A 727-token prompt (two prefill chunks) matches 32/32 on both 0.8B files and 19/32 on the 35B. Each split is a near-tie: the two candidates are 0.06 to 0.19 logit apart in `qwen35` and 0.07 to 0.90 nats in llama.cpp. The choice also depends on the path. At the 0.8B split, llama.cpp's CUDA build picks `qwen35`'s token. At both 35B splits, `qwen35`'s batched prefill of the same prefix picks llama.cpp's token. Not checked on an RTX 3090.
+- **Determinism:** the 727-token prompt, 20 runs per model: one hash of the final FP32 logits and one hash of 32 greedy IDs on each of the three models. 0 Xid.
+
+`--bench` median of three runs against `llama-bench -ngl 99 -p 512 -n 128 -r 3` (llama.cpp `45b8962` CUDA build, median sample), same GPU:
+
+| Model | `qwen35` pp512 | llama.cpp pp512 | `qwen35` tg128 | llama.cpp tg128 |
+|---|---|---|---|---|
+| `Qwen3.5-0.8B-Q8_0` | 46,269 | 54,219 | 1,034.5 | 816.0 |
+| `Qwen3.5-0.8B-Q4_K_M` | 10,733 | 53,635 | 949.4 | 894.1 |
+| `Qwen3.5-35B-A3B-Q4_K_M` | 10,627 | 13,674 | 364.2 | 294.5 |
+
+The 35B runs at 1.89x (pp512) and 1.63x (tg128) of its RTX 3090 numbers in `REPORT.md`. Dense Q4_K tensors always go through the per-token GEMV `k_gemv_q4k_1w` (`emit_fast_gemv`, `.try_q4k`), with no HMMA path at batch >= 16 as Q8_0, Q5_K and Q6_K have.
+
+---
+
+## 7. Remaining Work
 
 1. Two untested ways to drop the `CCTL.IVALL` in 3.6: a latch pair (`ARRIVE_AT_LATCH_*` on the parent, `WAIT_ON_LATCH_*` + `LATCH_ACQUIRE_INVALIDATE_*` on the child, as CUDA programmatic dependent launch sets them), or ending the chain before the affected GEMMs and sending `INVALIDATE_SHADER_CACHES` from the pushbuffer, as NVK and tinygrad do.
 1. `sass.py`: SM120 forms (URZ width, `BRA`, `VIMNMX`, `LDC`) and an SM120 latency model in `hazards.py`, so `make verify-sass TARGET=nvidia-gb20x` works.
-2. `qwen35-moe` and `multi-arch` packs: same `SASS_DEFINES` route plus a latency audit.
+2. `multi-arch` pack: same `SASS_DEFINES` route plus a latency audit, as `qwen35-moe` got in section 6. `qwen35-moe`: an HMMA prefill path for dense Q4_K tensors (section 6).
 3. Performance: retune tile selection and grids for 170 SMs.
 4. Bare-metal `baremetal/drivers/nvidia_gb20x/`: GSP-FMC boot, `0xCEC0`/`0xCAB5`, QMD v05_00.
