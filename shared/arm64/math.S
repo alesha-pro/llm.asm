@@ -384,11 +384,38 @@ rope_apply_avx2:
     lsr     x9, x4, #1
     lsl     x9, x9, #2                      /* half bytes */
     add     x10, x9, x9                     /* head bytes */
+.if ISA_SVE
+    cntw     x8                           /* m143: x8 = VL lanes */
+.endif
 .Lra_head:
     cbz     x3, .Lra_done
     add     x11, x0, x9                     /* x2 half */
     mov     x16, xzr
+    mov     x17, xzr                      /* m143: SVE elem offset */
+    lsr     x18, x9, #2                   /* m143: half in elements */
 .Lra_dim:
+.if ISA_SVE
+    /* m143: FEAT_SVE rope -- VL-agnostic; lo'=lo*cos-hi*sin, hi'=hi*cos+lo*sin */
+    cmp      x17, x18
+    b.hs     .Lra_next
+    whilelt  p1.s, x17, x18
+    ld1w     z0.s, p1/z, [x0, x17, lsl #2]   /* orig lo */
+    ld1w     z1.s, p1/z, [x11, x17, lsl #2]  /* orig hi */
+    ld1w     z2.s, p1/z, [x1, x17, lsl #2]
+    ld1w     z3.s, p1/z, [x2, x17, lsl #2]
+    fmul     z4.s, z0.s, z2.s              /* unpredicated: ld1w p1/z zeroed
+                                              the inactive lanes, so tail lanes
+                                              compute 0 and predicated st1w drops */
+    fmls     z4.s, p1/m, z1.s, z3.s        /* gas: pred fmla/fmls OK; pred fmul
+                                              needs op1==op3; unpred fmla wants
+                                              an indexed operand -- see retro */
+    fmul     z5.s, z1.s, z2.s
+    fmla     z5.s, p1/m, z0.s, z3.s
+    st1w     z4.s, p1, [x0, x17, lsl #2]
+    st1w     z5.s, p1, [x11, x17, lsl #2]
+    add      x17, x17, x8
+    b        .Lra_dim
+.else
     cmp     x16, x9
     b.hs    .Lra_next
     ldr     q0, [x0, x16]                   /* orig lo */
@@ -403,6 +430,7 @@ rope_apply_avx2:
     str     q5, [x11, x16]
     add     x16, x16, #16
     b       .Lra_dim
+.endif
 .Lra_next:
     add     x0, x0, x10
     sub     x3, x3, #1
