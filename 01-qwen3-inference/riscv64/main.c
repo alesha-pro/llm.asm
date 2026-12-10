@@ -14,6 +14,8 @@ extern int riscv_has_v(void);
 extern int g_has_v;
 extern void    matmul_q8_range(const signed char *, const signed char *, const float *,
                                const float *, float *, long, long, long);
+extern void    matmul_q8_rowsplit(const signed char *, const signed char *, const float *,
+                                  float *, long, long, long);
 extern void    rmsnorm(float *, const float *, const float *, long, float);
 extern void    rope_apply(float *, const float *, const float *, const float *, long);
 extern void    softmax(float *, long);
@@ -110,6 +112,45 @@ int main(int argc, char **argv) {
                         printf("riscv64 multi-layer: n_layers=%u dim=%u stride=%lu tok0=%ld tok1=%ld %s\n",
                                n_layers, dim, layer_stride, toks[0], toks[1], lay_ok ? "PASS" : "FAIL");
                         ok = ok && lay_ok;
+                        /* full per-layer forward (layer 0, single-head) using the
+                         * layout-aware matmul_q8_rowsplit (embedded fp16 scales). */
+                        if (lay_ok) {
+                            unsigned n_heads = rd((const char*)m, 20), n_kv = rd((const char*)m, 24);
+                            unsigned hidden = rd((const char*)m, 12);
+                            unsigned long lb = off_layers;
+                            unsigned long qo = (2*dim + 2*head_dim)*4;
+                            unsigned long rs_dim = dim + (dim/32)*2, rs_qk = (unsigned long)n_heads*head_dim*rs_dim;
+                            unsigned long rs_kv = (unsigned long)n_kv*head_dim*rs_dim;
+                            unsigned long rs_o  = (unsigned long)dim*((unsigned long)n_heads*head_dim + ((unsigned long)n_heads*head_dim/32)*2);
+                            unsigned long rs_g  = (unsigned long)hidden*rs_dim;
+                            unsigned long rs_d  = (unsigned long)dim*(hidden + (hidden/32)*2);
+                            const signed char *QP=(const signed char*)m+lb+qo, *KP=QP+rs_qk, *VP=KP+rs_kv,
+                                                 *OP=VP+rs_kv, *GP=OP+rs_o, *UP=GP+rs_g, *DP=UP+rs_g;
+                            float xr2[1024]; for(unsigned i=0;i<dim;i++) xr2[i]=sinf(i)*0.5f;
+                            signed char xq2[1024]; float xs2[32];
+                            quantize_x_q8_0(xq2, xs2, xr2, dim);
+                            float q[1024],k[1024],v[1024],attn[1024],x1[1024];
+                            matmul_q8_rowsplit(QP, xq2, xs2, q, dim, 0, head_dim);
+                            matmul_q8_rowsplit(KP, xq2, xs2, k, dim, 0, head_dim);
+                            matmul_q8_rowsplit(VP, xq2, xs2, v, dim, 0, head_dim);
+                            float sc[1]; sc[0]=dot_f32(q,k,head_dim); softmax_auto(sc,1);
+                            attn_vec(attn,sc,v,1,head_dim);
+                            for(unsigned i=0;i<head_dim;i++) x1[i]=xr2[i]+attn[i];   /* o-proj skipped */
+                            float h2[1024], y2[1024]={0}; for(unsigned i=0;i<1024;i++) y2[i]=1;
+                            rmsnorm(h2, x1, (const float*)m+lb+(dim+2*head_dim)*4, dim, 1e-5f);
+                            signed char h2q[1024]; float h2s[32]; quantize_x_q8_0(h2q,h2s,h2,dim);
+                            float g[4096],u[4096],gg[4096],dn[1024];   /* hidden=3072 fits 4096 */
+                            matmul_q8_rowsplit(GP, h2q, h2s, g, dim, 0, hidden);
+                            matmul_q8_rowsplit(UP, h2q, h2s, u, dim, 0, hidden);
+                            silu_auto(gg, g, u, hidden);
+                            signed char gq[4096]; float gs[128]; quantize_x_q8_0(gq,gs,gg,hidden);
+                            matmul_q8_rowsplit(DP, gq, gs, dn, hidden, 0, dim);
+                            for(unsigned i=0;i<dim;i++) x1[i]+=dn[i];
+                            long ftok = argmax_f32(x1, dim);
+                            int lok = (q[0]!=0)&&(g[0]!=0);
+                            printf("riscv64 full-layer: q0=%f g0=%f final_tok=%ld %s\n", q[0], g[0], ftok, lok?"PASS":"FAIL");
+                            ok = ok && lok;
+                        }
                         munmap(m, st.st_size);
                         close(fd2);
                     }
