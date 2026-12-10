@@ -1131,3 +1131,42 @@ matmul_q8_rowsplit:
     ret
     .size   matmul_q8_rowsplit, .-matmul_q8_rowsplit
 .option pop
+
+/* void dequant_row_q8_0_f16(const signed char *W a0, float *out a1, long K a2)
+ * q8_0 row with FP16 scales (model v2): K int8 + K/32 fp16 scales.
+ * out[i] = (float)W[i] * fp16decode(scales[i/32]).  Manual fp16->f32. */
+    .globl  dequant_row_q8_0_f16
+    .type   dequant_row_q8_0_f16, @function
+dequant_row_q8_0_f16:
+    mv      s0, a0
+    mv      s1, a1
+    add     s2, a0, a2                     /* scales = W + K */
+    li      s3, 0
+.Ldq16_lp:
+    srli    t0, s3, 5
+    slli    t1, t0, 1
+    add     t2, s2, t1
+    lh      t3, 0(t2)                      /* fp16 scale */
+    zext.h  t3, t3
+    srli    t4, t3, 10
+    andi    t4, t4, 0x1f
+    andi    t5, t3, 0x3ff
+    srli    t6, t3, 15
+    slli    t6, t6, 31
+    addi    t4, t4, 112
+    slli    t4, t4, 23
+    or      t4, t4, t6
+    slli    t5, t5, 13
+    or      t4, t4, t5
+    fmv.s.x ft1, t4                        /* scale f32 */
+    add     t2, s0, s3
+    lb      t3, 0(t2)
+    fcvt.s.l ft2, t3
+    fmul.s  ft2, ft2, ft1
+    slli    t3, s3, 2
+    add     t3, t3, s1
+    fsw     ft2, 0(t3)
+    addi    s3, s3, 1
+    blt     s3, a2, .Ldq16_lp
+    ret
+    .size   dequant_row_q8_0_f16, .-dequant_row_q8_0_f16

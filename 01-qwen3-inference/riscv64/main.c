@@ -11,6 +11,7 @@
 #include <stdlib.h>
 extern void quantize_x_q8_0(signed char *, float *, const float *, long);
 extern void dequant_row_q8_0(const signed char *, float *, long);
+extern void dequant_row_q8_0_f16(const signed char *, float *, long);
 extern int riscv_has_v(void);
 extern int g_has_v;
 extern void    matmul_q8_range(const signed char *, const signed char *, const float *,
@@ -175,11 +176,11 @@ int main(int argc, char **argv) {
                             for (int t = 0; t < 3 && logits; t++) {
                                 float emb[1024];
                                 printf("  gen dequant tok=%lu em_rs=%lu off_embed=%lu vocab=%u\n", tok2, em_rs, off_embed, vocab); fflush(stdout);
-                                dequant_row_q8_0(EM + tok2*em_rs, emb, dim);
+                                dequant_row_q8_0_f16(EM + tok2*em_rs, emb, dim);
                                 printf("  gen dequant done emb0=%f\n", emb[0]); fflush(stdout);
                                 signed char xq3[1024]; float xs3[32]; quantize_x_q8_0(xq3, xs3, emb, dim);
                                 float q2[1024],k2[1024],v2[1024],at2[1024],x1b[1024];
-                                printf("  gen pre-qkv QP=%p xq3_0=%d xs3_0=%f emb0=%f\n", (void*)QP, xq3[0], xs3[0], emb[0]); fflush(stdout);
+                                printf("  gen pre-qkv xq3_0=%d\n", xq3[0]); fflush(stdout);
                                 matmul_q8_rowsplit(QP, xq3, xs3, q2, dim, 0, head_dim);
                                 printf("  gen post-qkv q20=%f\n", q2[0]); fflush(stdout);
                                 matmul_q8_rowsplit(KP, xq3, xs3, k2, dim, 0, head_dim);
