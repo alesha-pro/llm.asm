@@ -21,6 +21,8 @@ extern void    softmax_auto(float *, long);
 extern void    silu_auto(float *, const float *, const float *, long);
 extern void    silu_mul(float *, const float *, const float *, long);
 extern long    argmax_f32(const float *, long);
+extern float   dot_f32(const float *, const float *, long);
+extern void    attn_vec(float *, const float *, const float *, long, long);
 int main(int argc, char **argv) {
     riscv_has_v();                       /* set g_has_v for the dispatch */
     long K = 32, half = K/2;
