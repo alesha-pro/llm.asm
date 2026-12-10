@@ -94,6 +94,84 @@ jobs:
       - name: Boot and exercise Phase 6 in QEMU (no model)
         run: make -C 06-zero-app-os smoke
 
+  # The AVX1=1 and SSE2=1 fallback builds, which no other job builds: scan both binaries
+  # against the profile, check the Phase 1 CPU gate under qemu-user, then boot the OS under
+  # KVM on a CPU model without AVX2 (AVX1) or without AVX (SSE2). One job per ISA, because
+  # every build mode shares build/.
+  isa:
+    name: ${{ matrix.isa }}=1 build (isa-check, CPU gate, boot on ${{ matrix.cpu }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - isa: AVX1
+            cpu: SandyBridge
+          - isa: SSE2
+            cpu: Westmere
+    env:
+      ISA: ${{ matrix.isa }}
+      CPU: ${{ matrix.cpu }}
+      MODEL: models/qwen3-0.6b-q8_0.asmbin
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            nasm binutils qemu-system-x86 qemu-user python3-numpy
+
+      - name: Build Phase 1 and the OS kernel
+        run: make inference os "$ISA=1"
+
+      - name: No instruction beyond the profile
+        run: make isa-check "$ISA=1"
+
+      - name: Phase 1 CPU gate under qemu-user CPU models
+        run: |
+          command -v qemu-x86_64   # test_cpu_check.py skips without it
+          python3 scripts/test_cpu_check.py build/asm-llm
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          grep -m1 'model name' /proc/cpuinfo
+
+      - name: Restore converted model cache
+        id: model-cache
+        uses: actions/cache@v6
+        with:
+          path: ${{ env.MODEL }}
+          # same key as the 0.6b q8_0 smoke job
+          key: asmbin-0.6b-q8_0-${{ hashFiles('scripts/ci_fetch_model.sh', 'scripts/export_weights.py', 'scripts/merge_safetensors.py', 'scripts/imatrix/*.npz') }}
+
+      - name: Fetch Qwen3 from Hugging Face and convert to .asmbin
+        if: steps.model-cache.outputs.cache-hit != 'true'
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: scripts/ci_fetch_model.sh 0.6b q8_0
+
+      - name: Generation test on ${{ matrix.cpu }} (8 tokens)
+        run: |
+          mkdir -p build/ci-logs
+          python3 scripts/test_qemu_boot.py gen --accel kvm --cpu "$CPU" \
+            --model "$MODEL" --expect-model Qwen3-0.6B --expect-quant Q8_0 \
+            --expect-isa "$ISA" --expect-text assist --max-tokens 8 --min-decode-toks 1.0 \
+            --log "build/ci-logs/gen-$ISA-$CPU.log"
+
+      - name: Upload serial logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: serial-logs-${{ matrix.isa }}
+          path: build/ci-logs/
+          if-no-files-found: ignore
+
   # Boot the bare-metal OS in QEMU with KVM and check the serial output.
   # Default: Qwen3-0.6B. Qwen3-1.7B is added only for a manual workflow_dispatch run.
   smoke:
