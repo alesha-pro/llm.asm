@@ -222,7 +222,7 @@ TRAIN_OBJS := \
 	$(TRAIN_BUILD)/tui.o \
 	$(TRAIN_BUILD)/main.o
 
-.PHONY: all inference test-math test-q4 test-q8r check os os-qwen35 os-check os-iso os-iso-dual os-run isa-check train train-check check-all export-check qwen3-8b-check pretok-check long-prompt-check bpe-check clean
+.PHONY: fuzz-net fuzz-net-run all inference test-math test-q4 test-q8r check os os-qwen35 os-check os-iso os-iso-dual os-run isa-check train train-check check-all export-check qwen3-8b-check pretok-check long-prompt-check bpe-check clean
 
 all: inference $(TEST) os train
 
@@ -464,6 +464,31 @@ $(BUILD)/test_bpe_os.so: $(OS_BUILD)/tokenizer.o $(BUILD)/test_bpe_bind.o
 
 bpe-check: $(BUILD)/test_bpe_host.so $(BUILD)/test_bpe_os.so
 	python3 scripts/test_bpe.py $^
+
+# Parser fuzzers for the network stack (shared/net/fuzz/): the real netstack.asm and dhcp.asm are
+# linked into a shared object with a stand-in for the card, and fuzz_net.py drives them
+# through ctypes. `fuzz-net` replays the committed seeds (the CI gate); `fuzz-net-run`
+# mutates them for FUZZ_SECONDS. Needs nasm, ld and python3 only.
+FUZZ_SECONDS ?= 30
+NETFUZZ_DIR  := shared/net/fuzz
+NETFUZZ_SO   := $(BUILD)/netfuzz/libnetfuzz.so
+NETFUZZ_OBJ  := $(addprefix $(BUILD)/netfuzz/,nicshim.o netstack.o dhcp.o)
+
+$(BUILD)/netfuzz/nicshim.o: $(NETFUZZ_DIR)/nicshim.asm
+	mkdir -p $(BUILD)/netfuzz
+	$(NASM) -Werror -f elf64 $< -o $@
+$(BUILD)/netfuzz/%.o: shared/net/%.asm
+	mkdir -p $(BUILD)/netfuzz
+	$(NASM) -Werror -f elf64 $< -o $@
+$(NETFUZZ_SO): $(NETFUZZ_OBJ)
+	ld -shared -Bsymbolic -z noexecstack -o $@ $^
+
+fuzz-net: $(NETFUZZ_SO)
+	NETFUZZ_SO=$(NETFUZZ_SO) python3 $(NETFUZZ_DIR)/fuzz_net.py replay $(NETFUZZ_DIR)/corpus/*
+
+# A failing input is saved in build/netfuzz/.
+fuzz-net-run: $(NETFUZZ_SO)
+	NETFUZZ_SO=$(NETFUZZ_SO) python3 $(NETFUZZ_DIR)/fuzz_net.py run --seconds $(FUZZ_SECONDS) --dir $(BUILD)/netfuzz $(NETFUZZ_DIR)/corpus/*
 
 clean:
 	rm -rf $(BUILD)

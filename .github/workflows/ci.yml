@@ -73,7 +73,8 @@ jobs:
           PTXAS_SM37: ${{ runner.temp }}/cuda114/ptxas
         run: python3 -B -m unittest -v test_toolchain.KeplerTests
 
-  # Fuzz the untrusted on-wire parsers (HTTP headers, chat JSON, DHCP options) with a
+  # Fuzz the untrusted on-wire parsers (HTTP headers, chat JSON, DHCP options, and the 02 network
+  # stack's frames and DHCP messages) with a
   # guard-page oracle: replay the committed corpus, then a short bounded libFuzzer run.
   fuzz:
     name: parser fuzzers (replay + short)
@@ -91,6 +92,10 @@ jobs:
       - name: Short bounded regression fuzz
         working-directory: 00-engine/baremetal
         run: make fuzz FUZZ_SECONDS=30
+      - name: Replay the network stack seeds (ARP / IPv4 / UDP / ICMP frames, DHCP messages)
+        run: make fuzz-net
+      - name: Short bounded fuzz of the network stack
+        run: make fuzz-net-run FUZZ_SECONDS=30
 
   # Build every phase and smoke-test Zero-App OS. No model needed.
   build:
