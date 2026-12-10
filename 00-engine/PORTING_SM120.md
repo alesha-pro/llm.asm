@@ -304,6 +304,15 @@ Live RTX 5090 results (unsloth `Qwen3.5-0.8B-GGUF` `6ab4614` Q8_0 and Q4_K_M, `Q
 
 The 35B runs at 1.89x (pp512) and 1.63x (tg128) of its RTX 3090 numbers in `REPORT.md`. Dense Q4_K tensors always go through the per-token GEMV `k_gemv_q4k_1w` (`emit_fast_gemv`, `.try_q4k`), with no HMMA path at batch >= 16 as Q8_0, Q5_K and Q6_K have.
 
+### SM120 `qwen35-moe` Prefill & Decode Kernels (`kernels_sm120.asm`, `p20_flags.inc`)
+
+Each optimization group carries a compile-time bisect flag in `p20_flags.inc` (`-DNO_P20..P23`, `-DNO_D2..D8_*`, `-DD8_DELTA_HEADNORM` opt-in). SM86 `.rodata` remains byte-identical (`f56f178e...`).
+
+- **Prefill (Q4_K HMMA, Chunkwise WY DeltaNet, P20-P23, RoPE cache):** adds Q4_K and split-K HMMA prefill tiles (removing the per-token GEMV fallback on dense Q4_K layers), Chunkwise WY DeltaNet (`C=32` HMMA), 5-CTA `BN=32` FP16-X grouped MoE HMMA, fused RMSNorm+Q8_0 packing, non-SK FP16 router with shared-expert gate row, 4-warp shared-KV `k_flash256_half_4w`, SM120 L2 cache policies (`UMOV` `UR8:UR9=0x12f00000` L2EF + `LTC256B` weights, `UR4:UR5=0x14f00000` L2EL `ssm_state`), and a 1,024-position RoPE cos/sin table precomputed at `graph_alloc`.
+- **Decode (`CWD_MEMBAR=L1_NONE`, D2-D8):** sets `CWD_MEMBAR_TYPE=L1_NONE` on intermediate QMDs, fuses MoE gate/up + shared expert + Q8_1 `sup` output, adds Q5_K x Q8_1 DP4A MoE down, 130-CTA BF16 router + post-attention norm publish, `K=4096` 24-warp L2-cached Q8 GEMV, conv4+SiLU+L2 inside the delta step, and QK-norm/RoPE inside decode attention.
+- **Verification:** `tests/sass_emu.py`, `tests/sm120_sched_check.py` (0 issues), `tests/test_delta_wy.py`, `tests/check_p20..p23_prefill.py`, and `tests/check_d2..d8_decode.py`. Live RTX 5090 (`620.73.04`, `--bench`, median of 5 runs): `Qwen3.5-35B-A3B-Q4_K_M` reaches `20,357 tok/s` pp512 (`1.49x` llama.cpp) and `488.4 tok/s` tg128 (`1.66x` llama.cpp); `Qwen3.5-0.8B-Q4_K_M` reaches `76,744 tok/s` pp512 (`7.15x` baseline, `1.43x` llama.cpp) and `1,193.8 tok/s` tg128; 10/10 deterministic greedy, 0 Xids.
+
+
 ---
 
 ## 7. Remaining Work
