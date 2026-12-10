@@ -276,6 +276,8 @@ zapp_ap_c_entry:
     ldr   x2, [x4]                     /* x2 = ctx */
     mov   x0, x19                      /* x0 = tid */
     blr   x3                           /* fn(tid, nthreads=nact, ctx) */
+    dmb   ishst                        /* Capy #8: release result writes before
+                                          publishing done_gen */
     str   x20, [x21]                   /* g_worker_done[tid].done_gen = cur */
     b     .ape_spin
 

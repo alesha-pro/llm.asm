@@ -236,7 +236,11 @@ tp_run:
 .tpr_w:
     ldr     w4, [x21, #PG_DONE]
     cmp     x4, x23
-    b.ge    .tpr_ret
+    b.ge    .Ltpr_acq
+.Ltpr_acq:
+    dmb     ish                        /* Capy #8: ACQUIRE -- order the worker
+                                          result reads after observing PG_DONE */
+    b       .tpr_ret
     mov     x0, x21
     add     x0, x0, #PG_DONE
     mov     x1, #FUTEX_WAIT_PRIVATE

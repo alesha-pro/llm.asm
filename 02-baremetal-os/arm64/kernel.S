@@ -2587,12 +2587,15 @@ secondary_entry:
     mov     x5, x7
     bl      matmul_q8_0_range
 .worker_done:
+    dmb     ishst                     /* Capy #8: RELEASE the matmul result
+                                         writes BEFORE publishing completion
+                                         (was after the store, so the BSP could
+                                         observe done_gen before the result) */
     adrp    x0, smp_done
     add     x0, x0, :lo12:smp_done
     lsl     x1, x19, #3
     add     x0, x0, x1
     str     x20, [x0]                 /* smp_done[tid] = my_gen */
-    dmb     ishst
     b       .worker_wait
 .worker_halt:
     b       .worker_halt
