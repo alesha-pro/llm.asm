@@ -89,6 +89,9 @@ def destinations_and_sources(text):
         return op, [], sum((registers(o) for o in operands), [])
     if not operands or not re.match(r"R\d+", operands[0]):
         return op, [], sum((registers(o) for o in operands), [])
+    if op.startswith("LDG") and op.endswith(".256"):
+        # LDG.E...256 Rhi, Rlo, desc[UR][Ra.64]: two four-register destinations
+        return op, registers(operands[0], 4) + registers(operands[1], 4), registers(operands[2])
     dest, widths = 1, []
     if op.startswith(("LDG", "LDS", "LD.", "LDC")):
         dest = wide

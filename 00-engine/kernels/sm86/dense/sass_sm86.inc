@@ -829,4 +829,133 @@
     dq (0x0388 | (((%5) & 15) << 12) | (((%1) & 255) << 24) | (((%3) & 255) << 32) | (((%2) & 0xffffff) << 40))
     dq (0x0000000000000c00 | (%4))
 %endmacro
+
+%ifdef SASS_SM120
+; ----------------------------------------------------------------------------
+; SM120 L2 cache policies. A pack that defines SASS_SM120_L2POL before including
+; this file must run S_INIT_L2_POLICIES at every kernel entry: UR8:UR9 then hold an
+; L2::evict_first access-policy descriptor and UR4:UR5 an L2::evict_last one, and
+; the plain S_LDG_E_* loads below use desc[UR8] with L1 evict-first (.EF); the
+; 128-bit load also fetches whole 256-byte L2 sectors (.LTC256B). Encodings checked
+; with nvdisasm -b SM120 (CUDA 13.1). Without SASS_SM120_L2POL nothing changes.
+; ----------------------------------------------------------------------------
+
+; S_UMOV_I URd, imm32 [, ctrl]  (UMOV URd, imm32)
+%macro S_UMOV_I 2-3 CTRL_ALU(1)
+    dq (0x7882 | (((%1) & 63) << 16) | (((%2) & 0xffffffff) << 32))
+    dq (%3)
+%endmacro
+
+
+%macro S_INIT_L2_POLICIES 0
+    S_UMOV_I            8, 0                                ; UR8:UR9 L2::evict_first
+    S_UMOV_I            9, 0x12f00000
+    S_UMOV_I            4, 0                                ; UR4:UR5 L2::evict_last
+    S_UMOV_I            5, 0x14f00000
+%endmacro
+
+; LDG.E.EF.128 Rd, desc[UR8][Ra.64+imm]: evict-first without the 256-byte sector fetch
+%macro S_LDG_E_128_L2EF_NO256 4-5 PRED_PT
+    dq (0x0981 | (((%5) & 15) << 12) | (((%1) & 255) << 16) | (((%2) & 255) << 24) | (8 << 32) | (((%3) & 0xffffff) << 40))
+    dq (0x000000000c0e1d00 | (%4))
+%endmacro
+
+; LDG.E.EL.128 Rd, desc[UR4][Ra.64+imm]: L1 and L2 evict-last
+%macro S_LDG_E_128_L2EL 4-5 PRED_PT
+    dq (0x0981 | (((%5) & 15) << 12) | (((%1) & 255) << 16) | (((%2) & 255) << 24) | (4 << 32) | (((%3) & 0xffffff) << 40))
+    dq (0x000000000c2e1d00 | (%4))
+%endmacro
+
+; S_LDG_E_256_EFL2 Rd_lo, Rd_hi, Ra64, imm (multiple of 32), ctrl [, pred]
+; LDG.E.EF.EFL2.LTC256B.256 Rd_hi, Rd_lo, desc[URZ][Ra.64+imm] (nvdisasm prints Rd_hi
+; first): 32 bytes, words 0..3 to Rd_lo..Rd_lo+3 and 4..7 to Rd_hi..Rd_hi+3.
+%macro S_LDG_E_256_EFL2 5-6 PRED_PT
+    dq (0xfe0000000000097e | (((%6) & 15) << 12) | (((%1) & 255) << 16) | (((%3) & 255) << 24) | (S_URZ << 32) | ((((%4) >> 5) & 0xffff) << 40))
+    dq (0x0000000008001f00 | ((%2) & 255) | (%5))
+%endmacro
+
+
+; Explicit L2/L1 policy macros for decode kernels (D6)
+%macro S_LDG_POL 7
+    dq (0x0981 | (((%7) & 15) << 12) | (((%3) & 255) << 16) | (((%4) & 255) << 24) | (((%2) & 255) << 32) | (((%5) & 0xffffff) << 40))
+    dq ((%1) | (%6))
+%endmacro
+%macro S_STG_POL 7
+    dq (0x0986 | (((%7) & 15) << 12) | (((%3) & 255) << 24) | (((%5) & 255) << 32) | (((%4) & 0xffffff) << 40))
+    dq ((%1) | ((%2) & 255) | (%6))
+%endmacro
+%macro S_LDG_E_L2EF 4-5 PRED_PT
+    S_LDG_POL 0x000000000c1e1900, 8, %1, %2, %3, %4, %5
+%endmacro
+%macro S_LDG_E_U16_L2EF 4-5 PRED_PT
+    S_LDG_POL 0x000000000c1e1500, 8, %1, %2, %3, %4, %5
+%endmacro
+%macro S_LDG_E_S8_L2EF 4-5 PRED_PT
+    S_LDG_POL 0x000000000c1e1300, 8, %1, %2, %3, %4, %5
+%endmacro
+%macro S_LDG_E_64_L2EF 4-5 PRED_PT
+    S_LDG_POL 0x000000000c1e1b00, 8, %1, %2, %3, %4, %5
+%endmacro
+%macro S_LDG_E_128_L2EF 4-5 PRED_PT
+    S_LDG_POL 0x000000000c1e1d00, 8, %1, %2, %3, %4, %5
+%endmacro
+%macro S_LDG_E_EF256 4-5 PRED_PT
+    S_LDG_POL 0x000000000c0e1930, 8, %1, %2, %3, %4, %5
+%endmacro
+%macro S_LDG_E_U16_EF256 4-5 PRED_PT
+    S_LDG_POL 0x000000000c0e1530, 8, %1, %2, %3, %4, %5
+%endmacro
+%macro S_LDG_E_S8_EF256 4-5 PRED_PT
+    S_LDG_POL 0x000000000c0e1330, 8, %1, %2, %3, %4, %5
+%endmacro
+%macro S_LDG_E_128_EF256 4-5 PRED_PT
+    S_LDG_POL 0x000000000c0e1d30, 8, %1, %2, %3, %4, %5
+%endmacro
+%macro S_LDG_E_L2EL 4-5 PRED_PT
+    S_LDG_POL 0x000000000c2e1900, 4, %1, %2, %3, %4, %5
+%endmacro
+%macro S_LDG_E_64_L2EL 4-5 PRED_PT
+    S_LDG_POL 0x000000000c2e1b00, 4, %1, %2, %3, %4, %5
+%endmacro
+%macro S_LDG_E_128_STRONG_GPU_L2EL 4-5 PRED_PT
+    S_LDG_POL 0x000000000c1efd00, 4, %1, %2, %3, %4, %5
+%endmacro
+%macro S_STG_E_L2EL 4-5 PRED_PT
+    S_STG_POL 0x000000000c201900, 4, %1, %2, %3, %4, %5
+%endmacro
+%macro S_STG_E_64_L2EL 4-5 PRED_PT
+    S_STG_POL 0x000000000c201b00, 4, %1, %2, %3, %4, %5
+%endmacro
+%macro S_STG_E_128_L2EL 4-5 PRED_PT
+    S_STG_POL 0x000000000c201d00, 4, %1, %2, %3, %4, %5
+%endmacro
+
+%ifdef SASS_SM120_L2POL
+%unmacro S_LDG_E_S8 4-5
+%unmacro S_LDG_E_U16 4-5
+%unmacro S_LDG_E 4-5
+%unmacro S_LDG_E_64 4-5
+%unmacro S_LDG_E_128 4-5
+%macro S_LDG_E_S8 4-5 PRED_PT
+    dq (0x0981 | (((%5) & 15) << 12) | (((%1) & 255) << 16) | (((%2) & 255) << 24) | (8 << 32) | (((%3) & 0xffffff) << 40))
+    dq (0x000000000c0e1300 | (%4))
+%endmacro
+%macro S_LDG_E_U16 4-5 PRED_PT
+    dq (0x0981 | (((%5) & 15) << 12) | (((%1) & 255) << 16) | (((%2) & 255) << 24) | (8 << 32) | (((%3) & 0xffffff) << 40))
+    dq (0x000000000c0e1500 | (%4))
+%endmacro
+%macro S_LDG_E 4-5 PRED_PT
+    dq (0x0981 | (((%5) & 15) << 12) | (((%1) & 255) << 16) | (((%2) & 255) << 24) | (8 << 32) | (((%3) & 0xffffff) << 40))
+    dq (0x000000000c0e1900 | (%4))
+%endmacro
+%macro S_LDG_E_64 4-5 PRED_PT
+    dq (0x0981 | (((%5) & 15) << 12) | (((%1) & 255) << 16) | (((%2) & 255) << 24) | (8 << 32) | (((%3) & 0xffffff) << 40))
+    dq (0x000000000c0e1b00 | (%4))
+%endmacro
+%macro S_LDG_E_128 4-5 PRED_PT
+    dq (0x0981 | (((%5) & 15) << 12) | (((%1) & 255) << 16) | (((%2) & 255) << 24) | (8 << 32) | (((%3) & 0xffffff) << 40))
+    dq (0x000000000c0e1d30 | (%4))
+%endmacro
+%endif
+%endif
 %endif
