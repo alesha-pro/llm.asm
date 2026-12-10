@@ -1,6 +1,6 @@
 # Target profile: NVIDIA Blackwell GB20x (SM120)
 # Target SKUs: RTX 5090 (2B85)
-# Status: LINUX-STATIC bring-up on RTX 5090 (bin/asm-llm-gpu only); bare-metal UEFI driver HELP WANTED.
+# Status: LINUX-STATIC bring-up on RTX 5090 (bin/asm-llm-gpu, bin/asm-llm-gpu-os); bare-metal UEFI driver HELP WANTED.
 # Notes:
 #   - Compute class BLACKWELL_COMPUTE_B (0xCEC0) takes QMD v05_00; nvrm.asm converts each v03 QMD.
 #   - The SM86 kernel pack is re-encoded for SM120 at build time by -DSASS_SM120 (sass_sm86.inc).
