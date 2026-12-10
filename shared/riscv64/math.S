@@ -444,3 +444,50 @@ softmax:
     addi    sp, sp, 32
     ret
     .size   softmax, .-softmax
+
+/* void silu_mul(float *out a0, const float *x a1, const float *y a2, long n a3)
+ * out[i] = x[i]*sigmoid(x[i])*y[i] = x*y/(1+exp(-x)).
+ * expf clobbers a0-a7/t0-t6/ft, so out/x/y/n/i ALL live in saved s-registers
+ * across the call; x and y are reloaded after it. */
+    .globl  silu_mul
+    .type   silu_mul, @function
+silu_mul:
+    addi    sp, sp, -48
+    sd      ra, 0(sp)
+    sd      s0, 8(sp)
+    sd      s1, 16(sp)
+    sd      s2, 24(sp)
+    sd      s3, 32(sp)
+    sd      s4, 40(sp)
+    mv      s0, a0                         /* out */
+    mv      s1, a1                         /* x */
+    mv      s2, a2                         /* y */
+    mv      s3, a3                         /* n */
+    li      s4, 0                          /* i */
+.Lsl_lp:
+    slli    t2, s4, 2
+    add     t3, s1, t2
+    add     t4, s2, t2
+    flw     fa0, 0(t3)
+    fneg.s  fa0, fa0                       /* -x */
+    call    expf                           /* e = exp(-x), ret fa0 */
+    flw     ft3, 0(t3)                     /* reload x */
+    flw     ft4, 0(t4)                     /* reload y */
+    li      t5, 0x3f800000
+    fmv.s.x ft5, t5
+    fadd.s  ft5, ft5, fa0                  /* 1 + e */
+    fmul.s  ft3, ft3, ft4                  /* x*y */
+    fdiv.s  ft3, ft3, ft5
+    add     t6, s0, t2
+    fsw     ft3, 0(t6)
+    addi    s4, s4, 1
+    blt     s4, s3, .Lsl_lp
+    ld      ra, 0(sp)
+    ld      s0, 8(sp)
+    ld      s1, 16(sp)
+    ld      s2, 24(sp)
+    ld      s3, 32(sp)
+    ld      s4, 40(sp)
+    addi    sp, sp, 48
+    ret
+    .size   silu_mul, .-silu_mul
