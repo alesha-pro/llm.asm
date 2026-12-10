@@ -433,6 +433,54 @@ rmsnorm_avx2:
     mov     x10, xzr
     mov     x4, x20                         /* walk ptr */
     add     x3, x20, x2                     /* end */
+.if ISA_SVE
+    /* m144: FEAT_SVE rmsnorm -- VL-agnostic two-pass mirror of the NEON path
+     * below (.else).  cntw/whilelt is the wave-10 pattern (matmul.S): whilelt
+     * builds the tail predicate so n need not be a multiple of VL; faddv
+     * reduces the squares; inv = 1/sqrt(mean+eps); pass 2 writes out = w*x*inv.
+     * Only caller-saved z0-z3/x16 are touched (v8 still saved by the prologue). */
+    cntw     x16
+    lsl      x16, x16, #2                /* x16 = VL bytes */
+    mov      z1.s, #0
+.Lrnv_ss:
+    cmp      x4, x3
+    b.hs     .Lrnv_red
+    whilelt  p1.s, x4, x3
+    ld1w     z0.s, p1/z, [x4]
+    fmla     z1.s, p1/m, z0.s, z0.s
+    add      x4, x4, x16
+    b        .Lrnv_ss
+.Lrnv_red:
+    ptrue    p0.s
+    faddv    s1, p0, z1.s                /* sum(x^2), all-true predicate */
+    lsr      x4, x2, #2                  /* n */
+    ucvtf    d2, x4
+    fcvt     s2, d2
+    fdiv     s1, s1, s2                  /* mean(x^2) */
+    fmov     s0, s8                      /* eps */
+    fadd     s1, s1, s0
+    fsqrt    s1, s1
+    fmov     s0, #1.0
+    fdiv     s1, s0, s1                  /* inv_rms */
+    fmov     w8, s1                       /* inv bits -> w8 */
+    dup      v2.4s, w8                    /* broadcast inv to all lanes (v2==z2) */
+    mov      x4, x20
+    mov      x5, x19
+    mov      x6, x21
+.Lrnv_sc:
+    cmp      x4, x3
+    b.hs     .Lrn_done
+    whilelt  p1.s, x4, x3
+    ld1w     z0.s, p1/z, [x4]
+    ld1w     z3.s, p1/z, [x6]
+    fmul     z0.s, z0.s, z2.s
+    fmul     z0.s, z0.s, z3.s
+    st1w     z0.s, p1, [x5]
+    add      x4, x4, x16
+    add      x5, x5, x16
+    add      x6, x6, x16
+    b        .Lrnv_sc
+.else
     movi    v1.2d, #0
     movi    v2.2d, #0
     movi    v3.2d, #0
@@ -484,6 +532,7 @@ rmsnorm_avx2:
     str     q2, [x5], #16
     str     q3, [x5], #16
     b       .Lrn_sc
+.endif
 .Lrn_done:
     ldr     q8, [sp, #48]
     ldr     x30, [sp, #32]
