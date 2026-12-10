@@ -81,3 +81,82 @@ dot_q8:
     mv      a0, t2
     ret
     .size   dot_q8, .-dot_q8
+
+/* void matmul_q8_range(const int8_t *W a0, const int8_t *xq a1,
+ *                      const float *xs a2, const float *ws a3, float *out a4,
+ *                      long K a5, long r0 a6, long r1 a7)
+ * out[r-r0] = sum_b dot_q8(W[r][b*32..], xq[b*32..], 32) * ws[b] * xs[b].
+ * W rows packed (row r at W + r*K).  RV64GC scalar; RVV later.
+ * dot_q8 clobbers a0-a5/t0-t6, so every loop-invariant / loop-state value
+ * lives in saved s-registers across the call. */
+    .globl  matmul_q8_range
+    .type   matmul_q8_range, @function
+matmul_q8_range:
+    addi    sp, sp, -96
+    sd      ra,  0(sp)
+    sd      s0,  8(sp)
+    sd      s1, 16(sp)
+    sd      s2, 24(sp)
+    sd      s3, 32(sp)
+    sd      s4, 40(sp)
+    sd      s5, 48(sp)
+    sd      s6, 56(sp)
+    sd      s7, 64(sp)
+    sd      s8, 72(sp)
+    sd      s9, 80(sp)
+    mv      s0, a4                         /* out cursor */
+    mv      s1, a6                         /* r */
+    sub     s2, a7, a6                     /* row count */
+    srli    s3, a5, 5                      /* nb = K/32 */
+    mv      s5, a5                         /* K */
+    mv      s6, a0                         /* W */
+    mv      s7, a1                         /* xq */
+    mv      s8, a2                         /* xs */
+    mv      s9, a3                         /* ws */
+    beqz    s2, .Lmq_done
+.Lmq_row:
+    li      s4, 0                          /* b */
+    li      t1, 0
+    fmv.s.x ft0, t1                        /* sum = 0.0 */
+.Lmq_blk:
+    mv      t2, s1
+    mul     t2, t2, s5
+    add     t3, s6, t2                     /* W row base */
+    slli    t4, s4, 5
+    add     t3, t3, t4                     /* + b*32 */
+    slli    t4, s4, 5
+    add     t5, s7, t4                     /* xq block */
+    mv      a0, t3
+    mv      a1, t5
+    li      a2, 32
+    call    dot_q8
+    fcvt.s.l ft1, a0                       /* int dot -> float (numeric) */
+    slli    t4, s4, 2
+    add     t5, s8, t4
+    flw     ft2, 0(t5)                     /* xs[b] */
+    add     t5, s9, t4
+    flw     ft3, 0(t5)                     /* ws[b] */
+    fmul.s  ft2, ft2, ft3
+    fmul.s  ft1, ft1, ft2
+    fadd.s  ft0, ft0, ft1                  /* sum += dot*ws*xs */
+    addi    s4, s4, 1
+    blt     s4, s3, .Lmq_blk
+    fsw     ft0, 0(s0)
+    addi    s0, s0, 4
+    addi    s1, s1, 1
+    blt     s1, a7, .Lmq_row
+.Lmq_done:
+    ld      ra,  0(sp)
+    ld      s0,  8(sp)
+    ld      s1, 16(sp)
+    ld      s2, 24(sp)
+    ld      s3, 32(sp)
+    ld      s4, 40(sp)
+    ld      s5, 48(sp)
+    ld      s6, 56(sp)
+    ld      s7, 64(sp)
+    ld      s8, 72(sp)
+    ld      s9, 80(sp)
+    addi    sp, sp, 96
+    ret
+    .size   matmul_q8_range, .-matmul_q8_range
