@@ -7,7 +7,9 @@ extern void matmul_q8_range(const signed char *, const signed char *, const floa
 int main(void) {
     long dim = 32;                       /* nb=1 */
     float x[32], w1[32], w2[32], h[32], mm[32], r1[32], r2[32];
+    memset(h,0,sizeof h); memset(mm,0,sizeof mm); memset(r1,0,sizeof r1); memset(r2,0,sizeof r2);
     signed char xq[32], hq[32]; float xs[1], hs[1];
+    memset(xq,0,sizeof xq); memset(hq,0,sizeof hq);
     signed char Wq1[32], Wq2[32]; float Ws1[1] = {1.0f}, Ws2[1] = {1.0f};
     for (long i = 0; i < 32; i++) {
         x[i] = sinf(i); w1[i] = 1.0f; w2[i] = 1.0f;
