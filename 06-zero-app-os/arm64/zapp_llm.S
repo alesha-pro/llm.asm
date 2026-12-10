@@ -5151,12 +5151,16 @@ zapp_llm_generate_raw:
     stp     x27, x28, [sp, #80]
     sub     sp, sp, #304                  /* 16-byte multiple: sp stays aligned at bl */
 
-    /* the caller pushed args 9-11 below our frame; [sp+96/104/112] is where they are */
-    ldr     x9, [sp, #96]
+    /* Capy #11: the caller (run_ai_pipeline) pushed stack args 9-11 (cb,
+     * prefill_cb, cb_ctx) at the CALLEE-ENTRY sp; this prologue reserves
+     * 96 (reg frame) + 304 (locals) = 400, so the incoming args are at
+     * sp+400/+408/+416 -- NOT sp+96/104/112, which is uninitialized local
+     * scratch 304 bytes below the entry point. */
+    ldr     x9, [sp, #416]
     str     x9, [sp, #256]                /* cb */
-    ldr     x9, [sp, #104]
+    ldr     x9, [sp, #424]
     str     x9, [sp, #264]                /* prefill_cb */
-    ldr     x9, [sp, #112]
+    ldr     x9, [sp, #432]
     str     x9, [sp, #272]                /* cb_ctx */
     str     x6, [sp, #280]                /* prompt_toks_out */
     str     x7, [sp, #288]                /* gen_toks_out */
