@@ -67,15 +67,18 @@ unless given `--bind ADDR`, and refuses to listen on every interface without `--
 With DHCP, whoever answers first chooses the address and the gateway; replies are taken only from the
 server that was asked, which a forged source address defeats.
 Malformed frames and DHCP messages are fuzzed in CI (`make fuzz-net`, `make fuzz-net-run`; see
-`shared/net/fuzz/`). `netstack.asm` and `dhcp.asm` are linked unchanged into a shared object with a stand-in for the
-card, and `fuzz_net.py` drives them through `ctypes`. The 0xff-filled receive buffer, the guard page after every buffer
+`shared/net/fuzz/`). `netstack.asm`, `dhcp.asm` and `tokxfer.asm` are linked unchanged into a shared object with a
+stand-in for the card, and `fuzz_net.py` drives them through `ctypes`. The 0xff-filled receive buffer, the guard page after every buffer
 it hands out, and a strict reading of each frame and each DHCP option walk (written in Python from the rules above)
 decide the result: a reply, a queued datagram or a lease that the strict reading does not allow fails the run. Seeds
 cover a header length under 5, a total length beyond the frame, a UDP length under 8, an option running past the end,
-an option 54 that names another server, a zero-length frame, and unusable addresses, masks and gateways. Taking out
+an option 54 that names another server, a zero-length frame, unusable addresses, masks and gateways, and for
+`tokxfer` a total larger than the buffer, a chunk longer than its datagram, a second chunk that runs past the total,
+and a reply with a bad magic or a short header. Taking out
 any one of eight checks (the IP total length against the frame, the UDP length against the IP length, the end of an
 option, the transaction id, and the address, mask, gateway-on-network and gateway-is-not-us tests) makes the replay
-fail. Four more (`ihl >= 20`, `udp length < 8`, the option header bound, the 240-byte minimum) have a second check
+fail, and so does each of the three `tokxfer` length checks (total against the buffer, chunk against the datagram,
+chunk against the total). Four more (`ihl >= 20`, `udp length < 8`, the option header bound, the 240-byte minimum) have a second check
 behind them, so removing one alone changes nothing a test can see.
 The drivers' descriptor handling is only read, not fuzzed.
 

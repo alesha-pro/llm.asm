@@ -480,14 +480,14 @@ $(BUILD)/test_bpe_os.so: $(OS_BUILD)/tokenizer.o $(BUILD)/test_bpe_bind.o
 bpe-check: $(BUILD)/test_bpe_host.so $(BUILD)/test_bpe_os.so
 	python3 scripts/test_bpe.py $^
 
-# Parser fuzzers for the network stack (shared/net/fuzz/): the real netstack.asm and dhcp.asm are
-# linked into a shared object with a stand-in for the card, and fuzz_net.py drives them
-# through ctypes. `fuzz-net` replays the committed seeds (the CI gate); `fuzz-net-run`
+# Parser fuzzers for the network stack (shared/net/fuzz/): the real netstack.asm, dhcp.asm and
+# tokxfer.asm are linked into a shared object with a stand-in for the card, and fuzz_net.py drives
+# them through ctypes. `fuzz-net` replays the committed seeds (the CI gate); `fuzz-net-run`
 # mutates them for FUZZ_SECONDS. Needs nasm, ld and python3 only.
 FUZZ_SECONDS ?= 30
 NETFUZZ_DIR  := shared/net/fuzz
 NETFUZZ_SO   := $(BUILD)/netfuzz/libnetfuzz.so
-NETFUZZ_OBJ  := $(addprefix $(BUILD)/netfuzz/,nicshim.o netstack.o dhcp.o)
+NETFUZZ_OBJ  := $(addprefix $(BUILD)/netfuzz/,nicshim.o netstack.o dhcp.o tokxfer.o)
 
 $(BUILD)/netfuzz/nicshim.o: $(NETFUZZ_DIR)/nicshim.asm
 	mkdir -p $(BUILD)/netfuzz
