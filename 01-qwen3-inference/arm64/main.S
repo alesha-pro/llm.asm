@@ -8,6 +8,7 @@
     .include "constants.inc"
 
     .extern g_ctx, g_model_err, model_init, model_free, transformer_forward
+    .extern cpu_check_dotprod, g_has_dotprod
     .extern sys_openat_wr, sys_close, sys_write_all, sys_clock_ns, sys_exit_group
     .extern str_len, str_eq, parse_u64, parse_f32
     .extern write_cstr, write_u64, write_f64_2dp
@@ -43,6 +44,14 @@
     .globl _start
 
 _start:
+    /* m160: cache the runtime dotprod capability.  x0 = _start sp (cpu_check
+     * walks argv/envp/auxv from it); done before x19/x20 are set so the
+     * clobbered x0-x7 don't matter.  Flag 0 = sshll, 1 = SDOT. */
+    mov     x0, sp
+    bl      cpu_check_dotprod
+    adrl    x9, g_has_dotprod
+    str     w0, [x9]
+
     /* ABI: [sp]=argc, [sp+8]=argv, envp after NULL.  (Do NOT trust x0:
      * qemu-user leaves it 0; a real kernel sets it to argc.) */
     ldr     x19, [sp]                       /* argc */
