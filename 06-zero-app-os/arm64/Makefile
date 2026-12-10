@@ -36,8 +36,13 @@ frame160.o: frame160.S macros.inc consts.inc linker.ld
 kernel.elf: boot.o kernel.o zapp_llm.o uasm.o zapp_smp.o zapp_ai.o drivers.o frame160.o math.o matmul.o
 	$(LD) -T linker.ld -o $@ $^
 
+# m139: attach the Qwen3-0.6B Q8_0 model (nvdimm_probes[5]=0x80000000) so
+# zapp_ai runs the real AI instead of lightweight-sandbox mode; -m 2G gives
+# DRAM [0x40000000,0xC0000000) to hold kernel + arena + 614 MiB model.
 qemu-run: kernel.elf
-	timeout 30 qemu-system-aarch64 -M virt -cpu $(QEMU_CPU) -m 512M -nographic -kernel kernel.elf
+	timeout 120 qemu-system-aarch64 -M virt -cpu $(QEMU_CPU) -m 2G -nographic \
+	  -kernel kernel.elf \
+	  -device loader,file=../../models/qwen3-0.6b-q8_0.asmbin,addr=0x80000000
 
 run: qemu-run
 

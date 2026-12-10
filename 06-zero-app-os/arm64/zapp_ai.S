@@ -614,7 +614,7 @@ ai_printf:
  * than extracted because x86 has no such name, so there is nothing to collide with.
  * Coupled to the Makefile's -m and documented as such: raising -m without raising this
  * leaves real RAM unprobed, which fails safe -- the model is simply not found. */
-    .set RAM_END, 0x60000000
+    .set RAM_END, 0xC0000000   /* m139: -m 2G -> DRAM [0x40000000,0xC0000000) */
 
     .include "consts.inc"
     .include "strpool.inc"
@@ -1995,6 +1995,10 @@ ui_init_split_screen:
     .globl nvdimm_probes
 nvdimm_probes:
     .quad 0x100000000, 0x140000000, 0x180000000, 0x1C0000000, 0x200000000
+    /* m139: ARM64 candidate -- no nvdimm/multiboot handoff on -M virt, and the
+     * five x86 probes (4..8 GiB) sit above RAM.  qemu -device loader places the
+     * .asmbin here (within the -m 2G DRAM [0x40000000,0xC0000000)). */
+    .quad 0x80000000
 
     .section .bss
     .balign 8
@@ -4181,7 +4185,7 @@ zapp_ai_init:
     add   x23, x23, :lo12:nvdimm_probes
 
 .Lai_nv_loop:
-    cmp   x22, #5
+    cmp   x22, #6
     b.ge  .Lai_have_model
     ldr   x10, [x23, x22, lsl #3]
     /* A probe above RAM_END is not "not a model", it is UNREADABLE, and the difference
