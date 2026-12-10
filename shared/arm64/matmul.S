@@ -700,6 +700,29 @@ matmul_q8_0_prep:
 
 /* float dot_f32_avx2(a x0, b x1, n x2) -> s0 */
 dot_f32_avx2:
+.if ISA_SVE
+    /* m146: FEAT_SVE f32 dot -- VL-agnostic mirror of the NEON path below;
+     * whilelt tail predicate + predicated fmla accumulate + faddv reduce.
+     * This is the QK/VO dot inner of gqa_attn_range (attention hot path). */
+    lsl     x2, x2, #2                   /* bytes */
+    lsr     x6, x2, #2                   /* n elements */
+    cntw    x8                           /* x8 = VL lanes */
+    mov     x5, xzr
+    mov     z0.s, #0
+.Ldtv_lp:
+    cmp     x5, x6
+    b.hs    .Ldtv_red
+    whilelt p1.s, x5, x6
+    ld1w    z2.s, p1/z, [x0, x5, lsl #2]
+    ld1w    z3.s, p1/z, [x1, x5, lsl #2]
+    fmla    z0.s, p1/m, z2.s, z3.s
+    add     x5, x5, x8
+    b       .Ldtv_lp
+.Ldtv_red:
+    ptrue   p0.s
+    faddv   s0, p0, z0.s
+    ret
+.else
     lsl     x2, x2, #2
     add     x4, x0, x2                      /* end pointer */
     movi    v0.2d, #0
@@ -720,6 +743,7 @@ dot_f32_avx2:
     mov     s1, v0.s[1]                   /* NOT s1==v1.lane0! fold halves */
     fadd    s0, s0, s1
     ret
+.endif
 
 /* void saxpy_f32_avx2(dst x0, src x1, n x2, alpha s0) */
 saxpy_f32_avx2:
