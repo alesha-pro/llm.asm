@@ -780,3 +780,23 @@ exp_f32:
     fmv.s.x fa0, t0
     ret
     .size   exp_f32, .-exp_f32
+
+/* void relu(float *out a0, const float *x a1, long n a2)
+ * out[i] = max(x[i], 0)  (fmax against +0.0).  RV64GC scalar. */
+    .globl  relu
+    .type   relu, @function
+relu:
+    li      t1, 0
+    li      t2, 0
+    fmv.s.x ft2, t2                        /* +0.0 */
+.Lrelu_lp:
+    slli    t3, t1, 2
+    add     t4, a1, t3
+    flw     ft1, 0(t4)
+    fmax.s  ft1, ft1, ft2
+    add     t5, a0, t3
+    fsw     ft1, 0(t5)
+    addi    t1, t1, 1
+    blt     t1, a2, .Lrelu_lp
+    ret
+    .size   relu, .-relu
