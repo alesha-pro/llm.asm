@@ -45,6 +45,9 @@ extern g_ctx
 extern g_gpu
 extern g_gmod
 extern kv_fp16
+%ifdef SASS_SM120
+extern pp_serial
+%endif
 extern gg_arch
 extern gg_im_end
 extern gg_newline
@@ -5478,6 +5481,9 @@ _start:
     jmp     .arg_lp
 .set_serial:
     mov     qword [rel cfg_pp_serial], 1
+%ifdef SASS_SM120
+    mov     dword [rel pp_serial], 1    ; gpu_model_init: no split-K scratch
+%endif
     inc     rbx
     jmp     .arg_lp
 .set_bench_pp:
