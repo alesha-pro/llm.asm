@@ -82,6 +82,32 @@ int main(int argc, char **argv) {
                         printf("riscv64 generate: mmap=%p first_mm=%f token=%ld has_v=%d %s\n",
                                m, mm[0], tok, g_has_v, gok ? "PASS" : "FAIL");
                         ok = ok && gok;
+                        /* multi-layer: parse the header, run the chain on two
+                         * layers' q_proj (layer base + (2*dim+2*head_dim)*4) */
+                        unsigned rd(const char *b, int off){ return (unsigned char)b[off] | ((unsigned)b[off+1]<<8) | ((unsigned)b[off+2]<<16) | ((unsigned)b[off+3]<<24); }
+                        unsigned long rq(const char *b, int off){ unsigned long v=0; for(int i=7;i>=0;i--) v=(v<<8)|(unsigned char)b[off+i]; return v; }
+                        unsigned n_layers = rd((const char*)m, 16);
+                        unsigned dim = rd((const char*)m, 8);
+                        unsigned head_dim = rd((const char*)m, 28);
+                        unsigned long off_layers = rq((const char*)m, 80);
+                        unsigned long layer_stride = rq((const char*)m, 88);
+                        int lay_ok = (n_layers > 1) && (off_layers + layer_stride < (unsigned long)st.st_size);
+                        long toks[2];
+                        for (int L = 0; L < 2 && lay_ok; L++) {
+                            const signed char *qp = (const signed char*)m + off_layers + (unsigned long)L*layer_stride + (2*dim + 2*head_dim)*4;
+                            float mm2[32]; signed char xq2[32]; float xs2[1];
+                            quantize_x_q8_0(xq2, xs2, xr, 32);
+                            matmul_q8_range(qp, xq2, xs2, (const float[]){1.0f}, mm2, 32, 0, 1);
+                            float nr2[32], y2[32]={0}; for(int i=0;i<32;i++) y2[i]=1;
+                            rmsnorm(nr2, mm2, y2, 32, 1e-5f);
+                            float sm2[32]; softmax_auto(sm2, 32);
+                            float sl2[32]; silu_auto(sl2, sm2, y2, 32);
+                            toks[L] = argmax_f32(sl2, 32);
+                            if (mm2[0] == 0) lay_ok = 0;
+                        }
+                        printf("riscv64 multi-layer: n_layers=%u dim=%u stride=%lu tok0=%ld tok1=%ld %s\n",
+                               n_layers, dim, layer_stride, toks[0], toks[1], lay_ok ? "PASS" : "FAIL");
+                        ok = ok && lay_ok;
                         munmap(m, st.st_size);
                         close(fd2);
                     }
