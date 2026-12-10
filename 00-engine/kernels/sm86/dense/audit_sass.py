@@ -52,10 +52,22 @@ def check_scoreboards(instructions, raw, start, end):
 # them, not at issue. NVIDIA's SM100 register tables (reg_war.csv) give "1 & sb"
 # for every decoupled reader: a later write to such a register must first wait on
 # the reader's read barrier, or on its write barrier, which retires after the read.
-LATE_READER = re.compile(r"(?:STG|STS|ST|LDG|LDS|LDSM|LD|LDC|SHFL|ATOM|ATOMS|RED|MUFU|F2F|F2I|"
-                         r"I2F|FRND|POPC|FLO|BREV|MATCH)(?:\.|$)")
-NO_DEST = re.compile(r"(?:STG|STS|ST|RED|BRA|EXIT|BAR|CCTL|NOP|ISETP|FSETP|PSETP|MEMBAR|"
+LATE_READER = re.compile(r"(?:STG|STS|ST|LDG|LDS|LDSM|LD|LDC|SHFL|ATOMG|ATOMS|ATOM|REDG|RED|REDUX|"
+                         r"MUFU|F2F|F2I|I2F|FRND|POPC|FLO|BREV|MATCH)(?:\.|$)")
+NO_DEST = re.compile(r"(?:STG|STS|ST|REDG|RED|BRA|EXIT|BAR|CCTL|NOP|ISETP|FSETP|PSETP|MEMBAR|"
                      r"ERRBAR|WARPSYNC|BSYNC|BSSY)\b")
+# Leading predicate operands are destinations: the only destinations of a
+# compare, or a predicate written before the register destination
+# (SHFL PT, R3, ...; ATOMG PT, R85, [R76.64], R84; LOP3.LUT P0, R5, ...).
+PREDICATE_DESTS = re.compile(r"(?:ISETP|FSETP|DSETP|HSETP2|PSETP|PLOP3)\b")
+PREDICATE_THEN_REGISTER = re.compile(r"(?:SHFL|ATOMG|ATOM|LOP3)\b")
+PREDICATE = re.compile(r"!?U?P[0-6T]")
+REGISTER = r"(?:R\d+|RZ|UR\d+|URZ)(?:\.\w+)*"
+NUMBER = r"[+-]?(?:0x[\da-f]+|\d+(?:\.\d*)?(?:e[+-]?\d+)?|INF|QNAN|NAN)"
+ADDRESS = rf"\[(?:{REGISTER}|-?0x[\da-f]+)(?:\+(?:{REGISTER}|-?0x[\da-f]+))*\]"
+OPERAND = re.compile(rf"[-!~]?\|?(?:{REGISTER}|U?P[0-6T]|U?PR|SRZ|SR_\w+(?:\.\w+)*|S?B\d+|{NUMBER}"
+                     rf"|c\[0x[\da-f]+\]{ADDRESS}|(?:desc\[(?:UR\d+|URZ)\])?{ADDRESS})(?:\.\w+)*\|?")
+BRANCH = re.compile(r"(?:BRA|BRX|JMP|JMX|CALL|RET|BREAK|BRK|KILL)\b")
 
 
 def registers(text, width=1):
@@ -77,22 +89,48 @@ def split_operands(text):
     return parts + ([current.strip()] if current.strip() else [])
 
 
-def destinations_and_sources(text):
+def decode(text):
+    """Return (opcode, register destinations, register sources, predicates written).
+
+    Raises ValueError on any operand the grammar above does not cover, so a new
+    form fails the audit instead of being read as no destination or no source."""
     match = re.match(r"(@!?U?P[0-9T]\s+)?([A-Z0-9_.]+)\s*(.*)$", text)
+    if not match:
+        raise ValueError(f"unrecognised instruction {text!r}")
     op, operands = match[2], split_operands(match[3])
+    for operand in operands:
+        if not OPERAND.fullmatch(operand):
+            raise ValueError(f"{op}: unrecognised operand {operand!r}")
+    if BRANCH.match(op) and not (op.startswith("BRA") and operands
+                                 and re.fullmatch(r"0x[\da-f]+", operands[-1])):
+        raise ValueError(f"{op}: unrecognised branch target {', '.join(operands)!r}")
+    lead = 0
+    while lead < len(operands) and PREDICATE.fullmatch(operands[lead]):
+        lead += 1
+    written = {p for p in operands[:lead] if not p.endswith("T")}
+    if PREDICATE_DESTS.match(op):
+        return op, [], sum((registers(o) for o in operands[lead:]), []), written
+    if lead and not PREDICATE_THEN_REGISTER.match(op):
+        raise ValueError(f"{op}: unrecognised leading predicate operand {operands[0]!r}")
+    operands = operands[lead:]
     wide = 4 if ".128" in op else 2 if ".64" in op else 1
-    if op.startswith("SHFL"):
-        return op, registers(operands[1]), sum((registers(o) for o in operands[2:]), [])
     if NO_DEST.match(op):
-        if op.startswith(("STG", "STS", "ST")) and len(operands) >= 2:
-            return op, [], registers(operands[0]) + registers(operands[1], wide)
-        return op, [], sum((registers(o) for o in operands), [])
-    if not operands or not re.match(r"R\d+", operands[0]):
-        return op, [], sum((registers(o) for o in operands), [])
+        if op.startswith(("STG", "STS", "ST", "RED")) and len(operands) >= 2:
+            return op, [], registers(operands[0]) + registers(operands[1], wide), written
+        return op, [], sum((registers(o) for o in operands), []), written
+    if operands and operands[0].startswith(("[", "desc[", "c[")):
+        raise ValueError(f"{op}: unrecognised memory operand {operands[0]!r} in destination position")
+    if not operands or not re.fullmatch(r"R\d+(\.\w+)*|RZ", operands[0]):
+        if lead:
+            raise ValueError(f"{op}: unrecognised destination after {written or 'PT'}: "
+                             f"{operands[0] if operands else 'none'!r}")
+        return op, [], sum((registers(o) for o in operands), []), written
     dest, widths = 1, []
     if op.startswith(("LDG", "LDS", "LD.", "LDC")):
         dest = wide
-    if op.startswith("LDSM"):
+    if op.startswith("ATOM"):
+        dest, widths = wide, [1] + [wide] * len(operands)
+    elif op.startswith("LDSM"):
         dest = int(op.rsplit(".", 1)[1])
     elif op.startswith(("HMMA.16816", "IMMA.16832")):
         dest = 2 if op.endswith(".F16") else 4
@@ -105,33 +143,43 @@ def destinations_and_sources(text):
     sources = []
     for operand, width in zip(operands[1:], widths + [1] * len(operands)):
         sources += registers(operand, width)
-    return op, registers(operands[0], dest), sources
+    return op, registers(operands[0], dest), sources, written
 
 
 def check_late_reads(instructions, raw, start, end):
     # Pending reads: (register, read barrier, write barrier, guard, reader pc).
     # Merge incoming paths, including loop backedges, as check_scoreboards does.
+    # An entry still live when control returns to its own reader is a read the
+    # previous iteration left pending, so reader == writer pc is checked too.
+    decoded = {}
+    for pc in range(start, end, 16):
+        try:
+            decoded[pc] = decode(instructions[pc])
+        except ValueError as error:
+            raise ValueError(f"{pc:#x}: {instructions[pc]}: {error}") from None
     incoming = {start: frozenset()}
     pending = deque([start])
     races = set()
     while pending:
         pc = pending.popleft()
         text = instructions[pc]
-        op, dests, sources = destinations_and_sources(text)
+        op, dests, sources, written = decoded[pc]
         high = int.from_bytes(raw[pc + 8:pc + 16], "little")
         write, read, wait = (high >> 46) & 7, (high >> 49) & 7, (high >> 52) & 63
         guard = re.match(r"@(!?)(U?P[0-9T])\s", text)
         guard = (guard[2], guard[1] == "!") if guard else None
         live = {e for e in incoming[pc]
                 if not any(b < 6 and wait >> b & 1 for b in e[1:3])}
+        redefined = set(written)
         if re.match(r"(@\S+\s+)?(ISETP|FSETP|PSETP|PLOP3|VOTE)", text):
-            redefined = set(re.findall(r"\b(P[0-6])\b", text.split(",")[0]))
+            redefined |= set(re.findall(r"\b(P[0-6])\b", text.split(",")[0]))
+        if redefined:
             live = {(r, rd, wr, None if g and g[0] in redefined else g, o)
                     for r, rd, wr, g, o in live}
         for reg, _, _, reader_guard, reader in live:
             exclusive = reader_guard and guard and reader_guard[0] == guard[0] \
                 and reader_guard[1] != guard[1]
-            if reg in dests and reader != pc and not exclusive:
+            if reg in dests and not exclusive:
                 races.add((reader, pc, reg))
         if LATE_READER.match(op):
             live |= {(reg, read, write, guard, pc) for reg in sources}

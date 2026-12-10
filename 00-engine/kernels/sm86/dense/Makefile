@@ -21,7 +21,7 @@ OBJS := \
 	$(BUILD)/pretok.o \
 	$(BUILD)/math.o
 
-.PHONY: all clean test-hello test-gguf-cpu test-sampling test-prefill-repeat test-fusion test-splitk FORCE
+.PHONY: all clean test-hello test-gguf-cpu test-sampling test-audit test-prefill-repeat test-fusion test-splitk FORCE
 
 all: $(BUILD)/asm-llm-gpu
 
@@ -81,6 +81,9 @@ test-gguf-cpu: $(BUILD)/test_gguf_loader
 test-sampling: $(BUILD)/sampling.o $(BUILD)/math.o $(BUILD)/syscalls.o
 	$(LD) -shared -Bsymbolic -z noexecstack -o $(BUILD)/test-sampling.so $^
 	python3 test_sampling.py $(BUILD)/test-sampling.so
+
+test-audit:
+	python3 test_audit_sass.py
 
 test-hello: $(BUILD)/nvrm.o | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $(BUILD)/test_hello.o test_hello.asm
