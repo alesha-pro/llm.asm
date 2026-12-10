@@ -13,7 +13,7 @@ GGUF ?=
 ISO_OUT ?= build/llm-asm-$(TARGET).iso
 NVIDIA ?= build/open-gpu-kernel-modules-610.43.02
 
-.PHONY: all qwen35-efi iso media boot verify test-net clean fuzz fuzz-replay bmb-media bmb-blobs-test bmb bmb-audit
+.PHONY: all qwen35-efi iso media boot verify test-net clean fuzz fuzz-replay bmb-media bmb-blobs-test bmb bmb-audit netprobe bmnet
 
 all: build/BOOTX64.EFI build/libgpu.so
 
@@ -113,6 +113,51 @@ bmb-audit: $(BMB_OUT)/BOOTX64.EFI
 bmb-blobs-test:
 	python3 tests/test_bmb_blobs.py "$(BMB_OGKM)" $(BMB_OGKM620) $(BMB_OGKM570)
 
+# Bare-metal network images (UEFI SNP + iPXE EFI driver via tests/build_ipxe.sh).
+IPXE_EFI ?= $(HOME)/.cache/bm-build/ipxe-out/IPXE.EFI
+
+build/%/optical/esp.img: build/%/BOOTX64.EFI $(IPXE_EFI)
+	mkdir -p $(@D)
+	rm -f $@
+	truncate -s 4M $@
+	mkfs.fat -F 12 -n LLMASM $@ >/dev/null
+	mmd -i $@ ::/EFI ::/EFI/BOOT ::/EFI/NET
+	mcopy -i $@ $< ::/EFI/BOOT/
+	mcopy -i $@ $(IPXE_EFI) ::/EFI/NET/IPXE.EFI
+
+build/%/boot.iso: build/%/optical/esp.img
+	xorriso -as mkisofs -quiet -V LLMASM -e esp.img -no-emul-boot -o $@ $(<D)
+
+build/%/boot.img: build/%/optical/esp.img
+	rm -f $@
+	truncate -s 6M $@
+	sgdisk -o -n 1:2048:+4M -t 1:ef00 -c 1:LLMASM $@ >/dev/null
+	dd if=$< of=$@ bs=1M seek=1 conv=notrunc status=none
+
+# M0a network path probe (tests/netprobe.asm)
+NETPROBE_DEFS ?=
+NETPROBE_TAG ?=
+NETPROBE := build/netprobe$(NETPROBE_TAG)
+
+netprobe: $(NETPROBE)/boot.iso $(NETPROBE)/boot.img
+
+$(NETPROBE)/BOOTX64.EFI: tests/netprobe.asm efi_header.inc
+	mkdir -p $(@D)
+	nasm -Werror $(NETPROBE_DEFS) -f bin $< -o $@
+
+# M4a LAN API, network slice (bmnet.asm): net/ on a UEFI SNP, mock engine.
+BMNET_DEFS ?=
+BMNET_TAG ?=
+BMNET := build/bmnet$(BMNET_TAG)
+
+bmnet: $(BMNET)/boot.iso $(BMNET)/boot.img
+
+$(BMNET)/BOOTX64.EFI: bmnet.asm efi_header.inc hal/net_ops.inc $(wildcard drivers/net_snp/*.inc net/*.inc)
+	mkdir -p $(@D)
+	nasm -Werror $(BMNET_DEFS) -f bin $< -o $@
+
+.PRECIOUS: build/%/optical/esp.img
+
 build/%.o: $(DRV_DIR)/%.asm $(DRV_DIR)/r610_structs.inc | build
 	nasm -Wall -Werror -f elf64 $< -o $@
 
@@ -136,7 +181,7 @@ build/test_tiny_c: tests/native_tiny_c.asm os/tiny_c.inc os/tiny_c_state.inc | b
 	nasm -Werror -f elf64 $< -o build/native_tiny_c.o
 	ld -z noexecstack -o $@ build/native_tiny_c.o
 
-build/native_http_sec: tests/native_http_sec.asm net/http_openai.inc net/net_data.inc net/tcp_layout.inc net/web_ui.inc hal/net_layout.inc state.inc os/tiny_c_state.inc build/nasm.flags | build
+build/native_http_sec: tests/native_http_sec.asm net/http_openai.inc net/net_data.inc net/net_state.inc net/tcp_layout.inc net/web_ui.inc hal/net_layout.inc state.inc os/tiny_c_state.inc build/nasm.flags | build
 	nasm -Werror $(NASMFLAGS) -f elf64 $< -o build/native_http_sec.o
 	ld -z noexecstack -o $@ build/native_http_sec.o
 
@@ -160,7 +205,7 @@ verify: build/libgpu.so build/native build/test_tiny_c build/native_http_sec tes
 FUZZ_CC      ?= clang
 FUZZ_DIR     := tests/fuzz
 FUZZ_SECONDS ?= 30
-HTTP_FUZZ_DEPS := net/http_openai.inc net/net_data.inc net/tcp_layout.inc net/web_ui.inc state.inc os/tiny_c_state.inc
+HTTP_FUZZ_DEPS := net/http_openai.inc net/net_data.inc net/net_state.inc net/tcp_layout.inc net/web_ui.inc hal/net_layout.inc state.inc os/tiny_c_state.inc
 DHCP_FUZZ_DEPS := net/udp_dhcp.inc
 
 build/http_shim.o: $(FUZZ_DIR)/http_shim.asm $(HTTP_FUZZ_DEPS) | build
