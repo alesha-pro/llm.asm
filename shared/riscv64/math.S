@@ -411,7 +411,7 @@ softmax:
     flw     fa0, 0(t3)
     fmv.w.x ft3, s2
     fsub.s  fa0, fa0, ft3                  /* x - max (arg in fa0) */
-    call    expf                           /* ret in fa0 */
+    call    exp_f32                           /* ret in fa0 */
     fsw     fa0, 0(t3)
     addi    t1, t1, 1
     blt     t1, s1, .Lsm_exp
@@ -716,3 +716,66 @@ vec_add:
     blt     t1, a3, .Lva_lp
     ret
     .size   vec_add, .-vec_add
+
+/* float exp_f32(float x)  pure-asm exp (no libc): clamp + range-reduce
+ * n=round(x/ln2), r=x-n*ln2, degree-6 Taylor for exp(r), scale by 2^n.
+ * Accurate to ~1e-7 over the inference range; replaces the expf call in
+ * softmax/silu so the riscv64 math kernels stay pure asm. */
+    .globl  exp_f32
+    .type   exp_f32, @function
+exp_f32:
+    li      t0, 0xc2ae0000                 /* -87.0f */
+    fmv.s.x ft1, t0
+    flt.s   t2, fa0, ft1                   /* x < -87 ? */
+    bnez    t2, .Lexp_zero
+    li      t0, 0x42b00000                 /* 88.0f */
+    fmv.s.x ft1, t0
+    flt.s   t2, ft1, fa0                   /* 88 < x ? */
+    bnez    t2, .Lexp_inf
+    li      t0, 0x3f317218                 /* ln2 */
+    fmv.s.x ft1, t0
+    fdiv.s  ft2, fa0, ft1                  /* x/ln2 */
+    fcvt.w.s t2, ft2                       /* n = round(x/ln2) (RNE) */
+    fcvt.s.w ft3, t2                       /* n -> float */
+    fmul.s  ft3, ft3, ft1                  /* n*ln2 */
+    fsub.s  ft2, fa0, ft3                  /* r = x - n*ln2 */
+    li      t0, 0x3ab60b61                 /* c6 = 1/720 */
+    fmv.s.x ft4, t0
+    li      t0, 0x3c088889                 /* c5 = 1/120 */
+    fmv.s.x ft5, t0
+    fmul.s  ft4, ft4, ft2
+    fadd.s  ft4, ft4, ft5
+    li      t0, 0x3d2aaaab                 /* c4 = 1/24 */
+    fmv.s.x ft5, t0
+    fmul.s  ft4, ft4, ft2
+    fadd.s  ft4, ft4, ft5
+    li      t0, 0x3e2aaaab                 /* c3 = 1/6 */
+    fmv.s.x ft5, t0
+    fmul.s  ft4, ft4, ft2
+    fadd.s  ft4, ft4, ft5
+    li      t0, 0x3f000000                 /* c2 = 1/2 */
+    fmv.s.x ft5, t0
+    fmul.s  ft4, ft4, ft2
+    fadd.s  ft4, ft4, ft5
+    li      t0, 0x3f800000                 /* c1 = 1 */
+    fmv.s.x ft5, t0
+    fmul.s  ft4, ft4, ft2
+    fadd.s  ft4, ft4, ft5
+    li      t0, 0x3f800000                 /* c0 = 1 */
+    fmv.s.x ft5, t0
+    fmul.s  ft4, ft4, ft2
+    fadd.s  ft4, ft4, ft5                  /* p = exp(r) */
+    addi    t2, t2, 127
+    slli    t2, t2, 23
+    fmv.s.x ft5, t2                        /* 2^n */
+    fmul.s  fa0, ft4, ft5                  /* exp(x) = exp(r)*2^n */
+    ret
+.Lexp_zero:
+    li      t0, 0
+    fmv.s.x fa0, t0
+    ret
+.Lexp_inf:
+    li      t0, 0x7f800000
+    fmv.s.x fa0, t0
+    ret
+    .size   exp_f32, .-exp_f32
