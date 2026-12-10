@@ -6,6 +6,7 @@ UNAME_M := $(shell uname -m)
 
 #Default to using kvm if we are running on Linux and the architecture is x86_64.
 ifeq ($(UNAME_S),Linux)
+	QEMU_DISPLAY := -nographic
 	ifeq ($(UNAME_M),x86_64)
 		QEMU_ACCEL := -enable-kvm -cpu host
 	endif
@@ -13,12 +14,13 @@ endif
 
 #For macOS, we use TCG or HVF depending on the architecture.
 ifeq ($(UNAME_S),Darwin)
-        ifeq ($(UNAME_M),arm64)
-                QEMU_ACCEL := -accel tcg,thread=multi -cpu max
-        endif
-        ifeq ($(UNAME_M),x86_64)
-                QEMU_ACCEL := -accel hvf -cpu host
-        endif 
+	QEMU_DISPLAY := -vga std -display curses -monitor none -serial none
+    ifeq ($(UNAME_M),arm64)
+        QEMU_ACCEL := -accel tcg,thread=multi -cpu max
+	endif
+    ifeq ($(UNAME_M),x86_64)
+            QEMU_ACCEL := -accel hvf -cpu host
+    endif 
 endif
 
 ifeq ($(UNAME_S),Darwin)
@@ -367,9 +369,12 @@ os-iso-dual:
 	KERNEL2=$(BUILD)/asm-llm-os-qwen35.elf MODEL2="$(MODEL2)" bash scripts/mkiso.sh $(BUILD)/asm-llm-os.elf "$(MODEL)" $(BUILD)/asm-llm-os-dual.iso '$(CMDLINE)'
 
 os-run: $(OS_ELF)
-	qemu-system-x86_64 $(QEMU_ACCEL) -m $(RAM) -smp $(SMP) \
-		-kernel $(OS_ELF) -initrd "$(MODEL)" \
-		-append '$(CMDLINE)' -nographic
+	qemu-system-x86_64 $(QEMU_ACCEL) \
+		-m $(RAM) -smp $(SMP) \
+		-kernel $(OS_ELF) \
+		-initrd "$(MODEL)" \
+		-append '$(CMDLINE)' \
+		$(QEMU_DISPLAY)
 
 # --- Phase 3 Targets ---
 $(TRAIN_BUILD):
