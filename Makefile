@@ -38,7 +38,7 @@ ifeq ($(UNAME_S),Darwin)
     $(wildcard $(LLVM_BIN)) \
     $(patsubst %/,%,$(dir $(shell command -v ld.lld 2>/dev/null))) \
   )
-  OS_LD   := ld.lld
+  OS_LD   := $(if $(LLD_BIN),$(LLD_BIN)/ld.lld,ld.lld)
   OBJCOPY := $(if $(LLVM_BIN),$(LLVM_BIN)/llvm-objcopy,llvm-objcopy)
   LD      := $(if $(shell command -v mold 2>/dev/null),mold,$(OS_LD))
 else
