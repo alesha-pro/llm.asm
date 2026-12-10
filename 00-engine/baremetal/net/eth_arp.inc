@@ -30,6 +30,36 @@ net_calibrate_tsc:
     push rdx
     push r8
     push r9
+%ifdef NET_TSC_STALL
+    ; No port I/O (BM-B images, tests/bmb_audit.py): TSC over a 20 ms
+    ; firmware Stall instead of the PM timer.
+    push rdi
+    push rsi
+    push r10
+    push r11
+    rdtsc
+    shl rdx,32
+    or rax,rdx
+    mov rbx,rax                         ; tsc0, kept across the firmware call
+    mov [net_tsc_base],rax
+    mov edi,20000
+    boot_call BS_STALL
+    rdtsc
+    shl rdx,32
+    or rax,rdx
+    sub rax,rbx
+    xor edx,edx
+    mov ecx,20
+    div rcx
+    pop r11
+    pop r10
+    pop rsi
+    pop rdi
+    cmp rax,100000
+    jb .fallback
+    mov [net_tsc_per_ms],rax
+    jmp .done
+%else
     mov dx,[timer_port]
     test dx,dx
     jz .fallback
@@ -67,6 +97,7 @@ net_calibrate_tsc:
     jb .fallback
     mov [net_tsc_per_ms],rax
     jmp .done
+%endif
 .fallback:
     rdtsc
     shl rdx,32
