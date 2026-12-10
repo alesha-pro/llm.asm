@@ -17,8 +17,8 @@ test: $(TESTS)
 test_dispatch: test_dispatch.c isa.c math.S
 	$(CC) -static -O2 test_dispatch.c isa.c math.S -lm -o test_dispatch
 
-test_isa: test_isa.c isa.c
-	$(CC) -static -O2 test_isa.c isa.c -lm -o test_isa
+test_isa: test_isa.c isa.c math.S
+	$(CC) -static -O2 test_isa.c isa.c math.S -lm -o test_isa
 
 %: %.c math.S
 	$(CC) -static -O2 $< math.S -lm -o $@
