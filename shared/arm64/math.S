@@ -393,6 +393,11 @@ rope_apply_avx2:
     mov     x16, xzr
     mov     x17, xzr                      /* m143: SVE elem offset */
     lsr     x18, x9, #2                   /* m143: half in elements */
+    prfm    pldl1strm, [x0, #64]          /* m149: per-head prefetch (x lo/hi,
+                                             cos, sin) -- Pi4/A72 accel */
+    prfm    pldl1strm, [x11, #64]
+    prfm    pldl1strm, [x1, #64]
+    prfm    pldl1strm, [x2, #64]
 .Lra_dim:
 .if ISA_SVE
     /* m143: FEAT_SVE rope -- VL-agnostic; lo'=lo*cos-hi*sin, hi'=hi*cos+lo*sin */
@@ -516,6 +521,8 @@ rmsnorm_avx2:
 .Lrn_ss:
     cmp     x4, x3
     b.hs    .Lrn_red
+    prfm    pldl1strm, [x4, #64]         /* m149: Pi4/A72 prefetch (matmul/dot
+                                            already had it; rmsnorm/rope did not) */
     ldr     q5, [x4], #16
     fmla    v1.4s, v5.4s, v5.4s
     ldr     q5, [x4], #16
@@ -549,6 +556,8 @@ rmsnorm_avx2:
 .Lrn_sc:
     cmp     x4, x3
     b.hs    .Lrn_done
+    prfm    pldl1strm, [x4, #64]         /* m149: prefetch x + weights */
+    prfm    pldl1strm, [x6, #64]
     ldr     q2, [x4], #16
     ldr     q3, [x4], #16
     fmul    v2.4s, v2.4s, v1.4s
