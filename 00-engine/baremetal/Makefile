@@ -13,7 +13,7 @@ GGUF ?=
 ISO_OUT ?= build/llm-asm-$(TARGET).iso
 NVIDIA ?= build/open-gpu-kernel-modules-610.43.02
 
-.PHONY: all qwen35-efi iso media boot verify test-net clean fuzz fuzz-replay bmb-media bmb-blobs-test bmb bmb-audit netprobe bmnet
+.PHONY: all qwen35-efi iso media boot verify test-net clean fuzz fuzz-replay bmb-media bmb-blobs-test bmb bmb-audit netprobe bmnet bmload
 
 all: build/BOOTX64.EFI build/libgpu.so
 
@@ -157,6 +157,40 @@ $(BMNET)/BOOTX64.EFI: bmnet.asm efi_header.inc hal/net_ops.inc $(wildcard driver
 	nasm -Werror $(BMNET_DEFS) -f bin $< -o $@
 
 .PRECIOUS: build/%/optical/esp.img
+
+# M4b model loader (bmload.asm): GGUF over HTTP into RAM, sha256, upstream parser.
+BMLOAD_SERVER ?= 10.0.2.2:8471
+BMLOAD_FILES ?= $(HOME)/models/Qwen3-0.6B-Q8_0.gguf $(HOME)/models/Qwen3.5-35B-A3B-Q4_K_M.gguf
+BMLOAD_DEFS ?=
+BMLOAD_TAG ?=
+BMLOAD := build/bmload$(BMLOAD_TAG)
+GEN := build/bmload-gen
+SPLIT := awk -f load/split_sections.awk
+
+bmload: $(BMLOAD)/boot.iso $(BMLOAD)/boot.img
+
+$(GEN)/q35_text.inc: ../kernels/sm86/qwen35-moe/gguf_qwen35.asm load/split_sections.awk
+	mkdir -p $(@D)
+	$(SPLIT) -v text=$@ -v bss=$(GEN)/q35_bss.inc $<
+
+$(GEN)/dense_text.inc: ../kernels/sm86/dense/gguf_loader.asm load/split_sections.awk
+	mkdir -p $(@D)
+	$(SPLIT) -v text=$@ -v bss=$(GEN)/dense_bss.inc $<
+	# gf.pack: absolute address at the image's preferred base (entry refuses
+	# to run anywhere else), so gg_upload's call through it works here.
+	sed -i.bak 's/^    dq %5, 0$$/    dq PREFERRED_BASE+%5-image, 0 ; [bmload] rebased/' $@ && rm -f $@.bak
+	grep -q 'bmload\] rebased' $@
+
+.PHONY: $(BMLOAD)/manifest.force
+$(BMLOAD)/manifest.key: $(BMLOAD)/manifest.force
+	mkdir -p $(@D)
+	@echo '$(BMLOAD_SERVER) $(BMLOAD_FILES)' | cmp -s - $@ || echo '$(BMLOAD_SERVER) $(BMLOAD_FILES)' > $@
+
+$(BMLOAD)/manifest.inc: $(BMLOAD)/manifest.key $(BMLOAD_FILES) tests/bmload_manifest.py
+	python3 tests/bmload_manifest.py $@ $(BMLOAD_SERVER) $(BMLOAD_FILES)
+
+$(BMLOAD)/BOOTX64.EFI: bmload.asm efi_header.inc hal/net_ops.inc $(wildcard drivers/net_snp/*.inc net/*.inc load/*.inc) $(GEN)/q35_text.inc $(GEN)/dense_text.inc $(BMLOAD)/manifest.inc
+	nasm -Werror -I$(BMLOAD)/ -I$(GEN)/ -I../kernels/sm86/dense/ -I../../shared/ $(BMLOAD_DEFS) -f bin $< -o $@
 
 build/%.o: $(DRV_DIR)/%.asm $(DRV_DIR)/r610_structs.inc | build
 	nasm -Wall -Werror -f elf64 $< -o $@
