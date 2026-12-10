@@ -1,4 +1,5 @@
 bits 64
+%include "p20_flags.inc"
 %include "sass_sm86.inc"
 %include "sass_qwen35_ext.inc"
 section .rodata align=256
@@ -913,6 +914,9 @@ global k_quant_q8_1_vec,k_matvec_q6_k_q8_1
 %include "kernels_dp4a.asm"
 %undef S_Q4K_PAD_256
 %include "kernels_qwen4.asm"
+%ifdef SASS_SM120
+%include "kernels_sm120.asm"
+%endif
 %ifdef PROFILE_QMD
 KERNEL k_profile_marker
     FINISH

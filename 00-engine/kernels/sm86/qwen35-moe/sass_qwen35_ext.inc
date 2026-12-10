@@ -132,8 +132,13 @@
 
 ; S_LDG_E_U8 Rd, Ra64, imm24, ctrl [, pred]
 %macro S_LDG_E_U8 4-5 PRED_PT
+%ifdef SASS_SM120_L2POL
+    dq (0x0981 | (((%5) & 15) << 12) | (((%1) & 255) << 16) | (((%2) & 255) << 24) | (8 << 32) | (((%3) & 0xffffff) << 40))
+    dq (0x000000000c0e1100 | (%4))
+%else
     dq (0x0981 | (((%5) & 15) << 12) | (((%1) & 255) << 16) | (((%2) & 255) << 24) | (S_URZ << 32) | (((%3) & 0xffffff) << 40))
     dq (0x000000000c1e1100 | (%4))
+%endif
 %endmacro
 
 ; S_LDS_64 Rd2, Ra, imm24, ctrl [, pred]
@@ -204,6 +209,14 @@
     %endif
     global %1
     %1:
+    L2_ENTRY
+%endmacro
+; P23: every SM120 kernel entry loads the L2 policy descriptors its LDGs name
+; (sass_sm86.inc); the base kernels' entries get it from the Makefile's extraction.
+%macro L2_ENTRY 0
+%ifdef SASS_SM120_L2POL
+    S_INIT_L2_POLICIES
+%endif
 %endmacro
 %macro FINISH 0
     S_EXIT PRED_PT,CTRL_ALU(5)
