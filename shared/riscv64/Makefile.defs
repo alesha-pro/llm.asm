@@ -1,0 +1,20 @@
+# shared/riscv64/Makefile.defs — RISC-V toolchain + ISA presets (mirrors
+# shared/arm64/Makefile.defs).  Baseline rv64gc; variants additive.
+CC      := riscv64-linux-gnu-gcc
+AS      := riscv64-linux-gnu-as
+LD      := riscv64-linux-gnu-ld
+ISA     ?= rv64gc
+
+ifeq ($(ISA),rv64gc)
+MARCH   := rv64gc
+DEFINES := --defsym ISA_V=0 --defsym ISA_ZBB=0 --defsym ISA_ZFH=0
+else ifeq ($(ISA),rv64v)
+MARCH   := rv64gc+v
+DEFINES := --defsym ISA_V=1 --defsym ISA_ZBB=0 --defsym ISA_ZFH=0
+else ifeq ($(ISA),rv64zbb)
+MARCH   := rv64gc+zbb
+DEFINES := --defsym ISA_V=0 --defsym ISA_ZBB=1 --defsym ISA_ZFH=0
+endif
+
+ASFLAGS := -march=$(MARCH) $(DEFINES) -I$(RV64_SHARED)
+RV64_SHARED := $(CURDIR)/..
