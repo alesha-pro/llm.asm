@@ -24,8 +24,15 @@ HV_C_OBJS := serial.o boot_helpers.o npt.o smp.o x86_decode.o linux_boot.o \
 	llm_engine.o surgeon.o fb.o main.o
 HV_HEADERS := $(wildcard ../hv/*.h) ../../shared/arm64/Makefile.defs
 
+# m137: linux_boot.c is pure-integer DTB/Image building.  gcc vectorised a
+# 64-byte copy inside fdt_build_synth with NEON v28-v31 and spilled them to an
+# 8-byte-aligned scratch; at EL1 with SCTLR_EL1.A=1 (reset) the 128-bit ldr q
+# on that 8-aligned slot took an alignment fault (ESR 0x96000021, DFSC=0x21).
+# -mgeneral-regs-only (linux_boot.o only, via $@ filter) keeps DTB codegen
+# NEON-free so the fault cannot depend on .bss layout.  Other hv TUs
+# (llm_engine/fb) keep NEON.
 $(HV_C_OBJS): %.o: ../hv/%.c $(HV_HEADERS)
-	$(CC) $(CFLAGS) -c $< -o $@
+	$(CC) $(CFLAGS) $(if $(filter linux_boot.o,$@),-mgeneral-regs-only) -c $< -o $@
 
 smp_arm64.o: ../hv/smp_arm64.S
 	$(AS) $(ASFLAGS) $< -o $@
@@ -39,10 +46,16 @@ kernel.elf: boot.o $(HV_C_OBJS) smp_arm64.o linker.ld
 # against) is loaded at GUEST_IMAGE_PA (boot.S .equ) via -device loader; the
 # DTB is qemu's auto-generated one (x0, saved by _start into g_dtb_addr).
 # -smp 2 so r1_smp_init brings up the worker pool.
+# m137: + initramfs at GUEST_INITRD_PA and root.ext4 as a virtio-blk disk so
+# the guest (DTB linux,initrd-* + bootargs init=/jev-init root=/dev/vda)
+# reaches userspace; timeout raised for the longer boot.
 qemu-run-hv: kernel.elf
-	timeout 30 qemu-system-aarch64 -M virt,virtualization=on -cpu $(QEMU_CPU) \
+	timeout 150 qemu-system-aarch64 -M virt,virtualization=on -cpu $(QEMU_CPU) \
 	  -smp 2 -m 512M -nographic -kernel kernel.elf \
-	  -device loader,file=../../05-ebpf-jev/testbed/vmlinuz,addr=0x41000000
+	  -device loader,file=../../05-ebpf-jev/testbed/vmlinuz,addr=0x41000000 \
+	  -device loader,file=../../05-ebpf-jev/testbed/initrd,addr=0x5A000000 \
+	  -drive file=../../05-ebpf-jev/testbed/root.ext4,format=raw,if=none,id=hd0,snapshot=on \
+	  -device virtio-blk-device,drive=hd0
 
 qemu-run: kernel.elf
 	timeout 15 qemu-system-aarch64 -M virt -cpu $(QEMU_CPU) -m 512M -nographic \
@@ -158,7 +171,8 @@ test-x86-decode:
 # (DTB per booting.rst) for the real-DTB path; the synthetic-FDT round-trip
 # and the no-DTB fallback carry the test when x0 is absent.
 test-linux-boot:
-	$(CC) $(CFLAGS) -c ../hv/linux_boot.c ../hv/serial.c ../hv/boot_helpers.c ../hv/test_linux_boot.c
+	$(CC) $(CFLAGS) -mgeneral-regs-only -c ../hv/linux_boot.c
+	$(CC) $(CFLAGS) -c ../hv/serial.c ../hv/boot_helpers.c ../hv/test_linux_boot.c
 	$(AS) $(ASFLAGS) ../hv/test_linux_boot_start.S -o test_linux_boot_start.o
 	$(CC) -nostdlib -Wl,--build-id=none -T linker.ld -o test_linux_boot.elf linux_boot.o serial.o boot_helpers.o test_linux_boot.o test_linux_boot_start.o -lgcc
 	@out="$$(timeout 15 qemu-system-aarch64 -M virt -cpu $(QEMU_CPU) -m 512M -nographic -kernel test_linux_boot.elf 2>&1)"; printf '%s\n' "$$out" | grep -E 'linux-boot|LBOOT|^  '; printf '%s\n' "$$out" | grep -q '\[linux-boot\] PASS' && echo 'test-linux-boot: PASS -- ARM64 Image header + DTB /memory parse + guest init contract (real vmlinuz sample)' || { echo 'test-linux-boot: FAIL'; exit 1; }

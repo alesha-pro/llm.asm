@@ -456,6 +456,15 @@ static uint8_t *fdt_addstr(uint8_t *dst, const char *s) {
     return dst;
 }
 
+/* m137: guest initrd.  qemu -device loader places the Debian modules
+ * initramfs (05-ebpf-jev/testbed/initrd, cpio newc) at GUEST_INITRD_PA --
+ * guest RAM above the kernel image and clear of the guest stack -- and
+ * fdt_build_synth advertises it through linux,initrd-start/end so the kernel
+ * unpacks it; init=/jev-init on the virtio-blk root.ext4 then reaches
+ * userspace.  Size is the file's byte count (qemu loads exactly it). */
+#define GUEST_INITRD_PA    0x5A000000ULL
+#define GUEST_INITRD_SIZE  37173289u
+
 static uint64_t fdt_build_synth(void) {
     uint8_t *dtb = g_synth_dtb;
     /* m136: memreserve map lives at 0x28 (one 16-byte {0,0} terminator, so
@@ -495,6 +504,7 @@ static uint64_t fdt_build_synth(void) {
     S(o_stdout,   "stdout-path");
     S(o_irdstart, "linux,initrd-start");
     S(o_irdend,   "linux,initrd-end");
+    S(o_bootargs, "bootargs");
 #undef S
     uint32_t size_strings = (uint32_t)(str - (dtb + 0x38));
     /* DTB spec: off_dt_struct must be a multiple of 4.  The struct block
@@ -506,7 +516,6 @@ static uint64_t fdt_build_synth(void) {
     uint8_t *p = dtb + 0x38 + size_strings;
     const uint32_t ac2[1] = {2}, sc2[1] = {2}, ac1[1] = {1}, sc0[1] = {0};
     const uint32_t ic3[1] = {3}, cc0[1] = {0}, cpu_reg[1] = {0};
-    const uint32_t zero64[2] = {0, 0};    /* m136: u64 zero (initrd props) */
     const uint32_t gic_ph = FDT_PH_GIC, cpu_ph = FDT_PH_CPU, clk_ph = FDT_PH_CLK;
     const uint32_t mem_reg[4] = {0, (uint32_t)GUEST_MEM_BASE, 0,
                                  (uint32_t)(ARM64_RAM_BASE + ARM64_RAM_SIZE
@@ -618,8 +627,17 @@ static uint64_t fdt_build_synth(void) {
      * stops at the first whose high 8 bytes are zero; the synth DTB's
      * longest zero run was 7 bytes, so it ran off the end and looped forever
      * (the m136 silent-hang). */
-    p = fdt_prop_u32(p, o_irdstart, zero64, 2);
-    p = fdt_prop_u32(p, o_irdend,   zero64, 2);
+    /* m137: real initrd (GUEST_INITRD_PA).  Each u64 is two big-endian u32
+     * cells, high first.  bootargs mirrors testbed/run_vm.sh minus the 9p
+     * share: serial console + virtio-blk root + explicit init + boot job. */
+    const uint32_t ird_start[2] = {0, (uint32_t)GUEST_INITRD_PA};
+    const uint32_t ird_end[2] =
+        {0, (uint32_t)(GUEST_INITRD_PA + GUEST_INITRD_SIZE)};
+    p = fdt_prop_u32(p, o_irdstart, ird_start, 2);
+    p = fdt_prop_u32(p, o_irdend,   ird_end,   2);
+    p = fdt_prop_str(p, o_bootargs,
+                     "console=ttyAMA0 root=/dev/vda rw init=/jev-init "
+                     "jev_job=boot panic=1");
     p = fdt_endn(p);
 
     p = fdt_endn(p);                 /* root */
