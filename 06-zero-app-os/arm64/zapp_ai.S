@@ -39,7 +39,7 @@ str_empty:
  * void *zapp_memset(void *dst, int c, size_t n)      x86 zapp_ai.asm:200
  * x86: rdi=dst, esi=c, rdx=n -> rax=dst;  AAPCS64: x0, w1, x2 -> x0.
  * Scalar byte loop == the x86 `rep stosb`.  A72 NEON fill is an optimisation
- * candidate (the objective's "Pi4 加速" pass), not part of the lift.
+ * candidate (the objective's "Pi4 acceleration" pass), not part of the lift.
  * ------------------------------------------------------------------------- */
     .globl zapp_memset
     .globl memset
