@@ -8,6 +8,8 @@ GPU_SASS  := ../../../kernels/sm86/dense
 BUILD     := build
 NASMFLAGS := -Werror -f elf64 -I. -I$(GPU_SASS) -I$(SHARED)
 NASMFLAGS += $(SASS_DEFINES)
+# verify-sass disassembles the pack for the ISA it was encoded for.
+SASS_ARCH := $(if $(filter -DSASS_SM120,$(SASS_DEFINES)),SM120,SM86)
 LDFLAGS   := -static -nostdlib --gc-sections -s -z noexecstack
 
 OBJS := \
@@ -84,8 +86,8 @@ verify-static: $(BUILD)/asm-llm-gpu-os
 
 verify-sass: $(BUILD)/kernels_sm86.o
 	objcopy -O binary -j .rodata $(BUILD)/kernels_sm86.o $(BUILD)/kernels_sm86.bin
-	nvdisasm -b SM86 $(BUILD)/kernels_sm86.bin > /dev/null
-	@echo "[OK] nvdisasm -b SM86 verified 0 errors ($$(stat -c %s $(BUILD)/kernels_sm86.bin) bytes)"
+	nvdisasm -b $(SASS_ARCH) $(BUILD)/kernels_sm86.bin > /dev/null
+	@echo "[OK] nvdisasm -b $(SASS_ARCH) verified 0 errors ($$(stat -c %s $(BUILD)/kernels_sm86.bin) bytes)"
 
 iso: $(BUILD)/asm-llm-gpu-os
 	./build_iso.sh --binary $(BUILD)/asm-llm-gpu-os --model "$(MODEL)" --output "$(ISO_OUT)"
