@@ -97,6 +97,16 @@ void *hv_memmove(void *dst, const void *src, size_t n) {
     return dst;
 }
 
+/* m136: freestanding libc-compat wrappers.  gcc lowers C struct assignment
+ * (surgeon.c's `h = g_hint`, R1ContextHint ~600 B) and some builtins to
+ * memcpy/memset/memmove CALLS.  The x86 build inlines them under -mno-sse,
+ * but the ARM64 NEON backend emits real calls, so the kernel image needs
+ * these symbols or the link fails with "undefined reference to memcpy".
+ * Thin wrappers over the existing hv_ implementations (identical signatures). */
+void *memcpy(void *dst, const void *src, size_t n) { return hv_memcpy(dst, src, n); }
+void *memset(void *dst, int c, size_t n) { return hv_memset(dst, c, n); }
+void *memmove(void *dst, const void *src, size_t n) { return hv_memmove(dst, src, n); }
+
 size_t hv_strlen(const char *s) {
     size_t n = 0;
     while (s[n]) n++;

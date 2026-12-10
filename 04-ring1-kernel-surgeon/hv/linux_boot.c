@@ -372,12 +372,274 @@ bool linux_prepare_guest(const BootAssets *assets, LinuxGuestInit *init_out) {
 #define ARM64_RAM_BASE   0x40000000ULL
 #define ARM64_RAM_SIZE   0x20000000ULL /* 512 MiB (matches the test -m 512M) */
 
+/* m136: the guest's usable RAM starts ABOVE the hypervisor image+.bss (which
+ * ends at kernel_end ~ 0x402a2000).  Handing Linux the low range makes it
+ * place its boot stack on npt_l2 -- the stage-2 L2 table -- and corrupt the
+ * guest's paging, so the DTB /memory excludes the hypervisor. */
+#define GUEST_MEM_BASE   0x40300000ULL
+
 /* DTB fields are big-endian; the host is little-endian. */
 static uint32_t fdt_rd32(const void *p) {
     uint32_t v; hv_memcpy(&v, p, 4); return __builtin_bswap32(v);
 }
 static uint64_t fdt_rd64(const void *p) {
     uint64_t v; hv_memcpy(&v, p, 8); return __builtin_bswap64(v);
+}
+
+/* ----- m136: synthesize the guest DTB when qemu -kernel delivered x0=0.
+ * qemu 10.0.13 (Debian) boots an ELF -kernel with x0=0 and leaves no DTB in
+ * RAM (`-dtb FILE`, `dumpdtb=` behave identically), so the real guest has
+ * nothing to walk and faults on its first linear-map access.  These helpers
+ * build the nodes `qemu -M virt,dumpdtb` emits (linux,dummy-virt): /memory,
+ * /psci, the PL011 console, the GICv2, /cpus, the arch timer, the fixed clock
+ * the UART `clocks` phandle needs, /aliases, /chosen/stdout-path.  Layout:
+ * 40-byte header at 0, empty reservation block at 0x28, property-name strings
+ * at 0x30, then the struct block.  Cells big-endian (fdt spec).  Returns the
+ * DTB address (== (uintptr_t)g_synth_dtb). ----- */
+#define SYNTH_DTB_CAP 8192
+static uint8_t g_synth_dtb[SYNTH_DTB_CAP] __attribute__((aligned(8)));
+
+#define FDT_PH_CLK 0x8000u   /* apb-pclk fixed-clock phandle */
+#define FDT_PH_CPU 0x8001u   /* boot cpu phandle */
+#define FDT_PH_GIC 0x8002u   /* GICv2 phandle (root interrupt-parent) */
+
+static void fdt_wr32(uint8_t *p, uint32_t v) {
+    uint32_t b = __builtin_bswap32(v);
+    hv_memcpy(p, &b, 4);
+}
+/* FDT_BEGIN_NODE (0x1) + inline NUL-padded node name. */
+static uint8_t *fdt_node(uint8_t *p, const char *name) {
+    fdt_wr32(p, 0x1u); p += 4;
+    while (*name) *p++ = (uint8_t)*name++;
+    *p++ = 0;
+    while ((uintptr_t)p & 3u) *p++ = 0;
+    return p;
+}
+static uint8_t *fdt_endn(uint8_t *p) { fdt_wr32(p, 0x2u); return p + 4; }
+/* FDT_PROP (0x3): len, nameoff, value (padded to 4). */
+static uint8_t *fdt_prop_blob(uint8_t *p, uint32_t nameoff,
+                              const void *data, uint32_t len) {
+    fdt_wr32(p, 0x3u); fdt_wr32(p + 4, len); fdt_wr32(p + 8, nameoff);
+    p += 12;
+    hv_memcpy(p, data, len); p += len;
+    while ((uintptr_t)p & 3u) *p++ = 0;
+    return p;
+}
+static uint8_t *fdt_prop_str(uint8_t *p, uint32_t nameoff, const char *s) {
+    uint32_t len = 0;
+    while (s[len]) len++;
+    return fdt_prop_blob(p, nameoff, s, len + 1);
+}
+static uint8_t *fdt_prop_u32(uint8_t *p, uint32_t nameoff,
+                             const uint32_t *vals, uint32_t n) {
+    /* m136: DTB numeric values are big-endian, but fdt_prop_blob's raw
+     * hv_memcpy copied them host-endian (LE on this Pi4 host) -- tokens/len/
+     * nameoff went through fdt_wr32 (bswap) while the values did not, so the
+     * kernel read every u32/u64 byte-swapped (#address-cells=0x02000000,
+     * reg cells garbage).  Emit header + each value via fdt_wr32.  n*4 is
+     * always 4-aligned, so no value padding is needed. */
+    fdt_wr32(p, 0x3u); fdt_wr32(p + 4, n * 4u); fdt_wr32(p + 8, nameoff);
+    p += 12;
+    for (uint32_t i = 0; i < n; i++) {
+        fdt_wr32(p, vals[i]);
+        p += 4;
+    }
+    return p;
+}
+static uint8_t *fdt_prop_empty(uint8_t *p, uint32_t nameoff) {
+    return fdt_prop_blob(p, nameoff, "", 0);
+}
+/* append a NUL-terminated string to the strings block; returns new cursor */
+static uint8_t *fdt_addstr(uint8_t *dst, const char *s) {
+    while (*s) *dst++ = (uint8_t)*s++;
+    *dst++ = 0;
+    return dst;
+}
+
+static uint64_t fdt_build_synth(void) {
+    uint8_t *dtb = g_synth_dtb;
+    /* m136: memreserve map lives at 0x28 (one 16-byte {0,0} terminator, so
+     * 0x28..0x38); strings must start at 0x38 or they clobber the terminator's
+     * size field and the kernel's elfcorehdr fdt_mem_rsv scan reads string
+     * bytes as a giant reservation and never sees size==0. */
+    uint8_t *str = dtb + 0x38;
+    /* --- property-name strings; FDT_PROP nameoff is relative to the strings
+     * block (off_dt_strings == 0x38) --- */
+#define S(field, lit) uint32_t field = (uint32_t)(str - (dtb + 0x38)); \
+                      str = fdt_addstr(str, lit);
+    S(o_acells,   "#address-cells");
+    S(o_scells,   "#size-cells");
+    S(o_iparent,  "interrupt-parent");
+    S(o_dmacoh,   "dma-coherent");
+    S(o_compat,   "compatible");
+    S(o_model,    "model");
+    S(o_method,   "method");
+    S(o_migrate,  "migrate");
+    S(o_con,      "cpu_on");
+    S(o_coff,     "cpu_off");
+    S(o_csusp,    "cpu_suspend");
+    S(o_reg,      "reg");
+    S(o_dtype,    "device_type");
+    S(o_intr,     "interrupts");
+    S(o_clknmes,  "clock-names");
+    S(o_clks,     "clocks");
+    S(o_phnd,     "phandle");
+    S(o_icells,   "#interrupt-cells");
+    S(o_intrctl,  "interrupt-controller");
+    S(o_ranges,   "ranges");
+    S(o_alwayson, "always-on");
+    S(o_clkout,   "clock-output-names");
+    S(o_clkmfrq,  "clock-frequency");
+    S(o_ccells,   "#clock-cells");
+    S(o_serial0,  "serial0");
+    S(o_stdout,   "stdout-path");
+    S(o_irdstart, "linux,initrd-start");
+    S(o_irdend,   "linux,initrd-end");
+#undef S
+    uint32_t size_strings = (uint32_t)(str - (dtb + 0x38));
+    /* DTB spec: off_dt_struct must be a multiple of 4.  The struct block
+     * follows the strings block, so round the strings size up; the extra NUL
+     * bytes are never read as property names. */
+    size_strings = (size_strings + 3u) & ~3u;
+
+    /* --- struct block (right after the strings) --- */
+    uint8_t *p = dtb + 0x38 + size_strings;
+    const uint32_t ac2[1] = {2}, sc2[1] = {2}, ac1[1] = {1}, sc0[1] = {0};
+    const uint32_t ic3[1] = {3}, cc0[1] = {0}, cpu_reg[1] = {0};
+    const uint32_t zero64[2] = {0, 0};    /* m136: u64 zero (initrd props) */
+    const uint32_t gic_ph = FDT_PH_GIC, cpu_ph = FDT_PH_CPU, clk_ph = FDT_PH_CLK;
+    const uint32_t mem_reg[4] = {0, (uint32_t)GUEST_MEM_BASE, 0,
+                                 (uint32_t)(ARM64_RAM_BASE + ARM64_RAM_SIZE
+                                            - GUEST_MEM_BASE)};
+    const uint32_t uart_reg[4] = {0, 0x9000000u, 0, 0x1000u};
+    const uint32_t uart_irq[3] = {0, 1, 4};
+    const uint32_t gic_irq[3]  = {1, 9, 4};
+    const uint32_t clk2[2]     = {clk_ph, clk_ph};
+    const uint32_t gic_reg[16] = {0,0x8000000u,0,0x10000u, 0,0x8010000u,0,0x10000u,
+                                  0,0x8030000u,0,0x10000u, 0,0x8040000u,0,0x10000u};
+    const uint32_t timer_irq[12] = {1,0x0d,0x104, 1,0x0e,0x104,
+                                    1,0x0b,0x104, 1,0x0a,0x104};
+    const uint32_t clk_mfrq[1] = {0x16e3600u};
+    const uint32_t psci_on[1]   = {0xc4000003u}, psci_off[1] = {0x84000002u};
+    const uint32_t psci_susp[1] = {0xc4000001u}, psci_mig[1] = {0xc4000005u};
+    static const char psci_compat[]   = "arm,psci-1.0\0arm,psci-0.2\0arm,psci";
+    static const char pl011_compat[]  = "arm,pl011\0arm,primecell";
+    static const char timer_compat[]  = "arm,armv8-timer\0arm,armv7-timer";
+    static const char clk_names[]     = "uartclk\0apb_pclk";
+
+    /* root */
+    p = fdt_node(p, "");
+    p = fdt_prop_u32(p, o_acells,  ac2, 1);
+    p = fdt_prop_u32(p, o_scells,  sc2, 1);
+    p = fdt_prop_u32(p, o_iparent, &gic_ph, 1);
+    p = fdt_prop_empty(p, o_dmacoh);
+    p = fdt_prop_str(p, o_compat, "linux,dummy-virt");
+    p = fdt_prop_str(p, o_model,  "linux,dummy-virt");
+
+    /* /psci */
+    p = fdt_node(p, "psci");
+    p = fdt_prop_str(p, o_method, "smc");
+    p = fdt_prop_blob(p, o_compat, psci_compat, sizeof(psci_compat));
+    p = fdt_prop_u32(p, o_migrate, psci_mig,  1);
+    p = fdt_prop_u32(p, o_con,     psci_on,   1);
+    p = fdt_prop_u32(p, o_coff,    psci_off,  1);
+    p = fdt_prop_u32(p, o_csusp,   psci_susp, 1);
+    p = fdt_endn(p);
+
+    /* /memory@40300000 -- starts above the hypervisor (GUEST_MEM_BASE) */
+    p = fdt_node(p, "memory@40300000");
+    p = fdt_prop_u32(p, o_reg,    mem_reg, 4);
+    p = fdt_prop_str(p, o_dtype, "memory");
+    p = fdt_endn(p);
+
+    /* /pl011@9000000 */
+    p = fdt_node(p, "pl011@9000000");
+    p = fdt_prop_blob(p, o_compat, pl011_compat, sizeof(pl011_compat));
+    p = fdt_prop_u32(p, o_reg,    uart_reg, 4);
+    p = fdt_prop_u32(p, o_intr,   uart_irq, 3);
+    p = fdt_prop_blob(p, o_clknmes, clk_names, sizeof(clk_names));
+    p = fdt_prop_u32(p, o_clks,   clk2, 2);
+    p = fdt_endn(p);
+
+    /* /intc@8000000 (GICv2) */
+    p = fdt_node(p, "intc@8000000");
+    p = fdt_prop_str(p, o_compat, "arm,cortex-a15-gic");
+    p = fdt_prop_u32(p, o_reg,    gic_reg, 16);
+    p = fdt_prop_u32(p, o_intr,   gic_irq, 3);
+    p = fdt_prop_u32(p, o_phnd,   &gic_ph, 1);
+    p = fdt_prop_u32(p, o_acells, ac2, 1);
+    p = fdt_prop_u32(p, o_scells, sc2, 1);
+    p = fdt_prop_u32(p, o_icells, ic3, 1);
+    p = fdt_prop_empty(p, o_intrctl);
+    p = fdt_prop_empty(p, o_ranges);
+    p = fdt_endn(p);
+
+    /* /cpus */
+    p = fdt_node(p, "cpus");
+    p = fdt_prop_u32(p, o_acells, ac1, 1);
+    p = fdt_prop_u32(p, o_scells, sc0, 1);
+    p = fdt_node(p, "cpu@0");
+    p = fdt_prop_str(p, o_dtype,  "cpu");
+    p = fdt_prop_u32(p, o_reg,    cpu_reg, 1);
+    p = fdt_prop_str(p, o_compat, "arm,cortex-a72");
+    p = fdt_prop_u32(p, o_phnd,   &cpu_ph, 1);
+    p = fdt_endn(p);
+    p = fdt_endn(p);
+
+    /* /timer */
+    p = fdt_node(p, "timer");
+    p = fdt_prop_blob(p, o_compat, timer_compat, sizeof(timer_compat));
+    p = fdt_prop_u32(p, o_intr,   timer_irq, 12);
+    p = fdt_prop_empty(p, o_alwayson);
+    p = fdt_endn(p);
+
+    /* /apb-pclk */
+    p = fdt_node(p, "apb-pclk");
+    p = fdt_prop_str(p, o_compat, "fixed-clock");
+    p = fdt_prop_u32(p, o_ccells, cc0, 1);
+    p = fdt_prop_u32(p, o_clkmfrq, clk_mfrq, 1);
+    p = fdt_prop_str(p, o_clkout, "clk24mhz");
+    p = fdt_prop_u32(p, o_phnd,   &clk_ph, 1);
+    p = fdt_endn(p);
+
+    /* /aliases */
+    p = fdt_node(p, "aliases");
+    p = fdt_prop_str(p, o_serial0, "/pl011@9000000");
+    p = fdt_endn(p);
+
+    /* /chosen */
+    p = fdt_node(p, "chosen");
+    p = fdt_prop_str(p, o_stdout, "/pl011@9000000");
+    /* m136: linux,initrd-start/end = 0 (no initrd).  Two jobs: (a) the
+     * kernel reads start==end==0 as "no initrd"; (b) each is an 8-byte zero
+     * value, giving the struct block the 8-consecutive-zero-byte window the
+     * kernel's elfcorehdr reservation scan needs to terminate -- that scan
+     * walks the struct block one byte at a time checking 16-byte windows and
+     * stops at the first whose high 8 bytes are zero; the synth DTB's
+     * longest zero run was 7 bytes, so it ran off the end and looped forever
+     * (the m136 silent-hang). */
+    p = fdt_prop_u32(p, o_irdstart, zero64, 2);
+    p = fdt_prop_u32(p, o_irdend,   zero64, 2);
+    p = fdt_endn(p);
+
+    p = fdt_endn(p);                 /* root */
+    fdt_wr32(p, 0x9u); p += 4;        /* FDT_END */
+
+    uint32_t off_struct = 0x38 + size_strings;
+    uint32_t size_struct = (uint32_t)(p - (dtb + off_struct));
+    fdt_wr32(dtb + 0x00, 0xD00DFEEDu);          /* magic */
+    fdt_wr32(dtb + 0x04, off_struct + size_struct); /* totalsize */
+    fdt_wr32(dtb + 0x08, off_struct);           /* off_dt_struct */
+    fdt_wr32(dtb + 0x0C, 0x38);                 /* off_dt_strings */
+    fdt_wr32(dtb + 0x10, 0x28);                 /* off_mem_rsvmap */
+    fdt_wr32(dtb + 0x14, 0x11);                 /* version */
+    fdt_wr32(dtb + 0x18, 0x10);                 /* last_comp_version */
+    fdt_wr32(dtb + 0x1C, 0);                    /* boot_cpuid_phys */
+    fdt_wr32(dtb + 0x20, size_strings);         /* size_dt_strings */
+    fdt_wr32(dtb + 0x24, size_struct);          /* size_dt_struct */
+    fdt_wr32(dtb + 0x28, 0); fdt_wr32(dtb + 0x2C, 0); /* empty resv block */
+    fdt_wr32(dtb + 0x30, 0); fdt_wr32(dtb + 0x34, 0); /* (size field too) */
+    return (uint64_t)(uintptr_t)dtb;
 }
 
 /* Walk the DTB struct block; fill mmap (/memory reg) + initrd (/chosen).
@@ -416,7 +678,10 @@ static bool fdt_scan(uint64_t dtb, BootAssets *out) {
             p += (uint32_t)((nlen + 1 + 3) & ~3U);            /* NUL + 4-align */
             depth++;
             at_root   = (depth == 1 && name[0] == '\0');      /* root node: "" */
-            at_memory = (depth == 2 && hv_strcmp(name, "memory") == 0);
+            /* DTB memory nodes carry a unit address ("memory@40300000");
+             * match the name prefix so the synthesized node is recognized. */
+            at_memory = (depth == 2 && hv_strncmp(name, "memory", 6) == 0 &&
+                         (name[6] == '\0' || name[6] == '@'));
             at_chosen = (depth == 2 && hv_strcmp(name, "chosen") == 0);
         } else if (tok == FDT_END_NODE) {
             if (depth > 0) depth--;
@@ -470,6 +735,18 @@ static bool fdt_scan(uint64_t dtb, BootAssets *out) {
 bool linux_boot_init(uint64_t dtb_addr, uint64_t image_addr, uint32_t image_size,
                      BootAssets *out) {
     hv_memset(out, 0, sizeof(*out));
+    /* m136: qemu -kernel delivered x0=0 (no DTB in RAM on this qemu build);
+     * synthesize the machine description so the guest has one to walk. */
+    if (dtb_addr == 0) {
+        dtb_addr = fdt_build_synth();
+        const uint8_t *h = (const uint8_t *)(uintptr_t)dtb_addr;
+        uint32_t os = fdt_rd32(h + 8);
+        kprintf("[LBOOT] synth dtb @0x%lx magic=%08x struct@0x%x str@0x%x "
+                "szstr=%u szstruct=%u tok0=%08x tok8=%08x\n",
+                dtb_addr, fdt_rd32(h), os, fdt_rd32(h + 0xC),
+                fdt_rd32(h + 0x20), fdt_rd32(h + 0x24),
+                fdt_rd32(h + os), fdt_rd32(h + os + 8));
+    }
     out->dtb_addr = dtb_addr;
 
     /* 1. guest kernel Image: verify the header, record addr/size.

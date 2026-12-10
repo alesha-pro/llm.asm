@@ -12,7 +12,9 @@
  *   T5  real qemu DTB from x0 (when qemu passed one): RAM base == 0x40000000
  *   T6  linux_prepare_guest contract: entry == image base, dtb plumbed,
  *       guest_sp derived from last mmap entry; empty assets rejected
- * The no-DTB fallback map is exercised by T1/T3 (dtb_addr == 0).
+ * The no-DTB fallback map is exercised by T1b (bad-magic DTB -> fdt_scan
+ * rejects -> virt-RAM fallback); T1 (dtb_addr == 0) synthesizes a valid DTB
+ * whose /memory now parses (m136 endianness fix), so it no longer falls back.
  */
 #include "linux_boot.h"
 #include "test_linux_boot_image.h"
@@ -106,18 +108,36 @@ void test_linux_boot_main(void) {
     uint64_t img = (uint64_t)(uintptr_t)g_img_hdr;
     BootAssets a;
 
-    /* T1: real Image header, no DTB -> fallback map */
+    /* T1: real Image header, no DTB.  qemu -kernel ELF passes x0=0, so
+     * linux_boot_init synthesizes the DTB (fdt_build_synth) and fdt_scan
+     * parses its /memory@40300000 node -- m136 endianness fix (fdt_prop_u32
+     * now emits big-endian values) is what makes the synth /memory parse at
+     * all; before it the reg cells read byte-swapped and the scan fell back.
+     * Expectation = the synth node, not the virt-RAM fallback. */
     bool ok = linux_boot_init(0, img, 0, &a);
     CHECK(ok, "linux_boot_init rejected the real header");
     CHECK(a.vmlinuz_addr == img, "vmlinuz_addr 0x%lx != 0x%lx", a.vmlinuz_addr, img);
     uint64_t expect_size; hv_memcpy(&expect_size, g_img_hdr + 0x10, 8);  /* LE = native */
     CHECK(a.vmlinuz_size == (uint32_t)expect_size,
           "vmlinuz_size %u != header %lx", a.vmlinuz_size, expect_size);
-    CHECK(a.mmap_count == 1 && a.mmap[0].addr == 0x40000000ULL &&
-          a.mmap[0].len == 0x20000000ULL,
-          "no-DTB fallback map wrong (count=%u addr=0x%lx len=0x%lx)",
+    CHECK(a.mmap_count == 1 && a.mmap[0].addr == 0x40300000ULL &&
+          a.mmap[0].len == 0x1fd00000ULL,
+          "synth-DTB /memory wrong (count=%u addr=0x%lx len=0x%lx)",
           a.mmap_count, a.mmap_count ? a.mmap[0].addr : 0,
           a.mmap_count ? a.mmap[0].len : 0);
+
+    /* T1b: DTB with bad magic -> fdt_scan rejects it -> virt-RAM fallback.
+     * Keeps the fallback branch (mmap_count==0) exercised now that T1's
+     * dtb==0 path synthesizes a valid /memory instead (#302 teeth). */
+    static const uint32_t bad_dtb[4] = {0x12345678u, 0, 0, 0};  /* != FDT_MAGIC */
+    BootAssets f;
+    ok = linux_boot_init((uint64_t)(uintptr_t)bad_dtb, img, 0, &f);
+    CHECK(ok, "bad-magic DTB init rejected (should fall back)");
+    CHECK(f.mmap_count == 1 && f.mmap[0].addr == 0x40000000ULL &&
+          f.mmap[0].len == 0x20000000ULL,
+          "bad-magic DTB fallback wrong (count=%u addr=0x%lx len=0x%lx)",
+          f.mmap_count, f.mmap_count ? f.mmap[0].addr : 0,
+          f.mmap_count ? f.mmap[0].len : 0);
 
     /* T2: mutation -- flip a magic byte, parser must reject (#302 teeth) */
     unsigned char bad[64]; hv_memcpy(bad, g_img_hdr, 64); bad[0x38] ^= 0xFF;

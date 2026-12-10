@@ -3,9 +3,24 @@
 #include "smp.h"
 #include "llm_engine.h"
 
+#if defined(__aarch64__)
+/* m136: the x86 NVDIMM (0x1_0000_0000) and LLM arena (0x7000_0000) physical
+ * addresses sit outside qemu virt's 512 MB RAM window [0x4000_0000,
+ * 0x6000_0000), so r1_llm_init's model-header read data-aborted (FAR =
+ * 0x1_0000_0000, ELR inside r1_llm_init).  The MiniCPM5-2B weights (~1.2 GB
+ * Q4_K_M) do not fit the window anyway, so aim the header probe at zeroed RAM:
+ * hv_strncmp reads zeros, the "R1SURG01" magic check fails, and r1_llm_init
+ * returns false before touching the arena (it validates the magic first).  The
+ * arena / XSAVE PAs are reserved at in-window RAM for the day a model is
+ * loaded (a Pi 4 has up to 8 GB; qemu -m can be raised). */
+#define NVDIMM_MODEL_PA  0x50000000ULL                 // zeroed RAM — header probe
+#define LLM_ARENA_PA     0x48000000ULL                 // 64 MiB arena (reserved)
+#define XSAVE_BUF_PA     (LLM_ARENA_PA + 0x3DF0000ULL) // 4 KB inside the arena
+#else
 #define NVDIMM_MODEL_PA  0x100000000ULL  // 2 GiB Read-Only NVDIMM (UNMAPPED in NPT!)
 #define LLM_ARENA_PA     0x70000000ULL   // 64 MiB Isolated L1 Arena (UNMAPPED in NPT!)
 #define XSAVE_BUF_PA     0x73DF0000ULL   // 64-byte aligned 4KB buffer inside L1 Arena
+#endif
 
 static R1LlmState    g_llm;
 static uint32_t      g_event_count = 0;

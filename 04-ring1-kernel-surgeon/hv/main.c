@@ -327,6 +327,15 @@ void hv_main(uint64_t magic, uint64_t mbi_addr) {
 
 void hv_main(uint64_t dtb_addr, uint64_t image_addr, uint32_t image_size) {
     serial_init();
+    /* m136: enable FP/SIMD before any NEON-using C code.  Under -march=armv8-a
+     * gcc lowers fb_init's struct copy (g_fb = *info) to ldr/str q30/q31; with
+     * CPACR_EL1.FPEN=0 (reset) and CPTR_EL2.TFP/TDA set, that first q-register
+     * access data-aborts (the EL2 trap loop seen pre-fix).  enable_avx2_cpu
+     * sets FPEN and clears the EL2 traps (boot_helpers.c, EL2-gated).  The x86
+     * build needs no such call here (-mno-sse keeps the copy on GP registers;
+     * it enables FP inside surgeon_llm_init as before). */
+    enable_avx2_cpu();
+    kprintf("[DBG] hv_main dtb=0x%lx image=0x%lx size=%u\n", dtb_addr, image_addr, image_size); /* m136 debug */
     kprintf("\n====================================================================\n");
     kprintf("  RING -1 KERNEL SURGEON (ARM64 EL2 Hypervisor + MiniCPM5-2B)\n");
     kprintf("====================================================================\n");
@@ -339,13 +348,20 @@ void hv_main(uint64_t dtb_addr, uint64_t image_addr, uint32_t image_size) {
     }
 
     uint64_t fb_size = (uint64_t)assets.fb.pitch * assets.fb.height;
+    kprintf("[DBG] lbi done fb.addr=0x%lx fb_size=0x%lx\n", assets.fb.addr, fb_size); /* m136 debug */
     if (assets.fb.addr != 0) host_ensure_mapped(assets.fb.addr, fb_size);
+    kprintf("[DBG] past host_ensure_mapped\n");                   /* m136 debug */
     fb_init(&assets.fb);
+    kprintf("[DBG] fb_init returned\n");                          /* m136 debug */
     assets.fb = g_fb;
+    kprintf("[DBG] past fb_init fb=0x%lx\n", (uint64_t)g_fb.addr);   /* m136 debug */
 
     int n_cores = r1_smp_init(24);
+    kprintf("[DBG] past r1_smp_init n=%d\n", n_cores);               /* m136 debug */
     bool llm_ok = surgeon_llm_init();
+    kprintf("[DBG] past surgeon_llm_init ok=%d\n", llm_ok);          /* m136 debug */
     fb_draw_boot_banner(n_cores, llm_ok);
+    kprintf("[DBG] past fb_draw_boot_banner\n");                     /* m136 debug */
 
     /* Guest stage-2 (the NPT counterpart): npt_init builds the L1->L2 identity
      * table with HV_ARENA/LLM_ARENA punched out.  Point VTTBR_EL2 at it (the
@@ -375,6 +391,14 @@ bool hv_guest_exit(El2GuestGp *gp, El2TrapInfo *trap) {
     uint32_t ec = ESR_EC(trap->esr);
     uint64_t iss = trap->esr & 0x1FFFFFFULL;
     uint64_t far = trap->far;
+
+    /* m136 debug: first few guest traps (what is the real guest trapping on?) */
+    static uint32_t trap_dbg = 0;
+    if (trap_dbg < 12) {
+        kprintf("[DBG] guest trap #%u ec=0x%x esr=0x%lx pc=0x%lx x0=0x%lx\n",
+                trap_dbg, ec, trap->esr, trap->pc, gp->x[0]);
+        trap_dbg++;
+    }
 
     /* Instruction/data abort -> the AI surgeon (the x86 #PF/#DE/#UD path). */
     if (ec == EC_DATA_ABORT_LO || ec == EC_INST_ABORT_LO) {

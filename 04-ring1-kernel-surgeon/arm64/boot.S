@@ -20,10 +20,25 @@
  * Entry: 0x40080000 (qemu -kernel), x0 = 0 (no DTB magic for flat).
  * ===================================================================== */
     .equ UART0, 0x09000000            /* qemu virt PL011 */
+    .equ GUEST_IMAGE_PA, 0x41000000   /* m136: guest Linux Image load PA —
+                                       * qemu -device loader,file=vmlinuz,
+                                       * addr=GUEST_IMAGE_PA.  Free RAM above
+                                       * the hypervisor (0x40080000); the 37 MB
+                                       * Debian arm64 Image ends ~0x43500000,
+                                       * inside the 512 MB window, clear of the
+                                       * HV/LLM arenas npt_init punches out. */
 
     .section .text
     .globl _start
 _start:
+    /* m136: qemu -machine virt passes the (auto-generated) DTB address in
+     * x0 at -kernel entry (booting.rst; hv/test_linux_boot_start.S relies on
+     * the same contract and T5 verifies RAM base == 0x40000000 from it).
+     * Save it before the SP setup clobbers x0 — hv_main receives it as the
+     * guest DTB.  .data (not .bss) so the zeroing loop below cannot wipe it. */
+    adrp    x1, g_dtb_addr
+    add     x1, x1, :lo12:g_dtb_addr
+    str     x0, [x1]
     /* stack (SP_el2 is the EL2 stack pointer — plain mov sp sets it) */
     ldr     x0, =stack_top
     mov     sp, x0
@@ -143,6 +158,21 @@ _start:
     dsb     sy
     isb
 
+    /* --- m136: MAIR_EL2.  The stage-2 descriptor MemAttr field (bits[4:2])
+     * is an INDEX into MAIR_EL2, not the attribute value itself: our tables
+     * use MemAttr=7, but MAIR_EL2 resets to 0, so index 7 = 0x00 =
+     * Device-nGnRnE and the whole stage-2 RAM window behaved as Device
+     * memory (the 0x4FD "Normal WB" comment below conflated index with
+     * value).  Give all 8 indices 0xFF = Normal, WB, R/W-allocate, the
+     * same encoding the guest kernel uses for its linear map. --- */
+    mov     x0, #0xffff
+    movk    x0, #0xffff, lsl #16
+    movk    x0, #0xffff, lsl #32
+    movk    x0, #0xffff, lsl #48
+    msr     MAIR_EL2, x0
+    dsb     sy
+    isb
+
     /* HCR_EL2.VM=1: EL1&0 accesses now traverse stage-2 (IPA->PA). */
     mrs     x0, HCR_EL2
     orr     x0, x0, #1
@@ -155,18 +185,24 @@ _start:
     bl      write_cstr
 
     /* --- 4. milestone 3: guest entry/exit — the VMRUN/#VMEXIT pair.
-     * Set HCR_EL2.DC (bit 12) + RW (bit 31), ERET to a guest at EL1, the
-     * guest exits via HVC #0, and el2_sync reclaims control at EL2.
+     * Clear HCR_EL2.DC (bit 12), set RW (bit 31), ERET to a guest at EL1,
+     * the guest exits via HVC #0, and el2_sync reclaims control at EL2.
      * (HVC-from-EL1 trapping needs no HCR_EL2 bit: QEMU traps HVC from
      * EL1 to EL2 whenever SCR_EL3.HCE=1, which QEMU's reset sets when the
      * kernel boots at EL2 — see the M1 note above.) --- */
     mrs     x0, HCR_EL2
-    orr     x0, x0, #(1 << 12)        /* DC: default-cacheable for the
-                                       * stage-1-off guest.  NOT an HVC
-                                       * enable (see above); redundant once
-                                       * M4 stage-2 is on, where the stage-2
-                                       * descriptor's MemAttr governs.  Kept
-                                       * for the stage-2-off default. */
+    /* m136: DC MUST be 0 for a real guest.  QEMU regime_translation_disabled()
+     * reads "HCR.DC means SCTLR_EL1.M behaves as 0" (ptw.c) — with DC=1 the
+     * guest's stage-1 MMU is silently bypassed and every EL1&0 access takes
+     * the get_phys_addr_disabled() identity path.  The synthetic stage-1-off
+     * guest (M1-M3) never noticed, and low-VA guest accesses (0x42xxxxxx,
+     * VA==PA) kept working by accident; the first kernel-VA store
+     * (0xffff800081f64898, TBI1=1 => addrtop=55) tripped the identity path's
+     * VA-range check (bits[55:44]=0xff8 != 0) => AddressSize fault at level
+     * 0 => DFSC=0b000000, the m136 mystery.  The guest now carries its own
+     * SCTLR_EL1.M + MAIR_EL1, and stage-2 MemAttr (MAIR_EL2, set above)
+     * governs RAM attributes, so DC has no remaining use. */
+    bic     x0, x0, #(1 << 12)        /* DC: clear — see m136 note */
     orr     x0, x0, #(1 << 31)        /* RW: the lower EL (EL1 guest) is
                                        * A64 — with RW=0 (reset) an ERET
                                        * to EL1h targets A32 and traps
@@ -286,6 +322,26 @@ hypervisor_post_guest:
     mov     w1, #1
     str     w1, [x0]
     dmb     ish
+
+    /* m136 debug: reset el2_trap_count so el2_sync's first-16-traps debug
+     * window covers ONLY traps after the C hypervisor starts — the boot-proof
+     * phase (PSCI sweep, HVC round-trip) already burned ~10 traps. */
+    adrp    x9, el2_trap_count
+    add     x9, x9, :lo12:el2_trap_count
+    str     xzr, [x9]
+
+    /* --- m136: hand off to the C EL2 hypervisor (the x86 boot.asm -> hv_main
+     * hand-off).  dtb = qemu -kernel x0 (saved at _start entry into g_dtb_addr);
+     * the guest Linux Image is loaded by qemu -device loader at GUEST_IMAGE_PA;
+     * image_size=0 -> linux_boot_init reads it from the Image header.  hv_main
+     * does not return until the guest halts the hypervisor (el2_sync's halt ERET
+     * lands back on the instruction after this bl), then we park. --- */
+    adrp    x0, g_dtb_addr
+    add     x0, x0, :lo12:g_dtb_addr
+    ldr     x0, [x0]                  /* dtb_addr */
+    ldr     x1, =GUEST_IMAGE_PA       /* image_addr */
+    mov     x2, xzr                   /* image_size = 0 (from header) */
+    bl      hv_main
     b       .idle
 
 /* .cpu_on_try: w20 = target MPIDR; CPU_ON -> status + newline. */
@@ -293,6 +349,52 @@ hypervisor_post_guest:
     stp     x29, x30, [sp, #-16]!
     mov     x0, x20                     /* BEFORE marker: the target */
     bl      write_hex16
+    /* m136 debug: one-shot VBAR/TTBR0/TCR/SCTLR dump, gated on the real-guest
+     * phase (el2_guest_active) so it fires on the flood's first .cpu_on_try,
+     * not on the boot sweep.  The guest's data abort vectors into this sweep
+     * tail (VBAR_EL1+0x200 == 0x400802a0); we need the guest's translation
+     * regime (TCR_EL1.T0SZ) to decode the address-size fault. */
+    adrp    x9, vbar_dbg_done
+    add     x9, x9, :lo12:vbar_dbg_done
+    ldr     w10, [x9]
+    cbnz    w10, 9f
+    adrp    x11, el2_guest_active
+    add     x11, x11, :lo12:el2_guest_active
+    ldr     x11, [x11]
+    cbz     x11, 9f                    /* boot phase -- keep flag for guest */
+    mov     w10, #1
+    str     w10, [x9]
+    adrp    x0, m_vbar_dbg
+    add     x0, x0, :lo12:m_vbar_dbg
+    bl      write_cstr
+    mrs     x0, VBAR_EL1
+    bl      write_hex16
+    adrp    x0, m_ttbr_dbg
+    add     x0, x0, :lo12:m_ttbr_dbg
+    bl      write_cstr
+    mrs     x0, TTBR0_EL1
+    bl      write_hex16
+    adrp    x0, m_tcr_dbg
+    add     x0, x0, :lo12:m_tcr_dbg
+    bl      write_cstr
+    mrs     x0, TCR_EL1
+    bl      write_hex16
+    adrp    x0, m_sctlr_dbg
+    add     x0, x0, :lo12:m_sctlr_dbg
+    bl      write_cstr
+    mrs     x0, SCTLR_EL1
+    bl      write_hex16
+    adrp    x0, m_ttbr1_dbg
+    add     x0, x0, :lo12:m_ttbr1_dbg
+    bl      write_cstr
+    mrs     x0, TTBR1_EL1
+    bl      write_hex16
+    adrp    x0, m_mair_dbg
+    add     x0, x0, :lo12:m_mair_dbg
+    bl      write_cstr
+    mrs     x0, MAIR_EL1
+    bl      write_hex16
+9:
     mov     w0, #0x0003
     movk    w0, #0xc400, lsl #16        /* 0xC4000003 CPU_ON (64-bit) */
     mov     w1, w20                     /* target MPIDR */
@@ -403,6 +505,22 @@ el2_vectors:
 /* HVC round-trip handler: decode ESR_EL2, report, ERET to ELR_EL2.
  * ESR_EL2.EC (bits[31:26]) == 0x16 (0b010110) => HVC64 from AArch64. */
 el2_sync:
+    /* m136 debug: first 16 sync traps — which EL did they come from?
+     * (CurrentEL: 0x0=EL0 0x4=EL1 0x8=EL2).  Tells us whether the real
+     * guest is trapping at all and down the EL1 or EL2 dispatch path. */
+    adrp    x9, el2_trap_count
+    add     x9, x9, :lo12:el2_trap_count
+    ldr     w10, [x9]
+    add     w10, w10, #1
+    str     w10, [x9]
+    cmp     w10, #16
+    b.gt    .sync_el_probe
+    mrs     x0, CurrentEL
+    bl      write_hex16
+    adrp    x0, m_dbg_trap
+    add     x0, x0, :lo12:m_dbg_trap
+    bl      write_cstr
+.sync_el_probe:
     /* Which EL trapped?  CurrentEL FIRST — SPSR_EL2 is UNDEF at EL1, so
      * the guest/hypervisor SPSR check may only run on the EL2 path
      * (wave 3m: an unconditional SPSR_EL2 read recursed on the M1 SMC
@@ -576,10 +694,33 @@ el2_sync:
     adrp    x0, m_esr_hit
     add     x0, x0, :lo12:m_esr_hit
     bl      write_cstr
+    /* m136 debug: faulting PC (ELR) + data address (FAR) */
     mrs     x0, ELR_EL2
-    add     x0, x0, #4                /* skip the faulting instruction so the
-                                       * caller resumes AFTER it */
-    msr     ELR_EL2, x0
+    bl      write_hex16
+    adrp    x0, m_dbg_elr
+    add     x0, x0, :lo12:m_dbg_elr
+    bl      write_cstr
+    mrs     x0, FAR_EL2
+    bl      write_hex16
+    adrp    x0, m_dbg_far
+    add     x0, x0, :lo12:m_dbg_far
+    bl      write_cstr
+    /* m136 fix: call exceptions (EC 0x15/0x16/0x17 = SVC/HVC/SMC64) already
+     * carry ELR = call+4 from hardware, so they must NOT be advanced again.
+     * Only aborts/UNDEF skip the faulting instruction.  The M2 HVC proof was
+     * double-advancing (ELR 0x4008009c -> 0x400800a0) into .use_el1_vec,
+     * whose `msr VBAR_EL1, x0` then wrote the ERET-target leftover (x0 =
+     * 0x400800a0) into VBAR_EL1 -- derailing the real guest's first data
+     * abort into .cpu_on_try instead of Linux's own vector handler. */
+    mrs     x0, ESR_EL2
+    lsr     x0, x0, #26               /* EC */
+    mrs     x1, ELR_EL2
+    mov     x2, #4
+    sub     x3, x0, #0x15             /* 0=SVC 1=HVC 2=SMC; anything else big */
+    cmp     x3, #2
+    csel    x2, x2, xzr, hi           /* call -> 0 (no skip); abort/undef -> 4 */
+    add     x1, x1, x2
+    msr     ELR_EL2, x1
     eret
 .sync_el1_trap:
     mrs     x0, ESR_EL1
@@ -735,6 +876,15 @@ m_currentel:  .asciz "CurrentEL=0x"
 m_mpidr:      .asciz "MPIDR_EL1=0x"
 m_hcr:        .asciz "HCR_EL2=0x"
 m_esr_hit:    .asciz " <- ESR, exception round-trip via EL vector\n"
+m_dbg_elr:    .asciz " ELR="              /* m136 debug */
+m_dbg_far:    .asciz " FAR="              /* m136 debug */
+m_dbg_trap:   .asciz " <- el2_sync trap\n" /* m136 debug: trap counter */
+m_vbar_dbg:   .asciz " VBAR1="            /* m136 debug: VBAR_EL1 dump */
+m_ttbr_dbg:   .asciz " TTBR0="            /* m136 debug: TTBR0_EL1 dump */
+m_tcr_dbg:    .asciz " TCR1="            /* m136 debug: TCR_EL1 dump */
+m_sctlr_dbg:  .asciz " SCTLR1="          /* m136 debug: SCTLR_EL1 dump */
+m_ttbr1_dbg:  .asciz " TTBR1="           /* m136 debug: TTBR1_EL1 dump */
+m_mair_dbg:   .asciz " MAIR1="           /* m136 debug: MAIR_EL1 dump */
 m_hcr_hit:    .asciz " <- HCR_EL2 (EL2 trap controls)\n"
 m_el2_ok:     .asciz "EL2-RT-OK\n"
 m_prim_mpidr: .asciz "  <- primary MPIDR\n"
@@ -774,6 +924,14 @@ el2_guest_active: .quad 0              /* m135: 1 once el2_enter_guest arms
 el2_guest_return: .quad 0              /* m135: el2_enter_guest's BL return
                                         * address — the ERET target when
                                         * hv_guest_exit returns true (halt) */
+g_dtb_addr:     .quad 0                /* m136: qemu -kernel x0 (DTB address),
+                                        * saved at _start entry, handed to
+                                        * hv_main as the guest DTB */
+    .align 4
+el2_trap_count: .quad 0                /* m136 debug: el2_sync entry counter —
+                                         * first 16 traps print CurrentEL */
+vbar_dbg_done: .quad 0                 /* m136 debug: one-shot flag for the
+                                         * VBAR_EL1/TTBR0_EL1 dump */
 
     .section .bss
     .align 4
