@@ -834,3 +834,31 @@ dot_q8_v:
     ret
     .size   dot_q8_v, .-dot_q8_v
 .option pop
+
+.option push
+.option arch, +v
+.option push
+.option arch, +v
+/* void vec_add_v(float *out a0, const float *a a1, const float *b a2, long n a3)
+ * out[i] = a[i]+b[i] via RVV vfadd (vl auto-clipped to VLMAX by vsetvli).
+ * The V analog of the scalar vec_add (residual add). */
+    .globl  vec_add_v
+    .type   vec_add_v, @function
+vec_add_v:
+    li      t1, 0
+.Lvav_lp:
+    sub     t2, a3, t1                     /* remaining */
+    vsetvli t0, t2, e32, m1                /* vl = min(remaining, VLMAX) */
+    slli    t5, t1, 2
+    add     t6, a1, t5
+    vle32.v v0, (t6)
+    add     t6, a2, t5
+    vle32.v v1, (t6)
+    vfadd.vv v2, v0, v1
+    add     t6, a0, t5
+    vse32.v v2, (t6)
+    add     t1, t1, t0
+    blt     t1, a3, .Lvav_lp
+    ret
+    .size   vec_add_v, .-vec_add_v
+.option pop
