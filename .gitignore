@@ -1,4 +1,6 @@
 # build artifacts
+.DS_Store
+.env
 *.o
 .isa-stamp
 .isa-*.stamp
@@ -11,6 +13,7 @@
 *.r1m
 *.sqlite*
 build/
+00-engine/bin/
 runs/
 models/
 data/
