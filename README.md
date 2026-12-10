@@ -139,7 +139,17 @@ flowchart LR
 
 ```bash
 # Build host dependencies (no gcc, clang, libc, or CUDA toolkit needed)
-sudo apt-get install nasm binutils dosfstools mtools xorriso python3
+UNAME_S=$(uname -s)
+if [[ "$UNAME_S" == "Darwin" ]]; then
+  # On MacOS install req packages via brew
+  brew install nasm binutils dosfstools mtools xorriso python3 lld llvm make mold numpy qemu x86_64-elf-grub
+elif [[ "$UNAME_S" == "Linux" ]]; then
+  # On Linux/intel install req packages via apt
+  sudo apt-get install nasm binutils dosfstools mtools xorriso python3
+else
+    echo "Unsupported OS: $UNAME_S"
+    exit 1
+fi
 
 git clone https://github.com/alesha-pro/llm.asm.git && cd llm.asm
 
