@@ -1,5 +1,5 @@
 """audit_sass.py --sm120 decoder and late-read checks on hand-written SASS lines."""
-from audit_sass import check_late_reads, decode
+from audit_sass import check_late_reads, check_scoreboards, decode, parse_disassembly, successors
 
 NONE = 7
 
@@ -229,6 +229,39 @@ def test_strict_operand_grammar():
                  "LDG.E R2, desc[URZ][R76.64+-0x400000]", "IADD3 R3, PT, PT, R3, 0x400, RZ.reuse",
                  "S2R R0, SR_CTAID.Y", "@PT MOV R2, R3", "ERRBAR"):
         decode(text)
+
+
+def test_modified_branches_have_targets():
+    # A pending STS read of R9, a branch over EXIT, an unwaited MOV R9 at the
+    # target: every BRA form reaches the MOV, not only the bare one.
+    for branch in ("BRA", "BRA.INC", "BRA.DEC"):
+        hazard = late_reads(("STS [R2], R9", NONE, 1, 0), (f"{branch} 0x30", NONE, NONE, 0),
+                            ("EXIT", NONE, NONE, 0), ("MOV R9, RZ", NONE, NONE, 0),
+                            ("EXIT", NONE, NONE, 0))
+        assert hazard == [(0x0, 0x30, 9)], (branch, hazard)
+        # The XU write-barrier check follows the same edges.
+        instructions, raw = stream(("MUFU.RCP R3, R2", 0, NONE, 0), (f"{branch} 0x30", NONE, NONE, 0),
+                                   ("EXIT", NONE, NONE, 0), ("MUFU.RCP R4, R2", 0, NONE, 0),
+                                   ("EXIT", NONE, NONE, 0))
+        assert check_scoreboards(instructions, raw, 0, len(raw)) == [(0x30, 0)], branch
+    # Constant guards: @PT always branches, @!PT never does, @P0 may do either.
+    assert successors(0x10, "@PT BRA.INC 0x40") == [0x40]
+    assert successors(0x10, "@!PT BRA 0x40") == [0x20]
+    assert successors(0x10, "@!P0 BRA.DEC 0x40") == [0x40, 0x20]
+    assert successors(0x10, "@PT EXIT") == [] and successors(0x10, "@!PT EXIT") == [0x20]
+    assert successors(0x10, "@P0 EXIT") == [0x20] and successors(0x10, "EXIT") == []
+
+
+def test_pre_12_9_annotations_are_dropped():
+    # nvdisasm 12.8 appends control-bit annotations; 12.9 and later do not.
+    old = ("        /*0000*/                   S2R R0, SR_TID.X                     &wr=0x0                ?trans4;\n"
+           "        /*0010*/                   @!P0 BRA.INC 0x30         &req={0,1}     ?WAIT13_END_GROUP;\n"
+           "        /*0020*/                   LDS R4, [R4]                &rd=0x1      ?trans1;\n")
+    new = ("        /*0000*/                   S2R R0, SR_TID.X ;\n"
+           "        /*0010*/                   @!P0 BRA.INC 0x30 ;\n"
+           "        /*0020*/                   LDS R4, [R4] ;\n")
+    assert parse_disassembly(old) == parse_disassembly(new) == {
+        0x0: "S2R R0, SR_TID.X", 0x10: "@!P0 BRA.INC 0x30", 0x20: "LDS R4, [R4]"}
 
 
 if __name__ == "__main__":

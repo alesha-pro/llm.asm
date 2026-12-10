@@ -17,6 +17,23 @@ def kernel_entries(obj):
             re.findall(r"^([\da-fA-F]+) R (k_\w+)$", symbols, re.M)]
 
 
+def successors(pc, text):
+    """Control-flow successors of the instruction at pc: the target of every BRA
+    form (BRA, BRA.INC, BRA.DEC, ...) and pc + 16, except that a BRA or EXIT under
+    no guard or @PT never falls through and one under @!PT never runs. A BRA
+    whose target is not a literal stops the audit."""
+    match = re.fullmatch(r"(?:@(!?)(P[0-6]|PT)\s+)?([A-Z][A-Z0-9_.]*)(?:\s+(.*))?", text)
+    family = match[3].split(".")[0] if match else None
+    never = bool(match and match[2] == "PT" and match[1])
+    always = bool(match and (not match[2] or match[2] == "PT" and not match[1]))
+    if family == "BRA":
+        target = re.fullmatch(r"0x[\da-f]+", match[4] or "")
+        if not target:
+            raise ValueError(f"{pc:#x}: {text}: unrecognised branch target")
+        return ([] if never else [int(target[0], 16)]) + ([] if always else [pc + 16])
+    return [] if family == "EXIT" and always else [pc + 16]
+
+
 def check_scoreboards(instructions, raw, start, end):
     # A barrier is live if an XU producer can reach this instruction without
     # an intervening wait. Merge incoming paths, including loop backedges.
@@ -36,11 +53,7 @@ def check_scoreboards(instructions, raw, start, end):
                 collisions.add((pc, write))
             if re.search(r"\b(?:F2I|I2FP?|F2FP?|MUFU)\.", op):
                 live |= bit
-        branch = re.search(r"\bBRA\s+(0x[\da-f]+)", op)
-        successors = [int(branch[1], 16)] if branch else []
-        if op.startswith("@") or (not branch and not op.startswith("EXIT")):
-            successors.append(pc + 16)
-        for target in successors:
+        for target in successors(pc, op):
             if start <= target < end and (target not in incoming or live & ~incoming[target]):
                 incoming[target] = incoming.get(target, 0) | live
                 pending.append(target)
@@ -54,7 +67,7 @@ def check_scoreboards(instructions, raw, start, end):
 # the reader's read barrier, or on its write barrier, which retires after the read.
 LATE_READER = re.compile(r"(?:STG|STS|ST|LDG|LDS|LDSM|LD|LDC|SHFL|ATOMG|ATOMS|ATOM|REDG|RED|REDUX|"
                          r"MUFU|F2F|F2I|I2F|FRND|POPC|FLO|BREV|MATCH)(?:\.|$)")
-# The operand grammar nvdisasm -b SM120 (CUDA 13.1) prints for the forms these
+# The operand grammar nvdisasm -b SM120 (CUDA 12.8 to 13.5) prints for the forms these
 # packs use. Anything else stops the audit, so a new form cannot be read as no
 # destination or no source. A register may be negated (-R2), inverted (~R2) or
 # absolute (|R2|, -|R2|), may carry .reuse and then a half or layout selector
@@ -272,16 +285,24 @@ def check_late_reads(instructions, raw, start, end):
         if written:
             live = {(r, rd, wr, None if g and g[0] in written else g, o)
                     for r, rd, wr, g, o in live}
-        branch = re.search(r"\bBRA\s+(0x[\da-f]+)", text)
-        successors = [int(branch[1], 16)] if branch else []
-        if text.startswith("@") or (not branch and not op.startswith("EXIT")):
-            successors.append(pc + 16)
-        for target in successors:
+        for target in successors(pc, text):
             merged = incoming.get(target, frozenset()) | live
             if start <= target < end and (target not in incoming or merged != incoming[target]):
                 incoming[target] = merged
                 pending.append(target)
     return sorted(races)
+
+
+# nvdisasm before CUDA 12.9 appends each instruction's control bits as
+# annotations (S2R R0, SR_TID.X &wr=0x0 ?trans4; also &rd=, &req=,
+# ?WAIT13_END_GROUP). The audit reads the controls from the raw bytes, so they
+# are dropped here and every version yields the same instruction text.
+ANNOTATIONS = re.compile(r"(?:\s+[&?]\S+)+$")
+
+
+def parse_disassembly(assembly):
+    return {int(pc, 16): ANNOTATIONS.sub("", op.strip()) for pc, op in
+            re.findall(r"/\*([0-9a-f]+)\*/\s*([^;\n]+);", assembly)}
 
 
 def audit(obj, executable, sm120=False):
@@ -293,8 +314,7 @@ def audit(obj, executable, sm120=False):
         output("objcopy", "-O", "binary", "-j", ".rodata", executable, path)
         if path.read_bytes().count(raw) != 1:
             raise ValueError("linked image does not contain the complete kernel section")
-    instructions = {int(pc, 16): op.strip() for pc, op in
-                    re.findall(r"/\*([0-9a-f]+)\*/\s*([^;\n]+);", assembly)}
+    instructions = parse_disassembly(assembly)
     entries = kernel_entries(obj)
     if set(instructions) != set(range(0, len(raw), 16)) or not entries or entries[0][0]:
         raise ValueError("incomplete disassembly or kernel symbol table")
