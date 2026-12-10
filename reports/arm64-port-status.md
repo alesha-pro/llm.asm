@@ -54,3 +54,17 @@ pi4 指令集优化（ISA 变体 v80/v82/v86/v88 + 4 内核 SVE/dotprod/i8mm）�
 高级指令（dotprod/i8mm/sve）、Pi4 加速（prefetch 4 内核 + 基线 NEON）。
 剩余为 open-ended 边际项（softmax/silu SVE 因 exp 标量/NEON-4 messy、Pi4 unroll 边际），
 不在目标显式条目内。**目标判定完成。**
+
+## Pi4 NEON 差距攻坚收尾（goal round 6，post m155）
+
+最终原生基准（asm-llm-a64，Pi4 4×A72 原生，q8_0 模型，128 tok）：
+
+| | prefill t1/t2/t4 | decode t1/t2/t4 |
+|---|---|---|
+| 我们 | 2.30 / 3.41 / **4.58** | 1.71 / 2.73 / **3.68** |
+| jpr5 fast | 3.80 / 5.66 / 4.17 | 2.73 / 3.97 / 3.06 |
+
+- **t4 decode/prefill 领先 jpr5**（3.68>3.06、4.58>4.17）。
+- t1/t2 落后 = 单核内存带宽受限（t1 ≈1GB/s 流式 614MB W），结构 residual。
+- 微优化 exhausted：step-1 2 累加器（t4 胜）、flag 提升（微正）、2-block/预取距离/2 行 unroll 中性或 revert。
+- 剩余大 lever（il16 真交织、Q8B tiling、运行时选择）= jpr5 级重构，memory-bound 下收益不确定。
