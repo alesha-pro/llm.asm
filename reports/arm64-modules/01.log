@@ -1,0 +1,17 @@
+make: 进入目录“/home/sui/works/llm.asm/01-qwen3-inference/arm64”
+QEMU_CPU=cortex-a72 python3 ../../scripts/test_math.py tests/run-a64.sh
+rope@1 cos/sin   max_abs_err = 2.958e-08 / 2.801e-08  (target < 1e-6, replication bit-exact)
+rope@1 apply     max_abs_err = 4.643e-07  (target < 1e-3)
+Detected matmul mode: FAST_Q8=1 (Q8_0xQ8_0)
+fast_expf_avx2   max_rel_err = 1.384e-07  (target < 1e-6)
+fast_sincosf sin max_abs_err = 6.671e-07  (target < 1e-6)
+fast_sincosf cos max_abs_err = 7.073e-07  (target < 1e-6)
+init_rope_freqs  max_abs_err = 4.366e-14  (target < 1e-12)
+rmsnorm_avx2     max_abs_err = 2.056e-07  (target < 1e-6)
+silu_mul_avx2    max_rel_err = 6.774e-08  (target < 1e-6)
+matmul_q8_0 v1   max_abs_err = 4.768e-07  (target < 1e-5, vs FP32=1.485e-01)
+matmul_q8_0 v2   max_abs_err = 4.768e-07  (target < 1e-5, vs FP32=1.485e-01)
+i8mm SMMLA parity   bit-exact vs matmul v1  (all ISA builds)
+
+ALL PURE-ASM MATH & SIMD KERNEL UNIT TESTS PASSED!
+make: 离开目录“/home/sui/works/llm.asm/01-qwen3-inference/arm64”

@@ -1,0 +1,52 @@
+make: 进入目录“/home/sui/works/llm.asm/06-zero-app-os/arm64”
+timeout 30 qemu-system-aarch64 -M virt -cpu cortex-a72 -m 512M -nographic -kernel kernel.elf
+ZERO-APP-OS ARM64 kernel_main (milestone 3: GIC timer PPI 27 - first interrupts)
+FB clear OK (g_fb160_buf 160x120, first+last px verified)
+sandbox PT walk OK (user VA 0x10010000 -> g_user_code_buf)
+EL0 sandbox run OK (user svc #0 -> el0_exit -> resume)
+user data abort, FAR=268439552
+trap-recovery OK (user fault unwound to kernel)
+full-user-mode OK (user ran with stack, write verified)
+timer IRQ count = 100, elapsed = 62684286 ticks
+zapp_llm loader golden OK (init magic/pointers/arena + llm_* helpers)
+batch_rmsnorm_worker golden OK (4x16 batch rmsnorm)
+dot_q8_0_q8_0 golden OK (q8_0 GEMV dot=206.0)
+dot_x2 + matvec_q8_0_slice golden OK (GEMV y=Wx)
+decode_matvec_worker + decode_qkv_worker golden OK (QKV projection)
+decode_lmhead_worker golden OK (LM-head argmax 332@1 / 206@0 tail)
+decode_gate_up_worker golden OK (SwiGLU MLP, HB=d^2 saturation)
+dequant_8blocks + dequant_emb_row golden OK (BlockQ8_0 to f32, exact)
+flash_attn_8heads_range + normalize golden OK (8-head GQA head_dim=128)
+decode_attn_splitk_worker golden OK (single-thread 2-kvh GQA attention)
+decode_attn_run golden OK (single-thread driver -> split-K attention)
+decode_attn_run merge golden OK (Split-K 2-chunk attention, T=97)
+transpose8x8_store_strided golden OK (NEON 8x8 f32 transpose, columns-to-rows)
+pack_x_worker golden OK (NEON 8x8-transpose X packing, blocked 24-wide)
+forward-pass helpers golden OK (compute_b_pad / store_f32_as_f16 / pack_x_run)
+quantize_row_q8_0 golden OK (ActQ8_0 scale+q)
+NEON kernel golden OK (dot=474, rmsnorm+eps, q8_0 quant+matmul)
+forward-pass e2e OK (transformer_forward best_token=62 golden)
+sandbox frame160 mandelbrot OK (uasm e2e)
+[smp] online cpus: 1
+[smp] dispatch ran cores: 1
+[disp] display OK
+[inp] input OK
+[glue] ABglue OK
+[lib] lib OK
+[fmt] ab=42printf OK
+[uclip] uasm-clean OK
+[phdr] patch-hdr OK
+[ap] patch-apply OK
+[ui] ui-text OK
+[ui2] split-screen OK
+[prm] prompts OK
+[mon] [uasm] OK: 28 B, 2 insns -> Ring 3
+[uasm] OK: 24 B, 3 insns -> Ring 3
+[uasm] OK: 32 B, 3 insns -> Ring 3
+user data abort, FAR=0
+trap-recovery OK (user fault unwound to kernel)
+monitored-run OK
+[ai] No MiniCPM5-2B .zappm attached (running in lightweight sandbox mode).
+zero-app> qemu-system-aarch64: terminating on signal 15 from pid 1029396 (timeout)
+make: *** [Makefile:40：qemu-run] 错误 124
+make: 离开目录“/home/sui/works/llm.asm/06-zero-app-os/arm64”

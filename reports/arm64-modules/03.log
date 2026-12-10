@@ -1,0 +1,56 @@
+make: 进入目录“/home/sui/works/llm.asm/03-minigpt-train/arm64”
+aarch64-linux-gnu-as -march=armv8-a --defsym ISA_DOTPROD=0 --defsym ISA_I8MM=0 --defsym ISA_SVE=0 -I../../shared/arm64// -I. tests/test_sgemm.S -o tests/test_sgemm.o
+aarch64-linux-gnu-ld -static -o test_sgemm-a64 tests/test_sgemm.o sgemm.o pool.o ../../shared/arm64///syscalls.o
+aarch64-linux-gnu-ld -static -o test_kernels-a64 tests/test_kernels.o sgemm.o kernels.o pool.o ../../shared/arm64///math.o ../../shared/arm64///syscalls.o
+aarch64-linux-gnu-ld -static -o test_model-a64 tests/test_model.o model.o kernels.o sgemm.o pool.o ../../shared/arm64///math.o ../../shared/arm64///syscalls.o
+python3 tests/test_sgemm.py
+  [0/0 4x8x2 256B]
+PASS NN full 4x8x2 err=3.19e-07
+  [0/1 4x8x3 304B]
+PASS NN beta1 4x8x3 err=2.37e-07
+  [0/1 6x9x5 548B]
+PASS NN edges 6x9x5 b1 err=1.88e-06
+  [0/0 1x1x3 60B]
+PASS NN 1x1x3 err=5.21e-08
+  [0/1 8x16x16 2080B]
+PASS NN 8x16x16 err=4.15e-06
+  [0/2 4x8x2 256B]
+PASS TN 4x8x2 err=6.60e-07
+  [0/3 6x9x4 488B]
+PASS TN edges 6x9x4 b1 err=9.29e-07
+  [1/0 5x7x0 172B]
+PASS transpose 5x7
+python3 tests/test_kernels.py
+PASS fwd 1x64 eps@1e-08 err=2.38e-07/0.00e+00
+PASS fwd 8x64 eps@1e-08 err=4.77e-07/2.98e-08
+PASS fwd 3x128 eps@1e-08 err=4.77e-07/2.98e-08
+PASS fwd 16x512 eps@1e-08 err=9.54e-07/5.96e-08
+PASS bwd 8x64 err=2.38e-07/4.77e-07
+PASS bwd 3x128 err=2.38e-07/2.38e-07
+PASS rope T=4 hd=8 err=2.38e-07/4.77e-07
+PASS rope T=2 hd=32 err=2.38e-07/4.77e-07
+PASS swiglu n=64 err=4.77e-07
+PASS swiglu n=132 err=4.77e-07
+PASS mha T=4 err=5.94e-08/1.27e-07
+PASS mha T=9 err=6.49e-08/2.69e-07
+PASS adamw n=64 err=2.38e-07
+PASS adamw n=130 err=2.38e-07
+PASS vscale n=64 err=0.00e+00
+PASS mha_bwd T=2 err=6.83e-08
+PASS mha_bwd T=5 err=2.66e-07
+PASS grad_norm n=1000 rel=1.23e-08
+PASS rng xorshift64* bit-exact
+PASS compute_lr rel=4.75e-08
+PASS init_normal mean=0.0003 std=0.0204 deterministic
+PASS cross_entropy 3x17 loss=3.9e-07 dlog=3.0e-08 mean=1.7e-07
+PASS cross_entropy 5x64 loss=2.9e-07 dlog=1.5e-08 mean=4.4e-07
+PASS cross_entropy 2x67 loss=3.6e-07 dlog=2.3e-10 mean=1.3e-07
+PASS cross_entropy 1x4 loss=9.9e-08 dlog=1.5e-08 mean=9.9e-08
+python3 tests/model_test.py
+PASS init_layout fields  np=115008
+PASS forward loss vs numpy ref  got 5.545177 ref 5.545177
+PASS per-row losses  err 0.0e+00
+PASS d_logits  err 0.0e+00
+PASS backward grads vs analytic ref  max rel err 8.23e-03
+PASS step: loss2 finite & lr recorded  loss2=5.44564 gnorm=1.0485
+make: 离开目录“/home/sui/works/llm.asm/03-minigpt-train/arm64”

@@ -1,0 +1,27 @@
+make: 进入目录“/home/sui/works/llm.asm/02-baremetal-os/arm64”
+timeout 60 qemu-system-aarch64 -M virt -cpu cortex-a72 -m 1024M -nographic \
+  -kernel kernel.elf \
+  -device loader,file=../../models/qwen3-0.6b-q8_0.asmbin,addr=0x48000000
+ARM64 bare-metal Qwen3 OS (Phase 2)
+boot ok, MMU + GIC + timer IRQs on
+[dbg] PSCI HVC version=65537
+[dbg] PSCI CPU_ON status=18446744073709551614
+[ok] model header parsed
+[info] dim= 1024
+[info] uptime= 7 ms
+[info] gic timer irqs= 1
+[test] shared kernels @EL1 (rmsnorm-eps, dot): rmsnorm+eps dot [ok]
+[test] model tensor walk @EL1: sections-fit, embed-rotsum, norm0 [ok]
+[test] prefill stage1 @EL1 (dequant embed, rmsnorm): h0+normed [ok]
+[test] prefill stage2 @EL1 (quant x, q_proj x16): qkv [ok]
+[test] prefill stage3 @EL1 (rope, cs@0, full qkv): rope cs q k v [ok]
+[test] prefill stage4 @EL1 (rope-id@pos0, gate, up): identity gate up [ok]
+[test] attention@0 @EL1 (softmax1, gqa, o_proj, resid): sm o_proj resid [ok]
+[test] mlp@0 @EL1 (postnorm, silu, down, resid): pn silu down h2 [ok]
+[test] full prefill @EL1 (28 layers + logits): ........................................................ hf tok1-hf [ok]
+ENGINE-OK argmax=12478
+Interactive chat: /clear resets, /quit or Ctrl-A X exits
+
+asm-llm chat> qemu-system-aarch64: terminating on signal 15 from pid 1029316 (timeout)
+make: *** [Makefile:30：qemu-run] 错误 124
+make: 离开目录“/home/sui/works/llm.asm/02-baremetal-os/arm64”
