@@ -4108,8 +4108,12 @@ zapp_ai_init:
     stp   x29, x30, [sp, #48]
     mov   x29, sp
 
-    movz  x9, #0x0000
-    movk  x9, #0x0080, lsl #32       /* PHYS_DIRECT_BASE = 512 GiB */
+    /* m140: read the ARCH constant, don't hardcode x86's 512 GiB.  consts.inc
+     * overrides PHYS_DIRECT_BASE to 0 for ARM64 (boot.S builds an identity
+     * map); the old movz/movk baked in the x86 direct-map base, so the probe
+     * computed base+probe = 0x8000000000+0x80000000 = 0x8080000000 (unmapped)
+     * and zapp_strncmp panicked on it. */
+    LOAD_IMM32 x9, PHYS_DIRECT_BASE
     str   x9, [sp, #72]
 
     bl    enable_avx2_cpu
