@@ -658,6 +658,7 @@ attn_vec:
     sd      s3, 32(sp)
     sd      s4, 40(sp)
     sd      s5, 48(sp)
+    sd      s6, 56(sp)
     mv      s0, a0
     mv      s1, a1
     mv      s2, a2
@@ -1000,4 +1001,101 @@ silu_v:
     addi    sp, sp, 64
     ret
     .size   silu_v, .-silu_v
+.option pop
+
+/* float matmul_q8_rowsplit(const signed char *W a0, const signed char *xq a1,
+ *   const float *xs a2, float *out a3, long K a4, long r0 a5, long r1 a6)
+ * Model q8 row_split layout: each row = K int8 + K/32 fp16 scales.
+ * out[r-r0] = sum_blk dot32(W row r block, xq block) * fp16scale * xs[blk].
+ * fp16->f32 decoded manually (Zfh1-independent).  Reuses dot_q8 per block. */
+    .globl  matmul_q8_rowsplit
+    .type   matmul_q8_rowsplit, @function
+matmul_q8_rowsplit:
+    addi    sp, sp, -96
+    sd      ra, 0(sp)
+    sd      s0, 8(sp)
+    sd      s1, 16(sp)
+    sd      s2, 24(sp)
+    sd      s3, 32(sp)
+    sd      s4, 40(sp)
+    sd      s5, 48(sp)
+    sd      s6, 56(sp)
+    sd      s7, 64(sp)
+    sd      s8, 72(sp)
+    sd      s9, 80(sp)
+    mv      s0, a0                         /* W */
+    mv      s1, a1                         /* xq */
+    mv      s2, a2                         /* xs */
+    mv      s3, a3                         /* out */
+    mv      s4, a4                         /* K */
+    mv      s5, a5                         /* r0 */
+    srli    t0, a4, 5                      /* nb */
+    slli    t1, t0, 1
+    add     t2, a4, t1                     /* row_stride = K + nb*2 */
+    mv      s7, t2                         /* s7 = row_stride (saved) */
+    li      t3, 0                          /* r */
+.Lmrs_row:
+    blt     t3, s5, .Lmrs_next
+    sub     t4, t3, s5
+    slli    t4, t4, 2
+    add     t4, t4, s3
+    mv      s6, t4                         /* out[r-r0] */
+    mul     t5, t3, s7
+    add     t5, t5, s0
+    mv      s8, t5                         /* row base (saved) */
+    li      t6, 0
+    fmv.s.x ft0, t6                        /* sum = 0 */
+    li      s9, 0                          /* blk (saved) */
+.Lmrs_blk:
+    slli    t0, s9, 5
+    add     t1, s8, t0                     /* int8 block */
+    add     t2, s1, t0                     /* xq block */
+    mv      a0, t1
+    mv      a1, t2
+    li      a2, 32
+    call    dot_q8                         /* a0 = int32 block dot */
+    fcvt.s.l ft1, a0
+    add     t2, s8, s4                     /* row_base + K */
+    slli    t3, s9, 1
+    add     t2, t2, t3
+    lh      t3, 0(t2)                      /* fp16 scale */
+    zext.h  t3, t3
+    srli    t4, t3, 10
+    andi    t4, t4, 0x1f                   /* exp */
+    andi    t5, t3, 0x3ff                  /* mant */
+    srli    t6, t3, 15
+    slli    t6, t6, 31                     /* sign<<31 */
+    addi    t4, t4, 112                    /* f32 exp */
+    slli    t4, t4, 23
+    or      t4, t4, t6
+    slli    t5, t5, 13
+    or      t4, t4, t5                     /* f32 bits */
+    fmv.s.x ft2, t4                        /* scale f32 */
+    slli    t3, s9, 2
+    add     t3, s2, t3
+    flw     ft3, 0(t3)                     /* xs[blk] */
+    fmul.s  ft2, ft2, ft3
+    fmul.s  ft1, ft1, ft2
+    fadd.s  ft0, ft0, ft1
+    addi    s9, s9, 1
+    srli    t0, s4, 5
+    blt     s9, t0, .Lmrs_blk
+    fsw     ft0, 0(s6)
+.Lmrs_next:
+    addi    t3, t3, 1
+    blt     t3, a6, .Lmrs_row
+    ld      ra, 0(sp)
+    ld      s0, 8(sp)
+    ld      s1, 16(sp)
+    ld      s2, 24(sp)
+    ld      s3, 32(sp)
+    ld      s4, 40(sp)
+    ld      s5, 48(sp)
+    ld      s6, 56(sp)
+    ld      s7, 64(sp)
+    ld      s8, 72(sp)
+    ld      s9, 80(sp)
+    addi    sp, sp, 96
+    ret
+    .size   matmul_q8_rowsplit, .-matmul_q8_rowsplit
 .option pop
