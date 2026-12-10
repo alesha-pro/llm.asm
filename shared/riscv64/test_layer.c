@@ -1,5 +1,6 @@
 #include <stdio.h>
 #include <math.h>
+#include <string.h>
 extern void rmsnorm(float *, const float *, const float *, long, float);
 extern void quantize_x_q8_0(signed char *, float *, const float *, long);
 extern void matmul_q8_range(const signed char *, const signed char *, const float *,
