@@ -178,6 +178,21 @@ global gqa_attn_range
     and     %1, -64
 %endmacro
 
+; Anonymous mappings used by batched prefill. The test-only define fails exactly
+; one of the three batching reservations; all production builds expand to the
+; original sys_mmap_anon call.
+%macro BB_MMAP 1
+%ifdef TEST_BB_FAIL_ALLOC
+%if TEST_BB_FAIL_ALLOC = %1
+    mov     rax, -1
+%else
+    call    sys_mmap_anon
+%endif
+%else
+    call    sys_mmap_anon
+%endif
+%endmacro
+
 %ifdef QWEN35
 ; Debug tap: if CTX_TAP_FN != 0 call it as tap(layer=%1 (-1 embed, -2 final norm), pos, buf_x, dim, token)
 %macro TAP_CALL 1
@@ -881,7 +896,7 @@ model_init:
     add     rdi, rax                    ; + 2 x (head_dim / 2) x 4
     imul    rdi, rdi, PREFILL_BATCH_MAX
     mov     [rbx + CTX_BB_X_SIZE], rdi
-    call    sys_mmap_anon
+    BB_MMAP 1
     test    rax, rax
     js      .bb_skip
     mov     [rbx + CTX_BB_X], rax
@@ -3244,7 +3259,7 @@ attn_scr:
     push    r12
     sub     rsp, 8
     mov     r12, rdi                    ; requested bytes
-    call    sys_mmap_anon
+    BB_MMAP 2
     test    rax, rax
     js      .fail
     mov     rbx, rax                    ; new mapping
@@ -3287,7 +3302,7 @@ attn_scrq:
     push    r12
     sub     rsp, 8
     mov     r12, rdi                    ; requested bytes
-    call    sys_mmap_anon
+    BB_MMAP 3
     test    rax, rax
     js      .fail
     mov     rbx, rax                    ; new mapping
