@@ -39,6 +39,27 @@ jobs:
           make build/test_tiny_c build/native_http_sec
           python3 tests/test_tiny_c.py build/test_tiny_c
           python3 tests/test_http_security.py build/native_http_sec
+      - name: x86-64 baseline host build (SSE2=1), ISA scan and parity with the AVX2 build
+        working-directory: 00-engine/kernels/sm86/dense
+        run: make verify-sse2 test-sse2-parity
+
+  # The SSE2=1 build's tests on an emulated Westmere CPU (no AVX). Pinned to
+  # Ubuntu 24.04: the tests run the runner's own python3 under qemu-user, and on
+  # the Ubuntu 26.04 image the dynamic loader itself uses AVX, so no dynamically
+  # linked program can start on the emulated CPU there.
+  engine-westmere:
+    name: 00-engine SSE2=1 on an emulated Westmere CPU
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends nasm binutils qemu-user
+      - name: Build with SSE2=1, scan it, and run the tests natively and emulated
+        working-directory: 00-engine/kernels/sm86/dense
+        run: make verify-sse2 test-sse2-westmere
 
   # Fuzz the untrusted on-wire parsers (HTTP headers, chat JSON, DHCP options) with a
   # guard-page oracle: replay the committed corpus, then a short bounded libFuzzer run.
