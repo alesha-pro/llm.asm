@@ -33,7 +33,7 @@ all: $(BUILD)/asm-llm-gpu
 $(BUILD):
 	mkdir -p $(BUILD)
 
-$(BUILD)/nvrm.o: nvrm.asm $(BUILD)/sass.flags nvrm_consts.inc qmd_v5_table.inc | $(BUILD)
+$(BUILD)/nvrm.o: nvrm.asm $(BUILD)/sass.flags $(BUILD)/isa.flags nvrm_consts.inc qmd_v5_table.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
 $(BUILD)/sampling.o: sampling.asm $(BUILD)/isa.flags | $(BUILD)
@@ -100,13 +100,18 @@ test-f16-sse2: $(BUILD)/test_f16_sse2.o
 	$(LD) -shared -Bsymbolic -z noexecstack -o $(BUILD)/test-f16-sse2.so $^
 	python3 test_f16_sse2.py $(BUILD)/test-f16-sse2.so
 
+# Each validation goal owns its objects: concurrent recursive makes must not
+# change one another's ISA stamp or reuse objects built for a different ISA.
+PARITY_AVX2_BUILD := $(BUILD)/parity-avx2
+PARITY_SSE2_BUILD := $(BUILD)/parity-sse2
+WESTMERE_BUILD    := $(BUILD)/westmere
+VERIFY_SSE2_BUILD := $(BUILD)/verify-sse2
+
 # The SSE2 loader must stage the same bytes as the AVX2 one (needs an AVX2 + F16C CPU).
 test-sse2-parity:
-	$(MAKE) SSE2=0 $(BUILD)/test_gguf_loader
-	cp $(BUILD)/test_gguf_loader $(BUILD)/test_gguf_loader.avx2
-	$(MAKE) SSE2=1 $(BUILD)/test_gguf_loader
-	cp $(BUILD)/test_gguf_loader $(BUILD)/test_gguf_loader.sse2
-	python3 test_sse2_parity.py $(BUILD)/test_gguf_loader.avx2 $(BUILD)/test_gguf_loader.sse2
+	$(MAKE) BUILD=$(PARITY_AVX2_BUILD) SSE2=0 $(PARITY_AVX2_BUILD)/test_gguf_loader
+	$(MAKE) BUILD=$(PARITY_SSE2_BUILD) SSE2=1 $(PARITY_SSE2_BUILD)/test_gguf_loader
+	python3 test_sse2_parity.py $(PARITY_AVX2_BUILD)/test_gguf_loader $(PARITY_SSE2_BUILD)/test_gguf_loader
 
 # The SSE2 tests natively, then on an emulated Westmere CPU (no AVX), where any
 # AVX instruction is an illegal-instruction fault. Needs qemu-user, and a host
@@ -116,17 +121,17 @@ test-sse2-parity:
 QEMU ?= qemu-x86_64 -cpu Westmere
 test-sse2-westmere:
 	@$(QEMU) /bin/true || { echo "test-sse2-westmere: this host's own programs (/bin/true) cannot run under '$(QEMU)': its C library needs a newer CPU. Run this target on a host with a baseline x86-64 userspace, such as Ubuntu 24.04." >&2; exit 1; }
-	$(MAKE) SSE2=1 test-gguf-cpu test-sampling test-f16-sse2
-	printf '#!/bin/sh\nexec $(QEMU) %s "$$@"\n' "$(abspath $(BUILD))/test_gguf_loader" > $(BUILD)/test_gguf_loader.westmere
-	chmod +x $(BUILD)/test_gguf_loader.westmere
-	python3 test_gguf_loader.py $(BUILD)/test_gguf_loader.westmere
-	$(QEMU) $$(command -v python3) test_sampling.py $(BUILD)/test-sampling.so
-	$(QEMU) $$(command -v python3) test_f16_sse2.py $(BUILD)/test-f16-sse2.so
+	$(MAKE) BUILD=$(WESTMERE_BUILD) SSE2=1 test-gguf-cpu test-sampling test-f16-sse2
+	printf '#!/bin/sh\nexec $(QEMU) %s "$$@"\n' "$(abspath $(WESTMERE_BUILD))/test_gguf_loader" > $(WESTMERE_BUILD)/test_gguf_loader.westmere
+	chmod +x $(WESTMERE_BUILD)/test_gguf_loader.westmere
+	python3 test_gguf_loader.py $(WESTMERE_BUILD)/test_gguf_loader.westmere
+	$(QEMU) $$(command -v python3) test_sampling.py $(WESTMERE_BUILD)/test-sampling.so
+	$(QEMU) $$(command -v python3) test_f16_sse2.py $(WESTMERE_BUILD)/test-f16-sse2.so
 
 # Build the x86-64 baseline engine and scan it: no instruction newer than SSE2.
 verify-sse2:
-	$(MAKE) SSE2=1 $(BUILD)/asm-llm-gpu
-	python3 ../../../../scripts/check_isa.py --profile sse2 $(BUILD)/asm-llm-gpu
+	$(MAKE) BUILD=$(VERIFY_SSE2_BUILD) SSE2=1 $(VERIFY_SSE2_BUILD)/asm-llm-gpu
+	python3 ../../../../scripts/check_isa.py --profile sse2 $(VERIFY_SSE2_BUILD)/asm-llm-gpu
 
 test-hello: $(BUILD)/nvrm.o | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $(BUILD)/test_hello.o test_hello.asm

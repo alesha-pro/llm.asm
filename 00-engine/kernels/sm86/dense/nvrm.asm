@@ -22,6 +22,10 @@
 ; ============================================================================
 
 bits 64
+
+%ifndef SSE2
+%define SSE2 0
+%endif
 default rel
 
 %include "nvrm_consts.inc"
@@ -907,8 +911,15 @@ gpu_qmd_to_v5:
     ; Qwen3-0.6B-Q8_0 pp512 from 53.8k to 63.4k tok/s on the RTX 5090.
 %assign i 0
 %rep QMD_SIZE / 32
+%if SSE2
+    movdqu  xmm0, [rsi + i]
+    movdqu  xmm1, [rsi + i + 16]
+    movdqu  [rbx + i], xmm0
+    movdqu  [rbx + i + 16], xmm1
+%else
     vmovdqu ymm0, [rsi + i]
     vmovdqu [rbx + i], ymm0
+%endif
 %assign i i + 32
 %endrep
     lea     r12, [rbx + QMD_SIZE]
@@ -967,11 +978,20 @@ gpu_qmd_to_v5:
     pop     rdi
 %assign i 0
 %rep QMD5_SIZE / 32
+%if SSE2
+    movdqu  xmm0, [r12 + i]
+    movdqu  xmm1, [r12 + i + 16]
+    movdqu  [rdi + i], xmm0
+    movdqu  [rdi + i + 16], xmm1
+%else
     vmovdqu ymm0, [r12 + i]
     vmovdqu [rdi + i], ymm0
+%endif
 %assign i i + 32
 %endrep
+%if !SSE2
     vzeroupper
+%endif
     pop     r13
     pop     r12
     pop     rbx
