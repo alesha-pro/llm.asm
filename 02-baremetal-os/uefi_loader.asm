@@ -444,7 +444,7 @@ cleanup_allocations:
     ; Close an in-progress kernel file read, if validation failed early.
     mov     rcx, [rel g_kernel_file]
     test    rcx, rcx
-    jz      .close_chunks
+    jz      .close_chunks_start
     mov     qword [rel g_kernel_file], 0
     call    [rcx + FILE_CLOSE]
 
