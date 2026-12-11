@@ -41,7 +41,7 @@ jobs:
           python3 tests/test_http_security.py build/native_http_sec
       - name: x86-64 baseline host build (SSE2=1), ISA scan and parity with the AVX2 build
         working-directory: 00-engine/kernels/sm86/dense
-        run: make verify-sse2 test-sse2-parity
+        run: make -j2 verify-sse2 test-sse2-parity
 
   # The SSE2=1 build's tests on an emulated Westmere CPU (no AVX). Pinned to
   # Ubuntu 24.04: the tests run the runner's own python3 under qemu-user, and on
@@ -59,7 +59,10 @@ jobs:
           sudo apt-get install -y --no-install-recommends nasm binutils qemu-user
       - name: Build with SSE2=1, scan it, and run the tests natively and emulated
         working-directory: 00-engine/kernels/sm86/dense
-        run: make verify-sse2 test-sse2-westmere
+        run: make -j2 verify-sse2 test-sse2-westmere
+      - name: Build and scan the Blackwell dense host with SSE2=1
+        working-directory: 00-engine/kernels/sm86/dense
+        run: make -j2 BUILD=build/sm120 SASS_DEFINES=-DSASS_SM120 verify-sse2
 
   # Fuzz the untrusted on-wire parsers (HTTP headers, chat JSON, DHCP options) with a
   # guard-page oracle: replay the committed corpus, then a short bounded libFuzzer run.
