@@ -87,7 +87,6 @@ scripts/ASMBIN_V3.md. Every tensor start is 64-byte aligned. Descriptor slot tab
 """
 
 import argparse
-import contextlib
 import glob
 import json
 import os
@@ -95,6 +94,8 @@ import struct
 import sys
 import time
 import numpy as np
+
+from atomic_output import atomic_output
 
 MAGIC = b"ASML"
 Q4_SEARCH_T = (-8.0, -8.5, -8.25, -7.75, -7.5, -7.25, -7.0, 7.0, 7.25, 7.5, 6.75)
@@ -817,26 +818,6 @@ def asmbin_size(c: dict, tok_blob_len: int, scale_dtype: str = "fp16",
         pos = align64(pos + c["vocab_size"] * rs(dim))   # untied lm_head
     return pos
 
-
-@contextlib.contextmanager
-def atomic_output(out_path: str):
-    """Binary output file that appears at out_path only when the block ends
-    without an error. The bytes go to a temporary file in the same directory
-    (same filesystem, so the rename is atomic), which then replaces out_path.
-    On any error the temporary file is removed and an existing out_path keeps
-    its bytes."""
-    tmp_path = f"{out_path}.tmp{os.getpid()}"
-    out = open(tmp_path, "xb")
-    try:
-        with out:
-            yield out
-            out.flush()
-            os.fsync(out.fileno())
-        os.replace(tmp_path, out_path)
-    except BaseException:
-        with contextlib.suppress(OSError):
-            os.remove(tmp_path)
-        raise
 
 def export_model(model_dir: str, out_path: str, max_seq_len: int = 4096, scale_dtype: str = "fp16",
                  quant: str = "q8_0", embed_quant: str = "q8_0", q4_search: str = "rmse",

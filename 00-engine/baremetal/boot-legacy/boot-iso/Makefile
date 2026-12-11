@@ -7,6 +7,9 @@ SHARED    := ../../../../shared
 GPU_SASS  := ../../../kernels/sm86/dense
 BUILD     := build
 NASMFLAGS := -Werror -f elf64 -I. -I$(GPU_SASS) -I$(SHARED)
+NASMFLAGS += $(SASS_DEFINES)
+# verify-sass disassembles the pack for the ISA it was encoded for.
+SASS_ARCH := $(if $(filter -DSASS_SM120,$(SASS_DEFINES)),SM120,SM86)
 LDFLAGS   := -static -nostdlib --gc-sections -s -z noexecstack
 
 OBJS := \
@@ -26,7 +29,7 @@ MODEL     ?= /mnt/ssd/models/qwen3-0.6b/gguf/Qwen3-0.6B-Q8_0.gguf
 ISO_OUT   ?= out/asm-llm-gpu-qwen3-0.6b-gguf.iso
 GPU_IDX   ?= 2
 
-.PHONY: all iso verify-static verify-sass clean
+.PHONY: all iso verify-static verify-sass clean FORCE
 
 all: $(BUILD)/asm-llm-gpu-os
 
@@ -36,10 +39,14 @@ $(BUILD):
 $(BUILD)/sampling.o: $(GPU_SASS)/sampling.asm $(GPU_SASS)/nvrm_consts.inc $(SHARED)/constants.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
-$(BUILD)/nvrm.o: $(GPU_SASS)/nvrm.asm $(GPU_SASS)/nvrm_consts.inc | $(BUILD)
+# Rebuild the SASS-dependent objects when SASS_DEFINES (e.g. -DSASS_SM120) changes.
+$(BUILD)/sass.flags: FORCE | $(BUILD)
+	@echo '$(SASS_DEFINES)' | cmp -s - $@ || echo '$(SASS_DEFINES)' > $@
+
+$(BUILD)/nvrm.o: $(GPU_SASS)/nvrm.asm $(BUILD)/sass.flags $(GPU_SASS)/nvrm_consts.inc $(GPU_SASS)/qmd_v5_table.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
-$(BUILD)/kernels_sm86.o: $(GPU_SASS)/kernels_sm86.asm $(GPU_SASS)/kernels_prefill_sm86.asm $(GPU_SASS)/sass_sm86.inc $(GPU_SASS)/matvec_128.inc | $(BUILD)
+$(BUILD)/kernels_sm86.o: $(GPU_SASS)/kernels_sm86.asm $(BUILD)/sass.flags $(GPU_SASS)/kernels_prefill_sm86.asm $(GPU_SASS)/sass_sm86.inc $(GPU_SASS)/matvec_128.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
 $(BUILD)/gguf_loader.o: $(GPU_SASS)/gguf_loader.asm $(GPU_SASS)/gguf_consts.inc $(GPU_SASS)/nvrm_consts.inc $(SHARED)/constants.inc | $(BUILD)
@@ -48,10 +55,10 @@ $(BUILD)/gguf_loader.o: $(GPU_SASS)/gguf_loader.asm $(GPU_SASS)/gguf_consts.inc 
 $(BUILD)/tokenizer_gguf.o: $(GPU_SASS)/tokenizer_gguf.asm $(GPU_SASS)/gguf_consts.inc $(GPU_SASS)/pretokenizer.inc $(GPU_SASS)/unicode_categories.inc $(SHARED)/constants.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
-$(BUILD)/gpu_model.o: $(GPU_SASS)/gpu_model.asm $(GPU_SASS)/gguf_consts.inc $(GPU_SASS)/nvrm_consts.inc $(SHARED)/constants.inc | $(BUILD)
+$(BUILD)/gpu_model.o: $(GPU_SASS)/gpu_model.asm $(BUILD)/sass.flags $(GPU_SASS)/gguf_consts.inc $(GPU_SASS)/nvrm_consts.inc $(SHARED)/constants.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
-$(BUILD)/pid1_gpu_os.o: pid1_gpu_os.asm os_consts.inc $(GPU_SASS)/nvrm_consts.inc $(GPU_SASS)/gguf_consts.inc $(SHARED)/constants.inc | $(BUILD)
+$(BUILD)/pid1_gpu_os.o: pid1_gpu_os.asm $(BUILD)/sass.flags os_consts.inc $(GPU_SASS)/nvrm_consts.inc $(GPU_SASS)/gguf_consts.inc $(SHARED)/constants.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
 $(BUILD)/syscalls.o: $(SHARED)/syscalls.asm $(SHARED)/constants.inc | $(BUILD)
@@ -79,8 +86,8 @@ verify-static: $(BUILD)/asm-llm-gpu-os
 
 verify-sass: $(BUILD)/kernels_sm86.o
 	objcopy -O binary -j .rodata $(BUILD)/kernels_sm86.o $(BUILD)/kernels_sm86.bin
-	nvdisasm -b SM86 $(BUILD)/kernels_sm86.bin > /dev/null
-	@echo "[OK] nvdisasm -b SM86 verified 0 errors ($$(stat -c %s $(BUILD)/kernels_sm86.bin) bytes)"
+	nvdisasm -b $(SASS_ARCH) $(BUILD)/kernels_sm86.bin > /dev/null
+	@echo "[OK] nvdisasm -b $(SASS_ARCH) verified 0 errors ($$(stat -c %s $(BUILD)/kernels_sm86.bin) bytes)"
 
 iso: $(BUILD)/asm-llm-gpu-os
 	./build_iso.sh --binary $(BUILD)/asm-llm-gpu-os --model "$(MODEL)" --output "$(ISO_OUT)"

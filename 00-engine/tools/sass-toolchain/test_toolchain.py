@@ -1,6 +1,10 @@
-"""CPU tests. Set NVDISASM to a CUDA 12+ executable for independent decode."""
+"""CPU tests. Set NVDISASM to a CUDA 12+ executable for independent decode.
+For the Kepler forms, set NVDISASM_SM37 and PTXAS_SM37 to CUDA 11.4's nvdisasm
+and ptxas."""
 import os
 from pathlib import Path
+import random
+import struct
 import subprocess
 import sys
 import tempfile
@@ -9,7 +13,8 @@ import unittest
 from codec import Control, assemble, instructions
 from hazards import audit
 from images import Image, read_image
-from isa import FORMS
+from isa import FORMS, SPECIAL
+import kepler
 from sass import differential
 
 
@@ -173,6 +178,269 @@ class CodecTests(unittest.TestCase):
             self.assertEqual([off for off, _ in img.entries], [0, 16])
             self.assertEqual(len(img.entries), 2)
             self.assertEqual(img.entries[1][1], "k_beta")
+
+
+# Kernels in sm37_reference.ptx, compiled by CUDA 11.4.152 ptxas -arch=sm_37.
+# Each 64-byte group is a control word followed by seven instructions.
+# smoke: two groups; hello_sm37.sass assembles to these words.
+PTXAS_SMOKE = [
+    0x0880a010a08c10c0, 0x64c03c00089c0006, 0x86400000129c0002, 0x74000000019fc012,
+    0x86400000109c000e, 0x51080c00051c0002, 0x74000000021fc00e, 0x60c40800281c000a,
+    0x08000000b810a0ac, 0x91081000291c0012, 0x92100c00289c000e, 0xe4800000001c0810,
+    0x18000000001c003c, 0x12007ffffc1c003c, 0x85800000001c3c02, 0x85800000001c3c02,
+]
+
+# decode_set: five groups.
+PTXAS_DECODE_SET = [
+    0x0880b8b0a0a08cc0, 0x64c03c00089c0006, 0x86400000109c001a, 0x86400000129c0002,
+    0x51081800051c0002, 0x5b681c002a1c001e, 0x180000000000003c, 0x60c40800291c000a,
+    0x08830880b8c480ac, 0x74000000021fc02e, 0x93182c00299c000e, 0x600210867f9c0811,
+    0xc4800000081c0808, 0x74000000039fc00e, 0x77000000001c003e, 0x4c0008002a9c1016,
+    0x088c8c809c8010a0, 0x51080c002a1c000a, 0x8c001440001c1016, 0xb3601c00321c081d,
+    0x60c40800281c000a, 0xe4800400029c0012, 0xc2400000011c1815, 0x93182c00289c000e,
+    0x08dcb8b8a0a0a0a0, 0x84000000011c1012, 0x84000000029c1012, 0x84000000021c1012,
+    0x84000000019c1012, 0x7ae00000001c1412, 0x8540dc00001c0002, 0x7a600000021c141a,
+    0x0800bc10a0dcdcdc, 0x78b803e7809c181e, 0x78b803e5811c1c1e, 0x78b803e1801c1c26,
+    0xe2c8000004a01826, 0xe4800000001c0824, 0x18000000001c003c, 0x12007ffffc1c003c,
+]
+
+
+def code_bytes(words):
+    return b"".join(w.to_bytes(8, "little") for w in words)
+
+
+def cubin_text_sections(data):
+    """The code of each kernel in an ELF64 cubin: {name: .text.name bytes}."""
+    shoff, = struct.unpack_from("<Q", data, 0x28)
+    entsize, count, names = struct.unpack_from("<HHH", data, 0x3a)
+    sections = [struct.unpack_from("<IIQQQQIIQQ", data, shoff + i * entsize)
+                for i in range(count)]
+    strtab = sections[names][4]
+    out = {}
+    for name_off, _, _, _, offset, size, *_ in sections:
+        name = data[strtab + name_off:data.index(b"\0", strtab + name_off)].decode()
+        if name.startswith(".text."):
+            out[name[6:]] = data[offset:offset + size]
+    return out
+
+
+def without_uncontrolled_tail(code):
+    """ptxas can end a kernel with a 64-byte group of BRA-to-self and NOPs that
+    has no control word. It follows EXIT and never runs. kepler.py rejects it."""
+    while code and int.from_bytes(code[-64:-56], "little") >> 58 != 0b10:
+        code = code[:-64]
+    return code
+
+
+def kepler_samples(seed, per_form):
+    """Random encodings of every SM37 form: guards, fields and flag bits."""
+    rng = random.Random(seed)
+    words = []
+    for f in kepler.FORMS:
+        for _ in range(per_form):
+            pc = kepler.slot_pc(len(words))
+            w = f.base
+            if f.guarded:
+                w |= kepler.GUARD.insert(rng.randrange(16))
+            for key in f.keys:
+                field = kepler.FIELDS[key]
+                if field.kind == "special":
+                    v = rng.choice(list(SPECIAL))
+                elif field.kind == "target":
+                    v = rng.randrange(-(1 << 20), 1 << 20) * 8
+                    if (pc + 8 + v) % 64 == 8:
+                        v -= 8
+                    v %= 1 << 24
+                else:
+                    v = rng.randrange(1 << field.bits)
+                w |= field.insert(v)
+            for bit in f.flags:
+                w |= rng.randrange(2) << bit
+            words.append((f, w))
+    return words
+
+
+def kepler_image(words, sched=0x20):
+    code = bytearray()
+    for g in range(0, len(words), kepler.GROUP):
+        chunk = words[g:g+kepler.GROUP]
+        chunk += [kepler.NOP] * (kepler.GROUP - len(chunk))
+        code += kepler.control_word([sched] * kepler.GROUP).to_bytes(8, "little")
+        for w in chunk:
+            code += w.to_bytes(8, "little")
+    return bytes(code)
+
+
+class KeplerTests(unittest.TestCase):
+    def test_ptxas_words(self):
+        # Instructions from CUDA 11.4 ptxas for sm_37, as nvdisasm prints them.
+        for text, word in [
+            ("MOV R1, c[0x0][0x44]", 0x64c03c00089c0006),
+            ("S2R R6, SR_TID.X", 0x86400000109c001a),
+            ("IMAD R0, R0, c[0x0][0x28], R6", 0x51081800051c0002),
+            ("ISETP.GE.AND P0, PT, R0, c[0x0][0x150], PT", 0x5b681c002a1c001e),
+            ("@P0 EXIT", 0x180000000000003c),
+            ("ISCADD R2.CC, R0, c[0x0][0x148], 0x2", 0x60c40800291c000a),
+            ("IMAD.HI.X R3, R0, R11, c[0x0][0x14c]", 0x93182c00299c000e),
+            ("LDG.E.P R4, [R2]", 0x600210867f9c0811),
+            ("LDG.E.128.P R4, [R4]", 0x600310be7f9c1011),
+            ("LD.E R2, [R2+0x10]", 0xc4800000081c0808),
+            ("ST.E.CS.U16 [R8+0x8], R21", 0xf2800000041c2054),
+            ("FFMA R5, R4, c[0x0][0x154], R2", 0x4c0008002a9c1016),
+            ("FFMA R5, R4, R5, c[0x2][0x0]", 0x8c001440001c1016),
+            ("FFMA R4, R0, 3, -R4", 0x94101202001c0011),
+            ("FMUL R6, R5, R4", 0xe3400000021c141a),
+            ("@!P0 FMUL R8, R8, 0.000244140625", 0xc34001cc00202021),
+            ("FMUL32I R4, R3, 1.4426950216293334961", 0x201fdc551d9c0c12),
+            ("@!P0 FADD R9, -R6, R9", 0xe2c8000004a01826),
+            ("FADD R7, |R10|, -RZ", 0xe2c300007f9c281e),
+            ("MUFU.RSQ R4, R4", 0x84000000029c1012),
+            ("STS [R5], R4", 0x7ae00000001c1412),
+            ("LDS.64 R4, [0x10]", 0x7a680000081ffc12),
+            ("BAR.SYNC 0x0", 0x8540dc00001c0002),
+            ("SHFL.DOWN PT, R3, R8, 0x10, 0x1f", 0x78b803e5881c200e),
+            ("SHFL.IDX PT, R6, R5, R6, 0x1f", 0x78b803e1031c141a),
+            ("ISETP.EQ.OR P0, PT, R4, 0x7, !P0", 0xb3292000039c101d),
+            ("FSETP.GEU.AND P0, PT, |R4|, 1.175494350822287508e-38, PT", 0xb5f01c04001c121d),
+            ("@!P0 BRA 0x40", 0x12007fff9820003c),  # at 0x108: a group's address
+            ("SSY 0x118", 0x148000007c000000),       # at 0x18
+            ("I2F.F32.S8 R10, R2.B1", 0xe5c01000011c882a),
+            ("IADD32I R3, R2, -0x1", 0x407fffffff9c080d),
+        ]:
+            with self.subTest(text=text):
+                pc = {"@!P0 BRA 0x40": 0x108, "SSY 0x118": 0x18}.get(text, 0x8)
+                self.assertEqual(kepler.encode(text, pc, {}), word)
+                op = kepler.decode(word, pc)
+                self.assertEqual(kepler.encode(op.text().rsplit(" | ", 1)[0], pc, {}), word)
+
+    def test_hello_sm37_matches_ptxas(self):
+        source = Path(__file__).with_name("hello_sm37.sass").read_text()
+        self.assertEqual(kepler.assemble(source), code_bytes(PTXAS_SMOKE))
+
+    def test_ptxas_kernel_roundtrip(self):
+        code = code_bytes(PTXAS_DECODE_SET)
+        ops = list(kepler.instructions(code))
+        self.assertEqual(len(ops), 35)
+        self.assertEqual(ops[0].sched, 0x30)
+        self.assertEqual([op.form.root for op in ops[-2:]], ["EXIT", "BRA"])
+        self.assertEqual(kepler.assemble("\n".join(op.text() for op in ops)), code)
+
+    def test_control_word(self):
+        scheds = kepler.schedules(0x0880b8b0a0a08cc0)
+        self.assertEqual(scheds, [0x30, 0x23, 0x28, 0x28, 0x2c, 0x2e, 0x20])
+        self.assertEqual(kepler.control_word(scheds), 0x0880b8b0a0a08cc0)
+        for bad in (0x64c03c00089c0006, 0x0880b8b0a0a08cc1):
+            with self.assertRaises(ValueError):
+                kepler.schedules(bad)
+
+    def test_every_form_roundtrip(self):
+        for f, w in kepler_samples(seed=37, per_form=8):
+            with self.subTest(form=f.name_template, word=hex(w)):
+                op = kepler.decode(w, 0x8)
+                self.assertIs(op.form, f)
+                self.assertEqual(kepler.encode(op.text().rsplit(" | ", 1)[0], 0x8, {}), w)
+
+    def test_forms_never_overlap(self):
+        forms = kepler.FORMS
+        for i, a in enumerate(forms):
+            for b in forms[i+1:]:
+                if (a.base ^ b.base) & a.fixed & b.fixed == 0:
+                    self.fail(f"{a.name_template} {a.template!r} and {b.name_template} {b.template!r}")
+
+    def test_labels_groups_and_padding(self):
+        source = "\n".join(["top: S2R R0, SR_TID.X | sched=0x20"] +
+                            ["IADD32I R0, R0, 0x1 | sched=0x20"] * 6 +
+                            ["second: @P0 BRA top | sched=0x20", "BRA second | sched=0x20",
+                             "BRA third | sched=0x20", "third: EXIT | sched=0x20"])
+        code = kepler.assemble(source)
+        self.assertEqual(len(code), 128)
+        ops = list(kepler.instructions(code))
+        # A group's first instruction is reached through the group's address.
+        self.assertEqual([op.branch_target() for op in ops[7:10]], [0x0, 0x40, 0x60])
+        self.assertEqual(ops[11].word, kepler.NOP)
+        self.assertEqual(ops[11].sched, kepler.PAD_SCHED)
+        self.assertEqual(kepler.assemble("\n".join(op.text() for op in ops)), code)
+
+    def test_float_immediates(self):
+        self.assertEqual(kepler.encode("FMUL R2, R3, 0.5", 8, {}),
+                         kepler.encode("FMUL R2, R3, 0x3f000000", 8, {}))
+        self.assertIn("0x3f000000", kepler.decode(kepler.encode("FMUL R2, R3, 0.5", 8, {}), 8).text())
+        # A 32-bit pattern goes in FMUL32I; FMUL holds only the top 20 bits.
+        kepler.encode("FMUL32I R2, R3, 1.1", 8, {})
+        with self.assertRaises(ValueError):
+            kepler.encode("FMUL R2, R3, 1.1", 8, {})
+
+    def test_reject_bad_inputs(self):
+        for source in ["NOP", "NOP | sched=0x100", "NOP | stall=1", "MAGIC R1 | sched=0",
+                       "MOV R256, R0 | sched=0", "MOV R1, c[0x0][0x42] | sched=0",
+                       "LDG.E R2, [R2+0x10] | sched=0", "BRA 0x4 | sched=0",
+                       "BRA 0x48 | sched=0", "SSY nowhere | sched=0", "@P0 SSY 0x0 | sched=0",
+                       "x: NOP | sched=0\nx: NOP | sched=0"]:
+            with self.subTest(source=source), self.assertRaises(ValueError):
+                kepler.assemble(source)
+        with self.assertRaises(ValueError):
+            kepler.assemble("NOP | sched=0", base=8)
+        for bad in [bytes(8), bytes(64), b"\xff" * 64]:
+            with self.assertRaises(ValueError):
+                list(kepler.instructions(bad))
+
+    def test_reject_missing_required_operands(self):
+        for mnemonic in ("MOV", "IADD32I", "LDG.E", "STS", "BRA", "@P0 BRA"):
+            source = f"{mnemonic} | sched=0x20"
+            with self.subTest(source=source), self.assertRaisesRegex(ValueError, "operand form"):
+                kepler.assemble(source)
+
+    def test_operand_free_instructions_roundtrip(self):
+        source = "NOP | sched=0x20\nEXIT | sched=0x20"
+        code = kepler.assemble(source)
+        instructions = list(kepler.instructions(code))
+        self.assertEqual([op.form.root for op in instructions[:2]], ["NOP", "EXIT"])
+        self.assertEqual(kepler.assemble("\n".join(op.text() for op in instructions)), code)
+
+    def test_cli_roundtrip(self):
+        cli = Path(__file__).with_name("sass.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "demo.sass"
+            out = Path(tmp) / "demo.bin"
+            src.write_text("MOV R2, R3 | sched=0x20\nEXIT | sched=0x20")
+            subprocess.run([sys.executable, "-B", cli, "asm", "--arch", "SM37", src, "-o", out],
+                           check=True)
+            dis = subprocess.check_output([sys.executable, "-B", cli, "dis", "--arch", "SM37", out],
+                                          text=True)
+            self.assertEqual(kepler.assemble(dis), out.read_bytes())
+
+    @unittest.skipUnless(os.environ.get("NVDISASM_SM37"), "set NVDISASM_SM37 to CUDA 11.4 nvdisasm")
+    def test_nvidia_sm37(self):
+        # NVIDIA must decode every sample of every form, and its text must
+        # encode back to the same word. Also the ptxas kernel, as a whole.
+        nv = os.environ["NVDISASM_SM37"]
+        for seed in (1, 2, 3):
+            words = [w for _, w in kepler_samples(seed, per_form=8)]
+            kepler.differential(kepler_image(words), f"forms-{seed}.bin", nv)
+        kepler.differential(code_bytes(PTXAS_DECODE_SET), "decode_set.bin", nv)
+
+    @unittest.skipUnless(os.environ.get("PTXAS_SM37"), "set PTXAS_SM37 to CUDA 11.4 ptxas")
+    def test_ptxas_sm37_reference(self):
+        # Recompile the reference kernels: ptxas must still emit the golden
+        # words above, and every kernel must decode and assemble back to its
+        # own bytes. With NVDISASM_SM37 set, NVIDIA must agree on each one.
+        ptx = Path(__file__).with_name("sm37_reference.ptx")
+        with tempfile.TemporaryDirectory() as tmp:
+            cubin = Path(tmp) / "sm37_reference.cubin"
+            subprocess.run([os.environ["PTXAS_SM37"], "-arch=sm_37", ptx, "-o", cubin],
+                           check=True, capture_output=True)
+            kernels = cubin_text_sections(cubin.read_bytes())
+        self.assertEqual(sorted(kernels), ["decode_set", "gemv_q8", "ldg", "misc", "smoke"])
+        self.assertEqual(kernels["smoke"], code_bytes(PTXAS_SMOKE))
+        self.assertEqual(kernels["decode_set"], code_bytes(PTXAS_DECODE_SET))
+        nv = os.environ.get("NVDISASM_SM37")
+        for name, code in sorted(kernels.items()):
+            with self.subTest(kernel=name):
+                code = without_uncontrolled_tail(code)
+                ops = list(kepler.instructions(code))
+                self.assertEqual(kepler.assemble("\n".join(op.text() for op in ops)), code)
+                if nv:
+                    kepler.differential(code, f"{name}.bin", nv)
 
 
 class AuditTests(unittest.TestCase):

@@ -18,8 +18,9 @@ MODEL ?= /mnt/ssd/models/qwen3-0.6b/asm-q8_0/qwen3-0.6b-q8_0-fp16s.asmbin
 GGUF ?=
 ISO_OUT ?= build/llm-asm-$(TARGET).iso
 NVIDIA ?= build/open-gpu-kernel-modules-610.43.02
+NVPROBE := build/nvprobe
 
-.PHONY: all qwen35-efi iso media boot verify test-net clean fuzz fuzz-replay
+.PHONY: all qwen35-efi iso media boot verify test-net clean fuzz fuzz-replay nvprobe nvprobe-audit
 
 all: build/BOOTX64.EFI build/libgpu.so
 
@@ -45,14 +46,19 @@ build/nasm.flags: build/nasm.flags.force | build
 	@printf '%s\n' '$(NASMFLAGS)' > $@.tmp
 	@cmp -s $@ $@.tmp 2>/dev/null && rm -f $@.tmp || mv -f $@.tmp $@
 
-build/BOOTX64.EFI: loader.asm $(wildcard *.inc ui/*.inc $(DRV_DIR)/* drivers/$(GPU_DRIVER)/* tests/*.inc) $(NET_DEPS) build/manifest.inc build/ga102_blobs.inc build/nasm.flags
-	nasm -Wall -Werror $(TARGET_DEFINES) $(NASMFLAGS) -f bin $< -o $@
+# The flat EFI loader uses intentional absolute relocations, including in its PE fixups.
+EFI_RELOC_FLAGS := -w-reloc-abs-dword -w-reloc-abs-qword
 
-qwen35/build/qwen35_bm.bin: qwen35/bm_qwen35_main.asm qwen35/bm_qwen35.ld $(wildcard ../kernels/$(KERNEL_DIR)/qwen35-moe/*.asm ../kernels/$(KERNEL_DIR)/qwen35-moe/*.inc)
+build/BOOTX64.EFI: loader.asm $(wildcard *.inc ui/*.inc $(DRV_DIR)/* drivers/$(GPU_DRIVER)/* tests/*.inc) $(NET_DEPS) build/manifest.inc build/ga102_blobs.inc build/nasm.flags
+	nasm -Wall -Werror $(EFI_RELOC_FLAGS) $(TARGET_DEFINES) $(NASMFLAGS) -f bin $< -o $@
+
+qwen35/build/qwen35_bm.bin: qwen35/Makefile qwen35/bm_qwen35_main.asm qwen35/bm_qwen35.ld \
+		../../shared/tokenizer.asm ../../shared/constants.inc \
+		$(wildcard ../kernels/$(KERNEL_DIR)/qwen35-moe/*.asm ../kernels/$(KERNEL_DIR)/qwen35-moe/*.inc)
 	$(MAKE) -C qwen35 GPU_ISA=$(KERNEL_DIR)
 
 build/BOOTX64_QWEN35.EFI: loader.asm $(wildcard *.inc ui/*.inc $(DRV_DIR)/* drivers/$(GPU_DRIVER)/* tests/*.inc) $(NET_DEPS) $(OS_DEPS) qwen35/build/qwen35_bm.bin build/manifest.inc build/ga102_blobs.inc build/nasm.flags
-	nasm -Wall -Werror $(BAREMETAL_DEFINES) $(NASMFLAGS) -f bin $< -o $@
+	nasm -Wall -Werror $(EFI_RELOC_FLAGS) $(BAREMETAL_DEFINES) $(NASMFLAGS) -f bin $< -o $@
 
 qwen35-efi: build/BOOTX64_QWEN35.EFI
 
@@ -62,6 +68,41 @@ iso: build/BOOTX64_QWEN35.EFI
 
 # TARGET_DEFINES selects the target's GSP signature section in radix3.asm; the chip stamp
 # rebuilds these objects when TARGET switches between GA102 and AD102.
+
+# Read-only GPU probe. One FAT image boots as El Torito media and as a GPT USB
+# disk, laid out like tests/media.sh. Per-directory nasm.flags tracks NASMFLAGS
+# so switching e.g. -DPROBE_VENDOR=... always rebuilds the EFI and images.
+nvprobe: $(NVPROBE)/nvprobe.iso $(NVPROBE)/nvprobe.img nvprobe-audit
+
+.PHONY: $(NVPROBE)/nasm.flags.force
+$(NVPROBE)/nasm.flags: $(NVPROBE)/nasm.flags.force
+	mkdir -p $(NVPROBE)
+	@printf '%s\n' '$(NASMFLAGS)' > $@.tmp
+	@cmp -s $@ $@.tmp 2>/dev/null && rm -f $@.tmp || mv -f $@.tmp $@
+
+$(NVPROBE)/BOOTX64.EFI: tests/nvprobe.asm efi_header.inc $(NVPROBE)/nasm.flags
+	mkdir -p $(NVPROBE)/optical
+	nasm -Werror $(NASMFLAGS) -f bin $< -o $@
+
+nvprobe-audit: $(NVPROBE)/BOOTX64.EFI tests/test_nvprobe_ro.py
+	python3 tests/test_nvprobe_ro.py $(NVPROBE)/BOOTX64.EFI "$(NASMFLAGS)"
+
+$(NVPROBE)/optical/esp.img: $(NVPROBE)/BOOTX64.EFI
+	rm -f $@
+	truncate -s 4M $@
+	mkfs.fat -F 12 -n NVPROBE $@ >/dev/null
+	mmd -i $@ ::/EFI ::/EFI/BOOT
+	mcopy -i $@ $< ::/EFI/BOOT/
+
+$(NVPROBE)/nvprobe.iso: $(NVPROBE)/optical/esp.img
+	xorriso -as mkisofs -quiet -V NVPROBE -e esp.img -no-emul-boot -o $@ $(NVPROBE)/optical
+
+$(NVPROBE)/nvprobe.img: $(NVPROBE)/optical/esp.img
+	rm -f $@
+	truncate -s 6M $@
+	sgdisk -o -n 1:2048:+4M -t 1:ef00 -c 1:NVPROBE $@ >/dev/null
+	dd if=$< of=$@ bs=1M seek=1 conv=notrunc status=none
+
 build/%.o: $(DRV_DIR)/%.asm $(DRV_DIR)/r610_structs.inc build/.gsp-chip-$(GSP_CHIP) | build
 	nasm -Wall -Werror $(TARGET_DEFINES) -f elf64 $< -o $@
 
@@ -77,8 +118,9 @@ boot: media
 	python3 tests/boot.py img reboot
 	python3 tests/boot.py img corrupt
 
+# The native harness intentionally uses RIP-relative references from .text to .bss.
 build/native: tests/native.asm tests/shared.inc crc32.inc $(OBJECTS)
-	nasm -Wall -Werror -f elf64 $< -o build/native.o
+	nasm -Wall -Werror -w-reloc-rel-dword -f elf64 $< -o build/native.o
 	ld -z noexecstack -o $@ build/native.o $(OBJECTS)
 
 build/test_tiny_c: tests/native_tiny_c.asm os/tiny_c.inc os/tiny_c_state.inc | build

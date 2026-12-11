@@ -8,12 +8,16 @@ from __future__ import annotations
 import ctypes
 import hashlib
 import json
+import math
 import os
 import queue
 import struct
+import sys
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import BinaryIO, Callable, Dict, Iterator, List, Optional, Tuple
+from uuid import uuid4
 
 import numpy as np
 
@@ -205,46 +209,116 @@ class Qwen3Tokenizer:
 # ============================================================================
 # 3. Single-File & Sharded Safetensors -> Native Q4_K Streaming Pack Loader
 # ============================================================================
+_PACK_HEADER_BYTES = 128 * 1024
+_PACK_SOURCE_KEY = "__source__"
+_PACK_SOURCE_FORMAT = "safetensors-sha256-v1"
+_MAX_SAFETENSORS_HEADER_BYTES = 16 * 1024 * 1024
+_SHARD_SAMPLE_BYTES = 1024 * 1024
+
+
+def _read_exact(f: BinaryIO, size: int) -> bytes:
+    data = f.read(size)
+    if len(data) != size:
+        raise ValueError(f"Short read in {f.name}: expected {size} bytes, got {len(data)}")
+    return data
+
+
+def _json_sha256(value: object) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+@dataclass
+class _Shard:
+    file: BinaryIO
+    size: int
+    data_start: int
+    tensors: Dict
+    header_sha256: str
+
+
 class _SafetensorsReader:
     """Read BF16/F16/F32 tensors cleanly from either single-file or sharded HF safetensors."""
 
-    def __init__(self, model_dir: Path) -> None:
-        self.model_dir = model_dir
-        idx_path = model_dir / "model.safetensors.index.json"
-        if idx_path.exists():
-            idx = json.loads(idx_path.read_text(encoding="utf-8"))
-            self.weight_map: Dict[str, str] = idx["weight_map"]
-            shard_files = sorted(set(self.weight_map.values()))
-        else:
+    def __init__(self, model_dir: Path, files: ExitStack) -> None:
+        self.weight_map: Dict[str, str] = {}
+        index_path = model_dir / "model.safetensors.index.json"
+        try:
+            index_json = index_path.read_text(encoding="utf-8")
+        except FileNotFoundError:
             shard_files = ["model.safetensors"]
-            self.weight_map = {}
+        else:
+            self.weight_map = json.loads(index_json)["weight_map"]
+            if not isinstance(self.weight_map, dict) or not self.weight_map or not all(
+                isinstance(name, str) and name for name in self.weight_map.values()
+            ):
+                raise ValueError("Invalid safetensors weight_map")
+            shard_files = sorted(set(self.weight_map.values()))
 
-        self._files: Dict[str, object] = {}
-        self._headers: Dict[str, Tuple[int, Dict]] = {}
+        self.source_paths = [index_path]
+        self.missing: List[str] = []
+        self._shards: Dict[str, _Shard] = {}
         for sf in shard_files:
-            fh = open(model_dir / sf, "rb")
-            hlen = struct.unpack("<Q", fh.read(8))[0]
-            hdr = json.loads(fh.read(hlen))
-            self._files[sf] = fh
-            self._headers[sf] = (8 + hlen, hdr)
+            path = model_dir / sf
+            self.source_paths.append(path)
+            try:
+                f = files.enter_context(path.open("rb"))
+            except FileNotFoundError:
+                self.missing.append(sf)
+                continue
+            size = os.fstat(f.fileno()).st_size
+            raw_length = _read_exact(f, 8)
+            hlen, = struct.unpack("<Q", raw_length)
+            if not 0 < hlen <= min(_MAX_SAFETENSORS_HEADER_BYTES, size - 8):
+                raise ValueError(f"Invalid safetensors header length in {f.name}: {hlen}")
+            raw_header = _read_exact(f, hlen)
+            header = json.loads(raw_header)
+            if not isinstance(header, dict):
+                raise ValueError(f"Invalid safetensors header in {f.name}")
+            digest = hashlib.sha256(raw_length)
+            digest.update(raw_header)
+            self._shards[sf] = _Shard(f, size, 8 + hlen, header, digest.hexdigest())
             if not self.weight_map:
-                for k in hdr:
-                    if k != "__metadata__":
-                        self.weight_map[k] = sf
+                self.weight_map.update((key, sf) for key in header if key != "__metadata__")
 
     def has(self, key: str) -> bool:
         return key in self.weight_map
 
+    def fingerprints(self, config_sha256: str, full_hash: bool) -> Dict[str, str]:
+        sampled, full = {}, {}
+        for name, shard in self._shards.items():
+            f = shard.file
+            data_bytes = shard.size - shard.data_start
+            first = min(_SHARD_SAMPLE_BYTES, data_bytes)
+            last = min(_SHARD_SAMPLE_BYTES, data_bytes - first)
+            f.seek(shard.data_start)
+            digest = hashlib.sha256(_read_exact(f, first))
+            if last:
+                f.seek(shard.size - last)
+                digest.update(_read_exact(f, last))
+            sampled[name] = (shard.size, shard.header_sha256, digest.hexdigest())
+
+            if full_hash:
+                f.seek(0)
+                digest = hashlib.sha256()
+                for offset in range(0, shard.size, _SHARD_SAMPLE_BYTES):
+                    digest.update(_read_exact(f, min(_SHARD_SAMPLE_BYTES, shard.size - offset)))
+                full[name] = digest.hexdigest()
+
+        identity = {"fingerprint": _json_sha256((config_sha256, self.weight_map, sampled))}
+        if full_hash:
+            identity["full_fingerprint"] = _json_sha256((config_sha256, self.weight_map, full))
+        return identity
+
     def read_f32(self, key: str) -> np.ndarray:
-        sf = self.weight_map[key]
-        fh = self._files[sf]
-        base_off, hdr = self._headers[sf]
-        meta = hdr[key]
+        shard = self._shards[self.weight_map[key]]
+        meta = shard.tensors[key]
         start, end = meta["data_offsets"]
         shape = meta["shape"]
         dtype = meta["dtype"]
-        fh.seek(base_off + start)
-        raw_bytes = fh.read(end - start)
+        if not 0 <= start <= end <= shard.size - shard.data_start:
+            raise ValueError(f"Invalid safetensors offsets for {key} in {shard.file.name}")
+        shard.file.seek(shard.data_start + start)
+        raw_bytes = _read_exact(shard.file, end - start)
         if dtype == "BF16":
             raw = np.frombuffer(raw_bytes, dtype=np.uint16)
             return ((raw.astype(np.uint32) << 16).view(np.float32)).reshape(shape)
@@ -254,102 +328,240 @@ class _SafetensorsReader:
             return np.frombuffer(raw_bytes, dtype=np.float32).copy().reshape(shape)
         raise ValueError(f"Unsupported safetensors dtype {dtype} for {key}")
 
-    def close(self) -> None:
-        for fh in self._files.values():
-            fh.close()
-        self._files.clear()
+
+def _layer_shapes(cfg: Dict) -> Dict[str, Tuple[int, ...]]:
+    hidden = int(cfg["hidden_size"])
+    intermediate = int(cfg["intermediate_size"])
+    head = int(cfg["head_dim"])
+    query = int(cfg["num_attention_heads"]) * head
+    kv = int(cfg["num_key_value_heads"]) * head
+    return {
+        "self_attn.q_proj": (query, hidden),
+        "self_attn.k_proj": (kv, hidden),
+        "self_attn.v_proj": (kv, hidden),
+        "self_attn.o_proj": (hidden, query),
+        "mlp.gate_proj": (intermediate, hidden),
+        "mlp.up_proj": (intermediate, hidden),
+        "mlp.down_proj": (hidden, intermediate),
+        "input_layernorm": (hidden,),
+        "post_attention_layernorm": (hidden,),
+        "self_attn.q_norm": (head,),
+        "self_attn.k_norm": (head,),
+    }
 
 
+def _pack_shapes(cfg: Dict) -> Iterator[Tuple[str, str, Tuple[int, ...]]]:
+    hidden, vocab = int(cfg["hidden_size"]), int(cfg["vocab_size"])
+    n_layers = int(cfg["num_hidden_layers"])
+    if n_layers <= 0:
+        raise ValueError("Q4_K pack requires at least one layer")
+    yield "embed_tokens", "f16", (vocab, hidden)
+    yield "lm_head", "f16", (vocab, hidden)
+    yield "final_norm", "f32", (hidden,)
+    layers = _layer_shapes(cfg)
+    for layer in range(n_layers):
+        for name, shape in layers.items():
+            if len(shape) == 2:
+                rows, cols = shape
+                if rows <= 0 or cols <= 0 or cols % 256:
+                    raise ValueError(f"Invalid Q4_K projection shape for {name}: {shape}")
+                yield f"L{layer}.{name}", "q4k", (rows * (cols // 256) * 144,)
+            else:
+                yield f"L{layer}.{name}", "f32", shape
+
+
+def _read_pack_index(f: BinaryIO, cfg: Dict) -> Tuple[Dict, int]:
+    f.seek(0)
+    if f.read(8) != struct.pack("<Q", _PACK_HEADER_BYTES):
+        raise ValueError("Invalid Q4_K pack header length")
+    index = json.loads(_read_exact(f, _PACK_HEADER_BYTES))
+    if not isinstance(index, dict):
+        raise ValueError("Invalid Q4_K pack index")
+    offset, tensors = 0, 0
+    widths = {"q4k": 1, "f16": 2, "f32": 4}
+    for name, dtype, shape in _pack_shapes(cfg):
+        nbytes = math.prod(shape) * widths[dtype]
+        entry = index.get(name)
+        if (min(shape) <= 0 or entry != [offset, nbytes, dtype, list(shape)]
+                or type(entry[0]) is not int or type(entry[1]) is not int):
+            raise ValueError(f"Invalid Q4_K pack layout for {name}")
+        offset += nbytes
+        tensors += 1
+    if (len(index) != tensors + (_PACK_SOURCE_KEY in index)
+            or os.fstat(f.fileno()).st_size != 8 + _PACK_HEADER_BYTES + offset):
+        raise ValueError("Invalid Q4_K pack tensor count or payload size")
+    return index, offset
+
+
+def _open_cached_pack(
+    cache_path: Path, cfg: Dict, identity: Dict[str, str], *, allow_legacy: bool = False,
+) -> Optional[BinaryIO]:
+    try:
+        cached = cache_path.open("rb")
+    except FileNotFoundError:
+        return None
+    try:
+        try:
+            index, payload_bytes = _read_pack_index(cached, cfg)
+        except ValueError:
+            return None
+        if not (allow_legacy and _PACK_SOURCE_KEY not in index):
+            source = index.get(_PACK_SOURCE_KEY)
+            if not isinstance(source, dict) or source.get("payload_bytes") != payload_bytes:
+                return None
+            fingerprint = source.get("fingerprint")
+            if (not isinstance(fingerprint, str) or len(fingerprint) != 64
+                    or any(c not in "0123456789abcdef" for c in fingerprint)
+                    or any(source.get(key) != value for key, value in identity.items())):
+                return None
+        pack, cached = cached, None
+        return pack
+    finally:
+        if cached is not None:
+            cached.close()
+
+
+def _check_pack_destination(cache_path: Path, source_paths: Tuple[Path, ...]) -> None:
+    resolved = cache_path.resolve()
+    try:
+        cached = cache_path.stat()
+    except FileNotFoundError:
+        cached = None
+    for path in source_paths:
+        same = path.resolve() == resolved
+        if not same and cached is not None:
+            try:
+                same = os.path.samestat(cached, path.stat())
+            except FileNotFoundError:
+                pass
+        if same:
+            raise ValueError(f"Q4_K cache path {cache_path} must differ from model input {path}")
+
+
+def _build_pack(
+    reader: _SafetensorsReader, cfg: Dict, cache_path: Path,
+    identity: Dict[str, str], progress_cb: Optional[Callable[[str], None]],
+    *, source_paths: Tuple[Path, ...],
+) -> BinaryIO:
+    _check_pack_destination(cache_path, source_paths)
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = cache_path.with_name(f"{cache_path.name}.{uuid4().hex}.tmp")
+    out_f = tmp.open("x+b")
+    index: Dict[str, Tuple[int, int, str, List[int]]] = {}
+    payload_off = 0
+    try:
+        out_f.write(struct.pack("<Q", _PACK_HEADER_BYTES))
+        out_f.write(b" " * _PACK_HEADER_BYTES)
+
+        def stream_tensor(name: str, arr: np.ndarray, dtype_tag: str) -> None:
+            nonlocal payload_off
+            arr_c = np.ascontiguousarray(arr)
+            raw = memoryview(arr_c).cast("B")
+            nbytes = len(raw)
+            out_f.write(raw)
+            index[name] = (payload_off, nbytes, dtype_tag, list(arr_c.shape))
+            payload_off += nbytes
+
+        if progress_cb:
+            progress_cb("Quantizing globals (embed_tokens / lm_head / final_norm)...")
+        emb_f32 = reader.read_f32("model.embed_tokens.weight")
+        emb_f16 = emb_f32.astype(np.float16)
+        stream_tensor("embed_tokens", emb_f16, "f16")
+        del emb_f32
+        if reader.has("lm_head.weight"):
+            del emb_f16
+            lm_f16 = reader.read_f32("lm_head.weight").astype(np.float16)
+            stream_tensor("lm_head", lm_f16, "f16")
+            del lm_f16
+        else:
+            stream_tensor("lm_head", emb_f16, "f16")
+            del emb_f16
+        stream_tensor("final_norm", reader.read_f32("model.norm.weight"), "f32")
+
+        n_layers = int(cfg["num_hidden_layers"])
+        layer_shapes = _layer_shapes(cfg)
+        for l in range(n_layers):
+            if progress_cb and (l % 6 == 0 or l == n_layers - 1):
+                progress_cb(f"Quantizing layer {l + 1}/{n_layers} -> GGML Q4_K...")
+            for name, shape in layer_shapes.items():
+                key = f"model.layers.{l}.{name}.weight"
+                weight = reader.read_f32(key)
+                if weight.shape != shape:
+                    raise ValueError(f"{key} has shape {weight.shape}, expected {shape}")
+                if len(shape) == 2:
+                    stream_tensor(f"L{l}.{name}", quantize_f32_to_q4k(weight), "q4k")
+                else:
+                    stream_tensor(f"L{l}.{name}", weight, "f32")
+                del weight
+
+        hdr_bytes = json.dumps({
+            **index,
+            _PACK_SOURCE_KEY: {**identity, "payload_bytes": payload_off},
+        }).encode("utf-8")
+        if len(hdr_bytes) > _PACK_HEADER_BYTES:
+            raise ValueError(f"Q4_K pack header exceeds {_PACK_HEADER_BYTES} bytes")
+        out_f.seek(8)
+        out_f.write(hdr_bytes.ljust(_PACK_HEADER_BYTES, b" "))
+        out_f.flush()
+        _read_pack_index(out_f, cfg)
+        os.replace(tmp, cache_path)
+        return out_f
+    except BaseException:
+        out_f.close()
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+@contextmanager
 def prepare_or_load_qwen3_q4k(
     model_dir: str | Path,
     cache_path: str | Path,
     progress_cb: Optional[Callable[[str], None]] = None,
-) -> Tuple[Dict, Path]:
-    """Quantize Qwen3 (0.6B or 8B) BF16 linear weights to native GGML Q4_K once
-    via low-RAM streaming I/O and cache cleanly to NVMe."""
+    *,
+    full_hash: bool = False,
+) -> Iterator[Tuple[Dict, BinaryIO]]:
+    """Yield the config and the validated pack file, even if its path is replaced."""
     model_dir = Path(model_dir)
     cache_path = Path(cache_path)
-    cfg = json.loads((model_dir / "config.json").read_text(encoding="utf-8"))
-    if cache_path.exists() and cache_path.stat().st_size > 100_000_000:
-        return cfg, cache_path
+    config_path = model_dir / "config.json"
+    cfg = json.loads(config_path.read_text(encoding="utf-8"))
+    config_sha256 = _json_sha256(cfg)
+    identity = {"format": _PACK_SOURCE_FORMAT, "config_sha256": config_sha256}
+    with ExitStack() as files:
+        reader = _SafetensorsReader(model_dir, files)
+        missing = ", ".join(reader.missing)
+        if missing and full_hash:
+            raise FileNotFoundError(f"Full Q4_K source hash requires all weight files; missing in {model_dir}: {missing}")
+        if not missing:
+            identity.update(reader.fingerprints(config_sha256, full_hash))
+        pack = _open_cached_pack(cache_path, cfg, identity, allow_legacy=bool(missing))
+        if pack is None:
+            if missing:
+                raise FileNotFoundError(
+                    f"No valid Q4_K pack at {cache_path}; missing weight files in {model_dir}: {missing}"
+                )
+            source_paths = (config_path, model_dir / "tokenizer.json", *reader.source_paths)
+            pack = _build_pack(reader, cfg, cache_path, identity, progress_cb, source_paths=source_paths)
 
-    cache_path.parent.mkdir(parents=True, exist_ok=True)
-    reader = _SafetensorsReader(model_dir)
-    header_reserve = 131072  # 128 KiB padded JSON header — backwards-compatible & zero-copy streaming!
-    tmp = cache_path.with_suffix(".tmp")
-    index: Dict[str, Tuple[int, int, str, List[int]]] = {}
-    payload_off = 0
-
-    try:
-        with open(tmp, "wb") as out_f:
-            out_f.write(struct.pack("<Q", header_reserve))
-            out_f.write(b" " * header_reserve)
-
-            def stream_tensor(name: str, arr: np.ndarray, dtype_tag: str) -> None:
-                nonlocal payload_off
-                arr_c = np.ascontiguousarray(arr)
-                raw = memoryview(arr_c).cast("B")
-                nbytes = len(raw)
-                out_f.write(raw)
-                index[name] = (payload_off, nbytes, dtype_tag, list(arr_c.shape))
-                payload_off += nbytes
-
-            if progress_cb:
-                progress_cb("Quantizing globals (embed_tokens / lm_head / final_norm)...")
-            emb_f32 = reader.read_f32("model.embed_tokens.weight")
-            emb_f16 = emb_f32.astype(np.float16)
-            stream_tensor("embed_tokens", emb_f16, "f16")
-            del emb_f32
-            if reader.has("lm_head.weight"):
-                del emb_f16
-                lm_f16 = reader.read_f32("lm_head.weight").astype(np.float16)
-                stream_tensor("lm_head", lm_f16, "f16")
-                del lm_f16
+    with pack:
+        if missing:
+            notice = f"Using Q4_K pack {cache_path} without all source weights; binding was not re-verified."
+            if progress_cb is None:
+                print(notice, file=sys.stderr)
             else:
-                stream_tensor("lm_head", emb_f16, "f16")
-                del emb_f16
-            stream_tensor("final_norm", reader.read_f32("model.norm.weight"), "f32")
-
-            n_layers = int(cfg["num_hidden_layers"])
-            proj_names = [
-                "self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj",
-                "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj",
-            ]
-            norm_names = [
-                "input_layernorm", "post_attention_layernorm", "self_attn.q_norm", "self_attn.k_norm",
-            ]
-            for l in range(n_layers):
-                if progress_cb and (l % 6 == 0 or l == n_layers - 1):
-                    progress_cb(f"Quantizing layer {l + 1}/{n_layers} -> GGML Q4_K...")
-                for pn in proj_names:
-                    key = f"model.layers.{l}.{pn}.weight"
-                    w_f32 = reader.read_f32(key)
-                    q4k = quantize_f32_to_q4k(w_f32)
-                    stream_tensor(f"L{l}.{pn}", q4k, "q4k")
-                    del w_f32, q4k
-                for nn in norm_names:
-                    key = f"model.layers.{l}.{nn}.weight"
-                    stream_tensor(f"L{l}.{nn}", reader.read_f32(key), "f32")
-
-            hdr_bytes = json.dumps(index).encode("utf-8")
-            assert len(hdr_bytes) <= header_reserve, f"Header {len(hdr_bytes)} > {header_reserve}"
-            out_f.seek(8)
-            out_f.write(hdr_bytes.ljust(header_reserve, b" "))
-    finally:
-        reader.close()
-
-    os.replace(tmp, cache_path)
-    return cfg, cache_path
+                progress_cb(notice)
+        pack.seek(0)
+        yield cfg, pack
 
 
 def upload_qwen3_to_gpu(
     rt: SpecSassRuntime,
     cfg: Dict,
-    pack_path: str | Path,
+    pack_file: BinaryIO,
     batch_B: int = 8,
     max_seq: int = 256,
 ) -> None:
-    """Load cached native Q4_K Qwen3 (0.6B or 8B) weights onto `rt`'s GPU with zero host copies."""
+    """Load the validated Q4_K pack onto the GPU using the open pack file."""
     n_layers = int(cfg["num_hidden_layers"])
     H = int(cfg["hidden_size"])
     I = int(cfg["intermediate_size"])
@@ -360,52 +572,50 @@ def upload_qwen3_to_gpu(
     eps = float(cfg["rms_norm_eps"])
     theta = float(cfg["rope_theta"])
 
+    index, _ = _read_pack_index(pack_file, cfg)
     rc = rt.lib.qwen3_init_model_h(
         rt.handle, n_layers, H, I, nq, nkv, hd, V, max_seq, batch_B, eps, theta
     )
     if rc != 0:
         raise RuntimeError(f"qwen3_init_model_h failed: {rc}")
 
-    with open(pack_path, "rb") as f:
-        hlen = struct.unpack("<Q", f.read(8))[0]
-        index = json.loads(f.read(hlen))
-        base = 8 + hlen
+    base = 8 + _PACK_HEADER_BYTES
 
-        def load_u8(name: str) -> np.ndarray:
-            off, sz, _dt, _sh = index[name]
-            f.seek(base + off)
-            return np.frombuffer(f.read(sz), dtype=np.uint8)
+    def load_u8(name: str) -> np.ndarray:
+        off, sz, _dt, _sh = index[name]
+        pack_file.seek(base + off)
+        return np.frombuffer(_read_exact(pack_file, sz), dtype=np.uint8)
 
-        emb = load_u8("embed_tokens")
-        lmh = load_u8("lm_head")
-        fnm = load_u8("final_norm")
-        rc = rt.lib.qwen3_upload_globals_h(rt.handle, emb.ctypes.data, lmh.ctypes.data, fnm.ctypes.data)
-        del emb, lmh, fnm
+    emb = load_u8("embed_tokens")
+    lmh = load_u8("lm_head")
+    fnm = load_u8("final_norm")
+    rc = rt.lib.qwen3_upload_globals_h(rt.handle, emb.ctypes.data, lmh.ctypes.data, fnm.ctypes.data)
+    del emb, lmh, fnm
+    if rc != 0:
+        raise RuntimeError(f"qwen3_upload_globals_h failed: {rc}")
+
+    for l in range(n_layers):
+        q = load_u8(f"L{l}.self_attn.q_proj")
+        k = load_u8(f"L{l}.self_attn.k_proj")
+        v = load_u8(f"L{l}.self_attn.v_proj")
+        o = load_u8(f"L{l}.self_attn.o_proj")
+        g = load_u8(f"L{l}.mlp.gate_proj")
+        u = load_u8(f"L{l}.mlp.up_proj")
+        d = load_u8(f"L{l}.mlp.down_proj")
+        in_n = load_u8(f"L{l}.input_layernorm")
+        po_n = load_u8(f"L{l}.post_attention_layernorm")
+        q_n = load_u8(f"L{l}.self_attn.q_norm")
+        k_n = load_u8(f"L{l}.self_attn.k_norm")
+        rc = rt.lib.qwen3_upload_layer_h(
+            rt.handle, l,
+            q.ctypes.data, q.nbytes, k.ctypes.data, k.nbytes,
+            v.ctypes.data, v.nbytes, o.ctypes.data, o.nbytes,
+            g.ctypes.data, g.nbytes, u.ctypes.data, u.nbytes,
+            d.ctypes.data, d.nbytes,
+            in_n.ctypes.data, po_n.ctypes.data, q_n.ctypes.data, k_n.ctypes.data,
+        )
         if rc != 0:
-            raise RuntimeError(f"qwen3_upload_globals_h failed: {rc}")
-
-        for l in range(n_layers):
-            q = load_u8(f"L{l}.self_attn.q_proj")
-            k = load_u8(f"L{l}.self_attn.k_proj")
-            v = load_u8(f"L{l}.self_attn.v_proj")
-            o = load_u8(f"L{l}.self_attn.o_proj")
-            g = load_u8(f"L{l}.mlp.gate_proj")
-            u = load_u8(f"L{l}.mlp.up_proj")
-            d = load_u8(f"L{l}.mlp.down_proj")
-            in_n = load_u8(f"L{l}.input_layernorm")
-            po_n = load_u8(f"L{l}.post_attention_layernorm")
-            q_n = load_u8(f"L{l}.self_attn.q_norm")
-            k_n = load_u8(f"L{l}.self_attn.k_norm")
-            rc = rt.lib.qwen3_upload_layer_h(
-                rt.handle, l,
-                q.ctypes.data, q.nbytes, k.ctypes.data, k.nbytes,
-                v.ctypes.data, v.nbytes, o.ctypes.data, o.nbytes,
-                g.ctypes.data, g.nbytes, u.ctypes.data, u.nbytes,
-                d.ctypes.data, d.nbytes,
-                in_n.ctypes.data, po_n.ctypes.data, q_n.ctypes.data, k_n.ctypes.data,
-            )
-            if rc != 0:
-                raise RuntimeError(f"qwen3_upload_layer_h({l}) failed: {rc}")
+            raise RuntimeError(f"qwen3_upload_layer_h({l}) failed: {rc}")
 
 
 # ============================================================================

@@ -24,14 +24,16 @@ from .sass_mutator import (
 
 
 def _spearman_corr(x: np.ndarray, y: np.ndarray) -> float:
-    if len(x) < 3:
-        return 0.0
-    rx = np.argsort(np.argsort(x)).astype(np.float64)
-    ry = np.argsort(np.argsort(y)).astype(np.float64)
-    rx -= rx.mean()
-    ry -= ry.mean()
-    denom = float(np.sqrt(np.sum(rx * rx) * np.sum(ry * ry)))
-    return float(np.sum(rx * ry) / denom) if denom > 1e-12 else 0.0
+    def ranks(a: np.ndarray) -> np.ndarray:
+        order = np.argsort(a)
+        sorted_values = a[order]
+        edges = [0, *(np.flatnonzero(sorted_values[1:] != sorted_values[:-1]) + 1), len(a)]
+        result = np.empty(len(a), dtype=np.float64)
+        for start, end in zip(edges, edges[1:]):
+            result[order[start:end]] = (start + end - 1) / 2
+        return result
+
+    return _pearson_corr(ranks(x), ranks(y))
 
 
 def _pearson_corr(x: np.ndarray, y: np.ndarray) -> float:
@@ -129,15 +131,18 @@ class PottsSurrogateOptimizer:
 
     def _fit_ridge(self) -> Tuple[float, float, float]:
         """Fit Potts/Ising couplings theta on real silicon measurements with auto-tuned ridge lambda."""
-        X = np.vstack(self.X_feats).astype(np.float64)
         y = np.asarray(self.y_us, dtype=np.float64)
+        if len(y) < 2:
+            raise ValueError("Potts calibration needs at least two exact measurements")
+        X = np.vstack(self.X_feats).astype(np.float64)
         n, d = X.shape
 
-        mu = X.mean(axis=0)
-        sd = X.std(axis=0)
-        sd = np.where(sd < 1e-6, 1.0, sd)
-
         def solve_weights(X_tr: np.ndarray, y_tr: np.ndarray, lam: float) -> Tuple[np.ndarray, float]:
+            # Center at the training mean so the intercept is unpenalized and
+            # held-out schedules cannot influence the feature scale.
+            mu = X_tr.mean(axis=0)
+            sd = X_tr.std(axis=0)
+            sd = np.where(sd < 1e-6, 1.0, sd)
             Xs = (X_tr - mu) / sd
             ym = float(y_tr.mean())
             A = Xs.T @ Xs + lam * np.eye(d)
@@ -151,18 +156,16 @@ class PottsSurrogateOptimizer:
         rng_cv.shuffle(perm)
         k_folds = min(5, max(2, n // 4))
 
-        # Select ridge regularization strength by 5-fold cross-validation
+        # Select ridge strength with one out-of-fold prediction per schedule.
         best_lam = self.ridge_lambda
         best_mae = 1e30
         best_sp = -2.0
         best_pr = 0.0
         for lam in (0.5, 2.0, 6.0, 18.0, 50.0):
-            oof_pred = np.zeros(n, dtype=np.float64)
+            oof_pred = np.empty(n, dtype=np.float64)
             for fold in range(k_folds):
                 val_idx = perm[fold::k_folds]
                 tr_idx = np.setdiff1d(perm, val_idx)
-                if len(tr_idx) < 4 or len(val_idx) == 0:
-                    continue
                 w_f, b_f = solve_weights(X[tr_idx], y[tr_idx], lam)
                 oof_pred[val_idx] = X[val_idx] @ w_f + b_f
             mae = float(np.mean(np.abs(oof_pred - y)))

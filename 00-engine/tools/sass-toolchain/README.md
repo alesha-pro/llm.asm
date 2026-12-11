@@ -1,6 +1,6 @@
-# SM86 / SM89 SASS toolchain
+# SM86 / SM89 / SM37 SASS toolchain
 
-Assemble readable kernel source into little-endian 16-byte instructions, disassemble raw code back to editable source, and audit its scheduling on the CPU. The assembler and disassembler use Python 3 and the standard library. The encoding table covers the project's phase 07 and 08 kernels, with 115 operand forms on Ampere and four additional FP8 QMMA forms on Ada. Unsupported encodings produce an error at their byte offset.
+Assemble readable kernel source into little-endian 16-byte instructions, disassemble raw code back to editable source, and audit its scheduling on the CPU. The assembler and disassembler use Python 3 and the standard library. The encoding table covers the project's phase 07 and 08 kernels, with 115 operand forms on Ampere and four additional FP8 QMMA forms on Ada. Unsupported encodings produce an error at their byte offset. Kepler (`SM37`, the Tesla K80) has its own codec and source format, described under [SM37](#sm37-kepler-gk210-tesla-k80).
 
 ## Use
 
@@ -63,6 +63,55 @@ Use NASM, GNU binutils and NVIDIA `nvdisasm` with SM89 support. The helper assem
 NVDISASM=/usr/local/cuda/bin/nvdisasm python3 -B -m unittest -v
 NVDISASM=/usr/local/cuda/bin/nvdisasm sh verify_repo.sh .. /path/to/new-output-directory
 ```
+
+## SM37: Kepler GK210 (Tesla K80)
+
+`--arch SM37` assembles, disassembles and verifies Kepler GK210 code, the first step towards a Tesla K80 target. Kepler code is a series of 64-byte groups: one scheduling control word, then seven 64-bit instructions. That layout has its own codec, `kepler.py`, with 516 instruction forms. They cover the instruction classes that token-decoding kernels need (`FFMA`, `FMUL`, `FADD`, `MUFU`, global and shared loads and stores, `SHFL`, `BAR`, `ISETP`, `BRA`, `EXIT`, `S2R`, `IMAD`, `ISCADD`) and every instruction CUDA 11.4 `ptxas` emits for the reference kernels in `sm37_reference.ptx`. `hello_sm37.sass` is a smoke kernel, `out[i] = i * 3 + base`, as `ptxas` compiles it; it assembles to the same 128 bytes.
+
+```sh
+python3 -B sass.py asm --arch SM37 hello_sm37.sass -o /tmp/hello_sm37.bin
+python3 -B sass.py dis --arch SM37 /tmp/hello_sm37.bin
+python3 -B sass.py verify --arch SM37 --nvdisasm /path/to/cuda-11.4/nvdisasm /tmp/hello_sm37.bin
+```
+
+### Source format
+
+```text
+      ISETP.GE.AND P0, PT, R0, c[0x0][0x150], PT  | sched=0x28
+      @P0 BRA done                                 | sched=0x2c
+      FFMA R5, R4, c[0x0][0x154], R2               | sched=0x20
+done: EXIT                                         | sched=0x2e
+```
+
+- Operands, labels, guards and `//` comments are written as for the other targets. Mnemonics and operands are spelled as CUDA 11.4 `nvdisasm` prints them. For example, an `IADD` that negates a register is `IADD R0, -R1, R2`, but with a constant operand `nvdisasm` calls it `ISUB R0, c[0x0][0x140], R1`.
+- Every instruction needs its schedule byte, `| sched=0xNN`; there is no default. The assembler packs each group's seven bytes into its control word, and the disassembler prints them back.
+- Code starts on a 64-byte boundary. The assembler fills the last group with `NOP | sched=0x00`.
+- Branch targets are byte addresses, encoded relative to the next instruction. A group's first instruction is reached through the group's own address, its control word, as `ptxas` does: a label on that instruction resolves to the group address. A numeric target of group + 8 is rejected.
+- `FADD`, `FMUL`, `FFMA` and `FSETP` immediates hold only the top 20 bits of an FP32 value, so a constant that needs more is rejected; use `FMUL32I` or `MOV32I`. Disassembly prints these immediates as hex bit patterns.
+
+### Schedule bytes
+
+The toolchain stores each schedule byte exactly as written and does not interpret it. KeplerAs reads the bits as stall cycles (bits 0–3), a shared-memory barrier (bit 4), *no* dual issue (bit 5), a global-memory barrier (bit 6) and a texture barrier (bit 7). That reading has not been checked on a K80. There is therefore no hazard audit for SM37: `verify` reports no findings, and its JSON says `"audit": "not available for SM37"`. Until the reading is confirmed, `ptxas`'s own output for equivalent code is the reference for schedule bytes.
+
+### Checks
+
+`verify --arch SM37` requires every kernel to start a group. It disassembles each image and reassembles the text to the same bytes. With `--nvdisasm`, CUDA 11.4's `nvdisasm -b SM37` must agree on every control word, address and instruction word, and its text for each instruction must encode back to the same word. CUDA 12's `nvdisasm` does not decode SM37. `nvdisasm` prints any NaN as `QNAN` or `SNAN` without its payload, so those immediates are compared by sign. It also prints absolute shared-memory addresses unsigned; the codec accepts both spellings.
+
+`ptxas` can end a kernel with a group of `BRA`-to-self and `NOP` padding that has no control word. It comes after `EXIT` and never runs. `nvdisasm` decodes it as eight instructions; `kepler.py` rejects it, and the tests remove it before comparing.
+
+| Variable | Tool | What the tests check with it |
+| --- | --- | --- |
+| (none) | — | `ptxas`'s words for the smoke and decode-set kernels; byte-exact round trips of both and of random encodings of every form; that no two forms overlap; labels, groups and padding; malformed input |
+| `NVDISASM_SM37` | CUDA 11.4 `nvdisasm` | 8 random encodings of every form, for each of three seeds (12,384 words): each must decode in `nvdisasm`, and its text must encode back to the same word |
+| `PTXAS_SM37` | CUDA 11.4 `ptxas` | `sm37_reference.ptx` still compiles to the words in the tests, and all five kernels (36 groups) decode and reassemble to their own bytes; with `NVDISASM_SM37` also set, `nvdisasm` must agree on each kernel |
+
+```sh
+NVDISASM_SM37=/path/to/nvdisasm PTXAS_SM37=/path/to/ptxas python3 -B -m unittest -v test_toolchain.KeplerTests
+```
+
+The CI job `engine-sm37` runs these tests. It downloads `nvdisasm` and `ptxas` 11.4.152 from NVIDIA's redistributable archives (`cuda_nvdisasm`, `cuda_nvcc`), checked against the SHA-256 that NVIDIA publishes in `redistrib_11.4.4.json`. Neither tool is committed, linked or shipped.
+
+The field positions started from the GK110 tables in [envytools](https://github.com/envytools/envytools) (`envydis/gk110.c`, MIT). Each was then confirmed by flipping every bit of `ptxas`-compiled instructions and reading `nvdisasm`'s text. [KeplerAs](https://github.com/xiuxiazhang/KeplerAs) (MIT) was read only for its notation of the schedule bytes. No code was copied from either.
 
 ## Rig results
 

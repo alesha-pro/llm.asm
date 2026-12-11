@@ -185,10 +185,10 @@ def run_demo(args: argparse.Namespace) -> int:
 
     # Load Qwen3 (8B or 0.6B) Native Q4_K weights onto GPU 0!
     t_load_m0 = time.perf_counter()
-    cfg, pack_path = prepare_or_load_qwen3_q4k(model_dir, cache_path)
     tokenizer = Qwen3Tokenizer(model_dir)
     max_seq = max(256, live_steps + 32, gen_steps + 32)
-    upload_qwen3_to_gpu(rt0, cfg, pack_path, batch_B=8, max_seq=max_seq)
+    with prepare_or_load_qwen3_q4k(model_dir, cache_path, full_hash=args.q4k_full_hash) as (cfg, pack):
+        upload_qwen3_to_gpu(rt0, cfg, pack, batch_B=8, max_seq=max_seq)
     t_load_m1 = time.perf_counter()
     n_layers = int(cfg["num_hidden_layers"])
     log(
@@ -607,8 +607,9 @@ def main() -> int:
     ap.add_argument("--model", choices=["8b", "0.6b"], default="8b", help="Qwen3 model preset (default: 8b)")
     ap.add_argument("--model-dir", default="", help="Override HF model directory")
     ap.add_argument("--q4k-cache", default="", help="Override cached native Q4_K pack path")
+    ap.add_argument("--q4k-full-hash", action="store_true", help="Verify Q4_K cache binding against every byte of the source shards")
     ap.add_argument("--bench-m", type=int, default=4096)
-    ap.add_argument("--bench-k", type=int, default=4096)
+    ap.add_argument("--bench-k", type=int, default=4096, help="Q4_K input width (positive multiple of 256)")
     ap.add_argument("--replicas", type=int, default=2048)
     ap.add_argument("--gen-steps", type=int, default=0, help="Decode benchmark steps (0 = model preset)")
     ap.add_argument("--live-steps", type=int, default=0, help="Concurrent Stage-1 live decode steps (0 = model preset)")
@@ -617,6 +618,8 @@ def main() -> int:
     ap.add_argument("--plain", action="store_true", help="Plain stdout (no Rich TTY panels)")
     ap.add_argument("--run-dir", default="", help="Optional output run directory")
     args = ap.parse_args()
+    if args.bench_k <= 0 or args.bench_k % 256:
+        ap.error("--bench-k must be a positive multiple of 256 for Q4_K")
     return run_demo(args)
 
 

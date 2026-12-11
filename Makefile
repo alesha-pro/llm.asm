@@ -203,7 +203,7 @@ TRAIN_OBJS := \
 	$(TRAIN_BUILD)/tui.o \
 	$(TRAIN_BUILD)/main.o
 
-.PHONY: all inference test-math test-q4 test-q8r check os os-qwen35 os-check os-iso os-iso-dual os-run isa-check train train-check check-all export-check qwen3-8b-check pretok-check long-prompt-check clean
+.PHONY: all inference test-math test-q4 test-q8r check os os-qwen35 os-check os-iso os-iso-dual os-run isa-check train train-check check-all export-check qwen3-8b-check pretok-check long-prompt-check bpe-check clean
 
 all: inference $(TEST) os train
 
@@ -418,6 +418,21 @@ pretok-check: $(TARGET)
 # 8192 tokens refused. On a fabricated model.
 long-prompt-check: $(TARGET)
 	python3 scripts/test_long_prompt.py $(TARGET)
+
+# Export the scan oracle only in the test copies of the real tokenizer objects.
+$(BUILD)/test_bpe_bind.o: scripts/test_bpe_bind.asm $(SHARED_DIR)/constants.inc | $(BUILD)
+	$(NASM) $(AFLAGS) $< -o $@
+
+$(BUILD)/test_bpe_host.so: $(BUILD)/tokenizer.o $(BUILD)/test_bpe_bind.o $(BUILD)/pretok.o
+	$(OBJCOPY) --globalize-symbol=tok_bpe_scan $< $@.o
+	$(LD) -shared -Bsymbolic -z defs -z noexecstack -o $@ $@.o $(filter-out $<,$^)
+
+$(BUILD)/test_bpe_os.so: $(OS_BUILD)/tokenizer.o $(BUILD)/test_bpe_bind.o
+	$(OBJCOPY) --globalize-symbol=tok_bpe_scan --globalize-symbol=bpe_os_work $< $@.o
+	$(LD) -shared -Bsymbolic -z defs -z noexecstack -o $@ $@.o $(filter-out $<,$^)
+
+bpe-check: $(BUILD)/test_bpe_host.so $(BUILD)/test_bpe_os.so
+	python3 scripts/test_bpe.py $^
 
 clean:
 	rm -rf $(BUILD)

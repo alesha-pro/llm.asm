@@ -43,6 +43,38 @@ CUDA_VISIBLE_DEVICES=0,1 python3 demo_spec_sass.py --model 8b --plain
 CUDA_VISIBLE_DEVICES=0,1 python3 demo_spec_sass.py --model 0.6b --plain
 ```
 
+The demo reads `config.json` and `tokenizer.json` from the preset model
+directory or `--model-dir`. With the weights present, the Q4_K cache key hashes
+the model configuration, tensor-to-shard map, and each shard's size and
+safetensors header, including the 8-byte header length. It also hashes the
+first and last 1 MiB of each shard's data, covering all data up to 2 MiB.
+The loader rejects safetensors headers larger than 16 MiB.
+The key survives a byte-for-byte copy to another machine. Changes outside
+the sampled bytes can go undetected if the headers and sizes stay the same.
+
+Use `--q4k-full-hash` to hash every byte of each source shard on each load.
+The first full check rebuilds any pack without a matching full fingerprint.
+This option requires all source weights. A pack built in this mode can still
+be loaded with the default sampling check.
+
+If a weight file is missing, the default mode can use a valid pack.
+Keep the pack at the preset path or point `--q4k-cache` to it. Keep the
+matching configuration and tokenizer. The demo reports that the source
+binding was not re-verified.
+It still checks the pack's tensor layout and length against the configuration.
+These checks do not checksum the pack's weight data. Older packs without a
+fingerprint still work without source weights when their layout matches the
+configuration. They are rebuilt with a fingerprint once all weight files
+are available. Keep the source and pack files stable while loading. Cache
+writers publish by atomic replacement, and an upload keeps using the pack
+it opened if the path is replaced.
+
+When rebuilding a pack, choose a cache path separate from the model
+configuration, tokenizer, shard index, and weight files.
+
+With NumPy installed, run the pack cache tests without CUDA using
+`python3 -B -m unittest discover -s tests -p test_qwen3_pack_host.py -v`.
+
 ## File Map
 
 | Path | Role |

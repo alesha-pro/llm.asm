@@ -195,9 +195,9 @@ class TestSpecSassDualGPU(unittest.TestCase):
         injected LDS fault is caught, rolled back in <8 ms via Active-Prefix Mind-Git, and bit-exact!"""
         if not MODEL_06B_DIR.exists():
             self.skipTest("Qwen3-0.6B model directory not present")
-        cfg, pack = prepare_or_load_qwen3_q4k(MODEL_06B_DIR, CACHE_06B)
         tok = Qwen3Tokenizer(MODEL_06B_DIR)
-        upload_qwen3_to_gpu(self.rt0, cfg, pack, batch_B=8, max_seq=192)
+        with prepare_or_load_qwen3_q4k(MODEL_06B_DIR, CACHE_06B) as (cfg, pack):
+            upload_qwen3_to_gpu(self.rt0, cfg, pack, batch_B=8, max_seq=192)
 
         prompts = [tok.encode(f"Test prompt {i}: GPU SASS scheduling improves")[:8] for i in range(8)]
         dec = SpecSassDecoder(

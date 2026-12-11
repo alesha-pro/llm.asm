@@ -56,7 +56,7 @@ $(BIN)/llm-asm: FORCE | $(BIN)
 	cp -f $(RUNTIME)/cli/build/llm-asm $@
 
 $(BIN)/asm-llm-gpu-os: FORCE | $(BIN)
-	$(MAKE) -C baremetal/boot-legacy/boot-iso
+	$(MAKE) -C baremetal/boot-legacy/boot-iso SASS_DEFINES="$(SASS_DEFINES)"
 	cp -f baremetal/boot-legacy/boot-iso/build/asm-llm-gpu-os $@
 
 $(BIN)/BOOTX64.EFI: FORCE | $(BIN)

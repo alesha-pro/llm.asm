@@ -23,6 +23,8 @@
 #include <vector>
 #include <set>
 
+#include "abba_output.h"
+
 #define CHECK_CU(call) do { \
     CUresult _r = (call); \
     if (_r != CUDA_SUCCESS) { \
@@ -662,12 +664,7 @@ int jail_bench_abba_h(
     cuStreamSynchronize(E->stream_primary);
     cuMemcpyDtoH_v2(yb.data(), bs->dY, n_out * sizeof(float));
 
-    double max_diff = 0.0;
-    for (size_t i = 0; i < n_out; ++i) {
-        if (isnan(yb[i]) || isinf(yb[i])) { max_diff = 1e30; break; }
-        double d = fabs((double)ya[i] - (double)yb[i]);
-        if (d > max_diff) max_diff = d;
-    }
+    const double max_diff = spec_sass::abba_max_abs_diff(ya.data(), yb.data(), n_out);
 
     cuEventDestroy_v2(ev0);
     cuEventDestroy_v2(ev1);

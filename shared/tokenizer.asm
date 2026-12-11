@@ -82,7 +82,255 @@ tok_encode_bpe:
     ret
 %endif
 
-; Byte-level BPE of one piece: same arguments and result as tok_encode_bpe.
+; Long pieces keep a list of live tokens and a minimum tree of merge candidates.
+; A leaf is (unsigned rank, original byte index), so a tie always goes left.
+; Only the two neighbors of a merge and the removed leaf need re-evaluation.
+%define BPE_TREE_MIN 32
+%define BPE_TOK     0
+%define BPE_PREV    4
+%define BPE_NEXT    8
+%define BPE_MERGED 12
+%ifdef BARE_METAL
+%define BPE_OS_SLOTS 1024              ; enough for a Phase 2 line or boot prompt
+%endif
+
+tok_bpe_piece:
+    cmp     rsi, BPE_TREE_MIN
+    jb      tok_bpe_scan
+%ifdef BARE_METAL
+    cmp     rsi, BPE_OS_SLOTS
+    ja      tok_bpe_scan
+    cmp     rsi, rcx                    ; preserve the kernel scan's input limit
+    ja      tok_bpe_scan
+%else
+    cmp     rsi, TOK_WORK_SLOTS
+    ja      tok_bpe_scan               ; same input limit and fallback as before
+%endif
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 40
+    mov     [rsp], rdi                 ; text
+    mov     [rsp + 8], rsi             ; bytes
+    mov     [rsp + 16], rdx            ; output
+    mov     [rsp + 24], rcx            ; capacity
+    mov     ebx, esi                   ; number of live nodes
+
+    lea     rax, [rsi - 1]
+    bsr     rcx, rax
+    mov     r13d, 2
+    shl     r13, cl                    ; leaf count = next power of two >= len
+%ifdef BARE_METAL
+    ; Only the BSP uses the tokenizer; avoid putting 32 KiB on its stack.
+    lea     r12, [rel bpe_os_work]
+%else
+    lea     rsi, [rbx + r13]
+    shl     rsi, 4                     ; len * 16 for nodes, leaves * 16 for tree
+    mov     [rsp + 32], rsi
+    xor     edi, edi                   ; mmap(NULL, size, RW, PRIVATE | ANON, -1, 0)
+    mov     edx, 3
+    mov     r10d, 0x22
+    mov     r8, -1
+    xor     r9d, r9d
+    mov     eax, 9
+    syscall
+    cmp     rax, -4095
+    jae     .fallback
+    mov     r12, rax
+%endif
+    mov     rax, rbx
+    shl     rax, 4
+    lea     r14, [r12 + rax]           ; tree[1] is the root; first leaf at tree[r13]
+    lea     rdi, [r14 + r13*8]
+    mov     rcx, r13
+    mov     rax, -1
+    rep     stosq                     ; all leaves start without a valid pair
+
+    lea     rax, [rel g_ctx]
+    mov     r8, [rax + CTX_B2T_PTR]
+    mov     rdi, [rsp]
+    xor     ecx, ecx
+    mov     rdx, r12
+.map:
+    movzx   eax, byte [rdi + rcx]
+    mov     eax, [r8 + rax*4]
+    mov     [rdx + BPE_TOK], eax
+    lea     eax, [rcx - 1]
+    mov     [rdx + BPE_PREV], eax
+    inc     ecx
+    mov     [rdx + BPE_NEXT], ecx
+    add     rdx, 16
+    cmp     ecx, ebx
+    jb      .map
+    mov     dword [rdx - 16 + BPE_NEXT], -1
+
+    xor     r8d, r8d
+.leaves:
+    call    .candidate
+    lea     rdx, [r13 + r8]
+    mov     [r14 + rdx*8], rax
+    inc     r8d
+    cmp     r8d, ebx
+    jb      .leaves
+    lea     rdx, [r13 - 1]
+.build:
+    lea     r9, [rdx + rdx]
+    mov     rax, [r14 + r9*8]
+    mov     rcx, [r14 + r9*8 + 8]
+    cmp     rax, rcx
+    cmova   rax, rcx
+    mov     [r14 + rdx*8], rax
+    dec     edx
+    jnz     .build
+
+.merge:
+    mov     rax, [r14 + 8]
+    cmp     rax, -1
+    je      .emit
+    mov     r15d, eax                  ; left node survives, keeping its order
+    mov     edi, eax
+    shl     rdi, 4
+    add     rdi, r12
+    mov     esi, [rdi + BPE_PREV]
+    mov     ebp, [rdi + BPE_NEXT]
+    mov     eax, [rdi + BPE_MERGED]
+    mov     [rdi + BPE_TOK], eax
+    mov     rax, rbp
+    shl     rax, 4
+    lea     rdx, [r12 + rax]
+    mov     eax, [rdx + BPE_NEXT]
+    mov     [rdi + BPE_NEXT], eax
+    mov     dword [rdx + BPE_NEXT], -1
+    test    eax, eax
+    js      .repair
+    shl     rax, 4
+    mov     [r12 + rax + BPE_PREV], r15d
+.repair:
+    mov     r8d, ebp
+    call    .update                     ; remove the right node's pair
+    mov     r8d, r15d
+    call    .update                     ; merged token -> following token
+    test    esi, esi
+    js      .merged
+    mov     r8d, esi
+    call    .update                     ; preceding token -> merged token
+.merged:
+    dec     ebx
+    jmp     .merge
+
+.emit:
+    mov     edi, ebx
+    cmp     rdi, [rsp + 24]
+    ja      .too_long
+    mov     rdi, [rsp + 16]
+    xor     eax, eax
+.copy:
+    shl     rax, 4
+    mov     edx, [r12 + rax + BPE_TOK]
+    mov     [rdi], edx
+    add     rdi, 4
+    mov     eax, [r12 + rax + BPE_NEXT]
+    test    eax, eax
+    jns     .copy
+    jmp     .unmap
+.too_long:
+    mov     rbx, TOK_TOO_LONG
+.unmap:
+%ifndef BARE_METAL
+    mov     rdi, r12
+    mov     rsi, [rsp + 32]
+    mov     eax, 11                     ; munmap
+    syscall
+%endif
+    mov     rax, rbx
+    jmp     .return
+%ifndef BARE_METAL
+.fallback:
+    mov     rdi, [rsp]
+    mov     rsi, [rsp + 8]
+    mov     rdx, [rsp + 16]
+    mov     rcx, [rsp + 24]
+    mov     rax, -2                    ; internal sentinel for the scan path
+%endif
+.return:
+    add     rsp, 40
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+%ifndef BARE_METAL
+    cmp     rax, -2
+    je      tok_bpe_scan
+%endif
+    ret
+
+; r8d = node index; return candidate in rax, stash its merged token in the node.
+; Preserve rsi (the preceding node when repairing leaves).
+.candidate:
+    mov     r9, r8
+    shl     r9, 4
+    add     r9, r12
+    mov     eax, [r9 + BPE_NEXT]
+    test    eax, eax
+    js      .absent
+    shl     rax, 4
+    mov     r10d, [r9 + BPE_TOK]
+    shl     r10, 32
+    mov     edx, [r12 + rax + BPE_TOK]
+    or      r10, rdx
+    mov     rdx, FIB_MULT_64
+    imul    rdx, r10
+    shr     rdx, HT_SHIFT
+    lea     rdi, [rel g_ctx]
+    mov     rcx, [rdi + CTX_HT_PTR]
+    mov     r11, [rdi + CTX_HT_MASK]
+.probe:
+    mov     rdi, rdx
+    shl     rdi, 4
+    mov     eax, [rcx + rdi + HT_RANK]
+    cmp     eax, HT_EMPTY_RANK
+    je      .absent
+    cmp     [rcx + rdi + HT_KEY], r10
+    je      .hit
+    inc     rdx
+    and     rdx, r11
+    jmp     .probe
+.hit:
+    mov     edx, [rcx + rdi + HT_MERGED]
+    mov     [r9 + BPE_MERGED], edx
+    shl     rax, 32
+    or      rax, r8
+    ret
+.absent:
+    mov     rax, -1
+    ret
+
+; Update one leaf and walk to the root until an ancestor is unchanged.
+.update:
+    call    .candidate
+    lea     rdx, [r13 + r8]
+.propagate:
+    cmp     [r14 + rdx*8], rax
+    je      .updated
+    mov     [r14 + rdx*8], rax
+    cmp     edx, 1
+    je      .updated
+    mov     ecx, edx
+    xor     ecx, 1
+    mov     rcx, [r14 + rcx*8]
+    cmp     rax, rcx
+    cmova   rax, rcx
+    shr     edx, 1
+    jmp     .propagate
+.updated:
+    ret
+
+; Byte-level BPE scan for short pieces or when tree workspace is unavailable.
 ; The merges start from one token per byte, in out_toks when the piece has no
 ; more bytes than max_toks. A longer piece is merged by the same loop in an
 ; anonymous mapping with a slot per byte, and its tokens are copied to out_toks
@@ -91,7 +339,7 @@ tok_encode_bpe:
 ; than TOK_WORK_SLOTS bytes or when the mapping fails. Raw syscalls, because
 ; tokenizer.o is also linked into hosts without syscalls.o; none of those
 ; passes less room than bytes.
-tok_bpe_piece:
+tok_bpe_scan:
     push    rbx
     push    rbp
     push    r12
@@ -446,8 +694,14 @@ tok_write_stdout:
 .ret:
     ret
 
-%ifndef BARE_METAL
 section .bss
+%ifdef BARE_METAL
+alignb 16
+; For n bytes, the list uses 16*n bytes and the tree uses 2*L qwords,
+; with L = next power of two >= n (including all padding leaves).
+; BPE_OS_SLOTS is a power of two, so both n and L are <= BPE_OS_SLOTS.
+bpe_os_work:   resb 32 * BPE_OS_SLOTS
+%else
 alignb 8
 g_tok_pretok:   resq 1                  ; 1 = --pretok (default 0)
 %endif

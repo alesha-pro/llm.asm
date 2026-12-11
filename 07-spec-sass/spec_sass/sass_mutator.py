@@ -237,8 +237,10 @@ class SM86CubinMutator:
         i = 0
         while i < len(lines):
             line = lines[i]
-            if ".section" in line and ".text." in line:
-                in_target = (f".text.{self.kernel_name}" in line)
+            if ".section" in line:
+                section = re.match(r'^\s*\.section\s+(?:"([^"]+)"|([^,\s]+))', line)
+                if section:
+                    in_target = (section.group(1) or section.group(2)) == self.sec_name
             if in_target:
                 m = re.search(r"/\*([0-9a-f]+)\*/\s+(.*?);\s+/\* 0x([0-9a-f]{16}) \*/", line)
                 if m and i + 1 < len(lines):
@@ -248,6 +250,10 @@ class SM86CubinMutator:
                         asm = m.group(2).strip()
                         lo = int(m.group(3), 16)
                         hi = int(m2.group(1), 16)
+                        off = self.text_off + pc
+                        if (pc % 16 or pc + 16 > self.text_sz or off + 16 > len(self.orig_cubin)
+                                or struct.unpack_from("<QQ", self.orig_cubin, off) != (lo, hi)):
+                            raise RuntimeError(f"{self.sec_name}+{pc:#x}: nvdisasm does not match CUBIN")
                         insns.append((pc, asm, lo, hi))
                         i += 2
                         continue
@@ -261,6 +267,9 @@ class SM86CubinMutator:
         bars = [idx for idx, x in enumerate(insns) if "BAR.SYNC" in x[1]]
         if len(bars) < 2:
             raise RuntimeError(f"Expected >=2 BAR.SYNC instructions in {self.kernel_name}, got {len(bars)}")
+        for idx in range(bars[0] + 1, bars[1] + 1):
+            if insns[idx][0] != insns[idx - 1][0] + 16:
+                raise RuntimeError(f"{self.sec_name}: non-contiguous instructions between barriers")
 
         bb_lo = bars[0] + 1
         # Skip any guard branch immediately after first BAR.SYNC
@@ -274,6 +283,8 @@ class SM86CubinMutator:
 
         if bb_hi - bb_lo > POTTS_MAX_N:
             bb_hi = bb_lo + POTTS_MAX_N
+        if bb_hi <= bb_lo:
+            raise RuntimeError(f"{self.sec_name}: empty compute block")
 
         self.bb_lo_idx = bb_lo
         self.bb_hi_idx = bb_hi

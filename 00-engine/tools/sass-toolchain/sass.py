@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Assemble, disassemble, or audit native SM70/SM86/SM89 instructions on the CPU."""
+"""Assemble, disassemble, or audit native SM37/SM70/SM86/SM89 instructions on the CPU."""
 import argparse
 from collections import Counter
 from dataclasses import asdict
@@ -13,10 +13,16 @@ import tempfile
 from codec import Control, assemble, encode, instructions
 from hazards import audit
 from images import inventory, read_image
+import kepler
+
+ARCHES = ["SM37", "SM70", "SM86", "SM89"]
 
 
 def differential(image, arch, executable):
     """Use only the schedule from raw bytes; rebuild operands from NVIDIA's text."""
+    if arch == "SM37":
+        kepler.differential(image.data, image.path, executable)
+        return
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "code.bin"
         path.write_bytes(image.data)
@@ -36,9 +42,27 @@ def differential(image, arch, executable):
             raise ValueError(f"{image.path}+{pc:#x}: cannot reproduce NVIDIA instruction {asm}")
 
 
+def verify_kepler(image, oracle=None):
+    """Round trip and nvdisasm check. The SM86 scheduling audit does not apply:
+    Kepler's schedule bytes are a different, unpublished format."""
+    for start, name in image.entries:
+        if start % 64:
+            raise ValueError(f"{image.path}: SM37 kernel {name} does not start a 64-byte group")
+    ops = list(kepler.instructions(image.data))
+    if kepler.assemble("\n".join(op.text() for op in ops)) != image.data:
+        raise ValueError(f"{image.path}: textual round trip lost instruction bits")
+    if oracle:
+        kepler.differential(image.data, image.path, oracle)
+    return dict(path=str(image.path), kernels=len(image.entries), slots=len(ops),
+                roundtrip_bytes=len(image.data), nvdisasm=bool(oracle),
+                counts={}, findings=[], audit="not available for SM37")
+
+
 def verify(image, arch, oracle=None):
     if not image.data:
         raise ValueError(f"{image.path}: empty SASS image")
+    if arch == "SM37":
+        return verify_kepler(image, oracle)
     ops = list(instructions(image.data, arch=arch))
     source = "\n".join(op.text(arch) for op in ops)
     if assemble(source, arch=arch) != image.data:
@@ -62,7 +86,7 @@ def main():
     d = sub.add_parser("dis", help="emit reassemblable text")
     v = sub.add_parser("verify", help="audit raw images or directories of NASM objects")
     for sp in (a,d,v):
-        sp.add_argument("--arch", choices=["SM70", "SM86", "SM89"], default="SM86", type=str.upper)
+        sp.add_argument("--arch", choices=ARCHES, default="SM86", type=str.upper)
     for sp in (a,d):
         sp.add_argument("input", type=Path)
         sp.add_argument("-o", "--output", type=Path, required=sp == a)
@@ -71,13 +95,17 @@ def main():
     v.add_argument("--json", action="store_true", help="emit complete findings as JSON lines")
     args = p.parse_args()
     if args.command == "asm":
-        args.output.write_bytes(assemble(args.input.read_text(), arch=args.arch))
+        source = args.input.read_text()
+        code = kepler.assemble(source) if args.arch == "SM37" else assemble(source, arch=args.arch)
+        args.output.write_bytes(code)
         return 0
     if args.command == "dis":
         image = read_image(args.input)
         if image is None:
             raise ValueError(f"{args.input}: no embedded SASS")
-        output = "".join(i.text(args.arch) + "\n" for i in instructions(image.data, arch=args.arch))
+        decoded = (kepler.instructions(image.data) if args.arch == "SM37"
+                   else instructions(image.data, arch=args.arch))
+        output = "".join(i.text(args.arch) + "\n" for i in decoded)
         if args.output:
             args.output.write_text(output)
         else:

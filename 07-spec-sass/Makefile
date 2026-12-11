@@ -5,7 +5,7 @@ CUDA_INC  ?= /usr/local/cuda/include
 BUILD     := build
 ARCH      := sm_86
 
-.PHONY: all clean
+.PHONY: all clean test-abba-host
 
 all: $(BUILD)/libspec_sass.so \
      $(BUILD)/q4k_gemm_sm86_O3.cubin \
@@ -31,8 +31,14 @@ $(BUILD)/potts_mcmc_sm86.cubin: kernels/potts_mcmc.cu | $(BUILD)
 	$(NVCC) -O3 -arch=$(ARCH) -cubin $< -o $@
 
 # CUDA Driver API Runtime shared library
-$(BUILD)/libspec_sass.so: csrc/spec_sass_runtime.cu | $(BUILD)
+$(BUILD)/libspec_sass.so: csrc/spec_sass_runtime.cu csrc/abba_output.h | $(BUILD)
 	$(CXX) -O3 -shared -fPIC -std=c++17 -x c++ -I$(CUDA_INC) $< -o $@ -lcuda -lpthread
+
+test-abba-host: $(BUILD)/test_abba_output_host
+	$<
+
+$(BUILD)/test_abba_output_host: tests/test_abba_output_host.cpp csrc/abba_output.h | $(BUILD)
+	$(CXX) -O3 -std=c++17 -Wall -Wextra $< -o $@
 
 clean:
 	rm -rf $(BUILD)
