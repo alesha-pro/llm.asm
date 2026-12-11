@@ -70,6 +70,45 @@ def test_arithmetic_and_precedence():
     print("PASS arithmetic, precedence, #define, bitwise, ternary, ++/--, short-circuit")
 
 
+def test_constant_operator_precedence():
+    cases = (
+        ("1 | 2 & 4", 1),
+        ("1 | 3 ^ 1", 3),
+        ("7 ^ 3 & 1", 6),
+        ("12 & 1 << 2", 4),
+        ("1 | 8 >> 2", 3),
+        ("1 ^ 1 << 2", 5),
+        ("2 << 1 + 1", 8),
+        ("(~0 & 15) ^ (2 + 3 * 4)", 1),
+        ("(1 | 2) & 4", 0),
+        ("64 >> 2 << 1", 32),
+        ("1 | 2 | 4 ^ 3 ^ 1 & 7 & 3", 7),
+    )
+    for expr, expected in cases:
+        code = f"""
+        int value = {expr};
+        int main() {{ return value != {expected} || value != ({expr}); }}
+        """
+        rc, out, err = run_c(code)
+        assert rc == 0 and main_ret(out) == 0, (expr, expected, rc, out, err)
+
+    code = """
+    int values[8 | 7 & 3] = {1 | 2 & 4, 12 & 1 << 2};
+    int main() {
+        char local[8 | 7 & 3];
+        if (sizeof(values) != 44 || sizeof(local) != 11) return 1;
+        if (values[0] != 1 || values[1] != 4) return 2;
+        switch (11) {
+        case 8 | 7 & 3: return 0;
+        default: return 3;
+        }
+    }
+    """
+    rc, out, err = run_c(code)
+    assert rc == 0 and main_ret(out) == 0, (rc, out, err)
+    print("PASS constant operator precedence (initializers, array bounds, switch labels)")
+
+
 def test_control_flow_and_switch():
     code = r"""
     int main() {
@@ -541,6 +580,7 @@ def test_sandbox_safety():
 
 if __name__ == "__main__":
     test_arithmetic_and_precedence()
+    test_constant_operator_precedence()
     test_control_flow_and_switch()
     test_recursion_and_forward_calls()
     test_arrays_pointers_strings()

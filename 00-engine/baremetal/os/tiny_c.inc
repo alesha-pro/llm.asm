@@ -1939,7 +1939,8 @@ tc_const_add:
     pop rbx
     ret
 
-tc_const_expr:
+; Shift: add ( ('<<'|'>>') add )*
+tc_const_shift:
     push rbx
     push r12
     call tc_const_add
@@ -1949,39 +1950,72 @@ tc_const_expr:
     cmp r12d,TK_SHL
     je .do
     cmp r12d,TK_SHR
-    je .do
-    cmp r12d,'|'
-    je .do
-    cmp r12d,'&'
-    je .do
-    cmp r12d,'^'
     jne .done
 .do:
     call tc_next
     call tc_const_add
-    cmp r12d,TK_SHL
-    jne .s2
     mov ecx,eax
+    cmp r12d,TK_SHL
+    jne .shr
     shl rbx,cl
     jmp .lp
-.s2: cmp r12d,TK_SHR
-    jne .s3
-    mov ecx,eax
+.shr:
     sar rbx,cl
-    jmp .lp
-.s3: cmp r12d,'|'
-    jne .s4
-    or rbx,rax
-    jmp .lp
-.s4: cmp r12d,'&'
-    jne .s5
-    and rbx,rax
-    jmp .lp
-.s5: xor rbx,rax
     jmp .lp
 .done:
     mov rax,rbx
     pop r12
+    pop rbx
+    ret
+
+; Bitwise AND: shift ( '&' shift )*
+tc_const_band:
+    push rbx
+    call tc_const_shift
+    mov rbx,rax
+.lp:
+    cmp dword [tc_tok],'&'
+    jne .done
+    call tc_next
+    call tc_const_shift
+    and rbx,rax
+    jmp .lp
+.done:
+    mov rax,rbx
+    pop rbx
+    ret
+
+; Bitwise XOR: band ( '^' band )*
+tc_const_bxor:
+    push rbx
+    call tc_const_band
+    mov rbx,rax
+.lp:
+    cmp dword [tc_tok],'^'
+    jne .done
+    call tc_next
+    call tc_const_band
+    xor rbx,rax
+    jmp .lp
+.done:
+    mov rax,rbx
+    pop rbx
+    ret
+
+; Bitwise OR: bxor ( '|' bxor )*
+tc_const_expr:
+    push rbx
+    call tc_const_bxor
+    mov rbx,rax
+.lp:
+    cmp dword [tc_tok],'|'
+    jne .done
+    call tc_next
+    call tc_const_bxor
+    or rbx,rax
+    jmp .lp
+.done:
+    mov rax,rbx
     pop rbx
     ret
 
