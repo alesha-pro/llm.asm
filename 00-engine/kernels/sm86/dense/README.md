@@ -147,6 +147,18 @@ nvdisasm -b SM86 build/kernels.bin > /dev/null
 
 Use `--raw` for a preformatted prompt, `--think` to leave reasoning enabled, and `--tokens` for prompt and generated IDs. `--bench-pp N -n 0` times N synthetic input tokens. `--bench-pp 1 --bench-tg N` times N decode forwards independently of EOS. `--gpu N` selects the physical device.
 
+### Host CPUs without AVX
+
+The host code uses AVX2 and F16C by default. `make SSE2=1` builds it for the x86-64 baseline instead, for older hosts such as Westmere-EP Xeons. The GPU kernels are unchanged, and the weights it stages for the GPU are byte-identical to the default build's.
+
+```bash
+make verify-sse2          # build with SSE2=1; fail on any instruction newer than SSE2
+make test-sse2-westmere   # loader, sampler and binary16 tests, natively and on an emulated Westmere CPU (qemu-user)
+make test-sse2-parity     # the SSE2 and AVX2 loaders stage identical bytes (needs an AVX2 + F16C CPU)
+```
+
+`test-sse2-westmere` runs the host's own `python3` on the emulated CPU, so the host's C library must run there too. Ubuntu 24.04's does; the C library on GitHub's Ubuntu 26.04 runner image uses AVX, and the target stops with an error there. CI runs it on `ubuntu-24.04`.
+
 ---
 
 ## Files
@@ -165,4 +177,5 @@ Use `--raw` for a preformatted prompt, `--think` to leave reasoning enabled, and
 | `main.asm`, `chat_io.inc` | CLI, persistent chat, performance counters and input handling |
 | `test_gguf_loader.asm`, `test_gguf_loader.py`, `verify_gguf.py` | Host layout fixtures and GPU differential checks |
 | `test_sampling.py`, `audit_sass.py`, `profile_qmd.py` | Sampler reference tests, SM86 scoreboard audit and per-stage GPU timings |
+| `test_f16_sse2.asm`, `test_f16_sse2.py`, `test_sse2_parity.py` | `SSE2=1` build: binary16 conversions against F16C, and loader parity with the AVX2 build |
 | `test_hello.asm` | Standalone NVRM compute smoke test |

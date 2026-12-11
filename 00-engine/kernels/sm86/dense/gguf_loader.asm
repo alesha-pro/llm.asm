@@ -3,6 +3,15 @@ bits 64
 default rel
 %include "constants.inc"
 %include "gguf_consts.inc"
+%ifndef SSE2
+%define SSE2 0
+%endif
+%if SSE2
+; x86-64 baseline build (no AVX, F16C): scalar/xmm VEX forms are lowered by
+; sse2_compat.inc; the 256-bit and F16C code has explicit SSE2 versions below.
+%include "sse2_compat.inc"
+%include "f16_sse2.inc"
+%endif
 extern g_ctx, gg_tokenizer_init, gpu_dma_copy
 global gg_emb, gg_fn, gg_out, gg_tied_embeddings, gg_add_bos
 global gg_parse, gg_upload, gg_tokens, gg_merges, gg_types, gg_bos
@@ -104,7 +113,29 @@ q4_hi2: dd 0x30303030
 abs_mask: dd 0x7fffffff
 q8_limit: dd 127.0
 widths: db 1,1,2,2,4,4,4,1,0,0,8,8,8
+%if SSE2
+F16_SSE2_DATA
+%endif
 section .text
+
+; 32-byte unaligned copy through ymm0, or xmm0:xmm1 in the SSE2 build.
+%if SSE2
+%macro LOAD32 1
+    movdqu xmm0, [%1]
+    movdqu xmm1, [%1+16]
+%endmacro
+%macro STORE32 1
+    movdqu [%1], xmm0
+    movdqu [%1+16], xmm1
+%endmacro
+%else
+%macro LOAD32 1
+    vmovdqu ymm0, [%1]
+%endmacro
+%macro STORE32 1
+    vmovdqu [%1], ymm0
+%endmacro
+%endif
 ; r12 is the read cursor. All cursor advances check the mapped end.
 take:
     mov rdx, [gg_end]
@@ -788,8 +819,16 @@ gg_upload:
     rep movsd
     jmp .norm_done
 .half:
+%if SSE2
+    movq xmm0, [rsi]
+    pxor xmm1, xmm1
+    punpcklwd xmm0, xmm1
+    CVTPH2PS_SSE2 xmm0, xmm1, xmm2, xmm3
+    movups [rdi], xmm0
+%else
     vcvtph2ps xmm0, [rsi]
     vmovups [rdi], xmm0
+%endif
     add rsi, 8
     add rdi, 16
     sub rcx, 4
@@ -834,9 +873,15 @@ pack_q8_row:
     shr rcx, 5
 .block:
     movzx eax, word [rsi]
-    vmovdqu ymm0, [rsi+2]
+%if SSE2
+    LOAD32 rsi+2
     mov [r8], ax
+    STORE32 rdi
+%else                           ; no macro calls here: each one would renumber
+    vmovdqu ymm0, [rsi+2]       ; NASM's ..@ labels of FLOAT_ROW below, which
+    mov [r8], ax                ; the CLI's unstripped symbol table keeps
     vmovdqu [rdi], ymm0
+%endif
     add rsi, 34
     add rdi, 32
     add r8, 2
@@ -847,6 +892,95 @@ pack_q8_row:
 
 ; Floating matrices use the same runtime row format as interleaved Q8_0.
 ; Input scales and zero blocks use the representable FP16 scale.
+%if SSE2
+; Same arithmetic as the AVX2 version below, in the same order, so the rows are
+; identical: ymm j there is xmm(2j) (elements 0-3) and xmm(2j+1) (4-7) here.
+%macro FLOAT_ROW 1
+    lea r8, [rdi+r15]
+    mov rcx, r15
+    shr rcx, 5
+    movd xmm8, [abs_mask]
+    pshufd xmm8, xmm8, 0
+%%block:
+    %assign j 0
+    %rep 4
+        %assign lo 2*j
+        %assign hi 2*j+1
+        %if %1 == 2
+            movdqu xmm %+ lo, [rsi+j*16]
+            pxor xmm9, xmm9
+            movdqa xmm %+ hi, xmm %+ lo
+            punpcklwd xmm %+ lo, xmm9
+            punpckhwd xmm %+ hi, xmm9
+            CVTPH2PS_SSE2 xmm %+ lo, xmm9, xmm10, xmm11
+            CVTPH2PS_SSE2 xmm %+ hi, xmm9, xmm10, xmm11
+        %else
+            movups xmm %+ lo, [rsi+j*32]
+            movups xmm %+ hi, [rsi+j*32+16]
+        %endif
+        %assign j j+1
+    %endrep
+    ; max |x|: xmm9 accumulates the low halves, xmm10 the high halves
+    movaps xmm9, xmm0
+    andps xmm9, xmm8
+    movaps xmm10, xmm1
+    andps xmm10, xmm8
+    %assign j 1
+    %rep 3
+        %assign lo 2*j
+        %assign hi 2*j+1
+        movaps xmm11, xmm %+ lo
+        andps xmm11, xmm8
+        maxps xmm9, xmm11
+        movaps xmm11, xmm %+ hi
+        andps xmm11, xmm8
+        maxps xmm10, xmm11
+        %assign j j+1
+    %endrep
+    maxps xmm9, xmm10
+    pshufd xmm11, xmm9, 0x4e
+    maxps xmm9, xmm11
+    pshufd xmm11, xmm9, 0xb1
+    maxss xmm9, xmm11
+    divss xmm9, [q8_limit]
+    movd eax, xmm9
+    call f16_sse2_from_f32
+    mov [r8], ax
+    test ax, ax
+    jz %%zero
+    movd xmm9, eax
+    CVTPH2PS_SSE2 xmm9, xmm10, xmm11, xmm12
+    pshufd xmm9, xmm9, 0
+    %assign j 0
+    %rep 4
+        %assign lo 2*j
+        %assign hi 2*j+1
+        movaps xmm10, xmm %+ lo
+        divps xmm10, xmm9
+        cvtps2dq xmm10, xmm10
+        movaps xmm11, xmm %+ hi
+        divps xmm11, xmm9
+        cvtps2dq xmm11, xmm11
+        packssdw xmm10, xmm11
+        packsswb xmm10, xmm10
+        movq [rdi+j*8], xmm10
+        %assign j j+1
+    %endrep
+    jmp %%next
+%%zero:
+    pxor xmm10, xmm10
+    movdqu [rdi], xmm10
+    movdqu [rdi+16], xmm10
+%%next:
+    add rsi, 32*%1
+    add rdi, 32
+    add r8, 2
+    dec rcx
+    jnz %%block
+    mov rdi, r8
+    ret
+%endmacro
+%else
 %macro FLOAT_ROW 1
     lea r8, [rdi+r15]
     mov rcx, r15
@@ -906,6 +1040,7 @@ pack_q8_row:
     mov rdi, r8
     ret
 %endmacro
+%endif
 
 pack_f32_row:
     FLOAT_ROW 4
@@ -927,8 +1062,8 @@ pack_q4k_row:
 .block:
     %assign j 0
     %rep 4
-        vmovdqu ymm0, [rsi+16+j]
-        vmovdqu [rdi+j], ymm0
+        LOAD32 rsi+16+j
+        STORE32 rdi+j
         %assign j j+32
     %endrep
     vmovd xmm0, [rsi+4]
@@ -975,8 +1110,8 @@ pack_q6k_row:
 .block:
     %assign j 0
     %rep 6
-        vmovdqu ymm0, [rsi+j]
-        vmovdqu [rdi+j], ymm0
+        LOAD32 rsi+j
+        STORE32 rdi+j
         %assign j j+32
     %endrep
     vmovdqu xmm0, [rsi+192]
@@ -998,3 +1133,7 @@ pack_q6k_row:
     xor eax, eax
     rep stosb
     ret
+
+%if SSE2
+F16_SSE2_TEXT
+%endif

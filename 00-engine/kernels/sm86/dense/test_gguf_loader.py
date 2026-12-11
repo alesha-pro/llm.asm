@@ -49,13 +49,17 @@ def metadata(arch, dim, hidden, layers, heads, kv_heads):
     return md
 
 
-def fixture(version, arch):
+def fixture(version, arch, noise=None):
+    """noise(typ, n) -> bytes, if given, replaces the F16 vectors and the F32/F16
+    matrix blocks with other data; `expected` is then not meaningful."""
     md = metadata(arch, 128, 384, 1, 1, 1)
     tensors, expected = [], bytearray()
 
     def vec(name, k, typ=0):
         f = [((i%17)-8)/8 for i in range(k)]
         raw = struct.pack("<" + ("f" if typ == 0 else "e")*k, *f)
+        if noise and typ == 1:
+            raw = noise(typ, k)
         tensors.append((name, [k], typ, raw))
         expected.extend(struct.pack("<" + "f"*k, *f))
 
@@ -70,6 +74,7 @@ def fixture(version, arch):
                 q = struct.pack("<32b", *vals)
                 scale = struct.pack("<e", d)
                 raw.extend(scale + q if typ == 8 else
+                           noise(typ, 32) if noise else
                            struct.pack("<" + ("e" if typ == 1 else "f")*32,
                                        *(x*d for x in vals)))
                 quants.extend(q)

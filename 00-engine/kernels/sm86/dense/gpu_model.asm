@@ -4,6 +4,12 @@
 
 bits 64
 default rel
+%ifndef SSE2
+%define SSE2 0
+%endif
+%if SSE2
+%include "sse2_compat.inc"      ; x86-64 baseline build: VEX scalar forms -> SSE2
+%endif
 
 %include "constants.inc"
 %include "gguf_consts.inc"
