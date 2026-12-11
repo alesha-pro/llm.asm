@@ -71,6 +71,13 @@ AVX1    ?= 0
 # test-math / the Q4 tests (AVX2 harnesses) and Phase 3 (train) have no SSE2 build:
 #   make BUILD=build-sse2 SSE2=1 inference os
 SSE2    ?= 0
+# Test-only allocation fault injection for batched prefill: 0=production, 1..3=one failure site.
+TEST_BB_FAIL_ALLOC ?= 0
+ifneq ($(TEST_BB_FAIL_ALLOC),0)
+ifneq ($(filter $(TEST_BB_FAIL_ALLOC),1 2 3),$(TEST_BB_FAIL_ALLOC))
+$(error TEST_BB_FAIL_ALLOC must be 0, 1, 2 or 3)
+endif
+endif
 ifeq ($(SSE2),1)
 FAST_Q8 := 1
 MATMUL_SRC := matmul_sse2
@@ -104,12 +111,15 @@ $(error CHAT_SESSIONS must be an integer from 1 to 4)
 endif
 
 # Stamp file tracks FAST_Q8 / AVX1 / SSE2 compile-time toggles so toggling rebuilds cleanly
-FAST_Q8_STAMP := $(BUILD)/.cfg_q8_$(FAST_Q8)_avx1_$(AVX1)_sse2_$(SSE2)
+FAST_Q8_STAMP := $(BUILD)/.cfg_q8_$(FAST_Q8)_avx1_$(AVX1)_sse2_$(SSE2)_bbfail_$(TEST_BB_FAIL_ALLOC)
 CHAT_SESSIONS_STAMP := $(BUILD)/.chat_sessions_$(CHAT_SESSIONS)
 
 # --- Shared x86-64 NASM modules ---
 SHARED_DIR := shared
 AFLAGS     := -f elf64 -DFAST_Q8=$(FAST_Q8) -DAVX1=$(AVX1) -DSSE2=$(SSE2) -I$(SHARED_DIR)/
+ifneq ($(TEST_BB_FAIL_ALLOC),0)
+AFLAGS += -DTEST_BB_FAIL_ALLOC=$(TEST_BB_FAIL_ALLOC)
+endif
 
 # --- Phase 1: Qwen3-0.6B Linux Inference Engine (12 KB static ELF) ---
 ifeq ($(FAST_Q8):$(AVX1):$(SSE2),1:0:0)
@@ -203,7 +213,7 @@ TRAIN_OBJS := \
 	$(TRAIN_BUILD)/tui.o \
 	$(TRAIN_BUILD)/main.o
 
-.PHONY: all inference test-math test-q4 test-q8r check os os-qwen35 os-check os-iso os-iso-dual os-run isa-check train train-check check-all export-check qwen3-8b-check pretok-check long-prompt-check bpe-check clean
+.PHONY: all inference test-math test-q4 test-q8r test-bb-failures check os os-qwen35 os-check os-iso os-iso-dual os-run isa-check train train-check check-all export-check qwen3-8b-check pretok-check long-prompt-check bpe-check clean
 
 all: inference $(TEST) os train
 
@@ -211,6 +221,18 @@ all: inference $(TEST) os train
 inference: $(TARGET)
 
 test-math: $(TEST)
+
+# Exercise all three batched-prefill allocation fallbacks with test-only binaries.
+# Each binary lives in its own build directory so fault-injection objects can never
+# contaminate the normal production build.
+test-bb-failures: inference
+	$(MAKE) BUILD=build-bb-fail-1 TEST_BB_FAIL_ALLOC=1 inference
+	$(MAKE) BUILD=build-bb-fail-2 TEST_BB_FAIL_ALLOC=2 inference
+	$(MAKE) BUILD=build-bb-fail-3 TEST_BB_FAIL_ALLOC=3 inference
+	python3 scripts/test_q1.py --bin $(TARGET) --threads 3 \
+		--batch-fail-bin build-bb-fail-1/asm-llm \
+		--batch-fail-bin build-bb-fail-2/asm-llm \
+		--batch-fail-bin build-bb-fail-3/asm-llm
 
 $(BUILD):
 	mkdir -p $(BUILD)
