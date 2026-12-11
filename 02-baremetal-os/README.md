@@ -231,8 +231,8 @@ Phase 2 compiles the exact same `shared/math.asm`, `shared/matmul.asm`, `shared/
 - **Bare-Metal SMP (`smp.asm`):** parses ACPI RSDP -> RSDT/XSDT -> MADT (`"APIC"`) with a Local APIC broadcast fallback, installs a position-independent 16->32->64-bit trampoline at `0x8000`, wakes all AP cores via Local APIC `INIT-SIPI-SIPI`, enables AVX2/FMA/MXCSR identically on every core, and dispatches both `matmul_q8_0` and `gqa_attn_range` (`FAST_Q8=1`) with a lock-free cache-line-isolated spin-barrier.
 - **Hardware Drivers (`drivers.asm`):**
   - **COM1 Serial (`0x3F8`, 115200 8N1):** raw UTF-8 TX and RX.
-  - **UEFI framebuffer console (`fbcon.asm`):** on UEFI boots, the 80x25 cells are kept in a shadow buffer and painted onto the GOP framebuffer passed by GRUB (Multiboot 1 video flag, 24/32 bpp). Only changed cells are repainted.
-  - **80x25 Color VGA (`0xB8000`):** colored boot banner, hardware scrolling, batched CRTC cursor updates, and UTF-8 decoding with Cyrillic-to-ASCII fallback on VGA while streaming raw UTF-8 to COM1.
+  - **UEFI framebuffer console (`fbcon.asm`):** on UEFI boots, the 80x25 cells are kept in a shadow buffer and painted onto the GOP framebuffer passed by GRUB (Multiboot 1 video flag, 24/32 bpp). Only changed cells are repainted. The framebuffer font supports Latin-1 (U+00A0–U+00FF), the euro sign (U+20AC), OE ligatures (U+0152/U+0153), and capital Y with diaeresis (U+0178).
+  - **80x25 Color VGA (`0xB8000`):** colored boot banner, hardware scrolling, batched CRTC cursor updates, and UTF-8 decoding with Latin-1-to-CP437 mapping and Cyrillic-to-ASCII transliteration while streaming raw UTF-8 to COM1.
   - **PS/2 Keyboard (`0x60`/`0x64`):** scancode set 1 to ASCII (Shift, Backspace, Enter).
   - **PIT Channel 2 + RDTSC:** 20 ms hardware PIT calibration for accurate nanosecond boot/prefill/decode profiling.
   - **ACPI Poweroff:** QEMU/Bochs ACPI S5 ports (`0x604`, `0xB004`, `0x4004`) plus `isa-debug-exit` fallback.
@@ -338,3 +338,37 @@ The guest prefixes the JSON line with `LLM_STATUS `. Version 1 reports
 `context_used` from the live chat position, and `context_capacity` from the
 active model context. The probe strips the prefix. To run the integration
 test with synthetic weights, use `python3 scripts/test_os_status.py`.
+
+### Unicode console verification
+
+The VGA console maps supported Latin-1 characters to CP437.
+The UEFI GOP framebuffer supports the full Latin-1 range
+U+00A0–U+00FF and four additional Unicode glyphs:
+U+20AC, U+0152, U+0153 and U+0178.
+
+Unsupported characters fall back to `?`.
+Existing Cyrillic transliteration and common Unicode punctuation
+mappings are preserved. COM1 serial output remains raw UTF-8.
+
+From the repository root, with QEMU/KVM, OVMF and Pillow installed:
+
+```bash
+MODEL=models/qwen3-0.6b-q8_0.asmbin
+
+make os FAST_Q8=1
+make os-iso FAST_Q8=1 MODEL="$MODEL"
+
+python3 scripts/verify_console_unicode.py \
+    --model "$MODEL" \
+    --mode both
+```
+
+The test checks VGA text memory directly and compares UEFI
+framebuffer screenshots against the documented font bitmaps,
+including scaled pixel blocks. It also checks raw UTF-8 serial echo.
+
+Use `--mode vga` or `--mode uefi` to test either console separately.
+The UEFI test uses the model embedded in the ISO.
+Use `--ovmf` to specify a different firmware path if needed.
+
+Expected result: `44/44 cases passed`.
