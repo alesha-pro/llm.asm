@@ -126,6 +126,8 @@ jobs:
           grub-file --is-x86-multiboot build/asm-llm-os.elf
           grub-file --is-x86-multiboot 06-zero-app-os/build/zero-app-os.elf
           echo "multiboot headers OK"
+      - name: Bench comparison harness (stub binaries, no model needed)
+        run: bash scripts/tests/bench_compare_test.sh
       - name: Boot and exercise Phase 6 in QEMU (no model)
         run: make -C 06-zero-app-os smoke
 
