@@ -203,8 +203,10 @@ class Form:
         self.fixed = WORD ^ mask
         self.base = sample & self.fixed
         self.root = re.split(r"[.\[]", name, maxsplit=1)[0]
-        self.pattern = re.compile(self._regex(name) + r"(?:\s+" + self._regex(template) + ")?"
-                                  if template else self._regex(name), re.I)
+        pattern = self._regex(name)
+        if template:
+            pattern += r"\s+" + self._regex(template)
+        self.pattern = re.compile(pattern, re.I)
         FORMS.append(self)
         BY_ROOT.setdefault(self.root, []).append(self)
 

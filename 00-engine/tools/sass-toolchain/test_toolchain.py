@@ -384,6 +384,19 @@ class KeplerTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 list(kepler.instructions(bad))
 
+    def test_reject_missing_required_operands(self):
+        for mnemonic in ("MOV", "IADD32I", "LDG.E", "STS", "BRA", "@P0 BRA"):
+            source = f"{mnemonic} | sched=0x20"
+            with self.subTest(source=source), self.assertRaisesRegex(ValueError, "operand form"):
+                kepler.assemble(source)
+
+    def test_operand_free_instructions_roundtrip(self):
+        source = "NOP | sched=0x20\nEXIT | sched=0x20"
+        code = kepler.assemble(source)
+        instructions = list(kepler.instructions(code))
+        self.assertEqual([op.form.root for op in instructions[:2]], ["NOP", "EXIT"])
+        self.assertEqual(kepler.assemble("\n".join(op.text() for op in instructions)), code)
+
     def test_cli_roundtrip(self):
         cli = Path(__file__).with_name("sass.py")
         with tempfile.TemporaryDirectory() as tmp:
