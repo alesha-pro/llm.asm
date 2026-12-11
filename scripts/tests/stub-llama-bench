@@ -8,20 +8,25 @@
 #   STUB_LB_PP          pp tok/s to report            (default 1200.00)
 #   STUB_LB_TG          tg tok/s to report            (default 85.00)
 #   STUB_LB_THREADS     n_threads to report           (simulates a clamp)
+#   STUB_LB_DEPTH       n_depth to report
+#   STUB_LB_NGL         n_gpu_layers to report
+#   STUB_LB_TG_COUNT    n_gen to report for decode
 #   STUB_LB_NO_TG       omit the tg row               (workload never ran)
 #   STUB_LB_JSON_BROKEN print non-JSON with -o json   (forces the md fallback)
 #   STUB_LB_MD_MISSING  md table without a t/s column (parse failure path)
 #   STUB_LB_FAIL        non-zero exit
 set -u
 
-p=512; n=128; thr=4; out=json
+p=512; n=128; thr=4; rep=1; ngl=0; out=json
 while [ $# -gt 0 ]; do
   case "$1" in
     -p)    p="${2:-512}"; shift 2 2>/dev/null || shift;;
     -n)    n="${2:-128}"; shift 2 2>/dev/null || shift;;
     -t)    thr="${2:-4}"; shift 2 2>/dev/null || shift;;
     -o)    out="${2:-json}"; shift 2 2>/dev/null || shift;;
-    -m|-r|-ngl) shift 2 2>/dev/null || shift;;
+    -r)    rep="$2"; shift 2;;
+    -ngl)  ngl="$2"; shift 2;;
+    -m|-dev) shift 2;;
     *)     shift;;
   esac
 done
@@ -40,12 +45,21 @@ if [ "$out" = "json" ]; then
     echo "this is not json"
     exit 0
   fi
-  printf '[\n'
-  printf '  {"n_prompt": %s, "n_gen": 0, "n_threads": %s, "avg_ts": %s, "stddev_ts": 1.00},\n' "$p" "$nthreads" "$pp_ts"
-  if [ -n "${STUB_LB_NO_TG:-}" ]; then
-    printf '  {"n_prompt": %s, "n_gen": 0, "n_threads": %s, "avg_ts": 0.00, "stddev_ts": 0.00}\n' "$p" "$nthreads"
-  else
-    printf '  {"n_prompt": 0, "n_gen": %s, "n_threads": %s, "avg_ts": %s, "stddev_ts": 0.50}\n' "$n" "$nthreads" "$tg_ts"
+  json_row() {
+    printf '{"n_prompt": %s, "n_gen": %s, "n_threads": %s, "n_depth": %s, "n_gpu_layers": %s, "avg_ts": %s, "stddev_ts": 0.50, "samples_ns": [' \
+      "$1" "$2" "$nthreads" "${STUB_LB_DEPTH:-0}" "${STUB_LB_NGL:-$ngl}" "$3"
+    local i comma=""
+    for (( i = 0; i < rep; i++ )); do
+      printf '%s20000000' "$comma"
+      comma=','
+    done
+    printf ']}'
+  }
+  printf '['
+  json_row "$p" 0 "$pp_ts"
+  if [ -z "${STUB_LB_NO_TG:-}" ]; then
+    printf ','
+    json_row 0 "${STUB_LB_TG_COUNT:-$n}" "$tg_ts"
   fi
   printf ']\n'
   exit 0

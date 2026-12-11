@@ -51,6 +51,35 @@ The importer refuses merge tables that are full or require more than 128 probes 
 
 For an offline check with a synthetic GGUF, run `python3 scripts/test_export_gguf_qwen3.py`. Add `--engine build/asm-llm` to exercise the loader and tokenizer. `make export-check` runs both the GGUF and safetensors checks with the engine.
 
+### Reproduce the CPU comparison
+
+On Linux x86-64, use the [pinned Qwen3-0.6B Q8_0 GGUF](https://huggingface.co/Qwen/Qwen3-0.6B-GGUF/blob/23749fefcc72300e3a2ad315e1317431b06b590a/Qwen3-0.6B-Q8_0.gguf)
+and convert it above with the default context. Extract the [llama.cpp b13093 Ubuntu x64 CPU archive](https://github.com/ggml-org/llama.cpp/releases/download/b13093/llama-b13093-bin-ubuntu-x64.tar.gz) and keep its shared libraries next to `llama-bench`. The archive SHA-256 is
+`3fd8d1d38eb8e02025edbd4a9e4ce2f68ed35ea8436c1608e68212058abf53ff`.
+
+```bash
+scripts/bench_compare.sh --qwen3-q8 \
+  --asm-bin build/asm-llm --llama-bench "$LLAMA_BENCH" \
+  -m models/qwen3-0.6b-q8_0.asmbin -g models/Qwen3-0.6B-Q8_0.gguf \
+  -p 34 -n 64 -t 1,2 -r 3 --out results/qwen3-q8 --report results/qwen3-q8/run.json
+```
+
+Append `--check-tools` to check the files, hashes, and executable paths without
+running the benchmark. Use a new filename for each JSON report. It records the CPU, thread counts, the
+[release build flags](https://github.com/ggml-org/llama.cpp/blob/6e782a1e679bc9dcc1d9ea65b0f97baa97666008/.github/workflows/release.yml#L222-L232),
+the four input paths and SHA-256 hashes, the actual command arguments, and
+timings for each accepted repetition. Prefill is recorded without a speedup
+because the engines use different batch schedules. The decode column
+starts from one seeded position in asm-llm and zero cached positions in
+llama-bench; the table labels the residual difference. The JSON report requires
+matching workloads and complete samples from both tools. Keep it with the
+table and use the same CPU and thread counts when comparing runs.
+
+On older CPUs, point `--asm-bin` at the matching `AVX1=1` or `SSE2=1`
+build. Each binary handles its own CPU requirements. The harness exits with
+an error if no thread count yields usable decode observations from both
+engines. The Markdown fallback is unscored because it lacks thread metadata.
+
 ## Run Bonsai Q1_0 at short context
 
 The [Bonsai 1.7B](https://huggingface.co/prism-ml/Bonsai-1.7B-gguf) and [Bonsai 8B](https://huggingface.co/prism-ml/Bonsai-8B-gguf) Q1_0 files use YaRN for long context. For a short context run, explicitly disable YaRN. The importer then limits the file context to the original training length and preserves the native 1-bit blocks, including the 8B model's separate output matrix.

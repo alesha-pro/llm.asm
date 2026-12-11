@@ -49,14 +49,14 @@
 #   disagree with passes/ms by more than a fixed percentage while still being
 #   correct. A sample is rejected only when the printed rate falls outside the
 #   rounding interval of the printed elapsed time.
-#   llama-bench JSON rows are validated on n_prompt/n_gen/n_threads/avg_ts.
+#   llama-bench JSON rows are validated on workload, KV depth, threads,
+#   GPU layers, and timing. A report also requires complete raw samples.
 #   The markdown fallback has no thread column, so it is used only when a row
 #   is MISSING; a row that was present and rejected is never replaced from
 #   markdown (that would restore a workload already shown to be wrong).
+#   Label matches are displayed as observations without a speedup ratio.
 #
-# Token ids fed to --tokens are deterministic pseudo-random values below
-# 149000, inside the Qwen vocab; an id past the vocab size is rejected by the
-# --tokens bounds check (exit 5) instead of faulting.
+# Use deterministic prompt ids and retry decode with another seed on early EOS.
 # =============================================================================
 set -euo pipefail
 
@@ -73,10 +73,22 @@ GGUF=""
 OUTDIR=""
 NO_WARMUP=0
 DRY_RUN=0
+CHECK_TOOLS=0
+QWEN_Q8=0
+REPORT=""
+REPORT_WORK=""
+STRICT=0
+
+# The Q8 profile pins the Ubuntu x64 asset from the b13093 release workflow.
+Q8_LLAMA_COMMIT=6e782a1e679bc9dcc1d9ea65b0f97baa97666008
+Q8_LLAMA_SHA=1608479fac5a61733d04efb293f9f1956f0b0286a9435550af8523744f5e5420
+Q8_GGUF_SHA=9465e63a22add5354d9bb4b99e90117043c7124007664907259bd16d043bb031
+Q8_ASMBIN_SHA=6b81346b82853014e449d5947fab92eec3d526b3176708b4ed4954aab3f7bf41
+Q8_LLAMA_FLAGS='--config Release; -DCMAKE_INSTALL_RPATH=$ORIGIN -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON -DGGML_BACKEND_DL=ON -DGGML_NATIVE=OFF -DGGML_CPU_ALL_VARIANTS=ON -DLLAMA_FATAL_WARNINGS=ON -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_TOOLS=ON -DLLAMA_BUILD_SERVER=ON -DGGML_RPC=ON -DLLAMA_CONNECT=ON'
 
 # ---------- binary-side limits (mirror shared/constants.inc) ----------
 MAX_THREADS=64
-MAX_PROMPT_TOKENS=8192    # shared/constants.inc:194-195; asm-llm clamps to these
+MAX_PROMPT_TOKENS=8192
 MAX_GEN_TOKENS=8192
 
 usage() {
@@ -106,6 +118,11 @@ Options:
   --quick              1 rep per thread count
   --dry-run            print every command that would run, then exit (works with
                        unbuilt/unresolved binaries: nothing is executed)
+  --check-tools        like --dry-run, but require the tools to be executable
+  --qwen3-q8           CPU-only Qwen3-0.6B Q8_0 profile using pinned model files
+                       and the official llama.cpp b13093 Linux x64 build
+  --report <file>      write CPU input hashes, exact argv, and raw samples as JSON
+                       (requires python3 and validated samples from both tools)
   -h | --help          this help
 USAGE
   exit 0
@@ -132,6 +149,9 @@ while [ $# -gt 0 ]; do
     --quick)        REPS=1; shift;;
     --no-warmup)    NO_WARMUP=1; shift;;
     --dry-run)      DRY_RUN=1; shift;;
+    --check-tools)  DRY_RUN=1; CHECK_TOOLS=1; shift;;
+    --qwen3-q8)     QWEN_Q8=1; shift;;
+    --report)       need_val "$@"; [ -n "$2" ] || die "--report needs a path"; REPORT="$2"; shift 2;;
     -h|--help)      usage;;
     *) printf 'bench_compare: unknown option: %s\n' "$1" >&2
        printf 'try: %s --help\n' "${0##*/}" >&2
@@ -145,13 +165,26 @@ done
 [ -f "$GGUF" ]      || die "gguf not found: $GGUF"
 case "$PP $NG $REPS $NGL" in *[!0-9\ ]*) die "-p/-n/-r/--ngl must be integers";; esac
 [ "$PP" -ge 1 ] && [ "$NG" -ge 1 ] && [ "$REPS" -ge 1 ] || die "token/reps values must be >= 1"
+if [ "$QWEN_Q8" -eq 1 ]; then
+  [ "$NGL" -eq 0 ] || die "--qwen3-q8 requires --ngl 0"
+  command -v python3 >/dev/null 2>&1 || die "--qwen3-q8 requires python3 for llama-bench JSON"
+  if [ -z "$THREADS" ]; then THREADS=1,2; fi
+fi
+if [ -n "$REPORT" ]; then
+  [ "$NGL" -eq 0 ] || die "--report requires --ngl 0"
+  command -v python3 >/dev/null 2>&1 || die "--report requires python3"
+  if [ "$DRY_RUN" -eq 0 ]; then
+    [ ! -e "$REPORT" ] && [ ! -L "$REPORT" ] || die "report already exists: $REPORT"
+  fi
+fi
+if [ "$QWEN_Q8" -eq 1 ] || [ -n "$REPORT" ]; then STRICT=1; fi
 
 # ---------- reject unsupported ranges BEFORE launching anything ----------
 # With -n 1 the decode loop records the token the prefill already selected,
-# sees r15 == max_tok and jumps to .decode_done_unfed (main.asm:836) before
+# jumps to .decode_done_unfed in main.asm before
 # calling transformer_forward at all, yet the stats line still divides 1 by the
 # elapsed time. Zero forward passes, positive rate: not a measurable workload.
-[ "$NG" -ge 2 ] || die "-n 1 measures no decode work: main.asm:836 leaves the loop via .decode_done_unfed before any transformer_forward call, while the stats line still prints one token over the elapsed time. Use -n >= 2."
+[ "$NG" -ge 2 ] || die "-n 1 measures no decode work: asm-llm leaves the loop before any timed forward pass. Use -n >= 2."
 # Only the buffer sizes are the other hard limits. The sequence window belongs
 # to the model (CTX_MAX_SEQ is a struct field filled by model_init), so an
 # oversized workload is caught by the count check below, not a hardcoded cap.
@@ -160,32 +193,24 @@ case "$PP $NG $REPS $NGL" in *[!0-9\ ]*) die "-p/-n/-r/--ngl must be integers";;
 
 case "${THREADS:-}" in ''|*[!0-9,]*) [ -z "${THREADS:-}" ] || die "-t must be comma-separated integers (got: $THREADS)";; esac
 
-# ---------- preflight ----------
-info "== preflight =="
-if [ "${BENCH_SKIP_CPU_CHECK:-0}" = "1" ]; then
-  info "cpu feature check skipped (BENCH_SKIP_CPU_CHECK=1)"
-elif [ ! -r /proc/cpuinfo ]; then info "cpuinfo unreadable; SIMD not verified"; else
-  FLAGS=$(grep -m1 '^flags' /proc/cpuinfo || true)
-  for need in avx2 fma f16c; do
-    grep -qw "$need" <<<"$FLAGS" || die "CPU lacks $need — both binaries require AVX2+FMA+F16C (see llm.asm README: Haswell/Excavator or newer)"
-  done
-  info "cpu flags ok: avx2 + fma + f16c"
-fi
-
 # ---------- binaries ----------
+# Each executable handles its own CPU requirements (asm-llm has three builds).
+executable_file() { [ -f "$1" ] && [ -x "$1" ]; }
+
 # Resolve a binary without ever making an unbuilt tree fatal in --dry-run:
 # dry-run keeps the unresolved/conventional path so the command can be echoed.
 find_bin() { # $1=name $2=explicit path override $3..=default search paths
   local name="$1" override="$2"; shift 2
   local d
   if [ -n "$override" ]; then
-    if [ -x "$override" ]; then printf '%s' "$override"; return 0; fi
-    [ "$DRY_RUN" -eq 1 ] && { info "$name: $override is not executable (dry-run: echoed anyway)"; printf '%s' "$override"; return 0; }
+    if executable_file "$override"; then printf '%s' "$override"; return 0; fi
+    [ "$DRY_RUN" -eq 1 ] && [ "$CHECK_TOOLS" -eq 0 ] &&
+      { info "$name: $override is not executable (dry-run: echoed anyway)"; printf '%s' "$override"; return 0; }
     return 1
   fi
   for d in "$@"; do
-    if [ -x "$d" ]; then printf '%s' "$d"; return 0; fi
-    if [ -x "$d/$name" ]; then printf '%s' "$d/$name"; return 0; fi
+    if executable_file "$d"; then printf '%s' "$d"; return 0; fi
+    if executable_file "$d/$name"; then printf '%s' "$d/$name"; return 0; fi
   done
   command -v "$name" 2>/dev/null || true
 }
@@ -193,7 +218,7 @@ find_bin() { # $1=name $2=explicit path override $3..=default search paths
 ASM_EXEC=$(find_bin "asm-llm" "$ASM_BIN" "build/bin/asm-llm" "01-qwen3-inference/build/asm-llm" "build/asm-llm" "llm.asm/build/asm-llm" "../llm.asm/build/asm-llm" || true)
 BENCH_EXEC=$(find_bin "llama-bench" "$LLAMA_BENCH" "llama.cpp/build/bin/llama-bench" "build/bin/llama-bench" "../llama.cpp/build/bin/llama-bench" || true)
 
-if [ "$DRY_RUN" -eq 1 ]; then
+if [ "$DRY_RUN" -eq 1 ] && [ "$CHECK_TOOLS" -eq 0 ]; then
   [ -n "$ASM_EXEC" ]   || { ASM_EXEC="${ASM_BIN:-build/bin/asm-llm}"; info "asm-llm not found — dry-run will echo $ASM_EXEC"; }
   [ -n "$BENCH_EXEC" ] || { BENCH_EXEC="${LLAMA_BENCH:-llama.cpp/build/bin/llama-bench}"; info "llama-bench not found — dry-run will echo $BENCH_EXEC"; }
 else
@@ -201,15 +226,28 @@ else
     if [ -n "$ASM_BIN" ]; then die "asm-llm not executable: $ASM_BIN"
     else die "asm-llm not found — build it or pass --asm-bin <path>"; fi
   }
-  [ -x "$ASM_EXEC" ] || die "asm-llm not executable: $ASM_EXEC"
+  executable_file "$ASM_EXEC" || die "asm-llm not executable: $ASM_EXEC"
   [ -n "$BENCH_EXEC" ] || {
     if [ -n "$LLAMA_BENCH" ]; then die "llama-bench not executable: $LLAMA_BENCH"
     else die "llama-bench not found — build it (cmake --build ... --target llama-bench) or pass --llama-bench <path>"; fi
   }
-  [ -x "$BENCH_EXEC" ] || die "llama-bench not executable: $BENCH_EXEC"
+  executable_file "$BENCH_EXEC" || die "llama-bench not executable: $BENCH_EXEC"
 fi
 info "asm-llm    : $ASM_EXEC"
 info "llama-bench: $BENCH_EXEC"
+
+verify_sha256() {
+  local observed
+  observed=$(sha256sum < "$1") || die "cannot hash $1"
+  [ "${observed%% *}" = "$2" ] || die "$3 SHA-256 mismatch for $1 (expected $2)"
+}
+
+if [ "$QWEN_Q8" -eq 1 ] && { [ "$DRY_RUN" -eq 0 ] || [ "$CHECK_TOOLS" -eq 1 ]; }; then
+  command -v sha256sum >/dev/null 2>&1 || die "--qwen3-q8 requires sha256sum"
+  verify_sha256 "$GGUF" "$Q8_GGUF_SHA" GGUF
+  verify_sha256 "$ASM_MODEL" "$Q8_ASMBIN_SHA" ASMBIN
+  verify_sha256 "$BENCH_EXEC" "$Q8_LLAMA_SHA" llama-bench
+fi
 
 # ---------- threads ----------
 HW=$(nproc 2>/dev/null || grep -c '^processor' /proc/cpuinfo)
@@ -221,10 +259,16 @@ if [ -z "$THREADS" ]; then
   THREADS="$list"
 fi
 IFS=',' read -r -a TLIST <<<"$THREADS"
+seen_threads=,
 for t in "${TLIST[@]}"; do
   [ -n "$t" ] || die "-t has an empty entry: $THREADS"
   [ "$t" -ge 1 ] || die "-t entries must be >= 1"
   [ "$t" -le "$MAX_THREADS" ] || die "-t $t exceeds MAX_THREADS=$MAX_THREADS (shared/constants.inc); asm-llm clamps the pool, so the printed threads= would not match the request."
+  if [ "$STRICT" -eq 1 ]; then
+    count=$((10#$t))
+    case "$seen_threads" in *,"$count",*) die "duplicate thread count: $t";; esac
+    seen_threads="$seen_threads$count,"
+  fi
   [ "$t" -le "$HW" ] || info "note: -t $t exceeds hw threads ($HW) — oversubscribed, reported as requested"
 done
 info "threads: ${TLIST[*]}"
@@ -247,17 +291,21 @@ CACHE_PP=$((PP + 4))
 info "workloads: pp=$PP tokens (single prompt, empty cache); tg=$NG tokens from a 1-token seed (llama: from position 0)"
 
 # ---------- output ----------
+DEV_ARGS=""
+if [ "$QWEN_Q8" -eq 1 ]; then DEV_ARGS=" -dev none"; fi
+ASM_STATS=()
+if [ "$STRICT" -eq 1 ]; then ASM_STATS=(--print-tokens); fi
 if [ "$DRY_RUN" -eq 1 ]; then
   info "== dry-run: commands that would execute =="
   if command -v python3 >/dev/null 2>&1; then OOPT=json; else OOPT=md; fi
   for t in "${TLIST[@]}"; do
-    info "\$ $BENCH_EXEC -m \"$GGUF\" -p $PP -n $NG -t $t -r $REPS -ngl $NGL -o $OOPT     (pp$PP row + tg$NG row)"
+    info "\$ $BENCH_EXEC -m \"$GGUF\" -p $PP -n $NG -t $t -r $REPS -ngl $NGL$DEV_ARGS -o $OOPT     (pp$PP row + tg$NG row)"
     if [ "$NO_WARMUP" != "1" ]; then
-      info "\$ $ASM_EXEC -m \"$ASM_MODEL\" --tokens <1 seed id> -n $NG -t $t -c $CACHE_DEC   (warmup, decode)"
-      info "\$ $ASM_EXEC -m \"$ASM_MODEL\" --tokens <$PP raw ids> -n 2 -t $t -c $CACHE_PP     (warmup, prefill)"
+      info "\$ $ASM_EXEC -m \"$ASM_MODEL\" --tokens <1 seed id> -n $NG -t $t -c $CACHE_DEC ${ASM_STATS[*]}   (warmup, decode)"
+      info "\$ $ASM_EXEC -m \"$ASM_MODEL\" --tokens <$PP raw ids> -n 2 -t $t -c $CACHE_PP ${ASM_STATS[*]}     (warmup, prefill)"
     fi
-    info "\$ $ASM_EXEC -m \"$ASM_MODEL\" --tokens <$PP raw ids> -n 2 -t $t -c $CACHE_PP     (prefill pp$PP, x$REPS)"
-    info "\$ $ASM_EXEC -m \"$ASM_MODEL\" --tokens <1 seed id> -n $NG -t $t -c $CACHE_DEC   (decode tg$NG, x$REPS)"
+    info "\$ $ASM_EXEC -m \"$ASM_MODEL\" --tokens <$PP raw ids> -n 2 -t $t -c $CACHE_PP ${ASM_STATS[*]}     (prefill pp$PP, x$REPS)"
+    info "\$ $ASM_EXEC -m \"$ASM_MODEL\" --tokens <1 seed id> -n $NG -t $t -c $CACHE_DEC ${ASM_STATS[*]}   (decode tg$NG, x$REPS)"
   done
   info "dry-run complete (nothing executed)"
   exit 0
@@ -265,6 +313,9 @@ fi
 
 OUTDIR="${OUTDIR:-results}"
 mkdir -p "$OUTDIR"
+WORK=$(mktemp -d "$OUTDIR/.bench-XXXXXX")
+trap 'rm -rf -- "$WORK"' EXIT
+if [ -n "$REPORT" ]; then REPORT_WORK=$WORK; fi
 NOW=$(date +%Y%m%d-%H%M%S)
 OUT_FILE="$OUTDIR/bench-compare-$NOW.md"
 
@@ -283,15 +334,32 @@ KERNEL=$(uname -sr)
   echo "| kernel | $KERNEL |"
   echo "| models | asm: \`$ASM_MODEL\` — gguf: \`$GGUF\` |"
   echo "| test | $REPS reps per workload, -ngl $NGL |"
+  if [ "$QWEN_Q8" -eq 1 ]; then
+    echo "| profile | Qwen3-0.6B Q8_0; CPU only; threads $THREADS |"
+    echo "| llama.cpp commit | $Q8_LLAMA_COMMIT |"
+    echo "| llama.cpp release build flags | $Q8_LLAMA_FLAGS |"
+    echo "| llama-bench SHA-256 | $Q8_LLAMA_SHA |"
+    echo "| GGUF SHA-256 | $Q8_GGUF_SHA |"
+    echo "| ASMBIN SHA-256 | $Q8_ASMBIN_SHA |"
+    asm_sha=$(sha256sum < "$ASM_EXEC")
+    echo "| asm-llm SHA-256 | ${asm_sha%% *} |"
+  fi
   echo ""
   echo "| workload | both sides measure |"
   echo "|---|---|"
   echo "| pp$PP | $PP raw token ids as one prompt, empty KV cache |"
   echo "| tg$NG | $NG tokens generated from an empty cache (llama-bench tg row, position 0) / from a 1-token seed (asm-llm, position 1) |"
   echo ""
-  echo "| Threads | llama.cpp pp$PP tok/s (avg ± sd) | llm.asm pp$PP tok/s (avg ± sd) | pp × | llama.cpp tg$NG tok/s (avg ± sd) | llm.asm tg$NG tok/s (avg ± sd) | tg × |"
-  echo "|---|---|---|---|---|---|---|"
+  echo "Prefill observations are unscored: the engines use different batch schedules."
+  echo ""
+  echo "| Threads | llama.cpp pp$PP tok/s (avg ± sd) | llm.asm pp$PP tok/s (avg ± sd) | llama.cpp tg$NG tok/s (avg ± sd) | llm.asm tg$NG tok/s (avg ± sd) | tg × |"
+  echo "|---|---|---|---|---|---|"
 } > "$OUT_FILE"
+
+# Record exact argv, including whitespace, without a Python process per sample.
+record_report() {
+  if [ -n "$REPORT_WORK" ]; then printf '%s\0' "$#" "$@" >> "$REPORT_WORK/events"; fi
+}
 
 # ---------- helpers ----------
 is_num() { awk -v v="$1" 'BEGIN{ exit !(v ~ /^[0-9]+([.][0-9]+)?$/) }'; }
@@ -322,9 +390,10 @@ parse_asm() { # $1=log $2=prefill|decode
 # run + validate one asm-llm measurement; echoes the tok/s, or returns
 #   1 = process failed, 2 = wrong token count (EOS/clamp), 3 = wrong thread
 #   count, 4 = reported rate does not follow from count and elapsed time
-asm_sample() { # $1=threads $2=prefill|decode $3=expected count $4=log $5..=argv
-  local t="$1" kind="$2" want="$3" log="$4"; shift 4
-  local rc=0
+asm_sample() { # threads, workload, expected count, log, rep (0 for warmup), input ids, argv...
+  local t="$1" kind="$2" want="$3" log="$4" rep="$5" ids="$6"; shift 6
+  local rc=0 prompt stats
+  record_report command "$t" "$kind" "$rep" "$@" || die "cannot record command"
   "$@" >"$log" 2>&1 || rc=$?
   { printf -- '--- t=%s %s rc=%s ---\n' "$t" "$kind" "$rc"; cat "$log"; } >> "$RAW_ASME"
   [ "$rc" -eq 0 ] || { info "asm-llm exited $rc ($kind, t=$t, $*)"; return 1; }
@@ -336,12 +405,21 @@ asm_sample() { # $1=threads $2=prefill|decode $3=expected count $4=log $5..=argv
   if [ "$n" != "$want" ]; then
     info "$kind reported $n tokens, requested $want (early EOS stop or clamp) — sample rejected"; return 2
   fi
-  if [ "$th" != "-" ] && [ "$th" != "$t" ]; then
+  if [ "$STRICT" -eq 1 ]; then
+    prompt=$(sed -n 's/^PROMPT_TOKENS://p' "$log")
+    [ "$prompt" = "$ids" ] || { info "$kind prompt IDs did not match (t=$t) — sample rejected"; return 1; }
+    # Prefill timing has no thread field; the same invocation's decode line does.
+    if [ "$th" = "-" ] && [ "$kind" = "prefill" ]; then
+      stats=$(parse_asm "$log" decode)
+      th=${stats##* }
+    fi
+  fi
+  if { [ "$STRICT" -eq 1 ] || [ "$th" != "-" ]; } && [ "$th" != "$t" ]; then
     info "$kind ran with threads=$th, requested $t — sample rejected"; return 3
   fi
   # decode times exactly want-1 forward passes: the first token is selected by
   # the seed prefill and the last one is recorded without a following forward
-  # pass (main.asm:836). NG >= 2 is enforced before launch, so passes >= 1.
+  # pass. NG >= 2 is enforced before launch, so passes >= 1.
   local passes="$want"
   if [ "$kind" = "decode" ]; then passes=$((want - 1)); fi
   # ms and tok/s are both printed rounded to 2 decimals, independently, from
@@ -356,6 +434,9 @@ asm_sample() { # $1=threads $2=prefill|decode $3=expected count $4=log $5..=argv
         exit !(rh >= lo && rl <= hi)
       }'; then
     info "$kind rate $r tok/s is outside the interval implied by $passes passes in $ms ms (rounded to 2dp) — sample rejected"; return 4
+  fi
+  if [ "$rep" -ne 0 ]; then
+    record_report sample "$t" "$kind" "$rep" "$n" "$ms" "$r" "$passes" || die "cannot record sample"
   fi
   printf '%s' "$r"
 }
@@ -407,50 +488,63 @@ norm_ts() { # $1=raw -> "avg[ sd]" | "n/a"
 #   "tg <avg> <sd> <n_prompt> <n_threads> <ok|reason>"
 # reason: norow (workload absent), count (row does not describe PP/NG),
 #         threads (llama.cpp ran a different thread count), rate (non-positive)
-lb_json_rows() { # $1=json file $2=PP $3=NG $4=threads
-  python3 - "$2" "$3" "$4" "$1" <<'PY'
-import json, sys
-pp, ng, th = int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
+lb_json_rows() { # json file, PP, NG, threads, GPU layers, strict
+  python3 - "$1" "$2" "$3" "$4" "$5" "$6" "$REPS" <<'PY'
+import json, math, sys
+
+pp, ng, th, ngl, strict, reps = map(int, sys.argv[2:])
 try:
-    with open(sys.argv[4]) as fh:
+    with open(sys.argv[1]) as fh:
         rows = json.load(fh)
-except Exception:
+except (OSError, ValueError):
     sys.exit(3)
 if isinstance(rows, dict):
     rows = [rows]
-def as_int(v, d=-1):
-    try:
-        return int(v)
-    except Exception:
-        return d
-def as_float(v):
-    try:
-        return float(v)
-    except Exception:
-        return 0.0
-def pick(want_p, want_g):
-    hits = [r for r in rows if as_int(r.get("n_prompt")) == want_p and as_int(r.get("n_gen")) == want_g]
-    return hits[-1] if hits else None
+if not isinstance(rows, list) or any(not isinstance(r, dict) for r in rows):
+    sys.exit(3)
+
+def shape(r):
+    values = (r.get("n_prompt"), r.get("n_gen"))
+    return values if all(type(v) is int for v in values) else None
+
+def number(x):
+    return type(x) in (int, float) and math.isfinite(x)
+
+unexpected = any(shape(r) not in ((pp, 0), (0, ng)) for r in rows)
 for label, wp, wg in (("pp", pp, 0), ("tg", 0, ng)):
-    r = pick(wp, wg)
-    if r is None:
-        print("%s - - - - norow" % label)
+    hits = [r for r in rows if shape(r) == (wp, wg)]
+    if len(hits) != 1 or (strict and unexpected):
+        reason = "count" if unexpected or hits else "norow"
+        print(f"{label} - - - - {reason}")
         continue
-    avg, sd = as_float(r.get("avg_ts")), as_float(r.get("stddev_ts"))
-    np_, ngen, nth = as_int(r.get("n_prompt")), as_int(r.get("n_gen")), as_int(r.get("n_threads"))
-    if np_ != wp or ngen != wg:
-        reason = "count"
-    elif nth != th:
+    r, = hits
+    avg, sd = r.get("avg_ts"), r.get("stddev_ts")
+    nth = r.get("n_threads")
+    depth = r.get("n_depth")
+    layers = r.get("n_gpu_layers")
+    ns = r.get("samples_ns")
+    if type(nth) is not int or nth != th:
         reason = "threads"
-    elif avg <= 0:
+    elif type(depth) is not int or depth != 0:
+        reason = "depth"
+    elif type(layers) is not int or layers != ngl:
+        reason = "gpu layers"
+    elif not (number(avg) and avg > 0 and number(sd) and sd >= 0):
         reason = "rate"
+    elif strict and not (isinstance(ns, list) and len(ns) == reps and
+                         all(type(v) is int and v > 0 for v in ns)):
+        reason = "samples"
     else:
         reason = "ok"
-    print("%s %.2f %.2f %d %d %s" % (label, avg, sd, np_, nth, reason))
+    if reason == "ok":
+        print(f"{label} {avg:.2f} {sd:.2f} {wp} {nth} ok")
+    else:
+        print(f"{label} - - {wp} {nth if type(nth) is int else '-'} {reason}")
 PY
 }
 
 # ---------- run ----------
+HAVE_DECODE=0
 for t in "${TLIST[@]}"; do
   info "== threads=$t =="
   RAW_ASME="$OUTDIR/asm-llm-p${PP}-n${NG}-t${t}.$NOW.log"
@@ -464,9 +558,11 @@ for t in "${TLIST[@]}"; do
   LB_PP=""; LB_TG=""; LB_PP_STATE=""; LB_TG_STATE=""; LB_MD_NOTE=""
   HAVE_PY=0
   command -v python3 >/dev/null 2>&1 && HAVE_PY=1
-  LB_JSON=$(mktemp "$OUTDIR/.lb-XXXXXX")
+  LB_JSON="$WORK/llama.json"
   LB_CMD=("$BENCH_EXEC" -m "$GGUF" -p "$PP" -n "$NG" -t "$t" -r "$REPS" -ngl "$NGL" -o json)
+  if [ "$QWEN_Q8" -eq 1 ]; then LB_CMD+=(-dev none); fi
   info "\$ ${LB_CMD[*]}"
+  record_report command "$t" llama-bench 1 "${LB_CMD[@]}"
   if [ "$HAVE_PY" -eq 1 ] && "${LB_CMD[@]}" >"$LB_JSON" 2>>"$RAW_ASME"; then
     while read -r tag avg sd cnt th ok; do
       [ -n "${tag:-}" ] || continue
@@ -483,14 +579,19 @@ for t in "${TLIST[@]}"; do
         pp) LB_PP="$avg $sd";;
         tg) LB_TG="$avg $sd";;
       esac
-    done <<<"$(lb_json_rows "$LB_JSON" "$PP" "$NG" "$t" 2>>"$RAW_ASME" || true)"
+    done <<<"$(lb_json_rows "$LB_JSON" "$PP" "$NG" "$t" "$NGL" "$STRICT" 2>>"$RAW_ASME" || true)"
     if [ -z "$LB_PP" ] || [ -z "$LB_TG" ]; then
       info "llama-bench json gave no usable row for t=$t"
     fi
   else
     info "llama-bench json run failed/unusable for t=$t (see $RAW_ASME)"
   fi
-  rm -f "$LB_JSON"
+  if [ "$STRICT" -eq 1 ]; then
+    raw_json="$OUTDIR/llama-bench-p${PP}-n${NG}-t${t}.$NOW.json"
+    if [ -n "$REPORT_WORK" ]; then cp "$LB_JSON" "$REPORT_WORK/llama-$t.json"; fi
+    mv "$LB_JSON" "$raw_json"
+    [ -n "$LB_PP" ] && [ -n "$LB_TG" ] || die "need two valid llama-bench JSON rows for t=$t (see $raw_json)"
+  fi
 
   # markdown fallback, only for a row that is MISSING (never for a rejected one)
   NEED_MD=0
@@ -498,7 +599,7 @@ for t in "${TLIST[@]}"; do
   if [ -z "$LB_TG" ] && [ "$LB_TG_STATE" != "rejected" ]; then NEED_MD=1; fi
   if [ "$NEED_MD" -eq 1 ]; then
     info "falling back to markdown for the missing row(s) at t=$t"
-    LB_MD=$(mktemp "$OUTDIR/.lbm-XXXXXX")
+    LB_MD="$WORK/llama.md"
     MD_CMD=("$BENCH_EXEC" -m "$GGUF" -p "$PP" -n "$NG" -t "$t" -r "$REPS" -ngl "$NGL" -o md)
     info "\$ ${MD_CMD[*]}"
     if "${MD_CMD[@]}" >"$LB_MD" 2>>"$RAW_ASME"; then
@@ -508,7 +609,8 @@ for t in "${TLIST[@]}"; do
       fi
       if [ -z "$LB_TG" ] && [ "$LB_TG_STATE" != "rejected" ]; then
         LB_TG=$(norm_ts "$(lb_md_ts "$(cat "$LB_MD")" "tg$NG")")
-        if [ "$LB_TG" = "n/a" ]; then LB_TG=""; info "md has no tg$NG row for t=$t"; fi
+        if [ "$LB_TG" = "n/a" ]; then LB_TG=""; info "md has no tg$NG row for t=$t"
+        else LB_TG_STATE=markdown; fi
       fi
       if [ -n "$LB_PP" ] || [ -n "$LB_TG" ]; then
         LB_MD_NOTE="llama-bench markdown carries no n_threads column: the t=$t rows are label-matched only"
@@ -517,7 +619,6 @@ for t in "${TLIST[@]}"; do
     else
       info "llama-bench FAILED for t=$t (see $RAW_ASME)"
     fi
-    rm -f "$LB_MD"
   fi
   if [ -z "$LB_PP" ]; then
     if [ "$LB_PP_STATE" = "rejected" ]; then info "pp$PP baseline REJECTED by validation for t=$t — cell stays n/a"
@@ -533,22 +634,26 @@ for t in "${TLIST[@]}"; do
 
   # --- llm.asm workloads ---
   # prefill: PP ids in one prompt (empty cache), -n 2 so the run has a decode
-  # tail but the prefill line is what is scored
+  # tail, then extract the prefill line
   PREFILL_ARGV=("$ASM_EXEC" -m "$ASM_MODEL" --tokens "$TOK_IDS" -n 2 -t "$t" -c "$CACHE_PP")
   DECODE_ARGV=("$ASM_EXEC" -m "$ASM_MODEL" -n "$NG" -t "$t" -c "$CACHE_DEC")
-  REP_LOG=$(mktemp "$OUTDIR/.asmrep-XXXXXX")
+  if [ "$STRICT" -eq 1 ]; then
+    PREFILL_ARGV+=("${ASM_STATS[@]}")
+    DECODE_ARGV+=("${ASM_STATS[@]}")
+  fi
+  REP_LOG="$WORK/asm.log"
 
   if [ "$NO_WARMUP" != "1" ]; then
     info "\$ ${DECODE_ARGV[*]} --tokens ${SEED_IDS[0]}   (warmup decode, not measured)"
-    asm_sample "$t" decode "$NG" "$REP_LOG" "${DECODE_ARGV[@]}" --tokens "${SEED_IDS[0]}" >/dev/null || true
+    asm_sample "$t" decode "$NG" "$REP_LOG" 0 "${SEED_IDS[0]}" "${DECODE_ARGV[@]}" --tokens "${SEED_IDS[0]}" >/dev/null || true
     info "\$ ${PREFILL_ARGV[*]}   (warmup prefill, not measured)"
-    asm_sample "$t" prefill "$PP" "$REP_LOG" "${PREFILL_ARGV[@]}" >/dev/null || true
+    asm_sample "$t" prefill "$PP" "$REP_LOG" 0 "$TOK_IDS" "${PREFILL_ARGV[@]}" >/dev/null || true
   fi
 
   PP_RATES=""; PP_N=0
   for rep in $(seq "$REPS"); do
     info "\$ ${PREFILL_ARGV[*]}   (pp$PP rep $rep/$REPS)"
-    if R=$(asm_sample "$t" prefill "$PP" "$REP_LOG" "${PREFILL_ARGV[@]}"); then
+    if R=$(asm_sample "$t" prefill "$PP" "$REP_LOG" "$rep" "$TOK_IDS" "${PREFILL_ARGV[@]}"); then
       PP_RATES+="$R"$'\n'; PP_N=$((PP_N + 1))
     else
       info "prefill sample rejected for t=$t rep $rep; stopping reps"
@@ -561,7 +666,7 @@ for t in "${TLIST[@]}"; do
     R=""
     for seed in "${SEED_IDS[@]}"; do
       info "\$ ${DECODE_ARGV[*]} --tokens $seed   (tg$NG rep $rep/$REPS)"
-      if R=$(asm_sample "$t" decode "$NG" "$REP_LOG" "${DECODE_ARGV[@]}" --tokens "$seed"); then
+      if R=$(asm_sample "$t" decode "$NG" "$REP_LOG" "$rep" "$seed" "${DECODE_ARGV[@]}" --tokens "$seed"); then
         break
       else
         rc=$?
@@ -574,11 +679,15 @@ for t in "${TLIST[@]}"; do
     [ -n "$R" ] || { info "no usable decode sample for t=$t rep $rep; stopping reps"; break; }
     TG_RATES+="$R"$'\n'; TG_N=$((TG_N + 1))
   done
-  rm -f "$REP_LOG"
+  if [ "$STRICT" -eq 1 ]; then
+    [ "$PP_N" -eq "$REPS" ] && [ "$TG_N" -eq "$REPS" ] ||
+      die "need $REPS valid samples of each workload for t=$t (see $RAW_ASME)"
+  fi
 
   PP_ST=$(stats <<<"${PP_RATES:-}")
   TG_ST=$(stats <<<"${TG_RATES:-}")
-  PP_MEAN=${PP_ST%% *}; TG_MEAN=${TG_ST%% *}
+  TG_MEAN=${TG_ST%% *}
+  if [ "$TG_N" -gt 0 ] && [ "$LB_TG" != "n/a" ]; then HAVE_DECODE=1; fi
 
   fmt_row() { # $1="avg sd"|n/a $2=accepted $3=requested
     if [ "$1" = "n/a" ]; then printf 'n/a'; return; fi
@@ -594,15 +703,69 @@ for t in "${TLIST[@]}"; do
     local m=${1%% *} sd=${1##* }
     if [ "$m" = "$sd" ]; then printf '**%s**' "$m"; else printf '**%s ± %s**' "$m" "$sd"; fi
   }
-  LB_PP_VAL=${LB_PP%% *}; LB_TG_VAL=${LB_TG%% *}
+  LB_TG_VAL=${LB_TG%% *}
   LB_PP_ROW=$(fmt_lb "$LB_PP"); LB_TG_ROW=$(fmt_lb "$LB_TG")
-  PP_RATIO=$(ratio_of "$PP_MEAN" "$LB_PP_VAL")
-  TG_RATIO=$(ratio_of "$TG_MEAN" "$LB_TG_VAL")
+  TG_RATIO=n/a
+  if [ "$LB_TG_STATE" != markdown ]; then TG_RATIO=$(ratio_of "$TG_MEAN" "$LB_TG_VAL"); fi
 
-  echo "| $t | $LB_PP_ROW | $(fmt_row "$PP_ST" "$PP_N" "$REPS") | $PP_RATIO | $LB_TG_ROW | $(fmt_row "$TG_ST" "$TG_N" "$REPS") | $TG_RATIO |" >> "$OUT_FILE"
-  info "threads=$t  pp: llama=$LB_PP asm=${PP_MEAN}±$PP_ST (n=$PP_N/$REPS) => $PP_RATIO  |  tg: llama=$LB_TG asm=${TG_MEAN}±$TG_ST (n=$TG_N/$REPS) => $TG_RATIO  (raw: $RAW_ASME)"
+  echo "| $t | $LB_PP_ROW | $(fmt_row "$PP_ST" "$PP_N" "$REPS") | $LB_TG_ROW | $(fmt_row "$TG_ST" "$TG_N" "$REPS") | $TG_RATIO |" >> "$OUT_FILE"
+  info "threads=$t  pp: llama=$LB_PP asm=${PP_ST/ /±} (n=$PP_N/$REPS)  |  tg: llama=$LB_TG asm=${TG_ST/ /±} (n=$TG_N/$REPS) => $TG_RATIO  (raw: $RAW_ASME)"
   if [ -n "$LB_MD_NOTE" ]; then echo "<!-- t=$t: $LB_MD_NOTE -->" >> "$OUT_FILE"; fi
 done
+
+if [ "$HAVE_DECODE" -eq 0 ]; then
+  cat "$OUT_FILE"
+  die "no usable decode samples from both engines at any thread count (see $OUT_FILE and per-thread logs)"
+fi
+
+if [ -n "$REPORT" ]; then
+  python3 - "$REPORT" "$REPORT_WORK" "$CPU_MODEL" "$HW" "$KERNEL" "$PP" "$NG" "$REPS" "$THREADS" \
+    "$GGUF" "$ASM_MODEL" "$ASM_EXEC" "$BENCH_EXEC" "$QWEN_Q8" "$Q8_LLAMA_COMMIT" "$Q8_LLAMA_FLAGS" <<'PY'
+import hashlib
+import json
+import os
+from pathlib import Path
+import sys
+
+out, scratch, cpu, logical, kernel, pp, ng, reps, threads, *rest = sys.argv[1:]
+work = Path(scratch)
+
+def identify(name):
+    path = Path(name).resolve(strict=True)
+    digest = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            digest.update(chunk)
+    return {"path": str(path), "sha256": digest.hexdigest()}
+
+runs = {t: {"threads": int(t), "commands": [], "asm_llm": {"prefill": [], "decode": []},
+            "llama_bench": json.loads((work / f"llama-{t}.json").read_text())}
+        for t in threads.split(",")}
+fields = iter((work / "events").read_bytes().split(b"\0")[:-1])
+for size in fields:
+    event, t, kind, rep, *values = [os.fsdecode(next(fields)) for _ in range(int(size))]
+    if event == "command":
+        runs[t]["commands"].append({"kind": kind, "rep": int(rep), "argv": values})
+    else:
+        count, ms, rate, passes = values
+        runs[t]["asm_llm"][kind].append({"rep": int(rep), "tokens": int(count), "elapsed_ms": float(ms),
+                                        "tok_s": float(rate), "timed_passes": int(passes)})
+inputs = {k: identify(v) for k, v in zip(("gguf", "asmbin", "asm_llm", "llama_bench"), rest[:4])}
+report = {
+    "host": {"cpu": cpu, "logical_cpus": int(logical), "kernel": kernel},
+    "inputs": inputs,
+    "workload": {"prompt_tokens": int(pp), "generated_tokens": int(ng),
+                 "threads": [int(t) for t in runs], "repetitions": int(reps)},
+    "runs": list(runs.values())
+}
+if rest[4] == "1":
+    report["llama_cpp"] = {"commit": rest[5], "release_build_flags": rest[6]}
+payload = json.dumps(report, indent=2, allow_nan=False) + "\n"
+with Path(out).open("x", encoding="utf-8") as f:
+    f.write(payload)
+PY
+  info "JSON report: $REPORT"
+fi
 
 info ""
 info "== done — table appended to: $OUT_FILE =="

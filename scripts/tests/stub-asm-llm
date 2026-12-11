@@ -15,14 +15,16 @@
 #                                       ms and tok/s from a ns timer)
 #   STUB_ASM_FAIL       non-zero exit, like a crash/failed load
 #   STUB_ASM_NO_STATS   print tokens only, no stats lines
+#   STUB_ASM_PROMPT_IDS override the echoed prompt ids only
 set -u
 
-n=1; thr=1; tokens=""
+n=1; thr=1; tokens=""; print_tokens=0
 while [ $# -gt 0 ]; do
   case "$1" in
     -n)       n="${2:-1}"; shift 2 2>/dev/null || shift;;
     -t)       thr="${2:-1}"; shift 2 2>/dev/null || shift;;
     --tokens) tokens="${2:-}"; shift 2 2>/dev/null || shift;;
+    --print-tokens) print_tokens=1; shift;;
     -m|-c)    shift 2 2>/dev/null || shift;;
     *)        shift;;
   esac
@@ -63,6 +65,7 @@ printf '\n'
 [ -n "${STUB_ASM_NO_STATS:-}" ] && exit 0
 
 {
+  if [ "$print_tokens" -eq 1 ]; then printf 'PROMPT_TOKENS:%s\n' "${STUB_ASM_PROMPT_IDS:-$tokens}"; fi
   printf '[asm-llm] prefill: %s tok in %s ms (%s tok/s)\n' "$pp_count" "$pp_ms" "$pp_rate"
   printf '[asm-llm] decode : %s tok in %s ms (%s tok/s, threads=%s)\n' "$tg_count" "$tg_ms" "$tg_rate" "$threads"
 } >&2
