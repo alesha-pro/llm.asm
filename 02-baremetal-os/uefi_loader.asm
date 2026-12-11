@@ -929,10 +929,16 @@ validate_header:
 ; for the ctx length the kernel will select, plus mem_init's constraints.
 ;   ctx   = (ctx_req == 0 || ctx_req > hdr.max_seq) ? hdr.max_seq : ctx_req
 ;   kv    = 2 * n_layers * ctx * kv_dim * 4                (FP32 K + V cache)
-;   arena = kv + 4*(2*dim + 2*q_dim + 2*kv_dim + q_dim + n_heads*ctx
-;                   + 2*hidden + 2*vocab + 2*head_dim)
-;           + max_K + max_K/8 + 2*8192*4 + 24*64
-;   heap  = max(arena + 16 MiB, 16 MiB)    (mem_init minimum + diagnostics)
+;   arena = kv + ordinary scratch + batched-prefill activations
+;           + per-thread attention scratch (bounded by OS_MAX_CPUS)
+;   heap  = arena + UEFI_HEAP_MIN            (mem_init minimum + diagnostics)
+;
+; Batched-prefill allocations mirror transformer.asm:
+;   activations = PREFILL_BATCH_MAX * 4 * (2*dim + 2*q_dim + 2*kv_dim
+;                                          + 2*hidden + head_dim)
+;   scores      = max_seq * OS_MAX_CPUS * (2 + 2*ATT_Q) * 4
+; The CPU bound is deliberately conservative: smp_init may bring every
+; detected CPU online, and bare-metal sys_munmap does not reclaim old maps.
 ; ----------------------------------------------------------------------------
 compute_requirements:
     push    rbx
@@ -990,6 +996,28 @@ compute_requirements:
     shr     rax, 3
     add     r10, rax                    ; xs (scales)
     add     r10, 2 * 8192 * 4 + 24 * 64 ; prompt/gen token buffers + alignment
+
+    ; Batched-prefill activation block (CTX_BB_X .. CTX_BB_SIN).
+    ; Keep this in sync with model_init's CTX_BB_X_SIZE calculation.
+    mov     eax, [rbx + HDR_DIM]
+    lea     r11, [rax * 2]              ; X, XB
+    lea     r11, [r11 + r8 * 2]         ; Q and attention output
+    lea     r11, [r11 + r9 * 2]         ; K, V
+    mov     eax, [rbx + HDR_HIDDEN_DIM]
+    lea     r11, [r11 + rax * 2]        ; gate, up
+    mov     eax, [rbx + HDR_HEAD_DIM]
+    add     r11, rax                    ; RoPE cos, sin
+    shl     r11, 2                      ; float32 bytes per token
+    imul    r11, r11, PREFILL_BATCH_MAX
+    add     r10, r11
+
+    ; Both process-global attention maps remain allocated on bare metal:
+    ; attn_scr: 2 rows/thread; attn_scrq: ATT_Q * 2 rows/thread.
+    ; Budget the maximum SMP pool because it is selected after UEFI preflight.
+    mov     rax, [rel g_ctx]
+    imul    rax, OS_MAX_CPUS
+    imul    rax, (2 + 2 * ATT_Q) * 4
+    add     r10, rax
 
     mov     rax, [rel g_kv_bytes]
     add     rax, r10
