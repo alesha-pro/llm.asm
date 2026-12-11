@@ -33,6 +33,8 @@ jobs:
         run: make -C 00-engine verify-static verify-sass
       - name: Test SASS codec and instruction hazards
         run: python3 -B -m unittest discover -s 00-engine/tools/sass-toolchain
+      - name: Test Safetensors shard merge
+        run: python3 -B scripts/test_merge_safetensors.py
       - name: Test Tiny C and the bare-metal HTTP handler
         working-directory: 00-engine/baremetal
         run: |
