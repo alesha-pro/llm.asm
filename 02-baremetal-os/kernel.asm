@@ -25,7 +25,7 @@ default rel
 %endif
 %ifdef QWEN35
 %define REPORT_MODEL_ERROR
-%elif !SSE2 && (AVX1 || FAST_Q8 == 0)
+%elif SSE2 || AVX1 || FAST_Q8 == 0
 %define REPORT_MODEL_ERROR
 %endif
 

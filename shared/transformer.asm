@@ -51,6 +51,14 @@ default rel
 %define PREFILL_BATCHED 0
 %endif
 
+; Qwen3 Q4_0 / Q4_K weights (.asmbin v4) need FAST_Q8=1; SSE2=1 runs Q4_0 through
+; matmul_sse2.asm. The qwen35 descriptor slots stay AVX1 / AVX2 only.
+%ifdef QWEN35
+%define Q4_CPU (FAST_Q8 && !SSE2)
+%else
+%define Q4_CPU FAST_Q8
+%endif
+
 %ifndef BARE_METAL
 extern sys_openat_ro
 extern sys_close
@@ -81,7 +89,7 @@ extern dequant_row_q8_0
 %ifdef Q1_CPU
 extern dequant_row_q1_0
 %endif
-%if FAST_Q8 && !SSE2
+%if Q4_CPU
 extern matmul_set_wq4
 %ifndef QWEN35
 extern dequant_row_q4_0
@@ -134,7 +142,7 @@ global gqa_attn_range
 ; Select the weight type of the next layer matmul before waking workers.
 %macro SET_WTYPE 1
 %ifndef QWEN35
-%if FAST_Q8 && !SSE2
+%if Q4_CPU
     xor     edi, edi                    ; 0 = Q8_0
     test    dword [rbx + CTX_Q4_LAYERS], %1
     jz      %%set
@@ -341,7 +349,7 @@ model_init:
 %else
     ; Verify header magic and version:
     ;   v1 = Q8_0 + fp32 scales, v2 = Q8_0 + fp16 scales,
-    ;   v4 = v2 + Q4_0 / Q4_K tensors (FAST_Q8=1; Q4_K additionally needs AVX2).
+    ;   v4 = v2 + Q4_0 / Q4_K tensors (FAST_Q8=1, also SSE2=1; Q4_K needs AVX2).
     ;   v4 can also hold packed Q1_0 (Phase 1 AVX2 FAST_Q8=1).
     ;   v3 is reserved for Qwen3.5 hybrid and is rejected here.
 %endif
@@ -364,14 +372,14 @@ model_init:
     mov     edx, [r15 + HDR_FLAGS]
     test    edx, HDR_FLAG_Q1
     jnz     .ver_ok                    ; model_check validates Q1 flags, build and geometry
-%if FAST_Q8 && !SSE2
+%if Q4_CPU
     test    edx, HDR_FLAG_FP16_SCALES
     jz      .err_bad_hdr                ; Q4 always uses fp16 block scales
     test    edx, HDR_FLAG_Q4_EMBED
     setnz   r9b
     mov     r11d, 1                     ; Q4 layer type: 1 = Q4_0
     test    edx, HDR_FLAG_Q4K
-%if AVX1
+%if AVX1 || SSE2
     lea     rax, [rel me_q4k_isa]
     jnz     .err_shape
 %else
@@ -408,11 +416,9 @@ model_init:
     test    ecx, 0x40
     jz      .ver_ok
     or      r8d, Q4C_DOWN
-%elif !SSE2
+%else
     lea     rax, [rel me_q4_fast]
     jmp     .err_shape
-%else
-    jmp     .err_bad_hdr                ; SSE2 has no Q4 kernel
 %endif
 .ver_ok:
     mov     [rbx + CTX_Q4_LAYERS], r8d
@@ -455,7 +461,7 @@ model_init:
     mov     edi, ecx
     call    matmul_set_fp16
 %ifndef QWEN35
-%if FAST_Q8 && !SSE2
+%if Q4_CPU
     xor     edi, edi
     call    matmul_set_wq4              ; until transformer_forward selects per tensor
 %endif
@@ -1952,7 +1958,7 @@ transformer_forward:
 .emb_split:
 %endif
 %ifndef QWEN35
-%if FAST_Q8 && !SSE2
+%if Q4_CPU
     test    ecx, ecx
     jz      .emb_q8
     call    dequant_row_q4_0
@@ -2454,7 +2460,7 @@ transformer_forward:
 %endif
 
 %ifndef QWEN35
-%if FAST_Q8 && !SSE2
+%if Q4_CPU
     mov     edi, [rbx + CTX_Q4_EMBED]   ; Q4 only when the head is tied
 %ifdef Q1_CPU
     or      edi, [rbx + CTX_Q1_TYPE]
@@ -3788,12 +3794,12 @@ me_qtype:  db "error: descriptor weight types need flags2 EXT_QUANT, Q8_0 or Q4_
 me_q4flag: db "error: Q4 flags are not valid on a v1/v2 .asmbin", 10, 0
 me_q4:     db "error: Q4 version, mask or block size is invalid", 10, 0
 me_q4embed: db "error: Q4 embedding / LM head flag is only valid when embeddings are tied", 10, 0
-%if !SSE2
 %if FAST_Q8 == 0
 me_q4_fast: db "error: v4 Q4 models require FAST_Q8=1", 10, 0
+%elif SSE2
+me_q4k_isa: db "error: Q4_K requires the AVX2 build; SSE2 supports Q4_0", 10, 0
 %elif AVX1
 me_q4k_isa: db "error: Q4_K requires the AVX2 build; AVX1 supports Q4_0", 10, 0
-%endif
 %endif
 me_q1flags: db "error: invalid Q1_0 version, flags or Q4 mask (requires v4 with FP16 scales)", 10, 0
 %ifdef Q1_CPU

@@ -1178,7 +1178,7 @@ msg_usage:
     db "asm-llm (pure x86-64 AVX1 Qwen3-0.6B Q8_0, zero libc)", 10
 %endif
 %elif SSE2
-    db "asm-llm (pure x86-64 SSE2 Qwen3-0.6B Q8_0, zero libc)", 10
+    db "asm-llm (pure x86-64 SSE2 Qwen3 Q8_0/Q4_0, zero libc)", 10
 %else
     db "asm-llm (pure x86-64 AVX2/FMA Qwen3-0.6B Q8_0, zero libc)", 10
 %endif

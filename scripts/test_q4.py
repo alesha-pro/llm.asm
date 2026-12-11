@@ -123,9 +123,11 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--bin", default="build/test_q4")
     ap.add_argument("--avx1", action="store_true", help="test the AVX1 build (Q4_0 only)")
+    ap.add_argument("--sse2", action="store_true", help="test the SSE2 build (Q4_0 only)")
     ap.add_argument("--runner", default="", help="command prefix, e.g. 'qemu-x86_64 -cpu SandyBridge'")
     a = ap.parse_args()
     cmd = [*shlex.split(a.runner), a.bin]
+    a.avx1 = a.avx1 or a.sse2  # same output format: Q4_0 only, no xsum
     rng = np.random.default_rng(1234)
     cases = [(8, 64, 3), (7, 192, 5), (33, 1024, 17), (64, 2048, 1), (61, 3072, 30), (16, 6144, 9), (5, 9728, 2), (3, 16384, 1)]
     ok = all([run_case(cmd, M, K, s, rng, avx1=a.avx1) for M, K, s in cases])

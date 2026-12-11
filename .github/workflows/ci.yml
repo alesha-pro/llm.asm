@@ -130,9 +130,9 @@ jobs:
         run: make -C 06-zero-app-os smoke
 
   # The AVX1=1 and SSE2=1 fallback builds, which no other job builds: scan both binaries
-  # against the profile, check the Phase 1 CPU gate under qemu-user, then boot the OS under
-  # KVM on a CPU model without AVX2 (AVX1) or without AVX (SSE2). One job per ISA, because
-  # every build mode shares build/.
+  # against the profile, check the Phase 1 CPU gate under qemu-user, run the Q4_0 kernel
+  # tests, then boot the OS with Q8_0 and Q4_0 under KVM on a CPU model without AVX2 (AVX1)
+  # or without AVX (SSE2). One job per ISA, because every build mode shares build/.
   isa:
     name: ${{ matrix.isa }}=1 build (isa-check, CPU gate, boot on ${{ matrix.cpu }})
     runs-on: ubuntu-latest
@@ -149,6 +149,7 @@ jobs:
       ISA: ${{ matrix.isa }}
       CPU: ${{ matrix.cpu }}
       MODEL: models/qwen3-0.6b-q8_0.asmbin
+      MODEL_Q4: models/qwen3-0.6b-q4_0.asmbin
     steps:
       - uses: actions/checkout@v7
 
@@ -169,6 +170,9 @@ jobs:
           command -v qemu-x86_64   # test_cpu_check.py skips without it
           python3 scripts/test_cpu_check.py build/asm-llm
 
+      - name: Q4_0 matmul and dequantization vs NumPy
+        run: make test-q4 "$ISA=1"
+
       - name: Enable KVM
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
@@ -177,19 +181,30 @@ jobs:
           sudo udevadm trigger --name-match=kvm
           grep -m1 'model name' /proc/cpuinfo
 
-      - name: Restore converted model cache
-        id: model-cache
+      # same keys as the 0.6b q8_0 / q4_0 smoke jobs
+      - name: Restore Q8_0 model
+        id: cache-q8
         uses: actions/cache@v6
         with:
           path: ${{ env.MODEL }}
-          # same key as the 0.6b q8_0 smoke job
           key: asmbin-0.6b-q8_0-${{ hashFiles('scripts/ci_fetch_model.sh', 'scripts/export_weights.py', 'scripts/merge_safetensors.py', 'scripts/imatrix/*.npz') }}
 
-      - name: Fetch Qwen3 from Hugging Face and convert to .asmbin
-        if: steps.model-cache.outputs.cache-hit != 'true'
+      - name: Restore Q4_0 model
+        id: cache-q4
+        uses: actions/cache@v6
+        with:
+          path: ${{ env.MODEL_Q4 }}
+          key: asmbin-0.6b-q4_0-${{ hashFiles('scripts/ci_fetch_model.sh', 'scripts/export_weights.py', 'scripts/merge_safetensors.py', 'scripts/imatrix/*.npz') }}
+
+      - name: Fetch and convert whatever the cache did not have
+        if: steps.cache-q8.outputs.cache-hit != 'true' || steps.cache-q4.outputs.cache-hit != 'true'
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
-        run: scripts/ci_fetch_model.sh 0.6b q8_0
+        run: |
+          q=()
+          [[ -f $MODEL ]] || q+=(q8_0)
+          [[ -f $MODEL_Q4 ]] || q+=(q4_0)
+          scripts/ci_fetch_model.sh 0.6b "${q[@]}"
 
       - name: Generation test on ${{ matrix.cpu }} (8 tokens)
         run: |
@@ -198,6 +213,13 @@ jobs:
             --model "$MODEL" --expect-model Qwen3-0.6B --expect-quant Q8_0 \
             --expect-isa "$ISA" --expect-text assist --max-tokens 8 --min-decode-toks 1.0 \
             --log "build/ci-logs/gen-$ISA-$CPU.log"
+
+      - name: Q4_0 generation test on ${{ matrix.cpu }} (8 tokens)
+        run: |
+          python3 scripts/test_qemu_boot.py gen --accel kvm --cpu "$CPU" \
+            --model "$MODEL_Q4" --expect-model Qwen3-0.6B --expect-quant Q4_0 \
+            --expect-isa "$ISA" --sane-reply --max-tokens 8 --min-decode-toks 1.0 \
+            --log "build/ci-logs/gen-q4_0-$ISA-$CPU.log"
 
       - name: Upload serial logs
         if: always()

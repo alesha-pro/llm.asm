@@ -67,8 +67,9 @@ FAST_Q8 ?= 1
 AVX1    ?= 0
 # SSE2=1: x86-64 BASELINE build of Phase 1 (`make inference`) and the bare-metal OS
 # (`make os`): no AVX/AVX2/FMA/F16C/SSSE3 at all, so it runs on any x86-64 CPU (Core 2,
-# Athlon 64/Phenom, ...). Implies FAST_Q8=1 and uses shared/matmul_sse2.asm. Q8_0 only;
-# test-math / the Q4 tests (AVX2 harnesses) and Phase 3 (train) have no SSE2 build:
+# Athlon 64/Phenom, ...). Implies FAST_Q8=1 and uses shared/matmul_sse2.asm. Q8_0 and
+# Q4_0 (`make test-q4 SSE2=1`); test-math / test-q8r (AVX2 harnesses) and Phase 3 (train)
+# have no SSE2 build:
 #   make BUILD=build-sse2 SSE2=1 inference os
 SSE2    ?= 0
 ifeq ($(SSE2),1)
@@ -255,11 +256,10 @@ $(TEST_Q4): $(TEST_Q4_OBJS) | q4-build-guard
 
 .PHONY: q4-build-guard
 q4-build-guard:
-	@test "$(SSE2)" != 1 || { echo "test-q4 has no SSE2 build" >&2; exit 2; }
 	@test "$(FAST_Q8)" = 1 || { echo "test-q4 requires FAST_Q8=1" >&2; exit 2; }
 
 test-q4: q4-build-guard $(TEST_Q4)
-	python3 scripts/test_q4.py --bin $(TEST_Q4) $(if $(filter 1,$(AVX1)),--avx1)
+	python3 scripts/test_q4.py --bin $(TEST_Q4) $(if $(filter 1,$(AVX1)),--avx1) $(if $(filter 1,$(SSE2)),--sse2)
 
 # Batched Q8_0 matmul vs the 1-token kernel at 15/16/17 rows x tokens
 # (q8r_vnni_range's tile edges on AVX-512 VNNI CPUs, AVX2 elsewhere)

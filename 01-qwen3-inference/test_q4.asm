@@ -9,6 +9,7 @@
 ; stdout: M f32 out (one call, rows 0..M)
 ;         M f32 out (two calls: rows 0..split, split..M)
 ;         K/32 f32 activation scales, K/32 f32 xsum (AVX2 only), K int8 activation codes
+;         (SSE2: rebuilt from the int16 even / odd split of q8_xw)
 ;         M*K f32 dequantized rows (Q4_0 only)
 ; Limits: K <= 16384, M*K <= 2^22.
 ; ============================================================================
@@ -18,6 +19,9 @@ default rel
 
 %include "constants.inc"
 %include "isa.inc"
+%ifndef SSE2
+%define SSE2 0
+%endif
 
 %define MAX_ELEMS (1 << 22)
 
@@ -28,9 +32,13 @@ extern matmul_set_fp16
 extern matmul_set_wq4
 extern matmul_q8_0_range
 extern dequant_row_q4_0
+%if SSE2
+extern q8_xw_ptr
+%else
 extern q8_xq_ptr
+%endif
 extern q8_xs_ptr
-%if !AVX1
+%if !AVX1 && !SSE2
 extern q8_xsum_ptr
 %endif
 
@@ -68,7 +76,7 @@ _start:
     lea     rdi, [rel hdr]
     mov     esi, 32
     call    read_all
-%if AVX1
+%if AVX1 || SSE2
     cmp     qword [rel hdr + 24], 1
     je      .format_ok
     mov     edi, 2
@@ -161,15 +169,48 @@ _start:
     mov     rdx, r13
     shr     rdx, 3                      ; K/32 * 4
     call    sys_write_all
-%if !AVX1
+%if !AVX1 && !SSE2
     mov     edi, 1
     mov     rsi, [rel q8_xsum_ptr]
     mov     rdx, r13
     shr     rdx, 3
     call    sys_write_all
 %endif
+%if SSE2
+    ; q8_xw block b (64 bytes): int16 [even 0..15][odd 0..15][even 16..31][odd 16..31]
+    mov     rsi, [rel q8_xw_ptr]
+    lea     rdi, [rel xqbuf]
+    xor     ecx, ecx                    ; element i
+.xq:
+    cmp     rcx, r13
+    jae     .xq_done
+    mov     rax, rcx
+    and     eax, 31                     ; j = i % 32
+    mov     edx, eax
+    and     edx, 1
+    shl     edx, 4                      ; odd: +16 bytes
+    cmp     eax, 16
+    jb      .xq_lo
+    add     edx, 32                     ; elements 16..31: +32 bytes
+.xq_lo:
+    and     eax, 15
+    shr     eax, 1                      ; word within the 8-word vector
+    lea     rdx, [rdx + rax*2]
+    mov     rax, rcx
+    shr     rax, 5
+    shl     rax, 6                      ; block * 64
+    add     rdx, rax
+    mov     ax, [rsi + rdx]
+    mov     [rdi + rcx], al
+    inc     rcx
+    jmp     .xq
+.xq_done:
+    mov     edi, 1
+    lea     rsi, [rel xqbuf]
+%else
     mov     edi, 1
     mov     rsi, [rel q8_xq_ptr]
+%endif
     mov     rdx, r13
     call    sys_write_all
     cmp     qword [rel hdr + 24], 1
@@ -197,3 +238,6 @@ alignb 64
 wbuf:   resb (MAX_ELEMS / 16) * 9
 alignb 64
 dqbuf:  resd MAX_ELEMS
+%if SSE2
+xqbuf:  resb 16384
+%endif
