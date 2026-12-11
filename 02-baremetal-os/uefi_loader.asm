@@ -448,7 +448,7 @@ cleanup_allocations:
     mov     qword [rel g_kernel_file], 0
     call    [rcx + FILE_CLOSE]
 
-.close_chunks:
+.close_chunks_start:
     ; Close all model chunk handles, including partially enumerated sets.
     lea     rsi, [rel g_chunk_handle]
     xor     ebx, ebx
