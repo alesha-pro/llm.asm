@@ -441,6 +441,14 @@ cleanup_allocations:
     push    rsi
     sub     rsp, 0x20
 
+    ; Close an in-progress kernel file read, if validation failed early.
+    mov     rcx, [rel g_kernel_file]
+    test    rcx, rcx
+    jz      .close_chunks
+    mov     qword [rel g_kernel_file], 0
+    call    [rcx + FILE_CLOSE]
+
+.close_chunks:
     ; Close all model chunk handles, including partially enumerated sets.
     lea     rsi, [rel g_chunk_handle]
     xor     ebx, ebx
@@ -629,6 +637,7 @@ load_kernel:
     DIE     s_e_kernel_open
 .opened:
     mov     r12, rax
+    mov     [rel g_kernel_file], r12
     mov     rcx, r12
     call    file_size
     mov     r13, rax
@@ -652,6 +661,7 @@ load_kernel:
     DIE_IF_ERR s_e_kernel_read
     mov     rcx, r12
     call    [r12 + FILE_CLOSE]
+    mov     qword [rel g_kernel_file], 0
 
     mov     rsi, [rel g_kbuf]
     cmp     dword [rsi], 0x464C457F     ; "\x7FELF"
@@ -1716,6 +1726,7 @@ g_model_allocated:  dd 0
 g_kbuf_allocated:   dd 0
 g_last_status:      dq 0
 g_tmp_handle:       dq 0
+g_kernel_file:      dq 0
 g_tmp_u64:          dq 0
 g_tmp_addr:         dq 0
 g_kbuf:             dq 0
