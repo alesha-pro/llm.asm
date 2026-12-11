@@ -149,7 +149,7 @@ Use `--raw` for a preformatted prompt, `--think` to leave reasoning enabled, and
 
 ### Host CPUs without AVX
 
-The host code uses AVX2 and F16C by default. `make SSE2=1` builds it for the x86-64 baseline instead, for older hosts such as Westmere-EP Xeons. The GPU kernels are unchanged, and the weights it stages for the GPU are byte-identical to the default build's.
+The host code uses AVX2 and F16C by default. `make SSE2=1` builds it for the x86-64 baseline instead, for older hosts such as Westmere-EP Xeons. The GPU kernels are unchanged, and the weights it stages for the GPU are byte-identical to the default build's. So far the SSE2 build has been run only under emulation (qemu-user with a Westmere CPU model), not on a physical pre-AVX host with a GPU.
 
 ```bash
 make verify-sse2          # build with SSE2=1; fail on any instruction newer than SSE2
