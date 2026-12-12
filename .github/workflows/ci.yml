@@ -348,6 +348,9 @@ jobs:
       - name: Build the OS kernel with the token log over the network (TLOG=1 NET=1)
         run: make os TLOG=1 NET=1
 
+      - name: Build the network test image (make nettest)
+        run: make nettest
+
       - name: Enable KVM
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \

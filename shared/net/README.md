@@ -86,6 +86,10 @@ chunk against the total) and the transfer id comparison (seeds whose reply carri
 behind them, so removing one alone changes nothing a test can see.
 The drivers' descriptor handling is only read, not fuzzed.
 
+## nettest
+
+`make nettest` builds a boot image that only tests the network (no model): [nettest/README.md](nettest/README.md). It links the drivers in `NET_DRIVERS`, so it follows the tree as drivers are added.
+
 ## Testing without hardware
 
 QEMU models virtio-net (`virtio-net-pci`, and other PCI cards, with

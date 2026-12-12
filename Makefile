@@ -232,7 +232,7 @@ TRAIN_OBJS := \
 	$(TRAIN_BUILD)/tui.o \
 	$(TRAIN_BUILD)/main.o
 
-.PHONY: fuzz-net fuzz-net-run all inference test-math test-q4 test-q8r check os os-qwen35 os-check os-iso os-iso-dual os-run isa-check train train-check check-all export-check qwen3-8b-check pretok-check long-prompt-check bpe-check clean
+.PHONY: fuzz-net fuzz-net-run all inference test-math test-q4 test-q8r check os os-qwen35 os-check os-iso os-iso-dual os-run isa-check train train-check check-all export-check qwen3-8b-check pretok-check long-prompt-check bpe-check nettest clean
 
 all: inference $(TEST) os train
 
@@ -504,6 +504,51 @@ fuzz-net: $(NETFUZZ_SO)
 # A failing input is saved in build/netfuzz/.
 fuzz-net-run: $(NETFUZZ_SO)
 	NETFUZZ_SO=$(NETFUZZ_SO) python3 $(NETFUZZ_DIR)/fuzz_net.py run --seconds $(FUZZ_SECONDS) --dir $(BUILD)/netfuzz $(NETFUZZ_DIR)/corpus/*
+
+# nettest: a boot image that only tests the network (no model), shared/net/nettest/.
+# nettest.elf draws on the screen; nettest-serial.elf also writes to COM1 (QEMU -kernel).
+# It links the drivers listed in NET_DRIVERS, so a driver that is not in the tree is simply
+# not in the image; the r8169 and USB Ethernet detail lines are built only with those drivers.
+NT_DIR   := $(SHARED_DIR)/net/nettest
+NT_BUILD := $(BUILD)/nettest
+NT_USB   := $(filter usb_ecm,$(NET_DRIVERS))
+NT_MODS  := $(addprefix $(NT_BUILD)/,pci.o $(addsuffix .o,$(NET_CORE) $(NET_DRIVERS)))
+NT_FLAGS := $(if $(filter r8169,$(NET_DRIVERS)),-DNT_R8169) $(if $(NT_USB),-DNT_USB)
+ifneq ($(NT_USB),)
+NT_MODS  += $(addprefix $(NT_BUILD)/,xhci_drivers_net.o xhci.o usb2ps2.o)
+endif
+NT_AS     = $(NASM) -f elf64 -DBARE_METAL -I$(SHARED_DIR)/usb/ $< -o $@
+NT_DEPS  := $(wildcard $(SHARED_DIR)/usb/xhci.inc)
+
+nettest: $(BUILD)/nettest.elf $(BUILD)/nettest-serial.elf
+
+$(NT_BUILD):
+	mkdir -p $@
+
+$(NT_BUILD)/video.o: $(NT_DIR)/nettest.asm $(P2_DIR)/font8x8.inc | $(NT_BUILD)
+	$(NASM) -f elf64 $(NT_FLAGS) -I$(P2_DIR)/ $< -o $@
+
+$(NT_BUILD)/serial.o: $(NT_DIR)/nettest.asm $(P2_DIR)/font8x8.inc | $(NT_BUILD)
+	$(NASM) -f elf64 -DNOVIDEO $(NT_FLAGS) -I$(P2_DIR)/ $< -o $@
+
+$(NT_BUILD)/%.o: $(SHARED_DIR)/net/%.asm $(NT_DEPS) | $(NT_BUILD)
+	$(NT_AS)
+
+$(NT_BUILD)/pci.o: $(SHARED_DIR)/pci/pci.asm | $(NT_BUILD)
+	$(NT_AS)
+
+$(NT_BUILD)/%.o: $(SHARED_DIR)/net/drivers/%.asm $(NT_DEPS) | $(NT_BUILD)
+	$(NT_AS)
+
+$(NT_BUILD)/%.o: $(SHARED_DIR)/usb/%.asm $(NT_DEPS) | $(NT_BUILD)
+	$(NT_AS)
+
+# linked as ELF64, then rewritten as the ELF32 that Multiboot 1 loaders take
+$(BUILD)/nettest.elf: $(NT_BUILD)/video.o $(NT_MODS) $(NT_DIR)/linker.ld
+$(BUILD)/nettest-serial.elf: $(NT_BUILD)/serial.o $(NT_MODS) $(NT_DIR)/linker.ld
+$(BUILD)/nettest.elf $(BUILD)/nettest-serial.elf:
+	$(OS_LD) -m elf_x86_64 -T $(NT_DIR)/linker.ld -z max-page-size=0x1000 -z noexecstack $(filter %.o,$^) -o $@.elf64
+	$(OBJCOPY) -O elf32-i386 $@.elf64 $@
 
 clean:
 	rm -rf $(BUILD)
