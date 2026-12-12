@@ -80,6 +80,11 @@ device_init:
     mov esi,2|16                     ; 16 MiB BAR window, then VRAM-to-VRAM DMA
     call alloc_checked
     mov [stage],rax
+%ifdef BM_WEIGHT_PLACEMENT
+    call bm_weights_place               ; eax=1: weights placed (experts in host RAM)
+    test eax,eax
+    jnz .uploaded
+%endif
     mov rdi,[data_bytes]
     xor esi,esi
     call alloc_checked
@@ -103,6 +108,7 @@ device_init:
     add r13,r15
     sub r14,r15
     jnz .upload
+.uploaded:
     mov dword [grid_y],1
     mov dword [grid_z],1
     mov dword [k_block_x],32
