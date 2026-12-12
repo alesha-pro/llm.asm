@@ -43,8 +43,13 @@ ALIGN_ERR = b"error: Q1_0 layer offset and stride must be 64-byte aligned\n"
 RANGE_ERR = b"error: a tensor in the model header lies outside the file\n"
 
 
-def write_fixture(path, packed, tied):
+def write_fixture(path, packed, tied, heads=HEADS, kv_heads=KV_HEADS, head_dim=HEAD_DIM):
     rng = random.Random(849)
+    q_dim, kv_dim = heads * head_dim, kv_heads * head_dim
+    projections = (
+        (q_dim, DIM), (kv_dim, DIM), (kv_dim, DIM), (DIM, q_dim),
+        (HIDDEN, DIM), (HIDDEN, DIM), (DIM, HIDDEN),
+    )
     block_bytes = 18 if packed else 4 * 34
 
     with path.open("wb") as out:
@@ -98,8 +103,8 @@ def write_fixture(path, packed, tied):
         emb = matrix(VOCAB, DIM, 2**-7, sparse=True)
         layers = align()
         for _ in range(LAYERS):
-            norms(2 * DIM + 2 * HEAD_DIM)
-            for i, (m, k) in enumerate(PROJECTIONS):
+            norms(2 * DIM + 2 * head_dim)
+            for i, (m, k) in enumerate(projections):
                 before = out.tell()
                 start = matrix(m, k, 2**-10)
                 if i in (1, 2, 5):
@@ -115,7 +120,7 @@ def write_fixture(path, packed, tied):
         flags = QK_NORM | FP16 | (TIED if tied else 0) | (Q1 if packed else 0)
         out.write(struct.pack(
             "<4sIIIIIIIIIffIIIIQQQQQQQI4x", b"ASML", 4 if packed else 2,
-            DIM, HIDDEN, LAYERS, HEADS, KV_HEADS, HEAD_DIM, VOCAB, 256,
+            DIM, HIDDEN, LAYERS, heads, kv_heads, head_dim, VOCAB, 256,
             1e-6, 1e6, 151645, 151643, HT_SLOTS - 1, flags,
             tok, emb, layers, stride, final, size, head, 0,
         ))
@@ -269,6 +274,21 @@ def main():
                     expected = batched if mode == 3 else per_token
                     got = infer(fail_cmd, q8, threads[-1], logits, dump_all=False)
                     compare(f"{label}, forced allocation failure {mode}", got, expected)
+        # Odd GQA ratio (9 query heads / 3 KV heads) must take the generic
+        # per-head batched-attention fallback instead of the pair-blocked path.
+        odd_q1, odd_q8 = root / "odd-q1.asmbin", root / "odd-q8.asmbin"
+        write_fixture(odd_q1, packed=True, tied=True, heads=9, kv_heads=3, head_dim=128)
+        write_fixture(odd_q8, packed=False, tied=True, heads=9, kv_heads=3, head_dim=128)
+        for n in (9, 33, 129):
+            tokens = tuple((PROMPT[i % len(PROMPT)] + 19 * i) % VOCAB for i in range(n))
+            for label, model in (("odd-GQA Q8_0", odd_q8), ("odd-GQA Q1_0", odd_q1)):
+                batched = infer(cmd, model, threads[-1], logits, dump_all=False, tokens=tokens)
+                scalar = infer(cmd, model, threads[-1], logits, dump_all=False, no_batch=True, tokens=tokens)
+                compare(f"{label}, ratio 3, boundary {n}", batched, scalar)
+            compare(f"odd-GQA ratio 3, Q1/Q8 parity {n}",
+                    infer(cmd, odd_q1, threads[-1], logits, dump_all=False, tokens=tokens),
+                    infer(cmd, odd_q8, threads[-1], logits, dump_all=False, tokens=tokens))
+
         check_guards(cmd, q1)
         for binary in args.reject_bin:
             reject([*runner, binary.resolve()], q1, BUILD_ERR)
