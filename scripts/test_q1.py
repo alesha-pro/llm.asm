@@ -38,6 +38,7 @@ SIGNS = [bytes(1 if b & (1 << j) else 255 for j in range(8)) for b in range(256)
 FORMAT_ERR = b"error: invalid Q1_0 version, flags or Q4 mask (requires v4 with FP16 scales)\n"
 BUILD_ERR = b"error: Q1_0 requires the Linux AVX2 FAST_Q8=1 build\n"
 K_ERR = b"error: Q1_0 requires dim, hidden_dim and n_heads*head_dim to be multiples of 128\n"
+GQA_ERR = b"error: n_heads must be a multiple of n_kv_heads\n"
 ALIGN_ERR = b"error: Q1_0 layer offset and stride must be 64-byte aligned\n"
 RANGE_ERR = b"error: a tensor in the model header lies outside the file\n"
 
@@ -122,14 +123,14 @@ def write_fixture(path, packed, tied):
     return size
 
 
-def infer(cmd, model, threads, logits, dump_all):
+def infer(cmd, model, threads, logits, dump_all, no_batch=False):
     logits.unlink(missing_ok=True)
     flag = "--dump-all-logits" if dump_all else "--dump-logits"
-    p = subprocess.run(
-        [*cmd, "-m", model, "--tokens", ",".join(map(str, PROMPT)),
-         "-t", str(threads), "-n", str(N_GEN), "--print-tokens", flag, logits],
-        capture_output=True, timeout=120,
-    )
+    argv = [*cmd, "-m", model, "--tokens", ",".join(map(str, PROMPT)),
+            "-t", str(threads), "-n", str(N_GEN), "--print-tokens", flag, logits]
+    if no_batch:
+        argv.append("--no-batch")
+    p = subprocess.run(argv, capture_output=True, timeout=120)
     assert p.returncode == 0, (model, threads, p.returncode, p.stderr)
     assert f"threads={threads})".encode() in p.stderr, p.stderr
     tokens = re.search(rb"^GEN_TOKENS:([0-9,]+)$", p.stderr, flags=re.M)
@@ -178,6 +179,7 @@ def check_guards(cmd, model):
             *(("flags", flags | bit, FORMAT_ERR) for bit in (8, 16, 32, 128)),
             ("q4_mask", 1, FORMAT_ERR), ("q4_mask", 1 << 31, FORMAT_ERR),
             ("dim", DIM + 32, K_ERR), ("hidden_dim", HIDDEN + 32, K_ERR),
+            ("n_heads", HEADS - 1, GQA_ERR),
             ("n_heads", HEADS - KV_HEADS, K_ERR),
             ("off_layers", layers + 1, ALIGN_ERR), ("layer_stride", stride + 1, ALIGN_ERR),
             ("layer_stride", stride - 64, b"error: layer_stride is smaller than one layer's tensors\n"),
@@ -204,8 +206,12 @@ def main():
     ap.add_argument("--threads", default="1,3,7", help="comma-separated counts or 'all' (1..64)")
     ap.add_argument("--runner", default="", help="optional command prefix, e.g. qemu-x86_64 -cpu max")
     ap.add_argument("--reject-bin", type=Path, action="append", default=[], help="an unsupported build")
+    ap.add_argument("--batch-fail-bin", type=Path, action="append", default=[],
+                    help="test-only binary with TEST_BB_FAIL_ALLOC=1, 2 or 3 (in order)")
     ap.add_argument("--base-bin", type=Path, help="main's engine for the Q8_0 reference and Q1_0 rejection")
     args = ap.parse_args()
+    if args.batch_fail_bin and len(args.batch_fail_bin) != 3:
+        ap.error("pass exactly three --batch-fail-bin paths, in TEST_BB_FAIL_ALLOC=1,2,3 order")
     threads = list(range(1, 65)) if args.threads == "all" else list(map(int, args.threads.split(",")))
     if not all(1 <= t <= 64 for t in threads):
         ap.error("--threads must be in 1..64")
@@ -232,9 +238,23 @@ def main():
             for t in threads:
                 compare(f"{label}, {t}T", infer(cmd, q1, t, logits, dump_all=True), ref)
             last = (ref[0][-LOGIT_BYTES:], *ref[1:])
-            if tied:
-                compare(f"{label}, Q8 batched prefill", infer(cmd, q8, threads[-1], logits, dump_all=False), last)
-            compare(f"{label}, default prefill", infer(cmd, q1, threads[-1], logits, dump_all=False), last)
+            compare(f"{label}, Q8 batched prefill",
+                    infer(cmd, q8, threads[-1], logits, dump_all=False), last)
+            compare(f"{label}, Q8 --no-batch",
+                    infer(cmd, q8, threads[-1], logits, dump_all=False, no_batch=True), last)
+            compare(f"{label}, Q1_0 default prefill",
+                    infer(cmd, q1, threads[-1], logits, dump_all=False), last)
+            compare(f"{label}, Q1_0 --no-batch",
+                    infer(cmd, q1, threads[-1], logits, dump_all=False, no_batch=True), last)
+
+            if args.batch_fail_bin:
+                per_token = infer(cmd, q8, threads[-1], logits, dump_all=False, no_batch=True)
+                batched = infer(cmd, q8, threads[-1], logits, dump_all=False)
+                for mode, binary in enumerate(args.batch_fail_bin, 1):
+                    fail_cmd = [*runner, binary.resolve()]
+                    expected = batched if mode == 3 else per_token
+                    got = infer(fail_cmd, q8, threads[-1], logits, dump_all=False)
+                    compare(f"{label}, forced allocation failure {mode}", got, expected)
         check_guards(cmd, q1)
         for binary in args.reject_bin:
             reject([*runner, binary.resolve()], q1, BUILD_ERR)
