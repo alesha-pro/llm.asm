@@ -17,8 +17,9 @@ make -C 01-qwen3-inference/arm64 smoke
 ```
 
 The smoke test builds two small synthetic models in a temporary directory
-and checks 48 generated token IDs against recorded x86-64 results.
+and checks 56 generated token IDs against recorded x86-64 results.
 The original 32-wide heads cover a 40-token RMSNorm regression.
+A 257-token prompt checks the last usable KV position and one-token overflow.
 The second model uses Qwen3-0.6B's 16 query heads, 8 KV heads and
 128 values per head with a reduced embedding, MLP and layer count.
 Prompts of 32 and 65 tokens exercise prefill and subsequent decoding.
@@ -38,9 +39,10 @@ NumPy 2.5.5. The two commands above ran natively and reported
 ALL PURE-ASM MATH & SIMD KERNEL UNIT TESTS PASSED!
 PASS: short input, large angles, Q8 rounding and FP32/FP16 scale edges
 PASS prompt and generation bounds
+PASS exact context and one-token overflow
 PASS both EOS tokens
 PASS malformed headers, tensor ranges, context and truncated files
-PASS 6 prompts / 48 token IDs
+PASS 7 prompts / 56 token IDs
 ```
 
 `readelf -d 01-qwen3-inference/arm64/build/asm-llm` reported

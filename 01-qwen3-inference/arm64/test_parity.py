@@ -17,6 +17,7 @@ REFERENCE = {
     "0": [132502, 78881, 78881, 77219, 65799, 67888, 77219, 52031],
     "23,42,151935,7,9": [19850, 39906, 147983, 136155, 80821, 9203, 75346, 43952],
     ",".join(map(str, range(40))): [44364, 113223, 104104, 12523, 80071, 114607, 32937, 24807],
+    ",".join(map(str, range(257))): [125765, 46477, 99054, 54238, 26484, 94519, 128254, 149321],
 }
 
 HD128_REFERENCE = {
@@ -145,6 +146,20 @@ def check_bounds(arm, base, tmp):
     shutil.copyfile(base, model)
     with model.open("rb") as source:
         header = source.read(128)
+    # The final prediction needs no extra KV slot. Exercise the last
+    # valid position and reject one extra token before printing any IDs.
+    prompt = max(REFERENCE, key=lambda text: text.count(","))
+    expected = REFERENCE[prompt]
+    limit = prompt.count(",") + len(expected)
+    edit(model, 36, limit)
+    got = tokens(arm, model, prompt, len(expected))
+    if got != expected:
+        raise AssertionError(("exact context", limit, expected, got))
+    reject(arm, model, prompt, len(expected) + 1)
+    with model.open("r+b") as output:
+        output.write(header)
+    print("PASS exact context and one-token overflow")
+
     # Stop before either EOS, including when the first token was emitted.
     for field, index in ((48, 0), (52, 2)):
         expected = REFERENCE["1,2"]
@@ -163,12 +178,21 @@ def check_bounds(arm, base, tmp):
         reject(arm, model)
     with model.open("r+b") as output:
         output.write(header)
+    vocab = struct.unpack_from("<I", header, 32)[0]
+    # Both parameters must be positive and finite. Infinity is the exact
+    # boundary between valid positive encodings and non-finite values.
+    for field in (40, 44):
+        for bits in (0, 0x7f800000, 0x7fc00000, 0xbf800000):
+            edit(model, field, bits)
+            reject(arm, model)
+        with model.open("r+b") as output:
+            output.write(header)
     layers = struct.unpack_from("<Q", header, 80)[0]
     for offset, fmt, value in (
         (0, "I", 0), (4, "I", 4), (60, "I", 15), (60, "I", 6), (60, "I", 5),
         (8, "I", 0), (12, "I", 33), (16, "I", 256), (20, "I", 3), (24, "I", 0),
         (28, "I", 17), (32, "I", 32), (36, "I", 1), (64, "Q", 2**64 - 1),
-        (40, "I", 0), (44, "I", 0x7fc00000), (44, "I", 0xbf800000),
+        (48, "I", vocab), (52, "I", vocab),
         (72, "Q", 64), (80, "Q", 64), (96, "Q", 64),
         (72, "Q", 2**64 - 1), (80, "Q", layers + 1), (88, "Q", 64),
         (96, "Q", 2**64 - 1), (112, "Q", 128),
