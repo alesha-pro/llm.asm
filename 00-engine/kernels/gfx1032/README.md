@@ -79,6 +79,7 @@ No root is needed: `/dev/kfd` and `/dev/dri/renderD*` are world-accessible on Ar
 | `test_hello.asm` | M1 (GTT output) + M2 (VRAM output, GPU copy back) smoke test |
 | `test_gemv.asm` | `gemv_q8` exactness (all rows of 4096×2048) + lm_head-shape bandwidth |
 | `test_bw.asm` + `bw_kernel.inc` | Read bandwidth by placement: VRAM 219.7 GB/s, GTT/USERPTR 6.8 GB/s (PCIe 3.0 x8) |
+| `MEMORY_PLAN.md` | llama.cpp-style RAM/VRAM placement plan built on the measured numbers |
 
 ## Queue bring-up notes (learned the hard way)
 
@@ -96,7 +97,7 @@ No root is needed: `/dev/kfd` and `/dev/dri/renderD*` are world-accessible on Ar
 ## Limits and next steps
 
 - Greedy decoding only (`--temp 0`); the GPU top-k sampler is not ported yet.
-- Q8_0 weights only; `gemv_q4_k` is next.
+- Q8_0 weights only; `gemv_q4_k` is next, then MoE with experts on the CPU (see `MEMORY_PLAN.md`).
 - Prefill runs token by token; a batched GEMM would lift it well past 257 tok/s.
 - Attention uses one workgroup per head, so long contexts lose speed (155 tok/s at 712 tokens). Splitting over positions is the fix.
 - Bare-metal UEFI driver (PSP/SMU/MEC/SDMA firmware, GPUVM) behind `baremetal/hal/gpu_ops.inc`.
