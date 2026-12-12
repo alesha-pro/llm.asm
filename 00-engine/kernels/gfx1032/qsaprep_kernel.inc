@@ -4,7 +4,7 @@
 ;   grid 18 * 256: groups 0..15 q heads (q at qkv[h*512], gate follows), 16..17 kv heads.
 ;   kernarg +0 qkv (q|gate [16][512], k [2][256], v [2][256]), +8 q_norm, +16 k_norm,
 ;           +24 P (u32 pos at +4, cos[32] at +64, sin[32] at +192), +32 K cache, +40 V cache
-;           ([kvh][max_seq][256] f32), +48 q out [16][256], +56 u32 max_seq, +60 f32 eps
+;           ([kvh][max_seq][256] f16), +48 q out [16][256], +56 u32 max_seq, +60 f32 eps
 ; Generated from qsaprep_kernel.s by tools/s2inc.py; verify_isa.sh checks the bytes.
 
 AMD_KD amd_qsaprep_kd, amd_qsaprep_code, 64, 1088, RSRC1_GFX10(16), RSRC2_KARG_TGIDX
@@ -35,7 +35,7 @@ amd_qsaprep_code:
     S_WAITCNT   63, 7, 0                                       ; s_waitcnt lgkmcnt(0)
     S_SOP2      SOP2_MUL_I32, 23, 22, 18                       ; s_mul_i32 s23, s22, s18
     S_SOP2      SOP2_ADD_U32, 23, 23, 20                       ; s_add_u32 s23, s23, s20
-    S_SOP2      SOP2_LSHL_B32, 23, 23, IK(10)                  ; s_lshl_b32 s23, s23, 10
+    S_SOP2      SOP2_LSHL_B32, 23, 23, IK(9)                   ; s_lshl_b32 s23, s23, 9
     S_SOP2      SOP2_ADD_U32, 16, 12, 23                       ; s_add_u32 s16, s12, s23
     S_SOP2      SOP2_ADDC_U32, 17, 13, IK(0)                   ; s_addc_u32 s17, s13, 0
     S_SOP2      SOP2_ADD_U32, 14, 14, 23                       ; s_add_u32 s14, s14, s23
@@ -44,7 +44,9 @@ amd_qsaprep_code:
     dd          0x00000800
     G_LOADX     GLOBAL_LOAD_DWORD, 3, 3, 4, 0                  ; global_load_dword v3, v3, s[4:5]
     S_WAITCNT   0, 7, 63                                       ; s_waitcnt vmcnt(0)
-    G_STOREX    GLOBAL_STORE_DWORD, 1, 3, 14, 0                ; global_store_dword v1, v3, s[14:15]
+    V_VOP1      VOP1_CVT_F16_F32, 3, V(3)                      ; v_cvt_f16_f32_e32 v3, v3
+    V_VOP2      VOP2_LSHRREV_B32, 4, IK(1), 1                  ; v_lshrrev_b32_e32 v4, 1, v1
+    G_STOREX    GLOBAL_STORE_SHORT, 4, 3, 14, 0                ; global_store_short v4, v3, s[14:15]
 .go:
     G_LOADX     GLOBAL_LOAD_DWORD, 2, 1, 4, 0                  ; global_load_dword v2, v1, s[4:5]
     G_LOADX     GLOBAL_LOAD_DWORD, 3, 1, 6, 0                  ; global_load_dword v3, v1, s[6:7]
@@ -109,6 +111,13 @@ amd_qsaprep_code:
     V_VOP1      VOP1_MOV_B32, 2, V(10)                         ; v_mov_b32_e32 v2, v10
 .store:
     S_SOP1      SOP1_MOV_B32, R_EXEC_LO, 193                   ; s_mov_b32 exec_lo, -1
+    S_SOPC      SOPC_CMP_LT_U32, 2, IK(16)                     ; s_cmp_lt_u32 s2, 16
+    S_CBRANCH   SOPP_CBRANCH_SCC1, .q                          ; s_cbranch_scc1 .Lq
+    V_VOP1      VOP1_CVT_F16_F32, 2, V(2)                      ; v_cvt_f16_f32_e32 v2, v2
+    V_VOP2      VOP2_LSHRREV_B32, 4, IK(1), 1                  ; v_lshrrev_b32_e32 v4, 1, v1
+    G_STOREX    GLOBAL_STORE_SHORT, 4, 2, 16, 0                ; global_store_short v4, v2, s[16:17]
+    S_ENDPGM                                                   ; s_endpgm
+.q:
     G_STOREX    GLOBAL_STORE_DWORD, 1, 2, 16, 0                ; global_store_dword v1, v2, s[16:17]
     S_ENDPGM                                                   ; s_endpgm
 amd_qsaprep_code_end:

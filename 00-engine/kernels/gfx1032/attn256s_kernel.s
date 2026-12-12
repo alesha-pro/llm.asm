@@ -5,7 +5,7 @@
 // doc: f32) relative to its max, then max and sum. Groups past the count exit at once.
 // doc: attncomb: group h: combines the ceil(count / 128) parts, * sigmoid(gate),
 // doc: gate = qg[h * 512 + 256 + t].
-// doc: attn256s kernarg: +0 q [16][256], +8 K cache, +16 V cache ([kvh][max_seq][256]), +24 part,
+// doc: attn256s kernarg: +0 q [16][256], +8 K cache, +16 V cache ([kvh][max_seq][256] f16), +24 part,
 // doc:   +32 P, +40 u32 max_seq, +44 f32 scale, +48 qg, +56 cell list (same as attn256's).
 // doc: attncomb kernarg: +0 part, +8 out [16][256], +16 qg, +24 cell list
   s_load_dwordx8 s[4:11], s[0:1], 0x0
@@ -24,7 +24,7 @@
   s_mul_i32 s33, s31, 128
   s_lshr_b32 s20, s30, 3
   s_mul_i32 s20, s20, s14
-  s_lshl_b32 s20, s20, 10
+  s_lshl_b32 s20, s20, 9
   s_add_u32 s6, s6, s20
   s_addc_u32 s7, s7, 0
   s_add_u32 s8, s8, s20
@@ -43,6 +43,8 @@
   s_waitcnt lgkmcnt(0)
   s_barrier
   v_lshlrev_b32 v4, 5, v2
+  v_lshlrev_b32 v9, 4, v2
+  v_lshrrev_b32 v70, 1, v1
   ds_read_b128 v[20:23], v4
   ds_read_b128 v[24:27], v4 offset:16
   s_waitcnt lgkmcnt(0)
@@ -58,32 +60,76 @@
   s_add_u32 s24, s22, 0
   s_cmp_lt_u32 s24, s34
   s_cselect_b32 s40, s40, 0
-  s_lshl_b32 s40, s40, 10
+  s_lshl_b32 s40, s40, 9
   s_add_u32 s24, s22, 1
   s_cmp_lt_u32 s24, s34
   s_cselect_b32 s41, s41, 0
-  s_lshl_b32 s41, s41, 10
+  s_lshl_b32 s41, s41, 9
   s_add_u32 s24, s22, 2
   s_cmp_lt_u32 s24, s34
   s_cselect_b32 s42, s42, 0
-  s_lshl_b32 s42, s42, 10
+  s_lshl_b32 s42, s42, 9
   s_add_u32 s24, s22, 3
   s_cmp_lt_u32 s24, s34
   s_cselect_b32 s43, s43, 0
-  s_lshl_b32 s43, s43, 10
-  v_add_nc_u32 v5, s40, v4
-  global_load_dwordx4 v[28:31], v5, s[6:7]
-  global_load_dwordx4 v[32:35], v5, s[6:7] offset:16
-  v_add_nc_u32 v5, s41, v4
-  global_load_dwordx4 v[36:39], v5, s[6:7]
-  global_load_dwordx4 v[40:43], v5, s[6:7] offset:16
-  v_add_nc_u32 v5, s42, v4
-  global_load_dwordx4 v[44:47], v5, s[6:7]
-  global_load_dwordx4 v[48:51], v5, s[6:7] offset:16
-  v_add_nc_u32 v5, s43, v4
-  global_load_dwordx4 v[52:55], v5, s[6:7]
-  global_load_dwordx4 v[56:59], v5, s[6:7] offset:16
+  s_lshl_b32 s43, s43, 9
+  v_add_nc_u32 v5, s40, v9
+  global_load_dwordx4 v[32:35], v5, s[6:7]
+  v_add_nc_u32 v5, s41, v9
+  global_load_dwordx4 v[40:43], v5, s[6:7]
+  v_add_nc_u32 v5, s42, v9
+  global_load_dwordx4 v[48:51], v5, s[6:7]
+  v_add_nc_u32 v5, s43, v9
+  global_load_dwordx4 v[56:59], v5, s[6:7]
   s_waitcnt vmcnt(0)
+  v_cvt_f32_f16 v28, v32
+  v_lshrrev_b32 v29, 16, v32
+  v_cvt_f32_f16 v29, v29
+  v_cvt_f32_f16 v30, v33
+  v_lshrrev_b32 v31, 16, v33
+  v_cvt_f32_f16 v31, v31
+  v_cvt_f32_f16 v32, v34
+  v_lshrrev_b32 v33, 16, v34
+  v_cvt_f32_f16 v33, v33
+  v_cvt_f32_f16 v34, v35
+  v_lshrrev_b32 v35, 16, v35
+  v_cvt_f32_f16 v35, v35
+  v_cvt_f32_f16 v36, v40
+  v_lshrrev_b32 v37, 16, v40
+  v_cvt_f32_f16 v37, v37
+  v_cvt_f32_f16 v38, v41
+  v_lshrrev_b32 v39, 16, v41
+  v_cvt_f32_f16 v39, v39
+  v_cvt_f32_f16 v40, v42
+  v_lshrrev_b32 v41, 16, v42
+  v_cvt_f32_f16 v41, v41
+  v_cvt_f32_f16 v42, v43
+  v_lshrrev_b32 v43, 16, v43
+  v_cvt_f32_f16 v43, v43
+  v_cvt_f32_f16 v44, v48
+  v_lshrrev_b32 v45, 16, v48
+  v_cvt_f32_f16 v45, v45
+  v_cvt_f32_f16 v46, v49
+  v_lshrrev_b32 v47, 16, v49
+  v_cvt_f32_f16 v47, v47
+  v_cvt_f32_f16 v48, v50
+  v_lshrrev_b32 v49, 16, v50
+  v_cvt_f32_f16 v49, v49
+  v_cvt_f32_f16 v50, v51
+  v_lshrrev_b32 v51, 16, v51
+  v_cvt_f32_f16 v51, v51
+  v_cvt_f32_f16 v52, v56
+  v_lshrrev_b32 v53, 16, v56
+  v_cvt_f32_f16 v53, v53
+  v_cvt_f32_f16 v54, v57
+  v_lshrrev_b32 v55, 16, v57
+  v_cvt_f32_f16 v55, v55
+  v_cvt_f32_f16 v56, v58
+  v_lshrrev_b32 v57, 16, v58
+  v_cvt_f32_f16 v57, v57
+  v_cvt_f32_f16 v58, v59
+  v_lshrrev_b32 v59, 16, v59
+  v_cvt_f32_f16 v59, v59
   v_mul_f32 v60, v28, v20
   v_fmac_f32 v60, v29, v21
   v_fmac_f32 v60, v30, v22
@@ -274,52 +320,60 @@
   s_add_u32 s24, s22, 0
   s_cmp_lt_u32 s24, s34
   s_cselect_b32 s40, s40, 0
-  s_lshl_b32 s40, s40, 10
+  s_lshl_b32 s40, s40, 9
   s_add_u32 s24, s22, 1
   s_cmp_lt_u32 s24, s34
   s_cselect_b32 s41, s41, 0
-  s_lshl_b32 s41, s41, 10
+  s_lshl_b32 s41, s41, 9
   s_add_u32 s24, s22, 2
   s_cmp_lt_u32 s24, s34
   s_cselect_b32 s42, s42, 0
-  s_lshl_b32 s42, s42, 10
+  s_lshl_b32 s42, s42, 9
   s_add_u32 s24, s22, 3
   s_cmp_lt_u32 s24, s34
   s_cselect_b32 s43, s43, 0
-  s_lshl_b32 s43, s43, 10
+  s_lshl_b32 s43, s43, 9
   s_add_u32 s24, s22, 4
   s_cmp_lt_u32 s24, s34
   s_cselect_b32 s44, s44, 0
-  s_lshl_b32 s44, s44, 10
+  s_lshl_b32 s44, s44, 9
   s_add_u32 s24, s22, 5
   s_cmp_lt_u32 s24, s34
   s_cselect_b32 s45, s45, 0
-  s_lshl_b32 s45, s45, 10
+  s_lshl_b32 s45, s45, 9
   s_add_u32 s24, s22, 6
   s_cmp_lt_u32 s24, s34
   s_cselect_b32 s46, s46, 0
-  s_lshl_b32 s46, s46, 10
+  s_lshl_b32 s46, s46, 9
   s_add_u32 s24, s22, 7
   s_cmp_lt_u32 s24, s34
   s_cselect_b32 s47, s47, 0
-  s_lshl_b32 s47, s47, 10
-  v_add_nc_u32 v30, s40, v1
-  global_load_dword v40, v30, s[8:9]
-  v_add_nc_u32 v31, s41, v1
-  global_load_dword v41, v31, s[8:9]
-  v_add_nc_u32 v32, s42, v1
-  global_load_dword v42, v32, s[8:9]
-  v_add_nc_u32 v33, s43, v1
-  global_load_dword v43, v33, s[8:9]
-  v_add_nc_u32 v34, s44, v1
-  global_load_dword v44, v34, s[8:9]
-  v_add_nc_u32 v35, s45, v1
-  global_load_dword v45, v35, s[8:9]
-  v_add_nc_u32 v36, s46, v1
-  global_load_dword v46, v36, s[8:9]
-  v_add_nc_u32 v37, s47, v1
-  global_load_dword v47, v37, s[8:9]
+  s_lshl_b32 s47, s47, 9
+  v_add_nc_u32 v30, s40, v70
+  global_load_ushort v40, v30, s[8:9]
+  v_add_nc_u32 v31, s41, v70
+  global_load_ushort v41, v31, s[8:9]
+  v_add_nc_u32 v32, s42, v70
+  global_load_ushort v42, v32, s[8:9]
+  v_add_nc_u32 v33, s43, v70
+  global_load_ushort v43, v33, s[8:9]
+  v_add_nc_u32 v34, s44, v70
+  global_load_ushort v44, v34, s[8:9]
+  v_add_nc_u32 v35, s45, v70
+  global_load_ushort v45, v35, s[8:9]
+  v_add_nc_u32 v36, s46, v70
+  global_load_ushort v46, v36, s[8:9]
+  v_add_nc_u32 v37, s47, v70
+  global_load_ushort v47, v37, s[8:9]
   s_waitcnt vmcnt(0)
+  v_cvt_f32_f16 v40, v40
+  v_cvt_f32_f16 v41, v41
+  v_cvt_f32_f16 v42, v42
+  v_cvt_f32_f16 v43, v43
+  v_cvt_f32_f16 v44, v44
+  v_cvt_f32_f16 v45, v45
+  v_cvt_f32_f16 v46, v46
+  v_cvt_f32_f16 v47, v47
   v_fmac_f32 v6, v50, v40
   v_fmac_f32 v6, v51, v41
   v_fmac_f32 v6, v52, v42

@@ -4,7 +4,7 @@
 // doc: grid 18 * 256: groups 0..15 q heads (q at qkv[h*512], gate follows), 16..17 kv heads.
 // doc: kernarg +0 qkv (q|gate [16][512], k [2][256], v [2][256]), +8 q_norm, +16 k_norm,
 // doc:         +24 P (u32 pos at +4, cos[32] at +64, sin[32] at +192), +32 K cache, +40 V cache
-// doc:         ([kvh][max_seq][256] f32), +48 q out [16][256], +56 u32 max_seq, +60 f32 eps
+// doc:         ([kvh][max_seq][256] f16), +48 q out [16][256], +56 u32 max_seq, +60 f32 eps
   s_load_dwordx8 s[4:11], s[0:1], 0x0
   s_load_dwordx8 s[12:19], s[0:1], 0x20
   v_lshlrev_b32 v1, 2, v0
@@ -30,7 +30,7 @@
   s_waitcnt lgkmcnt(0)
   s_mul_i32 s23, s22, s18
   s_add_u32 s23, s23, s20
-  s_lshl_b32 s23, s23, 10
+  s_lshl_b32 s23, s23, 9
   s_add_u32 s16, s12, s23
   s_addc_u32 s17, s13, 0
   s_add_u32 s14, s14, s23
@@ -38,7 +38,9 @@
   v_add_nc_u32 v3, 0x800, v1
   global_load_dword v3, v3, s[4:5]
   s_waitcnt vmcnt(0)
-  global_store_dword v1, v3, s[14:15]
+  v_cvt_f16_f32 v3, v3
+  v_lshrrev_b32 v4, 1, v1
+  global_store_short v4, v3, s[14:15]
 .Lgo:
   global_load_dword v2, v1, s[4:5]
   global_load_dword v3, v1, s[6:7]
@@ -100,5 +102,12 @@
   v_mov_b32 v2, v10
 .Lstore:
   s_mov_b32 exec_lo, -1
+  s_cmp_lt_u32 s2, 16
+  s_cbranch_scc1 .Lq
+  v_cvt_f16_f32 v2, v2
+  v_lshrrev_b32 v4, 1, v1
+  global_store_short v4, v2, s[16:17]
+  s_endpgm
+.Lq:
   global_store_dword v1, v2, s[16:17]
   s_endpgm

@@ -5,7 +5,7 @@
 ;   pooled: mean of the 4 raw keys, RMSNorm (k_norm), RoPE at pos - 3 -> pooled[pos / 4].
 ;   kernarg +0 qk in (q [4][128] | k [128] at +2048), +8 q_norm, +16 k_norm,
 ;           +24 P (u32 pos at +4, cos/sin at +64/+192, of pos - 3 at +320/+448),
-;           +32 raw key cache [max_seq][128], +40 pooled keys [max_seq / 4][128],
+;           +32 raw key ring [4][128] (cell pos at pos % 4), +40 pooled keys [max_seq / 4][128],
 ;           +48 q out [4][128], +56 f32 eps
 ; Generated from qsaidx_kernel.s by tools/s2inc.py; verify_isa.sh checks the bytes.
 
@@ -34,7 +34,8 @@ amd_qsaidx_code:
     S_SOP2      SOP2_ADDC_U32, 5, 5, IK(0)                     ; s_addc_u32 s5, s5, 0
     G_LOADX     GLOBAL_LOAD_DWORD, 2, 1, 4, 0                  ; global_load_dword v2, v1, s[4:5]
     S_WAITCNT   63, 7, 0                                       ; s_waitcnt lgkmcnt(0)
-    S_SOP2      SOP2_LSHL_B32, 21, 20, IK(9)                   ; s_lshl_b32 s21, s20, 9
+    S_SOP2      SOP2_AND_B32, 21, 20, IK(3)                    ; s_and_b32 s21, s20, 3
+    S_SOP2      SOP2_LSHL_B32, 21, 21, IK(9)                   ; s_lshl_b32 s21, s21, 9
     S_SOP2      SOP2_ADD_U32, 22, 12, 21                       ; s_add_u32 s22, s12, s21
     S_SOP2      SOP2_ADDC_U32, 23, 13, IK(0)                   ; s_addc_u32 s23, s13, 0
     S_WAITCNT   0, 7, 63                                       ; s_waitcnt vmcnt(0)

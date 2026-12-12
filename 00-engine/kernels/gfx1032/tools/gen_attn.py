@@ -7,7 +7,7 @@ follow). Writes part[h * 17 + split] (1040 bytes): unnormalised softmax(q K^T sc
 f32) relative to its max, then max and sum. Groups past the count exit at once.
 attncomb: group h: combines the ceil(count / 128) parts, * sigmoid(gate),
 gate = qg[h * 512 + 256 + t].
-attn256s kernarg: +0 q [16][256], +8 K cache, +16 V cache ([kvh][max_seq][256]), +24 part,
+attn256s kernarg: +0 q [16][256], +8 K cache, +16 V cache ([kvh][max_seq][256] f16), +24 part,
   +32 P, +40 u32 max_seq, +44 f32 scale, +48 qg, +56 cell list (same as attn256's).
 attncomb kernarg: +0 part, +8 out [16][256], +16 qg, +24 cell list
 """
@@ -44,7 +44,7 @@ def split():
     e(f"  s_mul_i32 s33, s31, {CH}")             # start
     e("  s_lshr_b32 s20, s30, 3")
     e("  s_mul_i32 s20, s20, s14")
-    e("  s_lshl_b32 s20, s20, 10")
+    e("  s_lshl_b32 s20, s20, 9")                # f16 cache rows: 512 bytes
     e("  s_add_u32 s6, s6, s20")
     e("  s_addc_u32 s7, s7, 0")
     e("  s_add_u32 s8, s8, s20")
@@ -63,6 +63,8 @@ def split():
     e("  s_waitcnt lgkmcnt(0)")
     e("  s_barrier")
     e("  v_lshlrev_b32 v4, 5, v2")
+    e("  v_lshlrev_b32 v9, 4, v2")              # lane's 8 halves of a K row
+    e("  v_lshrrev_b32 v70, 1, v1")             # 2 t: V half of this thread
     e("  ds_read_b128 v[20:23], v4")
     e("  ds_read_b128 v[24:27], v4 offset:16")
     e("  s_waitcnt lgkmcnt(0)")
@@ -79,12 +81,17 @@ def split():
         e(f"  s_add_u32 s24, s22, {u}")
         e("  s_cmp_lt_u32 s24, s34")
         e(f"  s_cselect_b32 s{40 + u}, s{40 + u}, 0")
-        e(f"  s_lshl_b32 s{40 + u}, s{40 + u}, 10")
+        e(f"  s_lshl_b32 s{40 + u}, s{40 + u}, 9")
     for u in range(4):
-        e(f"  v_add_nc_u32 v5, s{40 + u}, v4")
-        e(f"  global_load_dwordx4 v[{28 + 8 * u}:{31 + 8 * u}], v5, s[6:7]")
-        e(f"  global_load_dwordx4 v[{32 + 8 * u}:{35 + 8 * u}], v5, s[6:7] offset:16")
+        e(f"  v_add_nc_u32 v5, s{40 + u}, v9")
+        e(f"  global_load_dwordx4 v[{32 + 8 * u}:{35 + 8 * u}], v5, s[6:7]")
     e("  s_waitcnt vmcnt(0)")
+    for u in range(4):                          # 8 halves -> 8 floats in place
+        for i in range(4):
+            src, lo = 32 + 8 * u + i, 28 + 8 * u + 2 * i
+            e(f"  v_cvt_f32_f16 v{lo}, v{src}")
+            e(f"  v_lshrrev_b32 v{lo + 1}, 16, v{src}")
+            e(f"  v_cvt_f32_f16 v{lo + 1}, v{lo + 1}")
     for u in range(4):
         d = 60 + u
         e(f"  v_mul_f32 v{d}, v{28 + 8 * u}, v20")
@@ -172,11 +179,13 @@ def split():
         e(f"  s_add_u32 s24, s22, {u}")
         e("  s_cmp_lt_u32 s24, s34")
         e(f"  s_cselect_b32 s{40 + u}, s{40 + u}, 0")
-        e(f"  s_lshl_b32 s{40 + u}, s{40 + u}, 10")
+        e(f"  s_lshl_b32 s{40 + u}, s{40 + u}, 9")
     for u in range(8):
-        e(f"  v_add_nc_u32 v{30 + u}, s{40 + u}, v1")
-        e(f"  global_load_dword v{40 + u}, v{30 + u}, s[8:9]")
+        e(f"  v_add_nc_u32 v{30 + u}, s{40 + u}, v70")
+        e(f"  global_load_ushort v{40 + u}, v{30 + u}, s[8:9]")
     e("  s_waitcnt vmcnt(0)")
+    for u in range(8):
+        e(f"  v_cvt_f32_f16 v{40 + u}, v{40 + u}")
     for u in range(8):
         e(f"  v_fmac_f32 v6, v{50 + u}, v{40 + u}")
     e("  s_add_u32 s22, s22, 8")

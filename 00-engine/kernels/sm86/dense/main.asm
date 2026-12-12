@@ -18,7 +18,7 @@ default rel
 
 %include "constants.inc"
 
-extern sys_mmap_anon, sys_munmap
+extern sys_mmap_anon, sys_munmap, sys_openat_ro, sys_fstat, sys_close
 extern gg_im_end, gg_newline, str_len
 extern kv_fp16
 %ifdef SASS_SM120
@@ -64,6 +64,7 @@ opt_half: db "--kv-fp16",0
 opt_full: db "--kv-fp32",0
 opt_m:          db "-m", 0
 opt_p:          db "-p", 0
+opt_f:          db "-f", 0
 opt_n:          db "-n", 0
 opt_gpu:        db "--gpu", 0
 opt_maxseq:     db "--max-seq", 0
@@ -78,9 +79,9 @@ opt_help2:      db "--help", 0
 def_prompt:     db "Explain in 2 short sentences what x86-64 assembly is.", 0
 
 %ifdef RDNA2
-msg_usage: db "Usage: asm-llm-rdna2 -m MODEL.gguf [-p TEXT] [-n N] [--gpu N] [--max-seq N]",10
+msg_usage: db "Usage: asm-llm-rdna2 -m MODEL.gguf [-p TEXT | -f FILE] [-n N] [--gpu N] [--max-seq N]",10
 %else
-msg_usage: db "Usage: asm-llm-gpu -m MODEL.gguf|MODEL.asmbin [-p TEXT] [-n N] [--gpu N] [--max-seq N]",10
+msg_usage: db "Usage: asm-llm-gpu -m MODEL.gguf|MODEL.asmbin [-p TEXT | -f FILE] [-n N] [--gpu N] [--max-seq N]",10
 %endif
            db "       [--chat] [--raw] [--think] [--tokens] [--kv-fp16|--kv-fp32] [--pp-serial] [--bench-pp N] [--bench-tg N]",10
            db "       [--temp T] [--top-k K] [--top-p P] [--seed S] [--repeat-penalty R]",10,0
@@ -143,6 +144,60 @@ cfg_pp_serial:  resq 1
 cfg_bench_pp:   resq 1
 
 section .text
+
+; load_text_file(rdi = path) -> rax = NUL-terminated copy of the file, or 0
+load_text_file:
+    push    rbx
+    push    r12
+    push    r13
+    sub     rsp, 160                    ; struct stat
+    call    sys_openat_ro
+    test    rax, rax
+    js      .fail
+    mov     rbx, rax
+    mov     rdi, rbx
+    mov     rsi, rsp
+    call    sys_fstat
+    test    rax, rax
+    js      .failc
+    mov     r12, [rsp + 48]             ; st_size
+    lea     rdi, [r12 + 1]
+    call    sys_mmap_anon
+    test    rax, rax
+    js      .failc
+    jz      .failc
+    mov     r13, rax
+    xor     r9d, r9d                    ; bytes read
+.rd:
+    cmp     r9, r12
+    jae     .done
+    xor     eax, eax                    ; read
+    mov     edi, ebx
+    lea     rsi, [r13 + r9]
+    mov     rdx, r12
+    sub     rdx, r9
+    syscall
+    test    rax, rax
+    jle     .done
+    add     r9, rax
+    jmp     .rd
+.done:
+    mov     byte [r13 + r9], 0
+    mov     rdi, rbx
+    call    sys_close
+    mov     rax, r13
+    jmp     .out
+.failc:
+    mov     rdi, rbx
+    call    sys_close
+.fail:
+    xor     eax, eax
+.out:
+    add     rsp, 160
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
 global _start
 
 _start:
@@ -239,6 +294,12 @@ _start:
     jnz     .set_p
 
     mov     rdi, r14
+    lea     rsi, [rel opt_f]
+    call    str_eq
+    test    eax, eax
+    jnz     .set_f
+
+    mov     rdi, r14
     lea     rsi, [rel opt_n]
     call    str_eq
     test    eax, eax
@@ -325,6 +386,18 @@ _start:
     cmp     rbx, r12
     jae     .show_usage
     mov     rax, [r13 + rbx*8]
+    mov     [rel cfg_prompt], rax
+    inc     rbx
+    jmp     .arg_lp
+
+.set_f:                                 ; -f FILE: the prompt from a file (argv caps one string at 128 KiB)
+    inc     rbx
+    cmp     rbx, r12
+    jae     .show_usage
+    mov     rdi, [r13 + rbx*8]
+    call    load_text_file
+    test    rax, rax
+    jz      .show_usage
     mov     [rel cfg_prompt], rax
     inc     rbx
     jmp     .arg_lp

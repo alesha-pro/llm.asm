@@ -52,7 +52,7 @@ global gpu_model_init, gpu_forward, gpu_prefill_batch, gpu_dma_copy
 %define DN_BLK          606208          ; Q4_K 2048 x 512, repacked
 %define EXP_LAYER       (Q_NE * (GU_BLK + DN_BLK))
 %define Q4_DEF_SEQ      4096
-%define Q4_MAX_SEQ      32768           ; qsasel keeps max_seq / 4 scores in LDS
+%define Q4_MAX_SEQ      131072          ; qsasel keeps max_seq / 4 scores in VGPRs (128 per thread)
 %ifndef QSA_TOPK
 %define QSA_TOPK        2048            ; indexer.top_k (cells), checked against the GGUF
 %endif
@@ -2595,8 +2595,7 @@ gpu_model_init:
     call    up_raw
     LF32    n_iqn, 128, L_IQN
     LF32    n_ikn, 128, L_IKN
-    mov     rdi, [rbx + CTX_MAX_SEQ]
-    shl     rdi, 9
+    mov     edi, 4 * 512                    ; raw indexer keys: ring of the open block
     mov     esi, KA_VRAM
     call    vbytes
     mov     [r13 + L_IKR], rax
@@ -2612,14 +2611,14 @@ gpu_model_init:
     mov     rdi, rax
     call    up_q
     mov     [r13 + L_OUT], rax
-    ; KV cache: [2][max_seq][256] f32 each
+    ; KV cache: [2][max_seq][256] f16 each
     mov     rdi, [rbx + CTX_MAX_SEQ]
-    shl     rdi, 11
+    shl     rdi, 10
     mov     esi, KA_VRAM
     call    vbytes
     mov     [r13 + L_CST], rax
     mov     rdi, [rbx + CTX_MAX_SEQ]
-    shl     rdi, 11
+    shl     rdi, 10
     mov     esi, KA_VRAM
     call    vbytes
     mov     [r13 + L_SST], rax
@@ -2873,7 +2872,7 @@ gpu_model_init:
     cmp     qword [r13 + L_RECR], 0
     jne     .zst
     mov     r9, [rbx + CTX_MAX_SEQ]
-    shl     r9, 9
+    shl     r9, 8                           ; f16 K / V: 256 floats' worth per cell
     mov     r14, r9
 .zst:
     mov     edi, EW_ZERO
@@ -3255,6 +3254,7 @@ bake_qsa:
     mov     [rax + 48], rcx
     mov     ecx, [q4_eps]
     mov     [rax + 56], ecx
+    SERIAL                                  ; pools the raw keys of the tokens before it
     KD      rdi, qsaprep
     mov     esi, 18 * 256
     mov     edx, 256
@@ -3299,7 +3299,7 @@ bake_qsa:
     KD      rdi, qsasel
     mov     esi, 256
     mov     edx, 256
-    mov     ecx, 33024
+    mov     ecx, 3200
     call    pk_add
     ACTP    rcx, A_ISC
     mov     [rax + 0], rcx

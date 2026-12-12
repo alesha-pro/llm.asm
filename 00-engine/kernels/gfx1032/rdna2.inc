@@ -351,3 +351,11 @@ align 256
 %define VOP3_LSHL_OR_B32         0x36f
 %define SOP2_MIN_U32             0x07
 %define VOP3_READLANE_B32        0x360
+%define DS_ADD_U32               0x00
+%define DS_READ_B64              0x76
+%define SOPK_CMPK_LT_U32         0x0d
+%define VOP1_MOVRELS_B32         0x43
+%define VOP2_MAX_I32             0x12
+%define VOP3_MED3_I32            0x158
+%define GLOBAL_STORE_SHORT       0x1a
+%define VOP1_CVT_F16_F32         0x0a
