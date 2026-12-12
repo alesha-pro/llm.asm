@@ -177,7 +177,7 @@ KERNEL k_embed_q8_fast
     S_IMAD_WIDE_U32_I   R10, R28, ((272 - Q8_PLANAR*256) * %2), R10, CTRL_ALU(1)
     S_IMAD_WIDE_U32_I   R8,  R28, (1024 * %2), R8,  CTRL_ALU(1)
 %if %2 == 1
-    S_IADD3_I           %1, %1, -1, RZ, CTRL_ALU(4)
+    S_IADD3_I           %1, %1, -1, RZ, CTRL_ALU(PAD120(4, 1))
     S_ISETP_U32_I       CMP_NE, P1, %1, 0, CTRL_ALU(1)
 %if !Q8_PLANAR
     S_ISETP_U32_I       CMP_NE, P2, RZ, 0, CTRL_ALU(1)          ; P2 = false
@@ -186,7 +186,7 @@ KERNEL k_embed_q8_fast
     S_NOP CTRL_YLD(13)
 %endif
 %else
-    S_IADD3_I           %1, %1, 4, RZ, CTRL_ALU(4)
+    S_IADD3_I           %1, %1, 4, RZ, CTRL_ALU(PAD120(4, 1))
     S_ISETP_U32_R       CMP_LT, P1, %1, R37, CTRL_ALU(1)
     S_ISETP_U32_I       CMP_NE, P2, RZ, 0, CTRL_ALU(1)
     S_ISETP_U32_R       CMP_LT, P2, %1, R37, CTRL_YLD(13), PRED_NP4
@@ -648,10 +648,10 @@ KERNEL %1
     S_IMAD_WIDE_U32_I   R48, R28, (272 * %2),  R48, CTRL_ALU(1)
     S_IMAD_WIDE_U32_I   R8,  R28, (1024 * %2), R8,  CTRL_ALU(1)
 %if %2 == 1
-    S_IADD3_I           R3, R3, -1, RZ, CTRL_ALU(4)
+    S_IADD3_I           R3, R3, -1, RZ, CTRL_ALU(PAD120(4, 1))
     S_ISETP_U32_I       CMP_NE, P1, R3, 0, CTRL_ALU(2)
 %else
-    S_IADD3_I           R3, R3, 4, RZ, CTRL_ALU(4)
+    S_IADD3_I           R3, R3, 4, RZ, CTRL_ALU(PAD120(4, 1))
     S_ISETP_U32_R       CMP_LT, P1, R3, R37, CTRL_ALU(2)
 %endif
 
@@ -799,7 +799,7 @@ Q8_SWIGLU_KERNEL k_gemv_q8_swiglu_4w, 4
     S_F16_TO_F32_H0     R26, (%1 + 0), CTRL_ALU(1)
     S_LOP3_3I           (%1 + 1), (%1 + 3), 0x0f0f0f0f, R24, LOP3_AB_OR_C, CTRL_ALU(1), PRED_P4
     S_F16_TO_F32_H1     R27, (%1 + 0), CTRL_ALU(1)
-    S_LOP3_3I           (%1 + 2), R45,      0x0f0f0f0f, R25, LOP3_AB_OR_C, CTRL_ALU(3), PRED_P4
+    S_LOP3_3I           (%1 + 2), R45,      0x0f0f0f0f, R25, LOP3_AB_OR_C, CTRL_ALU(PAD120(3, 1)), PRED_P4
 
     S_SHF_R_U32_I       (%1 + 1), (%1 + 1), 16, CTRL_ALU(1), PRED_P5
     S_SHF_R_U32_I       (%1 + 2), (%1 + 2), 16, CTRL_ALU(4), PRED_P5
@@ -872,7 +872,7 @@ KERNEL k_gemv_q4k_1w
     S_IMAD_WIDE_U32_I   R6,  R28, Q4K_BLOCK_BYTES, R6,  CTRL_WAIT(1, 1)
     S_IMAD_WIDE_U32_I   R10, R28, Q4K_BLOCK_BYTES, R10, CTRL_ALU(1)
     S_IMAD_WIDE_U32_I   R8,  R28, 1024,            R8,  CTRL_ALU(1)
-    S_IADD3_I           R3, R3, -1, RZ, CTRL_ALU(4)
+    S_IADD3_I           R3, R3, -1, RZ, CTRL_ALU(PAD120(4, 1))
     S_ISETP_U32_I       CMP_NE, P1, R3, 0, CTRL_YLD(13)
 
 .q4_1w_lp:
@@ -886,7 +886,7 @@ KERNEL k_gemv_q4k_1w
     S_IMAD_WIDE_U32_I   R6,  R28, Q4K_BLOCK_BYTES, R6,  CTRL_WAIT(1, 1)
     S_IMAD_WIDE_U32_I   R10, R28, Q4K_BLOCK_BYTES, R10, CTRL_ALU(1)
     S_IMAD_WIDE_U32_I   R8,  R28, 1024,            R8,  CTRL_ALU(1)
-    S_IADD3_I           R3, R3, -1, RZ, CTRL_ALU(4)
+    S_IADD3_I           R3, R3, -1, RZ, CTRL_ALU(PAD120(4, 1))
     S_ISETP_U32_I       CMP_NE, P1, R3, 0, CTRL_YLD(13)
 
     S_LDG_E_128         R12, R6,  0, CTRL_WR_RD_WAIT(1, 0, 0, 1), PRED_P1
@@ -899,7 +899,7 @@ KERNEL k_gemv_q4k_1w
     S_IMAD_WIDE_U32_I   R6,  R28, Q4K_BLOCK_BYTES, R6,  CTRL_WAIT(1, 1)
     S_IMAD_WIDE_U32_I   R10, R28, Q4K_BLOCK_BYTES, R10, CTRL_ALU(1)
     S_IMAD_WIDE_U32_I   R8,  R28, 1024,            R8,  CTRL_ALU(1)
-    S_IADD3_I           R3, R3, -1, RZ, CTRL_ALU(4)
+    S_IADD3_I           R3, R3, -1, RZ, CTRL_ALU(PAD120(4, 1))
     S_ISETP_U32_I       CMP_NE, P1, R3, 0, CTRL_YLD(13)
     S_BRA               .q4_1w_lp, PRED_PT, CTRL_ALU(5)
 
@@ -1066,7 +1066,7 @@ KERNEL k_moe_gate_up_swiglu_q4k
     S_F16_TO_F32_H0     R26, R12, CTRL_ALU(1)
     S_LOP3_3I           R13, R15, 0x0f0f0f0f, R24, LOP3_AB_OR_C, CTRL_ALU(1), PRED_P4
     S_F16_TO_F32_H1     R27, R12, CTRL_ALU(1)
-    S_LOP3_3I           R14, R53, 0x0f0f0f0f, R25, LOP3_AB_OR_C, CTRL_ALU(3), PRED_P4
+    S_LOP3_3I           R14, R53, 0x0f0f0f0f, R25, LOP3_AB_OR_C, CTRL_ALU(PAD120(3, 1)), PRED_P4
     S_SHF_R_U32_I       R13, R13, 16, CTRL_ALU(1), PRED_P5
     S_SHF_R_U32_I       R14, R14, 16, CTRL_ALU(4), PRED_P5
     S_LOP3_3I           R24, R13, 0x003f, R4, LOP3_AB_OR_C, CTRL_ALU(1)
@@ -1129,7 +1129,7 @@ KERNEL k_moe_gate_up_swiglu_q4k
     S_F16_TO_F32_H0     R26, R40, CTRL_ALU(1)
     S_LOP3_3I           R41, R43, 0x0f0f0f0f, R24, LOP3_AB_OR_C, CTRL_ALU(1), PRED_P4
     S_F16_TO_F32_H1     R27, R40, CTRL_ALU(1)
-    S_LOP3_3I           R42, R53, 0x0f0f0f0f, R25, LOP3_AB_OR_C, CTRL_ALU(3), PRED_P4
+    S_LOP3_3I           R42, R53, 0x0f0f0f0f, R25, LOP3_AB_OR_C, CTRL_ALU(PAD120(3, 1)), PRED_P4
     S_SHF_R_U32_I       R41, R41, 16, CTRL_ALU(1), PRED_P5
     S_SHF_R_U32_I       R42, R42, 16, CTRL_ALU(4), PRED_P5
     S_LOP3_3I           R24, R41, 0x003f, R4, LOP3_AB_OR_C, CTRL_ALU(1)
@@ -1207,8 +1207,8 @@ KERNEL k_moe_gate_up_swiglu_q4k
 %macro EMIT_Q5K_COMPUTE_STAGE 5
     ; Wait weight bar (%4) covering hdr, qs, qh
     S_NOP               CTRL_WAIT(%4, 1)
-    S_SHF_R_U32_I       %3, %3, 4, CTRL_ALU(4), PRED_P4
-    S_SHF_R_U32_I       %3, %3, 2, CTRL_ALU(4), PRED_P5
+    S_SHF_R_U32_I       %3, %3, 4, CTRL_ALU(PAD120(4, 1)), PRED_P4
+    S_SHF_R_U32_I       %3, %3, 2, CTRL_ALU(PAD120(4, 1)), PRED_P5
 
     S_LOP3_I            R24, %3, 0x01010101, LOP3_AND, CTRL_ALU(1)
     S_LOP3_I            R25, %3, 0x02020202, LOP3_AND, CTRL_ALU(4)
@@ -1264,7 +1264,7 @@ KERNEL k_moe_gate_up_swiglu_q4k
     S_F16_TO_F32_H0     R26, (%1 + 0), CTRL_ALU(1)
     S_LOP3_3I           (%1 + 1), (%1 + 3), 0x0f0f0f0f, R24, LOP3_AB_OR_C, CTRL_ALU(1), PRED_P4
     S_F16_TO_F32_H1     R27, (%1 + 0), CTRL_ALU(1)
-    S_LOP3_3I           (%1 + 2), R58,      0x0f0f0f0f, R25, LOP3_AB_OR_C, CTRL_ALU(3), PRED_P4
+    S_LOP3_3I           (%1 + 2), R58,      0x0f0f0f0f, R25, LOP3_AB_OR_C, CTRL_ALU(PAD120(3, 1)), PRED_P4
 
     S_SHF_R_U32_I       (%1 + 1), (%1 + 1), 16, CTRL_ALU(1), PRED_P5
     S_SHF_R_U32_I       (%1 + 2), (%1 + 2), 16, CTRL_ALU(4), PRED_P5
@@ -1553,7 +1553,7 @@ KERNEL k_moe_down_q5k_accum
     S_F16_TO_F32_H0     R26, (%1 + 0), CTRL_ALU(1)
     S_LOP3_3I           (%1 + 1), (%1 + 3), 0x0f0f0f0f, R24, LOP3_AB_OR_C, CTRL_ALU(1), PRED_P4
     S_F16_TO_F32_H1     R27, (%1 + 0), CTRL_ALU(1)
-    S_LOP3_3I           (%1 + 2), R46,      0x0f0f0f0f, R25, LOP3_AB_OR_C, CTRL_ALU(3), PRED_P4
+    S_LOP3_3I           (%1 + 2), R46,      0x0f0f0f0f, R25, LOP3_AB_OR_C, CTRL_ALU(PAD120(3, 1)), PRED_P4
 
     S_SHF_R_U32_I       (%1 + 1), (%1 + 1), 16, CTRL_ALU(1), PRED_P5
     S_SHF_R_U32_I       (%1 + 2), (%1 + 2), 16, CTRL_ALU(4), PRED_P5
@@ -1881,7 +1881,7 @@ KERNEL k_gemv_q6k_1w
     S_FADD_I            R36, R36, F32_NEG_MAGIC_B1_M32, CTRL_ALU(3)
     S_FMUL_R            R19, R35, R24, CTRL_WAIT(16, 1)
     S_SHF_R_U32_I       R17, R17, 4, CTRL_ALU(1)
-    S_SHF_R_U32_I       R18, R18, 2, CTRL_ALU(3)
+    S_SHF_R_U32_I       R18, R18, 2, CTRL_ALU(PAD120(3, 1))
     S_FFMA_R            R19, R36, R25, R19, CTRL_ALU(1)
     S_LOP3_I            R35, R18, 0x3030, LOP3_AND, CTRL_ALU(4)
     S_FFMA_R            R30, R32, R19, R30, CTRL_ALU(1)
@@ -1977,7 +1977,7 @@ KERNEL k_gemv_f32_4w
     S_LDG_E_128         R20, R8, 0, CTRL_WR_RD_WAIT(2, 0, 0, 2)
     S_IMAD_WIDE_U32_I   R6, R28, 2048, R6, CTRL_WAIT(1, 1)
     S_IMAD_WIDE_U32_I   R8, R28, 2048, R8, CTRL_ALU(1)
-    S_IADD3_I           R11, R11, 512, RZ, CTRL_ALU(4)
+    S_IADD3_I           R11, R11, 512, RZ, CTRL_ALU(PAD120(4, 1))
     S_ISETP_U32_R       CMP_LT, P1, R11, R3, CTRL_ALU(4)
     S_FFMA_R            R29, R16, R20, R29, CTRL_WAIT(6, 1)
     S_FFMA_R            R30, R17, R21, R30, CTRL_ALU(3)
@@ -2417,7 +2417,7 @@ KERNEL k_conv4_l2_fused
 
 .c4_store:
     S_STG_E             R10, 0, R24, CTRL_RD(4, 2)
-    S_IADD3_I           R13, R13, -1, RZ, CTRL_ALU(4)
+    S_IADD3_I           R13, R13, -1, RZ, CTRL_ALU(PAD120(4, 1))
     S_ISETP_U32_I       CMP_NE, P1, R13, 0, CTRL_YLD(13)
     S_IMAD_WIDE_U32_I   R10, R35, 4, R10, CTRL_WAIT(16, 4)
     ; If looping with L2-norm, sync so next iter's STS doesn't race LDS!
@@ -2603,7 +2603,7 @@ KERNEL k_delta128_fast
 
     S_FMUL_I            R40, R40, F32_INV_SQRT128, CTRL_ALU(6)
     S_STG_E             R16, 0, R40, CTRL_RD(0, 2), PRED_P5
-    S_IADD3_I           R21, R21, -1, RZ, CTRL_ALU(4)
+    S_IADD3_I           R21, R21, -1, RZ, CTRL_ALU(PAD120(4, 1))
     S_ISETP_U32_I       CMP_NE, P1, R21, 0, CTRL_YLD(13)
     S_IMAD_WIDE_U32_I   R16, R19, 512, R16, CTRL_WAIT(1, 4)
     S_BRA               .d128_lp, PRED_P1, CTRL_ALU(5)
@@ -3014,7 +3014,7 @@ KERNEL %1
     S_IMAD_I R8, R48, 4, R1, CTRL_ALU(8)
     S_SHL_I R14, R10, 5, CTRL_ALU(4)
 %else
-    S_MOV_R             R8, R1, CTRL_ALU(4)
+    S_MOV_R             R8, R1, CTRL_ALU(PAD120(4, 1))
 %endif
     S_ISETP_U32_R       CMP_GT, P0, R8, R9, CTRL_YLD(13)
     S_BRA               %%merge, PRED_P0, CTRL_ALU(5)
@@ -3043,7 +3043,7 @@ KERNEL %1
 %endif
     S_IMAD_WIDE_U32_R   R4, R15, R14, R4, CTRL_WAIT(1, 1)
     S_IMAD_WIDE_U32_R   R6, R15, R14, R6, CTRL_ALU(1)
-    S_IADD3_I           R8, R8, (4+28*%4), RZ, CTRL_ALU(4)
+    S_IADD3_I           R8, R8, (4+28*%4), RZ, CTRL_ALU(PAD120(4, 1))
     S_ISETP_U32_R       CMP_LE, P1, R8, R9, CTRL_ALU(1)
 
 %if %3 == 2

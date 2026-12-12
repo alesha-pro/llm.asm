@@ -790,13 +790,13 @@ KERNEL k_moe_bucket_512
     S_SEL_R             R45, R38, R45, P6, CTRL_ALU(1)      ; tok2
     S_SEL_R             R47, R39, R47, P6, CTRL_ALU(4)      ; tok3
     ; Advance cur_off chain (4c spacing on IADD3->IADD3, interleaved with elem 0 addr calc!)
-    S_MOV_R             R49, R48, CTRL_ALU(4)
-    S_IADD3_I           R49, R49, 1, RZ, CTRL_ALU(4), PRED_P0
-    S_MOV_R             R50, R49, CTRL_ALU(4)
-    S_IADD3_I           R50, R50, 1, RZ, CTRL_ALU(4), PRED_P1
-    S_MOV_R             R51, R50, CTRL_ALU(4)
-    S_IADD3_I           R51, R51, 1, RZ, CTRL_ALU(4), PRED_P2
-    S_MOV_R             R12, R51, CTRL_ALU(4)
+    S_MOV_R             R49, R48, CTRL_ALU(PAD120(4, 1))
+    S_IADD3_I           R49, R49, 1, RZ, CTRL_ALU(PAD120(4, 1)), PRED_P0
+    S_MOV_R             R50, R49, CTRL_ALU(PAD120(4, 1))
+    S_IADD3_I           R50, R50, 1, RZ, CTRL_ALU(PAD120(4, 1)), PRED_P1
+    S_MOV_R             R51, R50, CTRL_ALU(PAD120(4, 1))
+    S_IADD3_I           R51, R51, 1, RZ, CTRL_ALU(PAD120(4, 1)), PRED_P2
+    S_MOV_R             R12, R51, CTRL_ALU(PAD120(4, 1))
     S_IADD3_I           R12, R12, 1, RZ, CTRL_ALU(1), PRED_P3
 
     ; Batch pair 0 & 1 using dual address banks (R28..33 for elem 0, R52..57 for elem 1) -> 1 single rd_bar wait!
