@@ -123,10 +123,10 @@ def write_fixture(path, packed, tied):
     return size
 
 
-def infer(cmd, model, threads, logits, dump_all, no_batch=False):
+def infer(cmd, model, threads, logits, dump_all, no_batch=False, tokens=PROMPT):
     logits.unlink(missing_ok=True)
     flag = "--dump-all-logits" if dump_all else "--dump-logits"
-    argv = [*cmd, "-m", model, "--tokens", ",".join(map(str, PROMPT)),
+    argv = [*cmd, "-m", model, "--tokens", ",".join(map(str, tokens)),
             "-t", str(threads), "-n", str(N_GEN), "--print-tokens", flag, logits]
     if no_batch:
         argv.append("--no-batch")
@@ -138,8 +138,19 @@ def infer(cmd, model, threads, logits, dump_all, no_batch=False):
     ids = tuple(map(int, tokens[1].split(b",")))
     assert len(ids) == N_GEN, ids
     data = logits.read_bytes()
-    assert len(data) == LOGIT_BYTES * (len(PROMPT) if dump_all else 1), len(data)
+    assert len(data) == LOGIT_BYTES * (len(tokens) if dump_all else 1), len(data)
     return data, ids, p.stdout
+
+
+def check_batch_boundaries(cmd, model, threads, logits, label):
+    # Cross the blocked-attention quantum (ATT_Q=8) and the maximum
+    # transformer batch (PREFILL_BATCH_MAX=128), comparing batched and
+    # scalar-prefill logits plus generated tokens at both sides of each edge.
+    for n in (8, 9, 32, 33, 128, 129):
+        tokens = tuple((PROMPT[i % len(PROMPT)] + 17 * i) % VOCAB for i in range(n))
+        batched = infer(cmd, model, threads, logits, dump_all=False, tokens=tokens)
+        scalar = infer(cmd, model, threads, logits, dump_all=False, no_batch=True, tokens=tokens)
+        compare(f"{label}, batch boundary {n}", batched, scalar)
 
 
 def compare(label, got, expected):
@@ -246,6 +257,9 @@ def main():
                     infer(cmd, q1, threads[-1], logits, dump_all=False), last)
             compare(f"{label}, Q1_0 --no-batch",
                     infer(cmd, q1, threads[-1], logits, dump_all=False, no_batch=True), last)
+
+            check_batch_boundaries(cmd, q8, threads[-1], logits, f"{label}, Q8_0")
+            check_batch_boundaries(cmd, q1, threads[-1], logits, f"{label}, Q1_0")
 
             if args.batch_fail_bin:
                 per_token = infer(cmd, q8, threads[-1], logits, dump_all=False, no_batch=True)
