@@ -43,6 +43,15 @@ The emulator does not verify timing or shared-memory races.
 4. After one GPU works, validate transfers and scale to a layer split across
    eight GPUs. Treat bare-metal bring-up as a later, separate project.
 
+## Physical test environment
+
+Bring-up is in progress: a Mac Pro 5,1 host, a CUBIX Xpander, a Pico-based
+[Fanpico](https://github.com/tjko/fanpico) controller, and dedicated K80
+cooling. See the fork's [VM plan](https://github.com/dlworrell/llm.asm/blob/1517f2c02664c3bf7250cce05b2d9a69440b694f/00-engine/PORTING_SM37.md#3-virtual-machine-requirements)
+and [hardware gate](https://github.com/dlworrell/llm.asm/blob/1517f2c02664c3bf7250cce05b2d9a69440b694f/00-engine/PORTING_SM37.md#6-hardware-gate)
+for the intended setup and qualification criteria. This does not report
+a powered K80 result, cooling qualification, or completion of the rig.
+
 ## Source provenance
 
 | Source | Role |
