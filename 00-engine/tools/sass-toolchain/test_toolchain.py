@@ -97,6 +97,54 @@ class CodecTests(unittest.TestCase):
             dis = subprocess.check_output([sys.executable, "-B", cli, "dis", out], text=True)
             self.assertEqual(assemble(dis), out.read_bytes())
 
+    def test_volta_sm70_extended_forms(self):
+        # Round-trip all 40 extended SM70-only forms and verify SM86/SM89 gating.
+        ops = [
+            "BAR.SYNC.DEFER_BLOCKING 0x0 | stall=6",
+            "LDG.E.128.CONSTANT.GPU R16, [R24+0x40] | wr=0 stall=4",
+            "LDG.E.STRONG.GPU R16, [R24+0x40] | wr=0 stall=4",
+            "LDG.E.128.STRONG.GPU R16, [R24+0x40] | wr=0 stall=4",
+            "STG.E.STRONG.GPU [R24+0x40], R32 | stall=6",
+            "STG.E.128.STRONG.SYS [R24+0x40], R32 | stall=6",
+            "STG.E.EF.64.SYS [R24+0x40], R32 | stall=6",
+            "STG.E.EF.128.SYS [R24+0x40], R32 | stall=6",
+            "ATOMG.E.ADD.STRONG.GPU PT, R16, [R24], R32 | wr=1 stall=4",
+            "MEMBAR.ALL.GPU | stall=6",
+            *(f"HMMA.884.F32.F32.STEP{s} R16, R24.COL, R32.ROW, R40 | stall=1" for s in range(4)),
+            *(f"HMMA.884.F16.F16.STEP{s} R16, R24.{a}, R32.{b}, R40 | stall=1"
+              for s in range(2) for a, b in (("ROW", "COL"), ("ROW", "ROW"), ("COL", "ROW"))),
+            "CS2R R16, SRZ | stall=1",
+            "CS2R R16, SR_GLOBALTIMERLO | stall=1",
+            "P2R R16, PR, R24, 0x35 | stall=1",
+            "P2R.B1 R16, PR, R24, 0x35 | stall=1",
+            "R2P PR, R24, 0x35 | stall=1",
+            "R2P PR, R24.B1, 0x35 | stall=1",
+            "IADD3 R16, P1, R24, R32, R40 | stall=1",
+            "IADD3 R16, P1, R24, 0x35, R40 | stall=1",
+            "IADD3 R16, R24, 0x35, -R40 | stall=1",
+            "IADD3.X R16, R24, R32, R40, P2, !PT | stall=1",
+            "IADD3.X R16, R24, 0x35, R40, P2, !PT | stall=1",
+            "ISETP.LT.U32.AND P1, PT, R24, R32, P2 | stall=1",
+            "SHFL.IDX PT, R16, R24, R32, 0x1f | wr=2 stall=2",
+            "PRMT R16, R24, R32, R40 | stall=1",
+            "I2F.F64.U32 R16, R32 | wr=0 stall=1",
+            "DMUL R16, R24, R32 | wr=0 stall=1",
+            "FRND.F64 R16, R32 | wr=0 stall=1",
+            "DADD R16, R24, -R40 | wr=0 stall=1",
+            "DFMA R16, R24, R32, R40 | wr=0 stall=1",
+            "F2F.F32.F64 R16, R32 | wr=0 stall=1",
+        ]
+        self.assertEqual(len(ops), 40)
+        code = assemble("\n".join(ops), arch="SM70")
+        text = "\n".join(i.text("SM70") for i in instructions(code, arch="SM70"))
+        self.assertEqual(assemble(text, arch="SM70"), code)
+        for op in ops:
+            for other in ("SM86", "SM89"):
+                with self.subTest(op=op, arch=other), self.assertRaises(ValueError):
+                    assemble(op, arch=other)
+        with self.assertRaises(ValueError):
+            assemble("@P0 BAR.SYNC.DEFER_BLOCKING 0x0", arch="SM70")
+
     @unittest.skipUnless(os.environ.get("NVDISASM"), "set NVDISASM for CUDA differential")
     def test_nvidia_every_form(self):
         # Encode all forms with distinct legal operands. NVIDIA must decode each
@@ -482,6 +530,28 @@ class AuditTests(unittest.TestCase):
         self.assertEqual(findings("NOP | stall=12 rd=6"), {"stall-yield","barrier-index"})
         self.assertIn("branch-target", findings("BRA 0x100"))
         self.assertEqual(findings("EXIT\nMUFU.EX2 R2, R3 | wr=0\nMUFU.RCP R4, R5 | wr=0"), set())
+
+    def test_volta_sm70_extended_hazards(self):
+        # 64-bit pair widths on CS2R and FP64 forms, XU barrier reuse, ATOMG LSU tracking, HMMA.884.F16.
+        self.assertIn("register-bundle", findings("CS2R R9, SRZ", arch="SM70"))
+        self.assertIn("scoreboard-RAW", findings("CS2R R8, SR_GLOBALTIMERLO | wr=0\nMOV R16, R9", arch="SM70"))
+        self.assertIn("register-bundle", findings("ATOMG.E.ADD.STRONG.GPU PT, R8, [R5], R10 | wr=0", arch="SM70"))
+        self.assertIn("scoreboard-WAR", findings("ATOMG.E.ADD.STRONG.GPU PT, RZ, [R4], R10 | rd=1\nMOV R5, RZ", arch="SM70"))
+        self.assertIn("untracked-result", findings("ATOMG.E.ADD.STRONG.GPU PT, R8, [R4], R10", arch="SM70"))
+        self.assertNotIn("untracked-result", findings("ATOMG.E.ADD.STRONG.GPU PT, RZ, [R4], R10", arch="SM70"))
+        self.assertIn("tensor-latency", findings("HMMA.884.F16.F16.STEP0 R64, R0.ROW, R16.COL, R64\nMOV R8, R65", arch="SM70"))
+        self.assertIn("register-bundle", findings("LDG.E.128.STRONG.GPU R10, [R4] | wr=0", arch="SM70"))
+        self.assertIn("scoreboard-WAR", findings("STG.E.EF.128.SYS [R4], R8 | rd=1\nMOV R11, RZ", arch="SM70"))
+        for bad in ("I2F.F64.U32 R9, R2 | wr=0", "FRND.F64 R8, R3 | wr=0",
+                    "F2F.F32.F64 R9, R3 | wr=0", "DMUL R8, R4, R3 | wr=0",
+                    "DADD R8, R4, -R3 | wr=0", "DFMA R8, R4, R6, R3 | wr=0"):
+            with self.subTest(bad=bad):
+                self.assertIn("register-bundle", findings(bad, arch="SM70"))
+        self.assertIn("scoreboard-RAW", findings("DMUL R8, R4, R6 | wr=0\nMOV R16, R9", arch="SM70"))
+        self.assertIn("xu-barrier-reuse", findings("I2F.F64.U32 R8, R2 | wr=0\nDMUL R10, R4, R6 | wr=0", arch="SM70"))
+        self.assertIn("xu-barrier-reuse", findings("FRND.F64 R8, R4 | wr=0\nDFMA R10, R4, R6, R12 | wr=0", arch="SM70"))
+        self.assertIn("xu-barrier-reuse", findings("DADD R8, R4, -R6 | wr=0\nF2F.F32.F64 R10, R12 | wr=0", arch="SM70"))
+        self.assertIn("scoreboard-RAW", findings("IADD3 R8, P1, R2, R4, R6 | wr=0\nIADD3.X R10, R2, R4, R6, P1, !PT", arch="SM70"))
 
 
 if __name__ == "__main__":
