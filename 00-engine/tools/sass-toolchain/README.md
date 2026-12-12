@@ -66,7 +66,7 @@ NVDISASM=/usr/local/cuda/bin/nvdisasm sh verify_repo.sh .. /path/to/new-output-d
 
 ## SM37: Kepler GK210 (Tesla K80)
 
-`--arch SM37` assembles, disassembles and verifies Kepler GK210 code, the first step towards a Tesla K80 target. Kepler code is a series of 64-byte groups: one scheduling control word, then seven 64-bit instructions. That layout has its own codec, `kepler.py`, with 516 instruction forms. They cover the instruction classes that token-decoding kernels need (`FFMA`, `FMUL`, `FADD`, `MUFU`, global and shared loads and stores, `SHFL`, `BAR`, `ISETP`, `BRA`, `EXIT`, `S2R`, `IMAD`, `ISCADD`) and every instruction CUDA 11.4 `ptxas` emits for the reference kernels in `sm37_reference.ptx`. `hello_sm37.sass` is a smoke kernel, `out[i] = i * 3 + base`, as `ptxas` compiles it; it assembles to the same 128 bytes.
+`--arch SM37` assembles, disassembles and verifies Kepler GK210 code, the first step towards a Tesla K80 target. Kepler code is a series of 64-byte groups: one scheduling control word, then seven 64-bit instructions. That layout has its own codec, `kepler.py`, with 944 instruction forms. They cover the instruction classes that token-decoding kernels need (`FFMA`, `FMUL`, `FADD`, `MUFU`, global and shared loads and stores, `SHFL`, `BAR`, `ISETP`, `BRA`, `EXIT`, `S2R`, `IMAD`, `ISCADD`) and every instruction CUDA 11.4 `ptxas` emits for the reference kernels in `sm37_reference.ptx` and the emulator's test kernels in `sm37_semantics.ptx`. `hello_sm37.sass` is a smoke kernel, `out[i] = i * 3 + base`, as `ptxas` compiles it; it assembles to the same 128 bytes.
 
 ```sh
 python3 -B sass.py asm --arch SM37 hello_sm37.sass -o /tmp/hello_sm37.bin
@@ -102,7 +102,7 @@ The toolchain stores each schedule byte exactly as written and does not interpre
 | Variable | Tool | What the tests check with it |
 | --- | --- | --- |
 | (none) | — | `ptxas`'s words for the smoke and decode-set kernels; byte-exact round trips of both and of random encodings of every form; that no two forms overlap; labels, groups and padding; malformed input |
-| `NVDISASM_SM37` | CUDA 11.4 `nvdisasm` | 8 random encodings of every form, for each of three seeds (12,384 words): each must decode in `nvdisasm`, and its text must encode back to the same word |
+| `NVDISASM_SM37` | CUDA 11.4 `nvdisasm` | 8 random encodings of every form, for each of three seeds (22,656 words): each must decode in `nvdisasm`, and its text must encode back to the same word |
 | `PTXAS_SM37` | CUDA 11.4 `ptxas` | `sm37_reference.ptx` still compiles to the words in the tests, and all five kernels (36 groups) decode and reassemble to their own bytes; with `NVDISASM_SM37` also set, `nvdisasm` must agree on each kernel |
 
 ```sh
@@ -112,6 +112,36 @@ NVDISASM_SM37=/path/to/nvdisasm PTXAS_SM37=/path/to/ptxas python3 -B -m unittest
 The CI job `engine-sm37` runs these tests. It downloads `nvdisasm` and `ptxas` 11.4.152 from NVIDIA's redistributable archives (`cuda_nvdisasm`, `cuda_nvcc`), checked against the SHA-256 that NVIDIA publishes in `redistrib_11.4.4.json`. Neither tool is committed, linked or shipped.
 
 The field positions started from the GK110 tables in [envytools](https://github.com/envytools/envytools) (`envydis/gk110.c`, MIT). Each was then confirmed by flipping every bit of `ptxas`-compiled instructions and reading `nvdisasm`'s text. [KeplerAs](https://github.com/xiuxiazhang/KeplerAs) (MIT) was read only for its notation of the schedule bytes. No code was copied from either.
+
+### Emulator
+
+`kepler_emu.py` runs SM37 code on the CPU, so that SM37 kernels can be tested without a K80. It needs NumPy (a test dependency only).
+
+```python
+import kepler_emu as ke
+
+kernel = ke.load_cubin(open("k.cubin", "rb").read())["gemv_q8"]   # or code from sass.py asm
+mem = ke.Memory()
+x, out = mem.put(inputs), mem.alloc(4 * n)
+emu = ke.Emulator(mem)
+emu.run(kernel.code, grid=(3,), block=(192,), params=struct.pack("<QQ", out, x),
+        shared=kernel.shared, banks=kernel.banks)
+result = mem.get(out, np.float32, n)
+```
+
+- **Model.** Every thread of the grid runs, as NumPy arrays. At each step the threads at the lowest address run one instruction; threads that branch apart run their paths in turn and join again. `SSY` sets a reconvergence point for each thread, and an instruction with the `.S` flag (bit 22) sends its threads there after it runs. `BAR.SYNC` holds a block until every thread that has not exited waits at it.
+- **Arithmetic.** Integers are exact. FP32 rounds to nearest even, `FFMA` once; `.FTZ` flushes denormal inputs and outputs, and a NaN result is `0x7fffffff`. `MUFU` computes each function exactly, with denormals flushed; `RRO` passes its operand through.
+- **Memory.** `Memory` is one flat buffer at `0x3_ffff_c000`, so buffers cross a 4 GiB boundary and catch carries lost in 64-bit addresses. Constant bank 0 holds `%ntid` at `0x28`, `%nctaid` at `0x34`, the stack top at `0x44` and the parameters from `0x140`; `load_cubin` also reads a kernel's other constant banks and its shared-memory size.
+- **Errors.** `EmulatorError` names the instruction and address. It is raised for anything the model does not cover, such as an unknown flag or mode, and for what the hardware leaves undefined: a register read before any write, an unaligned or out-of-bounds access, a shuffle from an inactive thread, threads of one block at different barriers, and a kernel still running after `max_steps`.
+- **Not modelled:** timing and the schedule bytes, caches, atomics, `MUFU`'s error on the card, and texture loads other than `LDG`.
+
+`test_kepler_emu.py` checks it. Without NVIDIA's tools it checks the arithmetic helpers against exact rational arithmetic, runs the smoke kernel, and checks each error. With `PTXAS_SM37` it compiles `sm37_semantics.ptx`, which applies PTX operations to edge-case inputs, runs the SASS, and compares every result with NumPy's evaluation of the PTX: bit for bit, except that any NaN matches any NaN, `min` and `max` may return either zero for +0 and −0, and `MUFU` results may differ by 2 ulps. It also runs the reference kernels, and checks that `ptxas` used each instruction a test is meant to cover.
+
+```sh
+PTXAS_SM37=/path/to/ptxas python3 -B -m unittest -v test_kepler_emu
+```
+
+`ptxas` 11.4 drops `.ftz` from `setp.f32` for `sm_37`, so `.FTZ` comparisons are modelled but not checked.
 
 ## Rig results
 
