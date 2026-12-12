@@ -256,9 +256,9 @@ test-bb-failures: inference
 	$(MAKE) BUILD=build-bb-fail-1 TEST_BB_FAIL_ALLOC=1 inference
 	$(MAKE) BUILD=build-bb-fail-2 TEST_BB_FAIL_ALLOC=2 inference
 	$(MAKE) BUILD=build-bb-fail-3 TEST_BB_FAIL_ALLOC=3 inference
-	python3 scripts/test_q1.py --bin $(TARGET) --threads 3 \\
-		--batch-fail-bin build-bb-fail-1/asm-llm \\
-		--batch-fail-bin build-bb-fail-2/asm-llm \\
+	python3 scripts/test_q1.py --bin $(TARGET) --threads 3 \
+		--batch-fail-bin build-bb-fail-1/asm-llm \
+		--batch-fail-bin build-bb-fail-2/asm-llm \
 		--batch-fail-bin build-bb-fail-3/asm-llm
 
 $(BUILD):
