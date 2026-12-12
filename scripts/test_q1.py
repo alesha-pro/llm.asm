@@ -115,7 +115,7 @@ def write_fixture(path, packed, tied):
         flags = QK_NORM | FP16 | (TIED if tied else 0) | (Q1 if packed else 0)
         out.write(struct.pack(
             "<4sIIIIIIIIIffIIIIQQQQQQQI4x", b"ASML", 4 if packed else 2,
-            DIM, HIDDEN, LAYERS, HEADS, KV_HEADS, HEAD_DIM, VOCAB, 64,
+            DIM, HIDDEN, LAYERS, HEADS, KV_HEADS, HEAD_DIM, VOCAB, 256,
             1e-6, 1e6, 151645, 151643, HT_SLOTS - 1, flags,
             tok, emb, layers, stride, final, size, head, 0,
         ))
