@@ -83,3 +83,16 @@ Publish the exact command, source commit, GPU/driver identification, SASS or pac
 ## Current limitation
 
 This branch contains documentation only. It does not claim that the MSI RTX 3050 path has been run, that its NVRM initialization works with the installed driver, or that either candidate wait is correct. Real SM86 hardware validation is required before a kernel patch or a PR is opened.
+
+
+## Current-main source recheck (2026-12-12)
+
+A read-only recheck of upstream `main` confirms that the reported instruction shape is still present in the current source snapshot:
+
+- File: `00-engine/kernels/sm86/dense/q4k/kernels_q4k_sm86.asm`
+- Blob SHA-1: `206bad9116010608efe692669cfb89b605735f1c`
+- Q4 indexed kernel: `k_matvec_q4_k_indexed`, source lines 1136 (index `S_LDG_E` to R14 / scoreboard 2), 1143 (idle-warp branch), 1149 (active-path `CTRL_WAIT(4, 6)`), and 1196 (R14 overwrite with `CTRL_WAIT(WB120(4), 1)`).
+- Q6 indexed kernel: `k_matvec_q6_k_indexed`, source lines 1247 (index load), 1254 (idle-warp branch), 1256 (active-path wait), and 1312 (R14 overwrite with the same SM120-gated wait).
+- Both reductions converge at `S_BAR_SYNC` before the R14 overwrite and subsequent reduction work.
+
+This confirms that the static pattern has not disappeared from current main. It does **not** prove a race on SM86: target-hardware execution and scoreboard/barrier semantics remain unresolved. No kernel source was changed by this recheck.
