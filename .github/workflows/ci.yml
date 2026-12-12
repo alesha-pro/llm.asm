@@ -44,6 +44,8 @@ jobs:
           sudo apt-get install -y --no-install-recommends nasm binutils qemu-system-x86 ipxe-qemu ovmf xorriso mtools dosfstools gdisk python3-numpy
       - name: Build static Linux targets and verify SM86 kernels
         run: make -C 00-engine verify-static verify-sass
+      - name: Build Qwen3.5 bare-metal bridge (expert offload planner)
+        run: make -C 00-engine/baremetal qwen35/build/qwen35_bm.bin
       - name: Test SASS codec and instruction hazards
         run: python3 -B -m unittest discover -s 00-engine/tools/sass-toolchain
       - name: Test functional SASS emulator against in-tree dense kernels
