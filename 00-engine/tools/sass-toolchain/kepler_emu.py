@@ -9,9 +9,9 @@ timing:
   branch apart run their paths one after the other and join again where their
   paths meet, as code with structured control flow does on the GPU.
 - SSY sets a reconvergence point. An instruction with the .S flag (bit 22)
-  runs, then sends the threads that ran it to the most recent reconvergence
-  point: ptxas ends if/else arms and loop breaks this way (ICMP.EQ.S,
-  NOP.S). Each thread keeps its own stack of points.
+  runs, then parks its lanes at their most recent reconvergence point:
+  ptxas ends if/else arms and loop breaks this way (ICMP.EQ.S, NOP.S).
+  A warp's participating lanes resume together once they arrive or exit.
 - The schedule bytes in the control words are not read. Their meaning was
   never published (see README.md), so the emulator cannot find a missing
   stall or barrier. Kernels copy ptxas's schedule bytes for that reason.
@@ -381,8 +381,11 @@ class Emulator:
         self.pc = np.full(T, entry + 8, np.int64)
         self.live = np.ones(T, bool)
         self.waiting = np.zeros(T, bool)     # at a BAR.SYNC
-        self.sync_stack = np.zeros((T, 16), np.int64)
+        self.sync_stack = np.zeros((T, 16), np.int64)  # dynamic frame IDs
         self.sync_depth = np.zeros(T, np.int64)
+        self.sync_wait = np.zeros(T, np.int64)        # frame a lane has joined, or 0
+        self.sync_frames = {}                       # frame -> (target, participants)
+        self.next_sync_frame = 1
         self.blocks = blocks
         self.stats = {"steps": 0, "warp_instructions": 0}
 
@@ -390,8 +393,10 @@ class Emulator:
             self.stats["steps"] += 1
             if self.stats["steps"] > max_steps:
                 raise EmulatorError(f"no exit after {max_steps} steps")
-            runnable = self.live & ~self.waiting
+            runnable = self.live & ~self.waiting & (self.sync_wait == 0)
             if not runnable.any():
+                if self.sync_wait.any():
+                    raise EmulatorError("barrier or warp reconvergence cannot complete")
                 raise EmulatorError("every thread is waiting at a barrier that cannot complete")
             cur = int(self.pc[runnable].min())
             at = np.nonzero(runnable & (self.pc == cur))[0]
@@ -408,12 +413,41 @@ class Emulator:
                     self._sync(op, ix)
         return self.stats
 
+    def _begin_sync(self, op, ix, target):
+        depth = self.sync_depth[ix]
+        if (depth >= self.sync_stack.shape[1]).any():
+            self.fail(op, "reconvergence points nested too deeply")
+        warp = self.launch.warp_base[ix]
+        parent = np.where(depth > 0, self.sync_stack[ix, depth - 1], 0)
+        # Form a fresh frame per warp and parent frame, even when several
+        # warps execute the same SSY, or the same warp revisits it in a loop.
+        order = np.lexsort((parent, warp))
+        warp, parent = warp[order], parent[order]
+        split = (warp[1:] != warp[:-1]) | (parent[1:] != parent[:-1])
+        for lanes in np.split(ix[order], np.flatnonzero(split) + 1):
+            frame = self.next_sync_frame
+            self.next_sync_frame += 1
+            self.sync_frames[frame] = target, lanes
+            self.sync_stack[lanes, self.sync_depth[lanes]] = frame
+        self.sync_depth[ix] = depth + 1
+
     def _sync(self, op, ix):
         depth = self.sync_depth[ix]
         if (depth == 0).any():
             self.fail(op, ".S with no reconvergence point (SSY) set")
-        self.pc[ix] = self.sync_stack[ix, depth - 1]
-        self.sync_depth[ix] = depth - 1
+        frames = self.sync_stack[ix, depth - 1]
+        self.sync_wait[ix] = frames
+        self._release_sync(np.unique(frames))
+
+    def _release_sync(self, frames):
+        for frame in frames:
+            target, participants = self.sync_frames[frame]
+            lanes = participants[self.live[participants]]
+            if (self.sync_wait[lanes] == frame).all():
+                self.pc[lanes] = target
+                self.sync_depth[lanes] -= 1
+                self.sync_wait[lanes] = 0
+                del self.sync_frames[frame]
 
     # ---- helpers for handlers
 
@@ -452,16 +486,15 @@ def _ssy(emu, op, ix, at):
     target = op.operands[0].n
     if target % 64 == 0:
         target += 8
-    depth = emu.sync_depth[ix]
-    if (depth >= emu.sync_stack.shape[1]).any():
-        emu.fail(op, "reconvergence points nested too deeply")
-    emu.sync_stack[ix, depth] = target
-    emu.sync_depth[ix] = depth + 1
+    emu._begin_sync(op, ix, target)
 
 
 @handler("EXIT")
 def _exit(emu, op, ix, at):
     emu.live[ix] = False
+    stack = emu.sync_stack[ix]
+    frames = stack[np.arange(stack.shape[1]) < emu.sync_depth[ix, None]]
+    emu._release_sync(np.unique(frames))
     _release(emu)
 
 

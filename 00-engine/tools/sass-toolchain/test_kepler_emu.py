@@ -175,6 +175,63 @@ class EmulatorTests(unittest.TestCase):
         t = np.arange(32, dtype=np.uint32)
         self.assertTrue(np.array_equal(mem.get(out, np.uint32, 32), t * t))
 
+    def test_nested_warp_joins_release_lanes_together(self):
+        # Put the taken arms after their join addresses, so the lowest-PC
+        # scheduler would otherwise run each shuffle too early. Re-enter
+        # the same two SSY instructions to exercise fresh dynamic frames.
+        emu = run_sass("""
+            S2R R0, SR_LANEID                       | sched=0x00
+            ISETP.GE.U32.AND P0, PT, R0, 0x10, PT    | sched=0x00
+            MOV R3, RZ                             | sched=0x00
+       again: SSY outer_join                         | sched=0x00
+        @P0 BRA outer_other                          | sched=0x00
+            ISETP.GE.U32.AND P1, PT, R0, 0x8, PT     | sched=0x00
+            SSY inner_join                          | sched=0x00
+        @P1 BRA inner_other                          | sched=0x00
+            NOP.S                                   | sched=0x00
+ inner_join: SHFL.BFLY PT, R1, R0, 0x8, 0xf           | sched=0x00
+            NOP.S                                   | sched=0x00
+ outer_join: SHFL.BFLY PT, R2, R0, 0x10, 0x1f         | sched=0x00
+            IADD32I R3, R3, 0x1                     | sched=0x00
+            ISETP.LT.U32.AND P2, PT, R3, 0x3, PT    | sched=0x00
+        @P2 BRA again                               | sched=0x00
+            EXIT                                    | sched=0x00
+inner_other: NOP.S                                   | sched=0x00
+outer_other: NOP.S                                   | sched=0x00
+        """, grid=(2,), block=(64,))
+        lanes = np.tile(np.arange(32, dtype=np.uint32), 4)
+        low = lanes < 16
+        np.testing.assert_array_equal(emu.R[1, low], lanes[low] ^ 8)
+        np.testing.assert_array_equal(emu.defined[1], low)
+        np.testing.assert_array_equal(emu.R[2], lanes ^ 16)
+        np.testing.assert_array_equal(emu.R[3], np.full(len(lanes), 3))
+
+    def test_warp_join_releases_after_other_lanes_exit(self):
+        emu = run_sass("""
+            S2R R0, SR_LANEID                       | sched=0x00
+            ISETP.GE.U32.AND P0, PT, R0, 0x10, PT    | sched=0x00
+            SSY joined                              | sched=0x00
+        @P0 BRA leave                               | sched=0x00
+            NOP.S                                   | sched=0x00
+     joined: SHFL.BFLY PT, R1, R0, 0x8, 0xf           | sched=0x00
+            EXIT                                    | sched=0x00
+      leave: EXIT                                    | sched=0x00
+        """)
+        np.testing.assert_array_equal(emu.R[1, :16], np.arange(16) ^ 8)
+        self.assertTrue(emu.defined[1, :16].all())
+        self.assertFalse(emu.defined[1, 16:].any())
+
+    def test_memory_access_respects_allocated_end(self):
+        mem = ke.Memory(size=64)
+        start = mem.alloc(16)
+        data = np.arange(4, dtype=np.uint8).reshape(1, 4)
+        mem.store([start + 12], data, "store")
+        np.testing.assert_array_equal(mem.load([start + 12], 4, "load"), data)
+        with self.assertRaisesRegex(ke.EmulatorError, "outside allocated memory"):
+            mem.load([start + 16], 4, "load")
+        with self.assertRaisesRegex(ke.EmulatorError, "outside allocated memory"):
+            mem.load([start], 32, "load")
+
     def check_error(self, text, pattern, **kw):
         with self.assertRaisesRegex(ke.EmulatorError, pattern):
             run_sass(text, **kw)
