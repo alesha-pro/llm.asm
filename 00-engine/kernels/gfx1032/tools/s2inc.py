@@ -101,8 +101,11 @@ class Tr:
                  f"{src(s0)}, {src(s1)}")
             return r, (d1 if 255 in (s0, s1) else None)
         if top6 == 0x3D:                                    # SMEM
-            if (d0 >> 14) & 5 or (d1 >> 25) != 125:
+            if (d0 >> 14) & 5:
                 sys.exit(f"s2inc: unsupported SMEM form: {mnem} {ops}")
+            if (d1 >> 25) != 125:                           # SGPR offset
+                return (f"S_LOAD_SO {self.op('SMEM', mnem, (d0 >> 18) & 0xFF)}, {(d0 >> 6) & 0x7F}, "
+                        f"{(d0 & 0x3F) * 2}, {d1 >> 25}, {d1 & 0x1FFFFF:#x}"), None
             return (f"S_LOAD {self.op('SMEM', mnem, (d0 >> 18) & 0xFF)}, {(d0 >> 6) & 0x7F}, "
                     f"{(d0 & 0x3F) * 2}, {d1 & 0x1FFFFF:#x}"), None
         if top7 == 0x3F:                                    # VOP1

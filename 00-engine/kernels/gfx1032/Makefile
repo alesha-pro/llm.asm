@@ -20,7 +20,15 @@ ENG_OBJS  := $(BUILD)/kfd.o $(BUILD)/gpu_model.o $(BUILD)/kquant_host.o $(BUILD)
              $(BUILD)/tokenizer_gguf.o $(BUILD)/sampling.o $(BUILD)/syscalls.o \
              $(BUILD)/tokenizer.o $(BUILD)/pretok.o $(BUILD)/math.o
 
-all: $(BUILD)/test_hello $(BUILD)/test_bw $(BUILD)/test_gemv $(BUILD)/test_gemv_k $(BUILD)/asm-llm-rdna2
+# Qwen4-35B-A3B (qwen4exp): same host, qwen4_model.asm backend
+Q4_KERNELS := gemv_f32_kernel.inc gemv_f16_kernel.inc gemv_bf16_kernel.inc gemv_iq4xs_moe_kernel.inc gemv_q4k_moe512_kernel.inc \
+             q4ew_kernel.inc hcup_kernel.inc tstamp_kernel.inc rmsrows_kernel.inc gdn_rec_kernel.inc qsaprep_kernel.inc qsaidx_kernel.inc qsascore_kernel.inc qsasel_kernel.inc attn256_kernel.inc \
+             moe_topk_kernel.inc plegate_kernel.inc
+Q4_OBJS   := $(BUILD)/kfd.o $(BUILD)/qwen4_model.o $(BUILD)/cpu_moe.o $(BUILD)/kquant_host.o $(BUILD)/main_q4.o $(BUILD)/gguf_loader_q4.o \
+             $(BUILD)/tokenizer_gguf.o $(BUILD)/sampling.o $(BUILD)/syscalls.o \
+             $(BUILD)/tokenizer.o $(BUILD)/pretok.o $(BUILD)/math.o
+
+all: $(BUILD)/asm-llm-qwen4 $(BUILD)/test_hello $(BUILD)/test_bw $(BUILD)/test_gemv $(BUILD)/test_gemv_k $(BUILD)/asm-llm-rdna2
 
 $(BUILD):
 	mkdir -p $(BUILD)
@@ -70,11 +78,36 @@ verify-isa:
 clean:
 	rm -rf $(BUILD)
 
-$(BUILD)/gpu_model.o: gpu_model.asm kfd_consts.inc rdna2.inc $(KERNELS) | $(BUILD)
+$(BUILD)/gpu_model.o: gpu_model.asm rdna2_common.inc kfd_consts.inc rdna2.inc $(KERNELS) | $(BUILD)
 	$(NASM) $(ENGFLAGS) -o $@ $<
 
 $(BUILD)/main.o: $(DENSE)/main.asm | $(BUILD)
 	$(NASM) $(ENGFLAGS) -DRDNA2 -o $@ $<
+
+# Q4DBG=1: every decode step appends res and the expert picks of each layer to ./q4dbg.bin
+Q4DBG     ?= 0
+Q4_STAMP  := $(BUILD)/.q4dbg-$(Q4DBG)
+ifeq ($(Q4DBG),1)
+Q4_DEFS   := -DQ4DBG
+endif
+$(BUILD)/.q4dbg-%: | $(BUILD)
+	rm -f $(BUILD)/.q4dbg-*
+	touch $@
+
+$(BUILD)/qwen4_model.o: qwen4_model.asm rdna2_common.inc kfd_consts.inc rdna2.inc $(KERNELS) $(Q4_KERNELS) $(Q4_STAMP) | $(BUILD)
+	$(NASM) $(ENGFLAGS) $(Q4_DEFS) -o $@ $<
+
+$(BUILD)/cpu_moe.o: cpu_moe.asm | $(BUILD)
+	$(NASM) $(ENGFLAGS) -o $@ $<
+
+$(BUILD)/main_q4.o: $(DENSE)/main.asm | $(BUILD)
+	$(NASM) $(ENGFLAGS) -DRDNA2 -DQWEN4 -o $@ $<
+
+$(BUILD)/gguf_loader_q4.o: $(DENSE)/gguf_loader.asm | $(BUILD)
+	$(NASM) $(ENGFLAGS) -DRDNA2 -DQWEN4 -o $@ $<
+
+$(BUILD)/asm-llm-qwen4: $(Q4_OBJS)
+	$(LD) $(LDFLAGS) -o $@ $(Q4_OBJS)
 
 $(BUILD)/kquant_host.o: kquant_host.asm | $(BUILD)
 	$(NASM) $(ENGFLAGS) -o $@ $<

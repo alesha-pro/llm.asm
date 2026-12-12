@@ -48,9 +48,20 @@ Q6_K  (value = d * sc[g] * (q - 32), q in 0..63, g = 16-value group)
 import sys
 
 kind = sys.argv[1]
+mode = sys.argv[2] if len(sys.argv) > 2 else ""
 assert kind in ("q4k", "q5k", "q6k", "iq4xs")
+assert mode in ("", "moe", "moe512")
+moe = mode != ""
+HALFK = mode == "moe512"         # K = 512: lanes 0-15 and 16-31 take 4 rows each
+assert not moe or kind in ("q4k", "iq4xs")
 o = []
-e = o.append
+_e = o.append
+
+
+def e(line):
+    if moe and line.startswith("// kd: name="):
+        line = line.replace("karg=56", "karg=52").replace("name=gemv_" + kind, "name=gemv_" + kind + "_" + mode)
+    _e(line)
 
 X = 16                     # v16..v47: this lane's 32 x values
 ACC = 88                   # v88..v91: one accumulator per row
@@ -87,10 +98,22 @@ else:
     regions = [("QL", 4, 1, 16), ("QH", 6, 2, 44), ("SC", 40, 4, 52), ("D", 42, 7, 60)]
     per_row = 8            # ql0..ql3, h0, h1, SC, D
 
+if moe:
+    _e("// doc: MoE variant: the weights of expert ids[slot] start at table[ids[slot]], one")
+    _e("// doc: [Q | S/SC | D] block of N rows per expert. slot = workgroup id / 32.")
+    _e("// doc: kernarg +0 u64 table[n_expert], +8 u32 ids[], +16 x, +24 y, +32 iters, +36 K,")
+    _e("// doc:         +40 acc, +44 u32 N, +48 u32 x stride per slot (bytes); y += slot * N * 4")
+    if HALFK:
+        _e("// doc: K = 512 (iters = 1): lanes 0-15 take rows r..r+3, lanes 16-31 rows r+4..r+7;")
+        _e("// doc: grid N*4 per slot, N % 64 == 0, N / 64 == 32 workgroups per slot.")
+    else:
+        _e("// doc: grid N*8 per slot, N / 32 == 32 workgroups per slot.")
 e("  s_load_dwordx8 s[4:11], s[0:1], 0x0")
 e("  s_load_dwordx2 s[12:13], s[0:1], 0x20")
 e("  s_load_dword s39, s[0:1], 0x28")
-if kind in ("q4k", "iq4xs"):
+if moe:
+    e("  s_load_dwordx2 s[42:43], s[0:1], 0x2c")
+elif kind in ("q4k", "iq4xs"):
     e("  s_load_dwordx2 s[40:41], s[0:1], 0x30")
 elif kind == "q5k":
     e("  s_load_dwordx4 s[40:43], s[0:1], 0x30")
@@ -99,9 +122,18 @@ else:
 # row index s14 = wg * 32 + wave * 4; lane = v1
 e("  v_lshrrev_b32 v1, 5, v0")
 e("  v_readfirstlane_b32 s14, v1")
-e("  v_and_b32 v1, 31, v0")
-e("  s_lshl_b32 s15, s2, 5")
-e("  s_lshl_b32 s14, s14, 2")
+if moe:
+    e("  s_lshr_b32 s38, s2, 5")               # slot
+    e("  s_and_b32 s2, s2, 31")
+if HALFK:
+    e("  v_and_b32 v1, 15, v0")
+    e("  v_bfe_u32 v7, v0, 4, 1")
+    e("  s_lshl_b32 s15, s2, 6")
+    e("  s_lshl_b32 s14, s14, 3")
+else:
+    e("  v_and_b32 v1, 31, v0")
+    e("  s_lshl_b32 s15, s2, 5")
+    e("  s_lshl_b32 s14, s14, 2")
 e("  s_add_u32 s14, s15, s14")
 # lane offsets: v2 = x (lane*128), v3.. per region
 e("  v_lshlrev_b32 v2, 7, v1")
@@ -171,6 +203,27 @@ for name, *_ in regions:
 const_sg["X"] = nxt
 e(f"  s_movk_i32 s{nxt}, 0x1000")
 e("  s_waitcnt lgkmcnt(0)")
+if moe:
+    e("  s_lshl_b32 s20, s38, 2")
+    e("  s_load_dword s20, s[6:7], s20")      # expert id of this slot
+    e("  s_mul_i32 s21, s38, s42")
+    e("  s_lshl_b32 s21, s21, 2")
+    e("  s_add_u32 s10, s10, s21")            # y += slot * N * 4
+    e("  s_addc_u32 s11, s11, 0")
+    e("  s_mul_i32 s21, s38, s43")
+    e("  s_add_u32 s8, s8, s21")              # x += slot * stride
+    e("  s_addc_u32 s9, s9, 0")
+    e("  s_waitcnt lgkmcnt(0)")
+    e("  s_lshl_b32 s20, s20, 3")
+    e("  s_load_dwordx2 s[4:5], s[4:5], s20")
+    e("  s_mul_i32 s21, s42, s13")            # N * K
+    e("  s_waitcnt lgkmcnt(0)")
+    e("  s_lshr_b32 s22, s21, 1")
+    e("  s_add_u32 s6, s4, s22")              # S / SC = base + N*K/2
+    e("  s_addc_u32 s7, s5, 0")
+    e(f"  s_lshr_b32 s22, s21, {5 if kind == 'iq4xs' else 4}")
+    e("  s_add_u32 s40, s6, s22")             # D
+    e("  s_addc_u32 s41, s7, 0")
 # per-region row bases: 4 pairs starting at first_sgpr
 for name, kpair, sh, first in regions:
     e(f"  s_lshr_b32 s26, s13, {sh}")       # stride = K >> sh
@@ -181,6 +234,14 @@ for name, kpair, sh, first in regions:
         b = first + 2 * r
         e(f"  s_add_u32 s{b}, s{b - 2}, s26")
         e(f"  s_addc_u32 s{b + 1}, s{b - 1}, 0")
+if HALFK:                                   # lanes 16-31: rows r+4..r+7
+    for name, kpair, sh, first in regions:
+        if sh >= 2:                         # 4 * stride = K >> (sh - 2)
+            e(f"  s_lshr_b32 s26, s13, {sh - 2}")
+        else:
+            e(f"  s_lshl_b32 s26, s13, {2 - sh}")
+        e("  v_mul_u32_u24 v12, s26, v7")
+        e(f"  v_add_nc_u32 v{lane_regs[name]}, v{lane_regs[name]}, v12")
 # y row pointer s[24:25] = y + row*4
 e("  s_lshl_b32 s26, s14, 2")
 e("  s_add_u32 s24, s10, s26")
@@ -341,12 +402,16 @@ e("  s_cbranch_scc1 .Lloop")
 
 RED = 86
 for a in range(4):
-    for m in (16, 8, 4, 2, 1):
+    for m in ((8, 4, 2, 1) if HALFK else (16, 8, 4, 2, 1)):
         e(f"  ds_swizzle_b32 v{RED}, v{ACC + a} offset:swizzle(SWAP,{m})")
         e("  s_waitcnt lgkmcnt(0)")
         e(f"  v_add_f32 v{ACC + a}, v{ACC + a}, v{RED}")
-e("  s_mov_b32 exec_lo, 1")
-e("  v_mov_b32 v2, 0")
+if HALFK:
+    e("  s_mov_b32 exec_lo, 0x10001")
+    e("  v_lshlrev_b32 v2, 4, v7")
+else:
+    e("  s_mov_b32 exec_lo, 1")
+    e("  v_mov_b32 v2, 0")
 e("  s_cmp_eq_u32 s39, 0")
 e("  s_cbranch_scc1 .Lstore")
 e("  global_load_dwordx4 v[92:95], v2, s[24:25]")

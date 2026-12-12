@@ -135,6 +135,12 @@
     dd (R_NULL << 25) | ((%4) & 0x1FFFFF)
 %endmacro
 
+; S_LOAD_SO op, sdst, sbase(even), soffset SGPR, byte_offset: address = sbase + soffset + offset
+%macro S_LOAD_SO 5
+    dd 0xF4000000 | ((%1) << 18) | ((%2) << 6) | ((%3) >> 1)
+    dd ((%4) << 25) | ((%5) & 0x1FFFFF)
+%endmacro
+
 ; ---------------------------------------------------------------- VOP1 ------
 %define VOP1_MOV_B32    0x01
 %define VOP1_READFIRSTLANE_B32 0x02     ; vdst field = SGPR destination
@@ -181,6 +187,7 @@
 %define VOPC_LT_U32     0xC1
 %define VOPC_GT_U32     0xC4
 %define VOP3_CMP_LT_U32 0xC1             ; VOPC in VOP3 form: same opcode
+%define VOP3_BFE_U32    0x148
 %define VOP3_BFE_I32    0x149
 %define VOP3_AND_OR_B32 0x371
 %define VOP3_BFI_B32    0x14A
@@ -307,3 +314,38 @@ align 256
 %endmacro
 
 %endif
+
+; ---- added for Qwen4 kernels (tools/s2inc.py)
+%define SOP2_MUL_HI_U32          0x35
+%define SOPC_CMP_GE_U32          0x09
+%define SOPP_CBRANCH_EXECZ       0x08
+%define VOP3_MUL_F32             0x108
+%define SOPC_BITCMP1_B32         0x0d
+%define VOP1_LOG_F32             0x27
+%define VOP1_SQRT_F32            0x33
+%define VOPC_LT_F32              0x01
+%define VOP3_CNDMASK_B32         0x101
+%define DS_READ2_B32             0x37
+%define DS_WRITE2_B32            0x0e
+%define VOP3_CMP_EQ_F32          0x02
+%define VOP3_CMP_GT_F32          0x04
+%define VOPC_EQ_U32              0xc2
+%define SOP2_SUBB_U32            0x05
+%define SOPC_CMP_LE_U32          0x0b
+%define SOP1_BCNT1_I32_B32       0x0f
+%define SOP1_BREV_B32            0x0b
+%define SOPC_CMP_GT_U32          0x08
+%define VOP2_ADD_CO_CI_U32       0x28
+%define VOP3_CMP_EQ_U32          0xc2
+%define VOP3_CMP_GT_U32          0xc4
+%define VOP3_LSHL_ADD_U32        0x346
+%define VOP3_MBCNT_LO_U32_B32    0x365
+%define VOPC_LE_U32              0xc3
+%define DS_WRITE_B128            0xdf
+%define GLOBAL_STORE_DWORDX2     0x1d
+%define SMEM_MEMREALTIME         0x25
+%define GLOBAL_LOAD_UBYTE        0x08
+%define SOP2_BFE_I32             0x28
+%define VOP2_SUBREV_NC_U32       0x27
+%define VOP3_CMP_LE_U32          0xc3
+%define VOP3_LSHL_OR_B32         0x36f

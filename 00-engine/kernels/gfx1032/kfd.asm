@@ -36,6 +36,7 @@ global kfd_putu
 global kfd_eputs
 global kfd_eputu
 global kfd_puthex
+global kfd_csig, kfd_enqueue_barrier
 global kfd_now_ns
 
 section .rodata
@@ -54,6 +55,8 @@ key_simd_cu:    db "simd_per_cu", 0
 key_memsize:    db "size_in_bytes", 0
 
 section .bss
+alignb 8
+kfd_csig:   resq 1                  ; completion signal for KQ_CSIG dispatches
 alignb 64
 g_kfd:          resb KFD_STATE_SIZE
 alignb 64
@@ -772,6 +775,10 @@ kfd_enqueue:
     mov     [rax + 40], rsi                 ; kernarg_address
     mov     qword [rax + 48], 0
     xor     ecx, ecx
+    test    r9d, KQ_CSIG
+    jz      .nocsig
+    mov     rcx, [kfd_csig]
+.nocsig:
     test    r9d, KQ_SIGNAL
     jz      .nosig
     mov     rcx, [g_kfd + KFD_SIGNAL]
@@ -783,8 +790,46 @@ kfd_enqueue:
     jz      .hdr
     mov     ecx, AQL_DISPATCH_HDR | (1 << 16)
 .hdr:
+    test    r9d, KQ_NOBAR
+    jz      .bar
+    and     ecx, ~AQL_BARRIER               ; may start before the previous packet ends
+.bar:
     sfence
     mov     [rax], ecx                      ; publish header + setup(dims = 1) in one store
+    inc     r10
+    mov     [g_kfd + KFD_WPTR], r10
+    xor     eax, eax
+    ret
+
+; kfd_enqueue_barrier(rdi = signal VA): BARRIER_AND packet; the CP holds the
+; queue until the signal's value is 0 (the host sets it), then continues with
+; system-scope acquire. Same ring handling as kfd_enqueue.
+kfd_enqueue_barrier:
+    mov     r10, [g_kfd + KFD_WPTR]
+    mov     r11, [g_kfd + KFD_PTRS]
+    mov     rax, r10
+    sub     rax, [r11 + AQLQ_RPTR]
+    cmp     rax, (KFD_RING_BYTES / AQL_PKT_SIZE) - 1
+    jb      .room
+    mov     rax, -11                        ; callers keep chains shorter than the ring
+    ret
+.room:
+    mov     rax, r10
+    and     eax, (KFD_RING_BYTES / AQL_PKT_SIZE) - 1
+    shl     eax, 6
+    add     rax, [g_kfd + KFD_RING]
+    mov     dword [rax + 4], 0
+    mov     [rax + 8], rdi                  ; dep_signal[0]
+    xor     ecx, ecx
+    mov     [rax + 16], rcx
+    mov     [rax + 24], rcx
+    mov     [rax + 32], rcx
+    mov     [rax + 40], rcx
+    mov     [rax + 48], rcx
+    mov     [rax + 56], rcx                 ; no completion signal
+    mov     ecx, AQL_TYPE_BARRIER_AND | AQL_BARRIER | AQL_ACQ_SYSTEM | AQL_REL_SYSTEM
+    sfence
+    mov     [rax], ecx
     inc     r10
     mov     [g_kfd + KFD_WPTR], r10
     xor     eax, eax

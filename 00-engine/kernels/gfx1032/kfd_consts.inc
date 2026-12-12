@@ -114,6 +114,9 @@
 ; kfd_enqueue r9 flags
 %define KQ_SIGNAL           1       ; attach the completion signal (set it to 1 first)
 %define KQ_SYSTEM           2       ; system-scope acquire + release (host-visible edges)
+%define KQ_CSIG             4       ; completion signal = [kfd_csig] (caller sets it to 1 first)
+%define KQ_NOBAR            8       ; no barrier bit: needs nothing from the packets before it
+%define AQL_TYPE_BARRIER_AND 3
 %define AQLQ_WPTR           0x38    ; amd_queue_t.write_dispatch_id
 %define AQLQ_RPTR           0x80    ; amd_queue_t.read_dispatch_id
 ; amd_queue_t fields the CP microcode reads (it locates the struct from the
@@ -156,7 +159,7 @@
 %define KFD_SCRATCH_BASE    120
 %define KFD_STATE_SIZE      128
 
-%define KFD_RING_BYTES      0x10000         ; 1024 AQL packets (a decode step is ~260)
+%define KFD_RING_BYTES      0x40000          ; 4096 AQL packets (Q4TS doubles the 1.1K chain)
 %define KFD_EOP_BYTES       0x1000
 %define KFD_VA_RESERVE      0x1000000000      ; 64 GiB shared CPU/GPU VA window
 
