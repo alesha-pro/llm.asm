@@ -6,7 +6,7 @@
 Prints the greedy token ids after the given prompt ids, and for each step the
 gap between the best and second-best logit (a small gap means a near-tie that
 float rounding can flip). Weights are dequantized from the file itself:
-F32, F16, Q8_0, Q4_K, Q5_K and Q6_K. Math runs in float64.
+F32, F16, Q8_0, Q4_K, Q5_K, Q6_K and IQ4_XS. Math runs in float64.
 
 Without --cache every matrix is dequantized again on each forward pass, so a
 model larger than RAM still runs (slowly). The prompt runs as one batch.
@@ -16,8 +16,8 @@ import sys
 
 import numpy as np
 
-GGML = {0: "F32", 1: "F16", 8: "Q8_0", 12: "Q4_K", 13: "Q5_K", 14: "Q6_K"}
-BLOCK = {"Q8_0": (32, 34), "Q4_K": (256, 144), "Q5_K": (256, 176), "Q6_K": (256, 210)}
+GGML = {0: "F32", 1: "F16", 8: "Q8_0", 12: "Q4_K", 13: "Q5_K", 14: "Q6_K", 23: "IQ4_XS"}
+BLOCK = {"Q8_0": (32, 34), "Q4_K": (256, 144), "Q5_K": (256, 176), "Q6_K": (256, 210), "IQ4_XS": (256, 136)}
 
 
 class GGUF:
@@ -85,7 +85,7 @@ class GGUF:
         base = self.data + off + r0 * (cols // be) * bb
         nb = n // be
         raw = np.frombuffer(self.mm, np.uint8, nb * bb, base).reshape(nb, bb)
-        out = {"Q8_0": deq_q8_0, "Q4_K": deq_q4_k, "Q5_K": deq_q5_k, "Q6_K": deq_q6_k}[kind](raw)
+        out = {"Q8_0": deq_q8_0, "Q4_K": deq_q4_k, "Q5_K": deq_q5_k, "Q6_K": deq_q6_k, "IQ4_XS": deq_iq4_xs}[kind](raw)
         return out.reshape(r1 - r0, cols)
 
 
@@ -120,6 +120,21 @@ def deq_q5_k(raw):
         q[:, 2 * c] = (qs[:, c] & 15) | (((qh >> (2 * c)) & 1) << 4)
         q[:, 2 * c + 1] = (qs[:, c] >> 4) | (((qh >> (2 * c + 1)) & 1) << 4)
     v = d[:, None, None] * s[:, :, None] * q - dmin[:, None, None] * m[:, :, None]
+    return v.reshape(-1, 256)
+
+
+KVALUES_IQ4NL = np.array([-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113])
+
+
+def deq_iq4_xs(raw):
+    d = f16(raw, 0)
+    sh = raw[:, 2:4].copy().view(np.uint16).astype(np.int32)[:, 0]
+    sl = raw[:, 4:8].astype(np.int32)
+    ib = np.arange(8)
+    ls = ((sl[:, ib // 2] >> (4 * (ib % 2))) & 15) | (((sh[:, None] >> (2 * ib)) & 3) << 4)
+    qs = raw[:, 8:136].reshape(-1, 8, 16).astype(np.int32)
+    q = np.concatenate([qs & 15, qs >> 4], axis=2)          # [blocks, 8, 32]
+    v = (d[:, None] * (ls - 32))[:, :, None] * KVALUES_IQ4NL[q]
     return v.reshape(-1, 256)
 
 

@@ -9,7 +9,7 @@ make            # tests + build/asm-llm-rdna2 (static, ~65 KB), GPU only
 
 make test-hello # queue smoke test on GPU 0 (./build/test_hello <index> for another)
 make test-gemv  # Q8_0 GEMV: exact vs CPU, then bandwidth from VRAM and from RAM
-make test-gemv-k # Q4_K / Q5_K / Q6_K GEMV: exact vs CPU, then bandwidth from VRAM
+make test-gemv-k # Q4_K / Q5_K / Q6_K / IQ4_XS GEMV: exact vs CPU, then bandwidth from VRAM
 make bench-bw   # GPU read bandwidth: VRAM vs GTT vs USERPTR
 make verify-isa # hand-assembled bytes == llvm-mc -mcpu=gfx1032
 
@@ -39,6 +39,10 @@ Weights are repacked at upload, per tensor, by quant type:
   Scales, mins, the Q5_K/Q6_K high bits and the f16 `d` live in separate
   regions (layouts in `tools/gen_gemv_k.py`). Q4_K costs 4.625 bits per
   weight instead of 4.5, Q5_K 5.625 instead of 5.5; Q6_K keeps 6.5625.
+- **IQ4_XS**: its 16-byte nibble groups already have that order, so upload
+  copies them and only unpacks the 6-bit scales to one i8 per 32 values
+  (4.3125 bits per weight, as in the file). The kernel maps nibbles through
+  the non-linear 16-entry table with two `v_perm_b32` and a `v_bfi_b32`.
 
 q, k and v (and gate, up) share one GEMV when their types match; a Q4_K_M
 layer with a Q6_K `attn_v` gets a separate GEMV for it.
@@ -55,6 +59,7 @@ Kernels (`*_kernel.inc`, each checked byte-for-byte by `verify-isa`):
 | `gemv_q8` | `y (+)= W x`, one wave per 4 rows, `v_cvt_f32_ubyte` + FMA, 218 GB/s on a 165 MB matrix |
 | `gemv_q4k` | same for Q4_K: `d*sc*Σqx - dmin*m*Σx` per sub-block, 201 GB/s on a 77 MB matrix |
 | `gemv_q5k` | Q4_K plus bit 4 from one dword per sub-block via `v_and_or_b32`, 204 GB/s on 94 MB |
+| `gemv_iq4xs` | IQ4_XS: table lookup by `v_perm_b32`, 197 GB/s on 69 MB |
 | `gemv_q6k` | same for Q6_K: top 2 bits merged with `v_and_or_b32`, two i8 scales per sub-block, 205 GB/s on 110 MB |
 | `rmsnorm` | one 256-thread group, LDS cross-wave sum |
 | `qkrope` | per-head QK-RMSNorm, NeoX RoPE (host cos/sin), K/V append to the cache |
@@ -83,12 +88,13 @@ Verified on RX 6600 (`1002:73ff`, Navi 23, 28 CUs, 8 GiB), Linux 7.2, amdgpu/KFD
 
 No root is needed: `/dev/kfd` and `/dev/dri/renderD*` are world-accessible on Arch.
 
-### K-quants: Q4_K_M (Q4_K + Q6_K per tensor), Q5_K_M (Q5_K + Q6_K)
+### K-quants and IQ4_XS: Q4_K_M (Q4_K + Q6_K per tensor), Q5_K_M (Q5_K + Q6_K), IQ4_XS
 
 | Model | Placement | Decode | Check vs `tools/qwen3_ref.py` |
 |---|---|---:|---|
 | Qwen3-0.6B Q4_K_M (397 MB) | 28/28 layers on GPU, 378 MiB weights | 289 tok/s | 16/16 tokens; 48/48 after a 22-token prompt (closest top-2 gap 0.015) |
 | Qwen3-0.6B Q5_K_M (444 MB) | 28/28 layers on GPU, 423 MiB weights | 273 tok/s | 32/32 after a 22-token prompt (closest top-2 gap 0.005) |
+| Qwen3-0.6B IQ4_XS (368 MB) | 28/28 layers on GPU, 348 MiB weights | 272 tok/s | 32/32 after a 22-token prompt (closest top-2 gap 0.001) |
 | Qwen3-8B Q4_K_M (5.0 GB) | 36/36 layers on GPU, 4543 MiB weights, peak VRAM 5.3 of 8 GiB | **35 tok/s** | 16/16 tokens (closest top-2 gap 0.168) |
 
 The 8B Q4_K_M runs 3–5× faster than the 8B Q8_0, which needs 7 layers on
@@ -117,7 +123,7 @@ is an estimate, not a measurement.
 
 Missing for it on this card:
 
-- GPU kernels for the remaining quant types: IQ4_XS, BF16 (Q5_K is done).
+- GPU kernels for the remaining quant type: BF16 (Q5_K and IQ4_XS are done).
 - Gated DeltaNet (linear attention with FP32 recurrent state) and the gated
   256-channel full attention with partial RoPE.
 - MoE: GPU router, CPU expert matmuls over Q4_K/Q5_K/IQ4_XS rows, and the
@@ -136,16 +142,16 @@ Missing for it on this card:
 |---|---|
 | `kfd.asm` | Driver: topology scan, `ACQUIRE_VM`, shared CPU/GPU VA window, BO alloc/map, AQL queue, single dispatch or batched enqueue + one doorbell, signal wait |
 | `gpu_model.asm` | Engine backend: GGUF → VRAM upload per quant type, VRAM budget, decode chain, `gpu_forward` |
-| `kquant_host.asm` | Q4_K / Q5_K / Q6_K repacking for upload, CPU dequantization of one row (the embedding) |
+| `kquant_host.asm` | Q4_K / Q5_K / Q6_K / IQ4_XS repacking for upload, CPU dequantization of one row (the embedding) |
 | `kfd_consts.inc` | `kfd_ioctl.h` ioctl numbers, struct offsets, AQL packet constants |
 | `rdna2.inc` | NASM macros that emit RDNA2 machine code (SOPP/SOPK/SOP1/SOP2/SOPC/SMEM/VOP1/VOP2/VOPC/VOP3/DS/GLOBAL) and the 64-byte HSA kernel descriptor |
 | `*_kernel.inc` / `*_kernel.s` | Hand-assembled kernels and their llvm-mc reference sources |
 | `tools/s2inc.py` | Writes a `.inc` from a `.s`: splits llvm-mc's encodings into `rdna2.inc` macro fields |
-| `tools/gen_gemv_k.py` | Writes `gemv_q4k/q5k/q6k_kernel.s` (unrolled; documents the layouts) |
-| `tools/qwen3_ref.py` | NumPy reference (own GGUF reader, F32/F16/Q8_0/Q4_K/Q5_K/Q6_K) that the token checks compare against |
+| `tools/gen_gemv_k.py` | Writes `gemv_q4k/q5k/q6k/iq4xs_kernel.s` (unrolled; documents the layouts) |
+| `tools/qwen3_ref.py` | NumPy reference (own GGUF reader, F32/F16/Q8_0/Q4_K/Q5_K/Q6_K/IQ4_XS) that the token checks compare against |
 | `test_hello.asm` | M1 (GTT output) + M2 (VRAM output, GPU copy back) smoke test |
 | `test_gemv.asm` | `gemv_q8` exactness (all rows of 4096×2048) + lm_head-shape bandwidth |
-| `test_gemv_k.asm` | `gemv_q4k` / `gemv_q5k` / `gemv_q6k` exactness vs a scalar CPU dequantization + bandwidth past the 32 MB Infinity Cache |
+| `test_gemv_k.asm` | `gemv_q4k` / `gemv_q5k` / `gemv_q6k` / `gemv_iq4xs` exactness vs a scalar CPU dequantization + bandwidth past the 32 MB Infinity Cache |
 | `test_bw.asm` + `bw_kernel.inc` | Read bandwidth by placement: VRAM 219.7 GB/s, GTT/USERPTR 6.8 GB/s (PCIe 3.0 x8) |
 | `MEMORY_PLAN.md` | llama.cpp-style RAM/VRAM placement plan built on the measured numbers |
 
@@ -165,7 +171,7 @@ Missing for it on this card:
 ## Limits and next steps
 
 - Greedy decoding only (`--temp 0`); the GPU top-k sampler is not ported yet.
-- Weights: Q8_0, Q4_K, Q5_K, Q6_K. Next: MoE with experts on the CPU (see `MEMORY_PLAN.md`).
+- Weights: Q8_0, Q4_K, Q5_K, Q6_K, IQ4_XS. Next: MoE with experts on the CPU (see `MEMORY_PLAN.md`).
 - Prefill runs token by token; a batched GEMM would lift it well past 257 tok/s.
 - Attention uses one workgroup per head, so long contexts lose speed (155 tok/s at 712 tokens). Splitting over positions is the fix.
 - Bare-metal UEFI driver (PSP/SMU/MEC/SDMA firmware, GPUVM) behind `baremetal/hal/gpu_ops.inc`.

@@ -1,7 +1,7 @@
 ; ============================================================================
 ; kquant_host.asm - host-side K-quant helpers for the RDNA2 backend
 ;
-; Repacks GGUF Q4_K / Q5_K / Q6_K super-blocks into the layouts the gemv_q4k and
+; Repacks GGUF Q4_K / Q5_K / Q6_K / IQ4_XS super-blocks into the layouts the gemv_q4k and
 ; gemv_q6k kernels read (see tools/gen_gemv_k.py), and dequantizes one row on
 ; the CPU (the token embedding). In both layouts every 32-value sub-block s
 ; keeps its low 4 bits in 16 bytes: byte j = value j | value (16 + j) << 4.
@@ -9,9 +9,10 @@
 ;   kq_mat_bytes(edi = type, rsi = N, rdx = K) -> rax = bytes on the GPU, or -1
 ;   kq_repack_q4k(rsi = block, rdi = Q[128], rdx = S[16], rcx = D[4])
 ;   kq_repack_q5k(rsi = block, rdi = Q[128], rdx = QH[32], rcx = S[16], r8 = D[4])
+;   kq_repack_iq4xs(rsi = block, rdi = Q[128], rdx = SC[8], rcx = D[2])
 ;   kq_repack_q6k(rsi = block, rdi = QL[128], rdx = QH[64], rcx = SC[16], r8 = D[2])
 ;   kq_dequant_row(edi = type, rsi = row, rdx = f32 out, rcx = K) -> rax = 0 | -1
-; Types: GGML_Q8_0, GGML_Q4_K, GGML_Q5_K, GGML_Q6_K.
+; Types: GGML_Q8_0, GGML_Q4_K, GGML_Q5_K, GGML_Q6_K, GGML_IQ4_XS.
 ; ============================================================================
 
 bits 64
@@ -19,12 +20,14 @@ default rel
 
 %include "gguf_consts.inc"
 
-global kq_mat_bytes, kq_repack_q4k, kq_repack_q5k, kq_repack_q6k, kq_dequant_row
+global kq_mat_bytes, kq_repack_q4k, kq_repack_q5k, kq_repack_q6k, kq_repack_iq4xs, kq_dequant_row
 %define GGML_Q5_K 13
+%define GGML_IQ4_XS 23
 
 section .rodata
 align 16
 mask0f:     times 16 db 0x0F
+kvalues_iq4nl: db -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
 
 section .text
 
@@ -39,7 +42,13 @@ kq_mat_bytes:
     je      .q5
     cmp     edi, GGML_Q6_K
     je      .q6
+    cmp     edi, GGML_IQ4_XS
+    je      .iq4
     mov     rax, -1
+    ret
+.iq4:
+    imul    rax, rax, 69
+    shr     rax, 7                          ; 1/2 + 1/32 + 1/128
     ret
 .q5:
     imul    rax, rax, 45
@@ -182,6 +191,42 @@ kq_repack_q5k:
     pop     r13
     pop     r12
     pop     rbx
+    ret
+
+; IQ4_XS block: f16 d, u16 scales_h, u8 scales_l[4], u8 qs[128]. Sub-block
+; ib: sc = (scales_l[ib/2] >> 4*(ib&1) & 15 | (scales_h >> 2*ib & 3) << 4) - 32;
+; its 16 qs bytes already hold value j | value 16+j << 4.
+kq_repack_iq4xs:
+    movzx   eax, word [rsi]
+    mov     [rcx], ax                       ; d
+    movzx   r8d, word [rsi + 2]             ; scales_h
+    xor     r9d, r9d
+.sc:
+    mov     eax, r9d
+    shr     eax, 1
+    movzx   eax, byte [rsi + 4 + rax]
+    mov     r10d, r9d
+    and     r10d, 1
+    shl     r10d, 2
+    shrx    eax, eax, r10d
+    and     eax, 15
+    lea     r10d, [r9 * 2]
+    shrx    r11d, r8d, r10d
+    and     r11d, 3
+    shl     r11d, 4
+    or      eax, r11d
+    sub     eax, 32
+    mov     [rdx + r9], al
+    inc     r9d
+    cmp     r9d, 8
+    jb      .sc
+    xor     eax, eax
+.cp:
+    movdqu  xmm0, [rsi + 8 + rax]
+    movdqu  [rdi + rax], xmm0
+    add     eax, 16
+    cmp     eax, 128
+    jb      .cp
     ret
 
 ; q6_unpack(rsi = Q6_K block, rdi = u8 q[256], 0..63) - ggml's element order
@@ -339,8 +384,53 @@ kq_dequant_row:
     je      .q6
     cmp     edi, GGML_Q5_K
     je      .q5
+    cmp     edi, GGML_IQ4_XS
+    je      .iq4
     mov     rax, -1
     jmp     .ret
+.iq4:                                       ; repack to [Q 128 | SC 8 | D 2] then expand
+    shr     r14, 8
+.iq4b:
+    mov     rsi, r12
+    lea     rdi, [rsp]
+    lea     rdx, [rsp + 128]
+    lea     rcx, [rsp + 136]
+    call    kq_repack_iq4xs
+    F16     xmm4, [rsp + 136]
+    xor     ebx, ebx
+.iq4s:
+    movsx   eax, byte [rsp + 128 + rbx]
+    cvtsi2ss xmm2, eax
+    mulss   xmm2, xmm4                      ; d * sc
+    xor     ecx, ecx
+.iq4v:
+    mov     edx, ecx
+    and     edx, 15
+    mov     r8, rbx
+    shl     r8, 4
+    add     r8, rdx
+    movzx   eax, byte [rsp + r8]
+    cmp     ecx, 16
+    jb      .iq4lo
+    shr     eax, 4
+.iq4lo:
+    and     eax, 15
+    lea     r9, [kvalues_iq4nl]
+    movsx   eax, byte [r9 + rax]
+    cvtsi2ss xmm1, eax
+    mulss   xmm1, xmm2
+    movss   [r13 + rcx * 4], xmm1
+    inc     ecx
+    cmp     ecx, 32
+    jb      .iq4v
+    add     r13, 128
+    inc     ebx
+    cmp     ebx, 8
+    jb      .iq4s
+    add     r12, 136
+    dec     r14
+    jnz     .iq4b
+    jmp     .ok
 .q5:                                        ; repack to [Q 128 | S 16 | D 4 | QH 32] then expand
     shr     r14, 8
 .q5b:

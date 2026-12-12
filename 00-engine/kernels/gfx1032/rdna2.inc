@@ -168,6 +168,7 @@
 %define VOP2_LSHLREV_B32    0x1A
 %define VOP2_XOR_B32        0x1D
 %define VOP2_ADD_NC_U32     0x25
+%define VOP2_SUB_NC_U32     0x26
 
 ; V_VOP2 op, vdst, src0, vsrc1
 %macro V_VOP2 4
@@ -182,6 +183,8 @@
 %define VOP3_CMP_LT_U32 0xC1             ; VOPC in VOP3 form: same opcode
 %define VOP3_BFE_I32    0x149
 %define VOP3_AND_OR_B32 0x371
+%define VOP3_BFI_B32    0x14A
+%define VOP3_PERM_B32   0x344
 
 ; V_VOPC op, src0, vsrc1   (writes VCC_LO in wave32)
 %macro V_VOPC 3

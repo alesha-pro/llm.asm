@@ -13,8 +13,8 @@
 ; which VRAM_RESERVE is never touched (the desktop compositor may share the
 ; card). A model that does not fit is refused.
 ;
-; Supported: Qwen3 dense GGUF, matrices Q8_0 / Q4_K / Q5_K / Q6_K (mixed per
-; tensor, as in Q4_K_M / Q5_K_M files), F32 norms, head_dim 128,
+; Supported: Qwen3 dense GGUF, matrices Q8_0 / Q4_K / Q5_K / Q6_K / IQ4_XS
+; (mixed per tensor, as in Q4_K_M / Q5_K_M / IQ4_XS files), F32 norms, head_dim 128,
 ; dim / q_dim / ffn multiples of 1024, vocab multiple of 32, greedy decode.
 ; ============================================================================
 
@@ -29,8 +29,9 @@ default rel
 extern g_kfd, kfd_init, kfd_alloc, kfd_enqueue, kfd_submit, kfd_wait
 extern kfd_dispatch, kfd_puts, kfd_putu, kfd_avail_vram
 extern parse_u64
-extern kq_mat_bytes, kq_repack_q4k, kq_repack_q5k, kq_repack_q6k, kq_dequant_row
+extern kq_mat_bytes, kq_repack_q4k, kq_repack_q5k, kq_repack_q6k, kq_repack_iq4xs, kq_dequant_row
 %define GGML_Q5_K 13
+%define GGML_IQ4_XS 23
 extern gg_parse, gg_emb, gg_fn, gg_out, gg_tied_embeddings, gg_layer_tensors
 extern gg_has_norm, gg_has_bias
 extern sys_openat_ro, sys_fstat, sys_mmap_file, sys_close, sys_mmap_anon
@@ -77,6 +78,7 @@ rk_start:
 %include "gemv_q8_kernel.inc"
 %include "gemv_q4k_kernel.inc"
 %include "gemv_q5k_kernel.inc"
+%include "gemv_iq4xs_kernel.inc"
 %include "gemv_q6k_kernel.inc"
 %include "rmsnorm_kernel.inc"
 %include "qkrope_kernel.inc"
@@ -288,6 +290,8 @@ mat_ok:
     je      .k
     cmp     dword [rdi + gt.type], GGML_Q5_K
     je      .k
+    cmp     dword [rdi + gt.type], GGML_IQ4_XS
+    je      .k
     cmp     dword [rdi + gt.type], GGML_Q6_K
     jne     .r
 .k: test    qword [rdi + gt.rows], 127
@@ -333,6 +337,7 @@ upload_mat:
 kq_shifts_q4k: db 1, 4, 6, 0                ; Q, S, D
 kq_shifts_q6k: db 1, 2, 4, 7                ; QL, QH, SC, D
 kq_shifts_q5k: db 1, 3, 4, 6                ; Q, QH, S, D
+kq_shifts_iq4: db 1, 5, 7, 0                ; Q, SC, D
 
 ; upload_k(rdi = dst base, rsi = N rows in dst, rdx = first dst row, rcx = gt)
 ; Repacks Q4_K / Q6_K rows into the kernel layout in the staging buffer, a
@@ -357,6 +362,10 @@ upload_k:
     mov     ecx, 3
     mov     edx, 144
     cmp     dword [rbx + gt.type], GGML_Q4_K
+    je      .kind
+    lea     rax, [kq_shifts_iq4]
+    mov     edx, 136
+    cmp     dword [rbx + gt.type], GGML_IQ4_XS
     je      .kind
     lea     rax, [kq_shifts_q5k]
     mov     ecx, 4
@@ -442,6 +451,14 @@ upload_k:
     mov     rdi, [rsp + 120]
     mov     rdx, [rsp + 128]
     mov     rcx, [rsp + 136]
+    cmp     dword [rsp + 176], GGML_IQ4_XS
+    jne     .b4
+    call    kq_repack_iq4xs
+    add     qword [rsp + 120], 128
+    add     qword [rsp + 128], 8
+    add     qword [rsp + 136], 2
+    jmp     .bnext
+.b4:
     cmp     qword [rsp + 32], 3
     jne     .b56
     call    kq_repack_q4k
@@ -691,6 +708,10 @@ pk_gemv_seg:
     jne     .not5
     KD      rdi, gemv_q5k
 .not5:
+    cmp     dword [rbx + SEG_TYPE], GGML_IQ4_XS
+    jne     .noti
+    KD      rdi, gemv_iq4xs
+.noti:
     mov     edx, 256
     xor     ecx, ecx
     call    pk_add
@@ -716,6 +737,14 @@ pk_gemv_seg:
     shr     r10, 1
     add     r8, r10                         ; region 2 = base + N*K/2
     mov     [rax + 8], r8
+    cmp     dword [rbx + SEG_TYPE], GGML_IQ4_XS
+    jne     .notiq
+    mov     r10, r9
+    shr     r10, 5
+    add     r8, r10
+    mov     [rax + 48], r8                  ; IQ4_XS D = SC + N*K/32
+    jmp     .out
+.notiq:
     cmp     dword [rbx + SEG_TYPE], GGML_Q4_K
     jne     .q56
     mov     r10, r9

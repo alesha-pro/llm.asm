@@ -56,8 +56,8 @@ Expected result: ~25 tok/s, bound by CPU memory bandwidth, against ~7 tok/s if t
 
 1. ✅ KFD queue driver, stable (`test_hello`, 250+ runs)
 2. ✅ Bandwidth probe (`test_bw`)
-3. ✅ RDNA2 decode kernels: `gemv_q8` (218 GB/s on a 165 MB matrix, 99 % of the probe), `gemv_q4k` / `gemv_q5k` / `gemv_q6k` (201 / 204 / 205 GB/s), `rmsnorm`, `qkrope`, `attn`, `swiglu`, `argmax`. The token embedding is dequantized on the CPU.
+3. ✅ RDNA2 decode kernels: `gemv_q8` (218 GB/s on a 165 MB matrix, 99 % of the probe), `gemv_q4k` / `gemv_q5k` / `gemv_q6k` / `gemv_iq4xs` (201 / 204 / 205 / 197 GB/s), `rmsnorm`, `qkrope`, `attn`, `swiglu`, `argmax`. The token embedding is dequantized on the CPU.
 4. ✅ Dense model end to end on the GPU (`asm-llm-rdna2`, Qwen3-0.6B Q8_0, 225 tok/s), token-exact against a NumPy reference
 5. Layer-granular placement for dense models (first layers on the CPU, `-ngl` style): prototyped, not kept; the MoE models below place per tensor instead
 6. ✅ Q4_K_M dense models: Qwen3-8B Q4_K_M fits in VRAM and decodes at 35 tok/s, token-exact against the NumPy reference
-7. MoE hybrid for the target, Qwen4-35B-A3B (and Qwen3.5-35B-A3B): experts on the CPU (AVX2) for layers that did not fit; needs IQ4_XS / BF16 kernels, the router, Gated DeltaNet and gated attention on RDNA2, and for Qwen4 the hyper-connections and PLE gather
+7. MoE hybrid for the target, Qwen4-35B-A3B (and Qwen3.5-35B-A3B): experts on the CPU (AVX2) for layers that did not fit; needs a BF16 kernel, the router, Gated DeltaNet and gated attention on RDNA2, and for Qwen4 the hyper-connections and PLE gather

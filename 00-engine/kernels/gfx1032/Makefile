@@ -14,7 +14,7 @@ LDFLAGS   := -static -nostdlib --gc-sections -s -z noexecstack
 DENSE     := ../sm86/dense
 SHARED    := ../../../shared
 ENGFLAGS  := $(NASMFLAGS) -I$(DENSE)/ -I../../runtime/http-server/ -I$(SHARED)/
-KERNELS   := gemv_q8_kernel.inc gemv_q4k_kernel.inc gemv_q5k_kernel.inc gemv_q6k_kernel.inc rmsnorm_kernel.inc qkrope_kernel.inc \
+KERNELS   := gemv_q8_kernel.inc gemv_q4k_kernel.inc gemv_q5k_kernel.inc gemv_q6k_kernel.inc gemv_iq4xs_kernel.inc rmsnorm_kernel.inc qkrope_kernel.inc \
              attn_kernel.inc swiglu_kernel.inc argmax_kernel.inc copy_kernel.inc
 ENG_OBJS  := $(BUILD)/kfd.o $(BUILD)/gpu_model.o $(BUILD)/kquant_host.o $(BUILD)/main.o $(BUILD)/gguf_loader.o \
              $(BUILD)/tokenizer_gguf.o $(BUILD)/sampling.o $(BUILD)/syscalls.o \
@@ -46,7 +46,7 @@ $(BUILD)/test_gemv.o: test_gemv.asm kfd_consts.inc rdna2.inc gemv_q8_kernel.inc 
 $(BUILD)/test_gemv: $(BUILD)/kfd.o $(BUILD)/test_gemv.o
 	$(LD) $(LDFLAGS) -o $@ $^
 
-$(BUILD)/test_gemv_k.o: test_gemv_k.asm kfd_consts.inc rdna2.inc gemv_q4k_kernel.inc gemv_q5k_kernel.inc gemv_q6k_kernel.inc copy_kernel.inc | $(BUILD)
+$(BUILD)/test_gemv_k.o: test_gemv_k.asm kfd_consts.inc rdna2.inc gemv_q4k_kernel.inc gemv_q5k_kernel.inc gemv_q6k_kernel.inc gemv_iq4xs_kernel.inc copy_kernel.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
 $(BUILD)/test_gemv_k: $(BUILD)/kfd.o $(BUILD)/test_gemv_k.o

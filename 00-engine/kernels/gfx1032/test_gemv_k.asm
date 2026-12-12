@@ -1,7 +1,7 @@
 ; ============================================================================
-; test_gemv_k.asm - Q4_K / Q6_K / Q5_K GEMV on RDNA2 (gfx1032): exactness + bandwidth
+; test_gemv_k.asm - Q4_K / Q6_K / Q5_K / IQ4_XS GEMV on RDNA2 (gfx1032): exactness + bandwidth
 ;
-; For each kernel (gemv_q4k, gemv_q6k, gemv_q5k), random weights in the repacked layout
+; For each kernel (gemv_q4k, gemv_q6k, gemv_q5k, gemv_iq4xs), random weights in the repacked layout
 ; (see tools/gen_gemv_k.py) are checked against a scalar CPU dequantization:
 ;   A: N=4096,  K=4096   every row
 ;   B: N=32768, K=4096   first/last 256 rows, then timed from VRAM (77-110 MB,
@@ -21,11 +21,12 @@ extern g_kfd, kfd_init, kfd_alloc, kfd_dispatch, kfd_wait, kfd_puts, kfd_putu, k
 %define CHECK_EDGE  256
 %define Q6K_OFF     0x1000
 %define Q5K_OFF     0x2000
-%define COPY_OFF    0x3000
-%define CODE_BYTES  0x4000
+%define IQ4_OFF     0x3000
+%define COPY_OFF    0x4000
+%define CODE_BYTES  0x5000
 
 section .rodata
-msg_banner: db "=== llm.asm RDNA2 GEMV Q4_K / Q6_K / Q5_K (hand-assembled) ===", 10, 0
+msg_banner: db "=== llm.asm RDNA2 GEMV Q4_K / Q6_K / Q5_K / IQ4_XS (hand-assembled) ===", 10, 0
 msg_fail:   db "[FAIL] step ", 0
 msg_bad:    db "[FAIL] mismatch row=", 0
 msg_got:    db " gpu*1e3=", 0
@@ -33,6 +34,8 @@ msg_exp:    db " ref*1e3=", 0
 msg_q4k:    db "Q4_K", 0
 msg_q6k:    db "Q6_K", 0
 msg_q5k:    db "Q5_K", 0
+msg_iq4:    db "IQ4_XS", 0
+kvalues:    db -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
 msg_passA:  db " A: 4096 x 4096, all rows match the CPU reference", 10, 0
 msg_passB:  db " B: 32768 x 4096, first/last 256 rows match", 10, 0
 msg_pass:   db "[PASS] ", 0
@@ -55,7 +58,7 @@ abs_mask:   dd 0x7FFFFFFF, 0x7FFFFFFF, 0x7FFFFFFF, 0x7FFFFFFF
 section .bss
 alignb 8
 rng:        resq 1
-kind:       resq 1                        ; 0 = Q4_K, 1 = Q6_K, 2 = Q5_K
+kind:       resq 1                        ; 0 = Q4_K, 1 = Q6_K, 2 = Q5_K, 3 = IQ4_XS
 cur_N:      resq 1
 cur_K:      resq 1
 cur_bytes:  resq 1
@@ -73,6 +76,7 @@ section .text
 %include "gemv_q4k_kernel.inc"
 %include "gemv_q6k_kernel.inc"
 %include "gemv_q5k_kernel.inc"
+%include "gemv_iq4xs_kernel.inc"
 %include "copy_kernel.inc"
 
 xorshift:
@@ -169,6 +173,8 @@ setup:
     mov     rax, r12
     shr     rax, 1
     mov     [reg_off + 8], rax              ; after Q / QL (N*K/2)
+    cmp     qword [kind], 3
+    je      .iq
     cmp     qword [kind], 2
     je      .q5
     cmp     qword [kind], 0
@@ -180,6 +186,15 @@ setup:
     mov     rcx, r12
     shr     rcx, 6
     add     rax, rcx                        ; + N*K/64
+    jmp     .sized
+.iq:
+    mov     rcx, r12
+    shr     rcx, 5
+    add     rax, rcx
+    mov     [reg_off + 16], rax             ; D after SC (N*K/32)
+    mov     rcx, r12
+    shr     rcx, 7
+    add     rax, rcx                        ; + N*K/128
     jmp     .sized
 .q5:
     mov     rcx, r12
@@ -228,6 +243,8 @@ setup:
     xor     ecx, ecx
     mov     r8d, 4
     call    fill                            ; Q / QL: any nibbles
+    cmp     qword [kind], 3
+    je      .fi
     cmp     qword [kind], 2
     je      .f5
     cmp     qword [kind], 0
@@ -247,6 +264,24 @@ setup:
     mov     edx, 0x03FF03FF                 ; d, dmin in [2^-7, 2^-6)
     mov     ecx, 0x20002000
     mov     r8d, 4
+    call    fill
+    jmp     .fx
+.fi:
+    mov     rdi, [cur_W]
+    add     rdi, [reg_off + 8]
+    mov     rsi, [reg_off + 16]
+    sub     rsi, [reg_off + 8]
+    mov     edx, 0x9F9F9F9F                 ; i8 sc, both signs
+    xor     ecx, ecx
+    mov     r8d, 4
+    call    fill
+    mov     rdi, [cur_W]
+    add     rdi, [reg_off + 16]
+    mov     rsi, [cur_bytes]
+    sub     rsi, [reg_off + 16]
+    mov     edx, 0x03FF                     ; d in [2^-7, 2^-6)
+    mov     ecx, 0x2000
+    mov     r8d, 2
     call    fill
     jmp     .fx
 .f5:
@@ -367,6 +402,9 @@ run:
     cmp     qword [kind], 1
     je      .k
     add     rdi, Q5K_OFF - Q6K_OFF
+    cmp     qword [kind], 2
+    je      .k
+    add     rdi, IQ4_OFF - Q5K_OFF
 .k: mov     rsi, rax
     mov     rdx, [cur_N]
     shl     rdx, 3
@@ -401,6 +439,8 @@ weight:
     shr     eax, 4
 .lo:
     and     eax, 15                         ; low 4 bits of q
+    cmp     qword [kind], 3
+    je      .iq
     cmp     qword [kind], 2
     je      .q5
     cmp     qword [kind], 0
@@ -440,6 +480,31 @@ weight:
     pop     rdx
     mulss   xmm1, xmm2
     subss   xmm0, xmm1
+    ret
+.iq:
+    ; IQ4_XS: d * sc * kvalues[q]
+    lea     r11, [kvalues]
+    movsx   eax, byte [r11 + rax]
+    cvtsi2ss xmm0, eax
+    mov     r11, [cur_K]
+    shr     r11, 5
+    imul    r11, r12
+    add     r11, [cur_W]
+    add     r11, [reg_off + 8]
+    movsx   eax, byte [r11 + rcx]           ; sc
+    cvtsi2ss xmm1, eax
+    mulss   xmm0, xmm1
+    mov     r11, [cur_K]
+    shr     r11, 7
+    imul    r11, r12
+    add     r11, [cur_W]
+    add     r11, [reg_off + 16]
+    mov     rax, rcx
+    shr     rax, 3
+    movzx   edx, word [r11 + rax * 2]       ; d
+    vmovd   xmm1, edx
+    vcvtph2ps xmm1, xmm1
+    mulss   xmm0, xmm1
     ret
 .q5:
     ; bit 4 from QH dword of sub-block s: value i at 8*(i&3) + (i>>2) (+4 if j >= 16)
@@ -639,6 +704,9 @@ put_kind:
     cmp     qword [kind], 1
     je      .p
     lea     rdi, [msg_q5k]
+    cmp     qword [kind], 2
+    je      .p
+    lea     rdi, [msg_iq4]
 .p: jmp     kfd_puts
 
 _start:
@@ -669,6 +737,11 @@ _start:
     add     rdi, Q5K_OFF
     lea     rsi, [amd_gemv_q5k_kd]
     mov     ecx, AMD_GEMV_Q5K_SIZE
+    rep     movsb
+    mov     rdi, [code_va]
+    add     rdi, IQ4_OFF
+    lea     rsi, [amd_gemv_iq4xs_kd]
+    mov     ecx, AMD_GEMV_IQ4XS_SIZE
     rep     movsb
     mov     rdi, [code_va]
     add     rdi, COPY_OFF
@@ -718,7 +791,7 @@ _start:
     call    kfd_puts
     call    timeit
     inc     qword [kind]
-    cmp     qword [kind], 3
+    cmp     qword [kind], 4
     jb      .kind
 
     mov     eax, SYS_exit_group

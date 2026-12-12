@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""gen_gemv_k.py - write gemv_q4k/q5k/q6k_kernel.s (RDNA2 wave32).
+"""gen_gemv_k.py - write gemv_q4k/q5k/q6k/iq4xs_kernel.s (RDNA2 wave32).
 
   tools/gen_gemv_k.py q4k > gemv_q4k_kernel.s
   tools/gen_gemv_k.py q5k > gemv_q5k_kernel.s
   tools/gen_gemv_k.py q6k > gemv_q6k_kernel.s
+  tools/gen_gemv_k.py iq4xs > gemv_iq4xs_kernel.s
 
 All kernels compute y[r] = (acc ? y[r] : 0) + sum_k W[r][k] x[k] with one
 wave per 4 rows, 8 waves per 256-thread workgroup (grid = N * 8 work-items).
@@ -27,6 +28,14 @@ Q5_K  (value = d * sc[s] * q - dmin * m[s], q in 0..31)
   S, D                    as Q4_K
   kernarg: +0 Q, +8 QH, +16 x, +24 y, +32 iters, +36 K, +40 acc, +48 S, +56 D
 
+IQ4_XS (value = d * sc[s] * kvalues_iq4nl[q], q in 0..15, sc = 6-bit - 32)
+  Q  rows of K/2   bytes  nibbles as above (GGUF's own order, copied as is)
+  SC rows of K/32  bytes  i8 sc per sub-block
+  D  rows of K/128 bytes  f16 d per super-block
+  kernarg: +0 Q, +8 SC, +16 x, +24 y, +32 iters, +36 K, +40 acc, +48 D
+  The 16-entry table is looked up with v_perm_b32 (entries + 128, so bytes
+  stay unsigned for v_cvt_f32_ubyte; the bias is removed with -128 * sum x).
+
 Q6_K  (value = d * sc[g] * (q - 32), q in 0..63, g = 16-value group)
   QL rows of K/2   bytes  low 4 bits, nibbles as above
   QH rows of K/4   bytes  2 dwords per sub-block: h0 for values 0..15,
@@ -39,7 +48,7 @@ Q6_K  (value = d * sc[g] * (q - 32), q in 0..63, g = 16-value group)
 import sys
 
 kind = sys.argv[1]
-assert kind in ("q4k", "q5k", "q6k")
+assert kind in ("q4k", "q5k", "q6k", "iq4xs")
 o = []
 e = o.append
 
@@ -54,6 +63,13 @@ if kind == "q4k":
     # regions: (kernarg sgpr pair of base, row stride shift: stride = K >> sh, first row sgpr)
     regions = [("Q", 4, 1, 16), ("S", 6, 4, 44), ("D", 40, 6, 52)]
     per_row = 6            # q0..q3, S, D
+elif kind == "iq4xs":
+    e("// kd: name=gemv_iq4xs karg=56 lds=0 vgprs=96")
+    e("// doc: y[r] (+)= W[r] . x, W in repacked IQ4_XS (Q nibbles, SC i8 per 32, D f16 per 256).")
+    e("// doc: kernarg +0 Q, +8 SC, +16 x, +24 y, +32 u32 iters = K/1024, +36 u32 K, +40 u32 acc, +48 D")
+    e("// doc: Launch: grid N*8, workgroup 256 (8 waves x 4 rows). N % 32 == 0, K % 1024 == 0.")
+    regions = [("Q", 4, 1, 16), ("SC", 6, 5, 44), ("D", 40, 7, 52)]
+    per_row = 6            # q0..q3, SC, D
 elif kind == "q5k":
     e("// kd: name=gemv_q5k karg=64 lds=0 vgprs=96")
     e("// doc: y[r] (+)= W[r] . x, W in repacked Q5_K (Q nibbles, QH bit 4, S sc/m bytes, D f16 d|dmin).")
@@ -74,7 +90,7 @@ else:
 e("  s_load_dwordx8 s[4:11], s[0:1], 0x0")
 e("  s_load_dwordx2 s[12:13], s[0:1], 0x20")
 e("  s_load_dword s39, s[0:1], 0x28")
-if kind == "q4k":
+if kind in ("q4k", "iq4xs"):
     e("  s_load_dwordx2 s[40:41], s[0:1], 0x30")
 elif kind == "q5k":
     e("  s_load_dwordx4 s[40:43], s[0:1], 0x30")
@@ -96,6 +112,18 @@ if kind == "q4k":
     e("  v_lshlrev_b32 v5, 2, v5")          # D: (lane/8)*4
     lane_regs = {"Q": 3, "S": 4, "D": 5}
     adv = {"Q": 512, "S": 64, "D": 16}
+elif kind == "iq4xs":
+    e("  v_lshlrev_b32 v3, 4, v1")          # Q: lane*16
+    e("  v_mov_b32 v4, v1")                 # SC: lane
+    e("  v_lshrrev_b32 v5, 3, v1")
+    e("  v_lshlrev_b32 v5, 1, v5")          # D: (lane/8)*2
+    lane_regs = {"Q": 3, "SC": 4, "D": 5}
+    adv = {"Q": 512, "SC": 32, "D": 8}
+    # kvalues_iq4nl + 128, four entries per VGPR (v_perm_b32 table)
+    lut = [x + 128 for x in (-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113)]
+    for i in range(4):
+        word = sum(lut[4 * i + k] << (8 * k) for k in range(4))
+        e(f"  v_mov_b32 v{8 + i}, 0x{word:08x}")
 elif kind == "q5k":
     e("  v_lshlrev_b32 v3, 4, v1")          # Q: lane*16
     e("  v_lshlrev_b32 v4, 2, v1")          # QH: lane*4
@@ -117,11 +145,15 @@ for a in range(4):
 e("  s_mov_b32 s27, 0x0f0f0f0f")
 if kind == "q5k":
     e("  s_mov_b32 s28, 0x10101010")
+if kind == "iq4xs":
+    e("  s_mov_b32 s28, 0x07070707")
+    e("  s_mov_b32 s29, 0xc3000000")        # -128.0
+    e("  s_mov_b32 s30, 0x01010101")
 if kind == "q6k":
     e("  s_mov_b32 s28, 0x30303030")
     e("  s_mov_b32 s29, 0xc2000000")        # -32.0
 # SGPR map check: row-pointer pairs must not touch the fixed registers
-fixed = set(range(0, 16)) | {24, 25, 26, 27, 28, 29, 39} | set(range(32, 32 + len(regions) + 1))
+fixed = set(range(0, 16)) | {24, 25, 26, 27, 28, 29, 30, 39} | set(range(32, 32 + len(regions) + 1))
 for _n, kp, _sh, first in regions:
     fixed |= {kp, kp + 1}
 used = set()
@@ -157,7 +189,7 @@ e("  s_addc_u32 s25, s11, 0")
 e(".Lloop:")
 for i in range(8):
     e(f"  global_load_dwordx4 v[{X + 4 * i}:{X + 4 * i + 3}], v2, s[8:9] offset:{16 * i}")
-R = 52 if kind == "q4k" else 48
+R = 52 if kind in ("q4k", "iq4xs") else 48
 
 
 def rbase(r):
@@ -175,6 +207,10 @@ for r in range(4):
         e(f"  global_load_dwordx4 v[{b}:{b + 3}], v3, {pair('Q', r)}")
         e(f"  global_load_ushort v{b + 4}, v4, {pair('S', r)}")
         e(f"  global_load_dword v{b + 5}, v5, {pair('D', r)}")
+    elif kind == "iq4xs":
+        e(f"  global_load_dwordx4 v[{b}:{b + 3}], v3, {pair('Q', r)}")
+        e(f"  global_load_sbyte v{b + 4}, v4, {pair('SC', r)}")
+        e(f"  global_load_ushort v{b + 5}, v5, {pair('D', r)}")
     elif kind == "q5k":
         e(f"  global_load_dwordx4 v[{b}:{b + 3}], v3, {pair('Q', r)}")
         e(f"  global_load_dword v{b + 4}, v4, {pair('QH', r)}")
@@ -187,8 +223,9 @@ for r in range(4):
         e(f"  global_load_ushort v{b + 7}, v6, {pair('D', r)}")
 e("  s_waitcnt vmcnt(0)")
 
-if kind in ("q4k", "q5k"):
+if kind in ("q4k", "q5k", "iq4xs"):
     SX, T, C, TMP, TA, TB, TS, TQ = 84, 85, 86, 87, 76, 77, 78, 79
+    THI, TM = 80, 81
     e(f"  v_add_f32 v{SX}, v{X}, v{X + 1}")
     for i in range(2, 32):
         e(f"  v_add_f32 v{SX}, v{X + i}, v{SX}")
@@ -208,9 +245,36 @@ def dot4(acc, src_reg, xbase):
         e(f"  v_fmac_f32 v{acc}, v{C}, v{xbase + bb}")
 
 
+def iq4_lut(dst):
+    """bytes of v{TMP} (nibbles 0..15) -> kvalues_iq4nl + 128 in v{dst}"""
+    e(f"  v_and_b32 v{TS}, s28, v{TMP}")             # index 0..7
+    e(f"  v_perm_b32 v{dst}, v9, v8, v{TS}")         # entries 0..7
+    e(f"  v_perm_b32 v{THI}, v11, v10, v{TS}")       # entries 8..15
+    e(f"  v_lshrrev_b32 v{TS}, 3, v{TMP}")
+    e(f"  v_and_b32 v{TS}, s30, v{TS}")              # bit 3 per byte
+    e(f"  v_lshlrev_b32 v{TM}, 8, v{TS}")
+    e(f"  v_sub_nc_u32 v{TM}, v{TM}, v{TS}")         # 0x00 / 0xFF per byte
+    e(f"  v_bfi_b32 v{dst}, v{TM}, v{THI}, v{dst}")
+
+
 for r in range(4):
     b = rbase(r)
-    if kind in ("q4k", "q5k"):
+    if kind == "iq4xs":
+        e(f"  v_mov_b32 v{T}, 0")
+        for w in range(4):
+            e(f"  v_and_b32 v{TMP}, s27, v{b + w}")
+            iq4_lut(TQ)
+            dot4(T, TQ, X + 4 * w)
+            e(f"  v_lshrrev_b32 v{TMP}, 4, v{b + w}")
+            e(f"  v_and_b32 v{TMP}, s27, v{TMP}")
+            iq4_lut(TQ)
+            dot4(T, TQ, X + 16 + 4 * w)
+        e(f"  v_fmac_f32 v{T}, s29, v{SX}")              # remove the +128 bias
+        e(f"  v_cvt_f32_i32 v{TA}, v{b + 4}")            # sc (sign-extended byte)
+        e(f"  v_cvt_f32_f16 v{TB}, v{b + 5}")            # d
+        e(f"  v_mul_f32 v{TA}, v{TA}, v{TB}")
+        e(f"  v_fmac_f32 v{ACC + r}, v{TA}, v{T}")
+    elif kind in ("q4k", "q5k"):
         sreg, dreg = (b + 4, b + 5) if kind == "q4k" else (b + 5, b + 6)
         e(f"  v_mov_b32 v{T}, 0")
         for w in range(4):

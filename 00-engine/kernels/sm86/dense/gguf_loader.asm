@@ -111,6 +111,10 @@ gg_matrix_formats:
     times gf_size db 0
 %endif
     codec 256, 210, 256, 210, pack_q6k_row ; Q6_K
+%ifdef RDNA2
+    times 8*gf_size db 0                    ; types 15..22
+    codec 256, 136, 256, 136, gg_no_pack   ; IQ4_XS: the RDNA2 backend repacks it itself
+%endif
 q4_lo6: dd 0x3f3f3f3f
 q4_lo4: dd 0x0f0f0f0f
 q4_hi2: dd 0x30303030
@@ -184,7 +188,7 @@ lookup:
     ret
 
 %ifdef RDNA2
-; The RDNA2 backend never calls gg_upload; a Q5_K entry only needs a non-zero pack.
+; The RDNA2 backend never calls gg_upload; its Q5_K / IQ4_XS entries only need a non-zero pack.
 gg_no_pack:
     ud2
 %endif
@@ -658,7 +662,11 @@ plan:
     je .vector
     cmp dword [r14+gt.rank], 2
     jne malformed
+%ifdef RDNA2
+    cmp eax, 23                             ; up to IQ4_XS
+%else
     cmp eax, GGML_Q6_K
+%endif
     ja unsupported
     imul eax, gf_size
     lea r8, [gg_matrix_formats]
