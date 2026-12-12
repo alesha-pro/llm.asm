@@ -20,7 +20,7 @@ ISO_OUT ?= build/llm-asm-$(TARGET).iso
 NVIDIA ?= build/open-gpu-kernel-modules-610.43.02
 NVPROBE := build/nvprobe
 
-.PHONY: all qwen35-efi iso media boot verify test-net clean fuzz fuzz-replay nvprobe nvprobe-audit bmnet bmnet-test
+.PHONY: all qwen35-efi iso media boot verify test-net clean fuzz fuzz-replay nvprobe nvprobe-audit bmnet bmnet-test bmload test-bmload bmload-test
 
 all: build/BOOTX64.EFI build/libgpu.so
 
@@ -156,6 +156,53 @@ $(BMNET)/BOOTX64.EFI: bmnet.asm efi_header.inc hal/net_ops.inc $(wildcard driver
 
 .PRECIOUS: build/%/optical/esp.img build/%/optical/ipxe.flag
 
+# M4b model loader (bmload.asm): GGUF over HTTP into RAM, sha256, upstream parser.
+BMLOAD_SERVER ?= 10.0.2.2:8471
+BMLOAD_FILES ?= $(HOME)/models/Qwen3-0.6B-Q8_0.gguf $(HOME)/models/Qwen3.5-35B-A3B-Q4_K_M.gguf
+BMLOAD_DEFS ?=
+BMLOAD_TAG ?=
+BMLOAD := build/bmload$(BMLOAD_TAG)
+GEN := build/bmload-gen
+SPLIT := awk -f load/split_sections.awk
+
+bmload: $(BMLOAD)/boot.iso $(BMLOAD)/boot.img
+
+$(GEN)/q35_text.inc: ../kernels/sm86/qwen35-moe/gguf_qwen35.asm load/split_sections.awk
+	mkdir -p $(@D)
+	$(SPLIT) -v text=$@ -v bss=$(GEN)/q35_bss.inc $<
+
+$(GEN)/dense_text.inc: ../kernels/sm86/dense/gguf_loader.asm load/split_sections.awk
+	mkdir -p $(@D)
+	$(SPLIT) -v text=$@ -v bss=$(GEN)/dense_bss.inc $<
+	sed -i.bak 's/^    dq %5, 0$$/    dq PREFERRED_BASE+%5-image, 0 ; [bmload] rebased/' $@ && rm -f $@.bak
+	grep -q 'bmload\] rebased' $@
+
+.PHONY: $(BMLOAD)/manifest.force $(BMLOAD)/nasm.flags.force
+$(BMLOAD)/manifest.key: $(BMLOAD)/manifest.force
+	mkdir -p $(@D)
+	@echo '$(BMLOAD_SERVER) $(BMLOAD_FILES)' | cmp -s - $@ || echo '$(BMLOAD_SERVER) $(BMLOAD_FILES)' > $@
+
+$(BMLOAD)/nasm.flags: $(BMLOAD)/nasm.flags.force
+	mkdir -p $(BMLOAD)
+	@printf '%s\n' '$(BMLOAD_DEFS)' > $@.tmp
+	@cmp -s $@ $@.tmp 2>/dev/null && rm -f $@.tmp || mv -f $@.tmp $@
+
+$(BMLOAD)/manifest.inc: $(BMLOAD)/manifest.key $(BMLOAD_FILES) tests/bmload_manifest.py
+	python3 tests/bmload_manifest.py $@ $(BMLOAD_SERVER) $(BMLOAD_FILES)
+
+$(BMLOAD)/BOOTX64.EFI: bmload.asm efi_header.inc hal/net_ops.inc $(wildcard drivers/net_snp/*.inc net/*.inc load/*.inc) $(GEN)/q35_text.inc $(GEN)/dense_text.inc $(BMLOAD)/manifest.inc $(BMLOAD)/nasm.flags
+	nasm -Werror -I$(BMLOAD)/ -I$(GEN)/ -I../kernels/sm86/dense/ -I../../shared/ $(BMLOAD_DEFS) -f bin $< -o $@
+
+build/libbmload_test.so: tests/native_bmload_test.asm load/sha256.inc load/sha256_data.inc load/http_get.inc load/gguf_check.inc load/load_bss.inc load/bm_model.inc $(GEN)/q35_text.inc $(GEN)/dense_text.inc | build
+	nasm -Werror -f elf64 -I. -I$(GEN)/ -I../kernels/sm86/dense/ -I../../shared/ $< -o build/native_bmload_test.o
+	ld -shared -Bsymbolic -z noexecstack -o $@ build/native_bmload_test.o
+
+test-bmload: build/libbmload_test.so tests/test_bmload.py
+	python3 tests/test_bmload.py build/libbmload_test.so
+
+bmload-test: tests/bmload_qemu_test.py
+	python3 tests/bmload_qemu_test.py
+
 build/%.o: $(DRV_DIR)/%.asm $(DRV_DIR)/r610_structs.inc build/.gsp-chip-$(GSP_CHIP) | build
 	nasm -Wall -Werror $(TARGET_DEFINES) -f elf64 $< -o $@
 
@@ -221,11 +268,19 @@ build/replay_dhcp: $(FUZZ_DIR)/fuzz_dhcp.c build/dhcp_shim.o $(FUZZ_DIR)/fuzz_gu
 build/fuzz_selftest: $(FUZZ_DIR)/fuzz_selftest.c $(FUZZ_DIR)/fuzz_guard.h | build
 	$(FUZZ_CC) -O1 -g -I$(FUZZ_DIR) $< -o $@
 
-fuzz-replay: build/fuzz_selftest build/replay_http build/replay_json build/replay_dhcp
+build/http_get_shim.o: $(FUZZ_DIR)/http_get_shim.asm load/http_get.inc load/load_bss.inc load/bm_model.inc | build
+	nasm -Werror $(NASMFLAGS) -f elf64 -I. $< -o $@
+build/replay_http_get: $(FUZZ_DIR)/fuzz_http_get.c build/http_get_shim.o $(FUZZ_DIR)/fuzz_guard.h | build
+	$(FUZZ_CC) -O1 -g -DREPLAY_MAIN -fsanitize=address -I$(FUZZ_DIR) $< build/http_get_shim.o -Wl,-z,noexecstack -o $@
+build/fuzz_http_get: $(FUZZ_DIR)/fuzz_http_get.c build/http_get_shim.o $(FUZZ_DIR)/fuzz_guard.h | build
+	$(FUZZ_CC) -O1 -g -fsanitize=fuzzer,address -I$(FUZZ_DIR) $< build/http_get_shim.o -Wl,-z,noexecstack -o $@
+
+fuzz-replay: build/fuzz_selftest build/replay_http build/replay_json build/replay_dhcp build/replay_http_get
 	./build/fuzz_selftest
 	./build/replay_http $(FUZZ_DIR)/corpus/http/*
 	./build/replay_json $(FUZZ_DIR)/corpus/json/*
 	./build/replay_dhcp $(FUZZ_DIR)/corpus/dhcp/*
+	./build/replay_http_get $(FUZZ_DIR)/corpus/http_get/*
 
 build/fuzz_http: $(FUZZ_DIR)/fuzz_http.c build/http_shim.o $(FUZZ_DIR)/fuzz_guard.h | build
 	$(FUZZ_CC) -O1 -g -fsanitize=fuzzer,address -I$(FUZZ_DIR) $< build/http_shim.o -Wl,-z,noexecstack -o $@
@@ -235,11 +290,12 @@ build/fuzz_dhcp: $(FUZZ_DIR)/fuzz_dhcp.c build/dhcp_shim.o $(FUZZ_DIR)/fuzz_guar
 	$(FUZZ_CC) -O1 -g -fsanitize=fuzzer,address -I$(FUZZ_DIR) $< build/dhcp_shim.o -Wl,-z,noexecstack -o $@
 
 # Fuzz into a scratch copy so the committed corpus stays pristine.
-fuzz: build/fuzz_http build/fuzz_json build/fuzz_dhcp
+fuzz: build/fuzz_http build/fuzz_json build/fuzz_dhcp build/fuzz_http_get
 	rm -rf build/corpus && cp -r $(FUZZ_DIR)/corpus build/corpus
 	./build/fuzz_http -max_total_time=$(FUZZ_SECONDS) -max_len=24576 -dict=$(FUZZ_DIR)/http.dict build/corpus/http
 	./build/fuzz_json -max_total_time=$(FUZZ_SECONDS) -max_len=24576 -dict=$(FUZZ_DIR)/json.dict build/corpus/json
 	./build/fuzz_dhcp -max_total_time=$(FUZZ_SECONDS) -max_len=1200  -dict=$(FUZZ_DIR)/dhcp.dict build/corpus/dhcp
+	./build/fuzz_http_get -max_total_time=$(FUZZ_SECONDS) -max_len=8192 -dict=$(FUZZ_DIR)/http.dict build/corpus/http_get
 
 clean:
 	rm -rf build

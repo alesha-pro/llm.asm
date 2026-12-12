@@ -69,6 +69,8 @@ ap.add_argument("--on")
 ap.add_argument("--run")
 ap.add_argument("--send")
 ap.add_argument("--timeout", type=float, default=240)
+ap.add_argument("--mem", default="2G")
+ap.add_argument("--pcap")
 ap.add_argument("--ovmf-code", help="path to OVMF code pflash image (or OVMF_CODE env)")
 ap.add_argument("--ovmf-vars", help="path to OVMF vars pflash template (or OVMF_VARS env)")
 a = ap.parse_args()
@@ -82,9 +84,10 @@ for i, model in enumerate(a.nic or ["e1000"]):
     fwd = f",hostfwd=tcp:127.0.0.1:{a.fwd}-:8080" if a.fwd and i == 0 else ""
     net += ["-netdev", f"user,id=n{i}{fwd}",
             "-device", f"{model},netdev=n{i},mac=52:54:00:12:34:5{6 + i}" + ("" if a.rom else ",romfile=")]
-args = ["qemu-system-x86_64", "-machine", "q35,accel=tcg", "-cpu", "max", "-m", "2G", "-smp", "1",
+args = ["qemu-system-x86_64", "-machine", "q35,accel=tcg", "-cpu", "max", "-m", a.mem, "-smp", "1",
         "-display", "none", "-vga", "std", "-serial", "stdio", "-monitor", "none", "-no-reboot",
         *net,
+        *(["-object", f"filter-dump,id=pcap0,netdev=n0,file={a.pcap}"] if a.pcap else []),
         "-drive", f"if=pflash,unit=0,format=raw,readonly=on,file={ovmf_code}",
         "-drive", f"if=pflash,unit=1,format=raw,file={vars_path}"]
 if a.media.endswith(".iso"):
