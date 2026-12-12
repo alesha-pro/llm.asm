@@ -26,6 +26,16 @@ k_regs: resd 1
 k_shmem: resd 1
 k_smem_cfg: resd 1
 k_prefetch: resd 1
+%ifdef SASS_SM120
+; Blackwell (0xCEC0) runs QMD v05_00 (384 B). The pools keep the v03 QMDs and
+; their cbuf0 at a 1024 B stride, and each pool has a v05 shadow pool at the
+; same stride: shadow slot = pool slot + delta. Every upload or patch of a v03
+; slot rewrites its shadow (gpu_qmd_to_v5), and submits launch the shadow root.
+; Each shadow QMD's cbuf0 still points at its v03 slot.
+%define QMD5_MAX_POOLS 3
+qmd5_pools: resq 3*QMD5_MAX_POOLS      ; base, end, shadow - base
+qmd5_npools: resq 1
+%endif
 section .text
 ; gpu_init already ranks NVRM CARD_INFO entries by PCI domain/bus/device/function.
 device_init:
@@ -40,10 +50,20 @@ device_init:
     mov esi,2|8|16                   ; BAR-mapped VRAM for dynamic/prefill QMDs
     call alloc_checked
     mov [qmd_pool],rax
+%ifdef SASS_SM120
+    mov rdi,rax
+    mov esi,4<<20
+    call qmd5_shadow_alloc
+%endif
     mov edi,2<<20
     mov esi,2|8|16                   ; BAR-mapped VRAM for persistent decode QMD graph
     call alloc_checked
     mov [dec_pool],rax
+%ifdef SASS_SM120
+    mov rdi,rax
+    mov esi,2<<20
+    call qmd5_shadow_alloc
+%endif
     mov edi,sass_end
     sub edi,sass_begin
     add edi,4096
@@ -126,6 +146,92 @@ alloc_checked:
 fail_gpu:
     lea rdi,[bad_gpu]
     jmp fatal
+
+%ifdef SASS_SM120
+; qmd5_shadow_alloc(rdi = pool base, esi = pool bytes): allocate the pool's v05
+; shadow (same size and mapping) and register base, end and delta.
+qmd5_shadow_alloc:
+    push rbx
+    push r12
+    push r13
+    mov r12,rdi
+    mov r13d,esi
+    mov rbx,[qmd5_npools]
+    cmp rbx,QMD5_MAX_POOLS
+    jae fail_gpu
+    mov edi,r13d
+    mov esi,2|8|16
+    call alloc_checked
+    lea rcx,[rbx+rbx*2]
+    lea rdx,[qmd5_pools]
+    lea rcx,[rdx+rcx*8]
+    mov [rcx],r12
+    lea rdx,[r12+r13]
+    mov [rcx+8],rdx
+    sub rax,r12
+    mov [rcx+16],rax
+    inc qword [qmd5_npools]
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; qmd5_delta(rdi = VA in a registered pool) -> rax = shadow - pool.
+; Preserves every register but rax.
+qmd5_delta:
+    push rcx
+    push rdx
+    lea rdx,[qmd5_pools]
+    mov rcx,[qmd5_npools]
+.find:
+    test rcx,rcx
+    jz fail_gpu
+    cmp rdi,[rdx]
+    jb .next
+    cmp rdi,[rdx+8]
+    jae .next
+    mov rax,[rdx+16]
+    pop rdx
+    pop rcx
+    ret
+.next:
+    add rdx,24
+    dec rcx
+    jmp .find
+
+; qmd5_sync(rdi = v03 source, rsi = pool slot VA it belongs at, edx = QMD count):
+; write the v05 shadow of each 1024 B slot. The source is qmd_host or the pool.
+; Preserves rbx, rbp, r12-r15.
+qmd5_sync:
+    push r12
+    push r13
+    push r14
+    push r15
+    mov r12,rdi
+    mov r13,rsi
+    mov r14d,edx
+    mov rdi,r13
+    call qmd5_delta
+    mov r15,rax
+    test r14d,r14d
+    jz .done
+.lp:
+    mov rdi,r12
+    lea rsi,[r13+r15]
+    mov rdx,r15
+    call gpu_qmd_to_v5
+    add r12,1024
+    add r13,1024
+    dec r14d
+    jnz .lp
+.done:
+    sfence
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    ret
+%endif
 
 ; Legacy 32-thread launch wrapper (used by fallback kernels).
 launch:
@@ -222,6 +328,10 @@ section .text
 submit_and_wait:
     push rbx
     mov rbx,rdi
+%ifdef SASS_SM120
+    call qmd5_delta
+    add rbx,rax
+%endif
     mov rdi,[ctrl]
     add rdi,0x1000
     mov dword [rdi],NVM_HDR(1,NVC7C0_INV_SHADER_CACHES_NO_WFI,1)
@@ -271,6 +381,12 @@ flush_graph:
     mov rdi,[qmd_pool]
     mov esi,qmd_host
     call stream_to_gpu
+%ifdef SASS_SM120
+    mov edi,qmd_host
+    mov rsi,[qmd_pool]
+    mov edx,[pending]
+    call qmd5_sync
+%endif
     mov qword [pending],0
     mov rdi,[qmd_pool]
     call submit_and_wait
@@ -306,6 +422,12 @@ bake_decode_pool:
     mov rdi,[dec_pool]
     mov esi,qmd_host
     call stream_to_gpu
+%ifdef SASS_SM120
+    mov edi,qmd_host
+    mov rsi,[dec_pool]
+    mov edx,[dec_tot_cnt]
+    call qmd5_sync
+%endif
     mov qword [pending],0
     mov byte [dec_ready],1
     mov byte [dec_linked],1
@@ -342,6 +464,9 @@ run_decode_pool:
     or eax,QMD_DEP0_LINK
     mov [rbx+QMD_DEP0_CTRL_OFF],eax
     mov byte [dec_linked],1
+%ifdef SASS_SM120
+    call .sync_rbx
+%endif
 .patch_tot_seq:
     mov rbx,[dec_tot_cnt]
     dec rbx
@@ -350,6 +475,9 @@ run_decode_pool:
     mov rax,[sequence]
     mov [rbx+104],rax
     sfence
+%ifdef SASS_SM120
+    call .sync_rbx
+%endif
     mov rdi,[dec_pool]
     call submit_decode_and_wait
     pop r12
@@ -374,11 +502,22 @@ run_decode_pool:
     mov rax,[sequence]
     mov [rbx+104],rax
     sfence
+%ifdef SASS_SM120
+    call .sync_rbx
+%endif
     mov rdi,[dec_pool]
     call submit_decode_and_wait
     pop r12
     pop rbx
     ret
+%ifdef SASS_SM120
+; Rewrite the shadow of the patched slot RBX from the pool (one 256 B read).
+.sync_rbx:
+    mov rdi,rbx
+    mov rsi,rbx
+    mov edx,1
+    jmp qmd5_sync
+%endif
 
 ; Bake pending QMDs in qmd_host into static BAR-mapped pool RDI. Returns RAX = QMD count.
 bake_static_pool:
@@ -404,6 +543,12 @@ bake_static_pool:
     mov esi,qmd_host
     push rax
     call stream_to_gpu
+%ifdef SASS_SM120
+    mov edi,qmd_host
+    mov rsi,r12
+    mov edx,[rsp]
+    call qmd5_sync
+%endif
     pop rax
     mov qword [pending],0
     mov byte [dec_inv_all],1
@@ -421,6 +566,14 @@ run_static_pool:
     mov rax,[sequence]
     mov [rbx+104],rax
     sfence
+%ifdef SASS_SM120
+    push rdi
+    mov rdi,rbx
+    mov rsi,rbx
+    mov edx,1
+    call qmd5_sync
+    pop rdi
+%endif
     call submit_decode_and_wait
     pop rbx
     ret
@@ -429,6 +582,10 @@ run_static_pool:
 submit_decode_and_wait:
     push rbx
     mov rbx,rdi
+%ifdef SASS_SM120
+    call qmd5_delta
+    add rbx,rax
+%endif
     mov rdi,[ctrl]
     add rdi,0x1000
     mov dword [rdi],NVM_HDR(1,NVC7C0_INV_SHADER_CACHES_NO_WFI,1)

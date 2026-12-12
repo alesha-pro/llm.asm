@@ -3,6 +3,9 @@ default rel
 %define CHUNK 512
 %include "nvrm_consts.inc"
 extern gpu_init,gpu_alloc,gpu_fill_qmd_base,gpu_submit_compute,gpu_wait_u64,gpu_dma_copy
+%ifdef SASS_SM120
+extern gpu_qmd_to_v5
+%endif
 extern sys_openat_ro,sys_close,sys_fstat,sys_mmap_file,sys_write_all
 extern write_f64_2dp,parse_f32,exp_f64
 extern sys_write_str,sys_print_u64,str_eq,str_len,parse_u64,sys_clock_ns
