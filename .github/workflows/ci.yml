@@ -49,6 +49,23 @@ jobs:
       - name: x86-64 baseline host build (SSE2=1), ISA scan and parity with the AVX2 build
         working-directory: 00-engine/kernels/sm86/dense
         run: make -j2 verify-sse2 test-sse2-parity
+      - name: Build and binary-audit GB202 BM-B M1 UEFI images (S2-S8)
+        working-directory: 00-engine/baremetal
+        run: make bmb-audit-all
+
+  bmb-sim:
+    name: GB202 BM-B M1 QEMU/OVMF sim suite
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends nasm binutils qemu-system-x86 ovmf xorriso mtools dosfstools
+      - name: Run M1 QEMU/OVMF simulation suite (S2-S8 + fault/timeout paths)
+        working-directory: 00-engine/baremetal
+        run: make bmb-sim-m1 BMB_SIM_JOBS=4
 
   # The SSE2=1 build's tests on an emulated Westmere CPU (no AVX). Pinned to
   # Ubuntu 24.04: the tests run the runner's own python3 under qemu-user, and on
