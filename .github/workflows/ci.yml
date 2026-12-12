@@ -187,8 +187,7 @@ jobs:
       - name: Assemble UEFI loader (BOOTX64.EFI)
         run: |
           mkdir -p build/uefi
-          nasm -f bin -w+all -I02-baremetal-os/ -Ishared/ \\
-            02-baremetal-os/uefi_loader.asm -o build/uefi/BOOTX64.EFI
+          nasm -f bin -w+all -I02-baremetal-os/ -Ishared/ 02-baremetal-os/uefi_loader.asm -o build/uefi/BOOTX64.EFI
           file build/uefi/BOOTX64.EFI
           test -s build/uefi/BOOTX64.EFI
       - name: Build Phase 6 (06-zero-app-os, pure NASM)
