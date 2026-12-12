@@ -186,13 +186,10 @@ bm_qwen35_entry:
     cmp byte [is_qwen4],0
     je .bm_q35_est
     add rcx,320*1024*1024               ; Qwen4 HC/PLE/MTP activation + rollback buffers
-    mov rdx,800*1024*1024               ; ~690 MiB IMMA Q8 planar views on Qwen4-35B-A3B
+    mov rdx,[wt_imma_bytes]             ; exact sum used by prepare_imma_weights
     jmp .imma_est
 .bm_q35_est:
-    mov rdx,350*1024*1024
-    cmp qword [experts],0
-    je .imma_est
-    mov rdx,1460*1024*1024              ; ~1.43 GiB IMMA Q8 planar views on 35B MoE
+    mov rdx,[wt_imma_bytes]             ; exact sum used by prepare_imma_weights
 .imma_est:
     add rcx,rdx
     xor r8d,r8d                         ; r8 = free bytes available for FP16 KV
@@ -690,17 +687,45 @@ bm_prefill_ids:
 ; non-expert tensor goes to VRAM, every other chunk maps the host pages in place.
 ; ============================================================================
 %define WT_MAX_CHUNKS   32768               ; 64 GiB of weights
-%define WT_VRAM_RESERVE (2048*1024*1024)    ; IMMA views + activations + 2K KV
-%ifndef WT_CACHE_RESERVE                    ; VRAM kept free when caching experts:
-%define WT_CACHE_RESERVE (2560*1024*1024)   ; IMMA 1.43G + act 0.26G + ~32K KV + slack
-%endif
 
 ; bm_plan_weights: fills wt_map/wt_vram_bytes; wt_offload=0 keeps the VRAM path.
 bm_plan_weights:
     push rbx
     push r12
+    push r13
     push r14
     push r15
+    ; Mirror prepare_imma_weights' exact tensor predicate without allocating.
+    mov qword [wt_imma_bytes],0
+    cmp byte [use_imma],0
+    je .imma_sized
+    xor r15d,r15d
+    lea r13,[tensor_index]
+    mov r14,[tensor_count]
+.imma_lp:
+    test r14,r14
+    jz .imma_done
+    cmp dword [r13+tensor.type],8
+    jne .imma_next
+    cmp dword [r13+tensor.experts],1
+    jne .imma_next
+    cmp dword [r13+tensor.k],4096
+    ja .imma_next
+    test dword [r13+tensor.k],255
+    jnz .imma_next
+    mov rax,[r13+tensor.name]
+    cmp qword [rax],4
+    jb .imma_next
+    cmp dword [rax+8],'blk.'
+    jne .imma_next
+    add r15,[r13+tensor.bytes]
+.imma_next:
+    add r13,tensor_size
+    dec r14
+    jmp .imma_lp
+.imma_done:
+    mov [wt_imma_bytes],r15
+.imma_sized:
     mov rax,[data_bytes]
     mov [wt_vram_bytes],rax
     mov byte [wt_offload],0
@@ -714,12 +739,14 @@ bm_plan_weights:
 %ifndef BM_OFFLOAD_ALL_TEST
     cmp qword [experts],0
     je .done                            ; dense model: nothing to offload
+    mov rdi,2048                        ; preserve the existing no-offload 2K KV fast path
+    call bm_weight_reserve
     mov rdx,[bm_env_ptr]
     mov rbx,[rdx+ENV_VRAM_FREE]
-    mov rcx,WT_VRAM_RESERVE
-    add rax,rcx
-    cmp rax,rbx
-    jbe .done                           ; everything fits: keep the VRAM path
+    mov rcx,[data_bytes]
+    add rcx,rax
+    cmp rcx,rbx
+    jbe .done                           ; all weights + mandatory 2K reserve fit
 %endif
     lea rdi,[wt_map]
     mov ecx,WT_MAX_CHUNKS/64
@@ -764,39 +791,66 @@ bm_plan_weights:
     jnz .pc
     shl rax,21
 %ifndef BM_OFFLOAD_ALL_TEST
-    ; Static expert cache: VRAM left after the resident weights and
-    ; WT_CACHE_RESERVE also takes routed-expert chunks, in file order (every
-    ; token visits every layer, so no chunk is hotter than another on average).
-    ; ponytail: static fill; per-expert hit counting if routing proves skewed.
-    mov rdx,[bm_env_ptr]
-    mov rcx,[rdx+ENV_VRAM_FREE]
-    mov rdx,WT_CACHE_RESERVE
+    ; Keep exact IMMA + activation + 32K KV + slack free before caching experts.
+    mov r15,rax                         ; bytes already resident in VRAM
+    mov rdi,32768
+    call bm_weight_reserve
+    mov rdx,rax                         ; mandatory cache reserve
+    mov rbx,[bm_env_ptr]
+    mov rcx,[rbx+ENV_VRAM_FREE]
     sub rcx,rdx
-    jbe .store
-    sub rcx,rax
-    jbe .store
-    shr rcx,21                          ; chunks we may still place in VRAM
-    jz .store
+    jbe .cache_none
+    sub rcx,r15
+    jbe .cache_none
+    shr rcx,21                          ; optional expert chunks we may cache
+    jz .cache_none
     xor edx,edx
 .fill:
     cmp rdx,[wt_chunks]
-    jae .store
+    jae .cache_done
     bts [wt_map],rdx
     jc .fnext                           ; already resident
-    add rax,1<<21
     dec rcx
-    jz .store
+    jz .cache_done
 .fnext:
     inc rdx
     jmp .fill
+.cache_done:
+    mov rax,r15
+    jmp .store
+.cache_none:
+    mov rax,r15
 .store:
 %endif
     mov [wt_vram_bytes],rax
 .done:
     pop r15
     pop r14
+    pop r13
     pop r12
     pop rbx
+    ret
+
+; Return mandatory VRAM reserve for RDI KV tokens. Mirrors the later allocator:
+; exact IMMA bytes + architecture activation reserve + FP16 K/V bytes per token
+; + 128 MiB alignment/fragmentation slack.
+bm_weight_reserve:
+    mov rax,[wt_imma_bytes]
+    mov rcx,260*1024*1024
+    cmp byte [is_qwen4],0
+    je .activation_ready
+    mov rcx,320*1024*1024
+.activation_ready:
+    add rax,rcx
+    mov rcx,[nlayer]
+    sub rcx,[nlinear]
+    movzx edx,byte [mtp_ready]
+    add rcx,rdx
+    shl rcx,2
+    imul rcx,[kvwidth]
+    imul rcx,rdi
+    add rax,rcx
+    add rax,128*1024*1024
     ret
 
 ; bm_weights_place -> eax=1 when it mapped [weights] and uploaded the VRAM
@@ -1102,6 +1156,7 @@ alignb 8
 wt_map:         resq WT_MAX_CHUNKS/64   ; bit k = 1: weight chunk k lives in VRAM
 wt_chunks:      resq 1
 wt_vram_bytes:  resq 1
+wt_imma_bytes:  resq 1
 wt_offload:     resb 1
 alignb 8
 gen_count:      resq 1
