@@ -73,6 +73,8 @@ section .text
 
 global smp_init
 global tp_shutdown
+global tp_run
+global tp_n_threads
 global tp_matmul_q8_0
 global tp_on_all_cores
 %if FAST_Q8
@@ -640,6 +642,8 @@ ap_entry64:
     mov     rsi, [rel tp_x]
     mov     rdx, [rel tp_out]
     mov     rcx, [rel tp_K]
+    cmp     rcx, TP_JOB_FN
+    je      .run_fn
 %if FAST_Q8
     test    rcx, rcx
     jz      .run_attn
@@ -651,6 +655,12 @@ ap_entry64:
     mov     r8,  r14                    ; r0
     mov     r9,  r15                    ; r1
     call    matmul_q8_0_range_any
+    jmp     .grab
+.run_fn:                                ; tp_run callback: fn(i0, i1, tid)
+    mov     rdi, r14
+    mov     rsi, r15
+    mov     rdx, r12
+    call    [rel tp_W]
     jmp     .grab
 .run_core_fn:                           ; tp_on_all_cores: fn() once per core
     call    qword [rel tp_W]
@@ -755,6 +765,8 @@ tp_matmul_q8_0:
     mov     rsi, [rel tp_x]
     mov     rdx, [rel tp_out]
     mov     rcx, [rel tp_K]
+    cmp     rcx, TP_JOB_FN
+    je      .bsp_fn
 %if FAST_Q8
     test    rcx, rcx
     jz      .bsp_attn
@@ -779,6 +791,12 @@ tp_matmul_q8_0:
     call    deltanet_heads_range
     jmp     .run_bsp_slice
 %endif
+.bsp_fn:
+    mov     rdi, r8                     ; i0
+    mov     rsi, r9                     ; i1
+    xor     edx, edx                    ; tid 0
+    call    [rel tp_W]
+    jmp     .run_bsp_slice
 
 .wait_workers:
     ; Spin-wait for each worker tid = 1 .. n_threads - 1
@@ -810,6 +828,32 @@ tp_matmul_q8_0:
     mov     rcx, r8                     ; K
     xor     r8d, r8d                    ; r0 = 0
     jmp     matmul_q8_0_range_any
+
+; ----------------------------------------------------------------------------
+; void tp_run(void (*fn)(uint64 i0, uint64 i1, uint64 tid), uint64 n)
+; Every core processes dynamic chunks in [0, n); tid is its per-core scratch index.
+; ----------------------------------------------------------------------------
+tp_run:
+    mov     rax, [rel tp_n_threads]
+    cmp     rax, 1
+    jle     .run_single
+    push    rbx
+    push    r12
+    sub     rsp, 8
+    mov     rbx, rax
+    mov     [rel tp_W], rdi
+    mov     [rel tp_M], rsi
+    mov     qword [rel tp_K], TP_JOB_FN
+    TP_CHUNKS
+    mov     r12d, 1
+    lock xadd dword [rel tp_gen], r12d
+    inc     r12d
+    jmp     tp_matmul_q8_0.run_bsp_slice
+.run_single:
+    mov     rax, rdi
+    xor     edi, edi
+    xor     edx, edx
+    jmp     rax
 
 %if FAST_Q8
 ; ----------------------------------------------------------------------------
