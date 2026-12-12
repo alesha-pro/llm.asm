@@ -77,6 +77,22 @@ def make_model(tmp, shape):
     return model
 
 
+def check_logits(arm, model, tmp):
+    # Cover complete eight-lane softmax groups and a scalar tail.
+    prompt = ",".join(map(str, range(17)))
+    reference = tmp / "logits.f32"
+    reference.unlink(missing_ok=True)
+    ref = run([*X86, "--dump-logits", reference], model, prompt, 1)
+    ref.check_returncode()
+    expected = reference.read_bytes()
+    probe = [*arm[:-1], Path(arm[-1]).with_name("test_logits")]
+    got = run(probe, model, prompt, 1)
+    got.check_returncode()
+    if len(expected) != 151936 * 4 or got.stdout != expected:
+        raise AssertionError(("prefill logits", model, len(expected), len(got.stdout)))
+    print("PASS", model.name, "151936 bit-exact prefill logits")
+
+
 def check_references(arm, tmp, base, *, live):
     wide = make_model(tmp, "hd128")
     # Verify the exported Q/KV head counts and head width before decoding.
@@ -84,6 +100,10 @@ def check_references(arm, tmp, base, *, live):
         geometry = struct.unpack_from("<III", source.read(32), 20)
     if geometry != (16, 8, 128):
         raise AssertionError((wide, geometry))
+
+    if live:
+        for model in (wide, FIXTURES / "new-fp32.asmbin", FIXTURES / "s4a.asmbin"):
+            check_logits(arm, model, tmp)
 
     prompts = total = 0
     for model, cases in ((base, REFERENCE), (wide, HD128_REFERENCE)):

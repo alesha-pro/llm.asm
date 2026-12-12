@@ -75,6 +75,12 @@ readelf -d 01-qwen3-inference/arm64/build/asm-llm
 
 The default cross runner is `qemu-aarch64 -cpu cortex-a72`. The test
 compares each generated token ID with the local x86-64 build using
-synthetic models. It also checks early EOS, malformed headers, tensor
+synthetic models. For a 17-token prompt it compares all 151,936 FP32
+prefill logits byte for byte against the default x86-64 AVX2/FMA build
+on three fixtures (FP32 scales, 128-wide heads and the four-layer model).
+The test links the same objects with a wrapper that writes the scores
+before greedy selection. Only the test executable includes this wrapper.
+
+It also checks early EOS, malformed headers, tensor
 and tokenizer bounds, and invalid command-line inputs. These fixtures
 require no model downloads.

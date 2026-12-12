@@ -94,21 +94,26 @@ softmax:
     b       .Lsm_max
 .Lsm_max_done:
     dup     v8.4s, v8.s[0]                  /* broadcast max */
-    movi    v9.2d, #0                       /* sum accumulator */
-    mov     x2, xzr                         /* i */
-.Lsm_exp4:
-    add     x3, x2, #4
+    /* Two halves of the x86 eight-lane sum, followed by scalar tail. */
+    movi    v9.2d, #0
+    movi    v10.2d, #0
+    mov     x2, xzr
+.Lsm_exp8:
+    add     x3, x2, #8
     cmp     x3, x20
     b.gt    .Lsm_tail
-    mov     x4, x2, lsl #2
-    ldr     q0, [x19, x4]
+    add     x4, x19, x2, lsl #2
+    .irp acc,9,10
+    ldr     q0, [x4]
     fsub    v0.4s, v0.4s, v8.4s
     bl      fast_expf
-    str     q0, [x19, x4]
-    fadd    v9.4s, v9.4s, v0.4s
+    str     q0, [x4], #16
+    fadd    v\acc\().4s, v\acc\().4s, v0.4s
+    .endr
     mov     x2, x3
-    b       .Lsm_exp4
+    b       .Lsm_exp8
 .Lsm_tail:
+    fadd    v9.4s, v9.4s, v10.4s
     faddp   v9.4s, v9.4s, v9.4s
     mov     s10, v9.s[1]
     fadd    s9, s9, s10
@@ -192,23 +197,30 @@ argmax_f32:
 dot_f32:
     lsl     x2, x2, #2
     add     x4, x0, x2                      /* end pointer */
-    movi    v0.2d, #0
-    movi    v1.2d, #0
+    /* Match the four 8-wide accumulators of dot_f32_avx2. The loader
+     * requires a multiple of 32 elements per head. */
+    .irp reg,16,17,18,19,20,21,22,23
+    movi    v\reg\().4s, #0
+    .endr
 .Ldt_lp:
     cmp     x0, x4
     b.hs    .Ldt_red
-    prfm    pldl1strm, [x0, #64]
-    prfm    pldl1strm, [x1, #64]
-    ld1     {v2.4s, v3.4s}, [x0], #32
-    ld1     {v4.4s, v5.4s}, [x1], #32
-    fmla    v0.4s, v2.4s, v4.4s
-    fmla    v1.4s, v3.4s, v5.4s
+    .irp reg,16,17,18,19,20,21,22,23
+    ldr     q2, [x0], #16
+    ldr     q3, [x1], #16
+    fmla    v\reg\().4s, v2.4s, v3.4s
+    .endr
     b       .Ldt_lp
 .Ldt_red:
-    fadd    v0.4s, v0.4s, v1.4s
+    fadd    v16.4s, v16.4s, v18.4s
+    fadd    v17.4s, v17.4s, v19.4s
+    fadd    v20.4s, v20.4s, v22.4s
+    fadd    v21.4s, v21.4s, v23.4s
+    fadd    v16.4s, v16.4s, v20.4s
+    fadd    v17.4s, v17.4s, v21.4s
+    fadd    v0.4s, v16.4s, v17.4s
     faddp   v0.4s, v0.4s, v0.4s
-    mov     s1, v0.s[1]                   /* fold halves */
-    fadd    s0, s0, s1
+    faddp   s0, v0.2s
     ret
 
 /* void saxpy_f32(dst x0, src x1, n x2, alpha s0) */

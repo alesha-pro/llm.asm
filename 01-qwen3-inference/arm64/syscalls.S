@@ -1,7 +1,7 @@
     .include "constants.inc"
     .text
     .globl sys_openat_ro, sys_close, sys_fstat, sys_mmap_file
-    .globl sys_mmap_anon, sys_munmap, write_cstr, write_u64
+    .globl sys_mmap_anon, sys_munmap, sys_write_all, write_cstr, write_u64
 
 /* int64 sys_openat_ro(const char *path) */
 sys_openat_ro:

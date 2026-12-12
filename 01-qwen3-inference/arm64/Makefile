@@ -18,7 +18,10 @@ build/%.o: %.S constants.inc | build
 build/asm-llm: $(OBJECTS:%=build/%.o)
 	$(CROSS_COMPILE)ld -static -z noexecstack -o $@ $^
 
-test: build/asm-llm
+build/test_logits: $(OBJECTS:%=build/%.o) build/test_logits.o
+	$(CROSS_COMPILE)ld -static -z noexecstack --wrap=argmax_f32 -o $@ $^
+
+test: build/asm-llm build/test_logits
 	cd ../.. && python3 01-qwen3-inference/arm64/test_parity.py $(RUNNER) 01-qwen3-inference/arm64/$<
 
 smoke: build/asm-llm

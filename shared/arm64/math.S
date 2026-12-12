@@ -32,24 +32,20 @@ fast_expf:
     fmls    v0.4s, v1.4s, v4.4s
     BC      4, F_LN2_LO
     fmls    v0.4s, v1.4s, v4.4s
+    /* Match the fused Horner steps in fast_expf_avx2. */
     BC      3, F_C6
     BC      4, F_C5
-    fmul    v3.4s, v3.4s, v0.4s
-    fadd    v3.4s, v3.4s, v4.4s
-    BC      4, F_C4
-    fmul    v3.4s, v3.4s, v0.4s
-    fadd    v3.4s, v3.4s, v4.4s
+    fmla    v4.4s, v3.4s, v0.4s
+    BC      3, F_C4
+    fmla    v3.4s, v4.4s, v0.4s
     BC      4, F_C3
-    fmul    v3.4s, v3.4s, v0.4s
-    fadd    v3.4s, v3.4s, v4.4s
-    BC      4, F_C2
-    fmul    v3.4s, v3.4s, v0.4s
-    fadd    v3.4s, v3.4s, v4.4s
-    BC      4, F_ONE
-    fmul    v3.4s, v3.4s, v0.4s
-    fadd    v3.4s, v3.4s, v4.4s
-    fmul    v3.4s, v3.4s, v0.4s
-    fadd    v3.4s, v3.4s, v4.4s
+    fmla    v4.4s, v3.4s, v0.4s
+    BC      3, F_C2
+    fmla    v3.4s, v4.4s, v0.4s
+    fmov    v4.4s, #1.0
+    fmla    v4.4s, v3.4s, v0.4s
+    fmov    v3.4s, #1.0
+    fmla    v3.4s, v4.4s, v0.4s
     BC      4, I_127
     add     v2.4s, v2.4s, v4.4s
     shl     v2.4s, v2.4s, #23
