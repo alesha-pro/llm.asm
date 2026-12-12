@@ -77,11 +77,20 @@ opt_help2:      db "--help", 0
 
 def_prompt:     db "Explain in 2 short sentences what x86-64 assembly is.", 0
 
+%ifdef RDNA2
+msg_usage: db "Usage: asm-llm-rdna2 -m MODEL.gguf [-p TEXT] [-n N] [--gpu N] [--max-seq N]",10
+%else
 msg_usage: db "Usage: asm-llm-gpu -m MODEL.gguf|MODEL.asmbin [-p TEXT] [-n N] [--gpu N] [--max-seq N]",10
+%endif
            db "       [--chat] [--raw] [--think] [--tokens] [--kv-fp16|--kv-fp32] [--pp-serial] [--bench-pp N] [--bench-tg N]",10
            db "       [--temp T] [--top-k K] [--top-p P] [--seed S] [--repeat-penalty R]",10,0
+%ifdef RDNA2
+msg_banner:     db "=== llm.asm: Pure x86-64 NASM + Hand-Assembled AMD RDNA2 (gfx1032) ===", 10
+                db "    Zero ROCm | Zero libc | Zero LLVM at build time | Direct amdkfd AQL queue", 10, 0
+%else
 msg_banner:     db "=== llm.asm Phase 07: Pure x86-64 NASM + Hand-Assembled Ampere SM86 SASS ===", 10
                 db "    Zero libcuda.so | Zero libc | Zero nvcc/ptxas | Direct NVRM+GPFIFO+QMDv03_00", 10, 0
+%endif
 msg_load_ok:    db "[OK] Loaded model into VRAM + baked ", 0
 msg_load_qmds:  db "-QMD chained GPU graph (", 0
 msg_ms_end:     db " ms)", 10, 0
@@ -89,7 +98,11 @@ msg_load_err:   db "[FAIL] gpu_model_init failed: err=", 0
 msg_rm_err:     db " rmStatus=", 0
 msg_prompt_tok: db "[..] Prompt tokens: ", 0
 msg_sep:        db 10, "--- Output ---", 10, 0
+%ifdef RDNA2
+msg_stats1:     db 10, "--- Perf (RDNA2 gfx1032, hand-assembled, 0 ROCm) ---", 10, "Prefill: ", 0
+%else
 msg_stats1:     db 10, "--- Perf (RTX 3090, pure SM86 SASS, 0 libcuda) ---", 10, "Prefill: ", 0
+%endif
 msg_stats2:     db " tok in ", 0
 msg_stats3:     db " ms (", 0
 msg_stats4:     db " tok/s)", 10, "Decode:  ", 0
