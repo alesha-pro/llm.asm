@@ -205,6 +205,12 @@ def decode(text):
     elif family not in MEMORY + ("SHF",) and wide > 1:
         raise ValueError(f"{op}: unsupported width modifier")
     if family in MEMORY:
+        # SM120 LDG.E...256 writes two 4-register destination groups (Rd_lo, Rd_hi) before the address.
+        if family == "LDG" and "256" in modifiers:
+            if not rest or not re.fullmatch(r"R\d+|RZ", rest[0]):
+                raise ValueError(f"{op}: expected second destination register for .256 load, got {rest}")
+            dests.append(rest[0])
+            rest = rest[1:]
         # address (STG, STS, REDG, ATOM*: first after any destination), then data
         address = next((i for i, o in enumerate(rest) if o.endswith("]")), None)
         if address is None:
@@ -229,6 +235,8 @@ def decode(text):
             dest_width = {"1": 1, "2": 2, "4": 4}.get(modifiers[-1])
             if not dest_width:
                 raise ValueError(f"{op}: unrecognised LDSM count")
+        if family == "LDG" and "256" in modifiers:
+            return op, registers(dests[0], 4) + registers(dests[1], 4), sources, written
         return op, registers(dests[0], dest_width), sources, written
     dest, widths = 1, []
     if family == "CS2R":

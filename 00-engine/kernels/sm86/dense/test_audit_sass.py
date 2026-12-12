@@ -378,6 +378,24 @@ def test_constant_guards():
     assert sites == {(0x0, "P0", 0x30): (5, [0x0, 0x10, 0x30])}, sites
 
 
+
+def test_ldg_256_two_quad_destinations():
+    """SM120 LDG.E...256 writes two 4-register groups and reads only the 64-bit address pair."""
+    op, dests, sources, written = decode("LDG.E.EF.EFL2.LTC256B.256 R8, R4, desc[UR8][R2.64]")
+    assert op == "LDG.E.EF.EFL2.LTC256B.256"
+    assert dests == [8, 9, 10, 11, 4, 5, 6, 7], dests
+    assert sources == [2, 3], sources
+    assert written == set(), written
+    _, dests2, sources2, _ = decode("LDG.E.256 R12, R16, desc[UR4][R6.64]")
+    assert dests2 == [12, 13, 14, 15, 16, 17, 18, 19], dests2
+    assert sources2 == [6, 7], sources2
+    try:
+        decode("LDG.E.256 R8, desc[UR4][R2.64]")
+        raise AssertionError("missing second destination must raise ValueError")
+    except ValueError:
+        pass
+
+
 if __name__ == "__main__":
     tests = [(name, fn) for name, fn in globals().items() if name.startswith("test_")]
     for name, fn in tests:
