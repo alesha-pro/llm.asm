@@ -7,8 +7,13 @@ SHARED := ../../../shared
 BUILD := build
 ASM := nasm -Werror -f elf64 -I./ -I$(QWEN35)/ -I$(BUILD)/ -I$(HTTP)/ -I$(BASE)/ -I$(SHARED)/
 
-.PHONY: all clean
+.PHONY: all clean offload-test
 all: $(BUILD)/qwen35_bm.bin
+
+# Compile the all-host placement path used by BM_OFFLOAD_ALL_TEST.
+offload-test:
+	$(MAKE) clean
+	$(MAKE) all ASM="$(ASM) -DBM_OFFLOAD_ALL_TEST"
 
 $(BUILD):
 	mkdir -p $@
