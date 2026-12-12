@@ -20,7 +20,7 @@ ISO_OUT ?= build/llm-asm-$(TARGET).iso
 NVIDIA ?= build/open-gpu-kernel-modules-610.43.02
 NVPROBE := build/nvprobe
 
-.PHONY: all qwen35-efi iso media boot verify test-net clean fuzz fuzz-replay nvprobe nvprobe-audit bmnet bmnet-test bmload test-bmload bmload-test bmb-media bmb-blobs-test bmb bmb-audit bmb-audit-all bmb-sim-m1
+.PHONY: all qwen35-efi iso media boot verify test-net clean fuzz fuzz-replay nvprobe nvprobe-audit bmnet bmnet-test netprobe netprobe-test bmload test-bmload bmload-test bmb-media bmb-blobs-test bmb bmb-audit bmb-audit-all bmb-sim-m1
 
 all: build/BOOTX64.EFI build/libgpu.so
 
@@ -131,6 +131,27 @@ build/%/boot.img: build/%/optical/esp.img
 	sgdisk -o -n 1:2048:+4M -t 1:ef00 -c 1:LLMASM $@ >/dev/null
 	dd if=$< of=$@ bs=1M seek=1 conv=notrunc status=none
 
+
+# M0a standalone UEFI SNP/PCI network diagnostic (tests/netprobe.asm); IPXE_EFI is strictly opt-in.
+NETPROBE_DEFS ?=
+NETPROBE_TAG ?=
+NETPROBE := build/netprobe$(NETPROBE_TAG)
+
+netprobe: $(NETPROBE)/boot.iso $(NETPROBE)/boot.img
+
+netprobe-test: $(NETPROBE)/boot.iso
+	python3 tests/net_qemu.py $< $(NETPROBE)/qemu.log --nic e1000 --rom --until "Hold: any key" --timeout 180
+	grep -q 'VERDICT fw_snp=[1-9].*fw_rxtx=8086:100E' $(NETPROBE)/qemu.log
+
+.PHONY: $(NETPROBE)/nasm.flags.force
+$(NETPROBE)/nasm.flags: $(NETPROBE)/nasm.flags.force
+	mkdir -p $(NETPROBE)
+	@printf '%s\n' '$(NETPROBE_DEFS)' > $@.tmp
+	@cmp -s $@ $@.tmp 2>/dev/null && rm -f $@.tmp || mv -f $@.tmp $@
+
+$(NETPROBE)/BOOTX64.EFI: tests/netprobe.asm efi_header.inc $(NETPROBE)/nasm.flags
+	mkdir -p $(@D)
+	nasm -Werror $(NETPROBE_DEFS) -f bin $< -o $@
 
 # M4a LAN API, network slice (bmnet.asm): net/ on a UEFI SNP, mock engine.
 BMNET_DEFS ?=

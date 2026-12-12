@@ -48,6 +48,8 @@ jobs:
         run: |
           make bmnet
           make bmnet-test
+          make netprobe
+          make netprobe-test
           make test-bmload
           make bmload-test
       - name: x86-64 baseline host build (SSE2=1), ISA scan and parity with the AVX2 build
