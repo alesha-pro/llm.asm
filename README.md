@@ -194,7 +194,7 @@ Beyond the flagship bare-metal GPU OS, `llm.asm` spans seven zero-bloat low-leve
 <details>
 <summary><b>CPU Benchmarks, Bare-Metal CPU OS Screenshots, Braille TUI &amp; Build Quick Reference</b></summary>
 
-#### `Qwen3-0.6B Q8_0` CPU Decode (AMD EPYC 7642, CPU-only, `.asmbin` v2 `613.66 MiB`, `pp34 / tg64`, 3-run avg)
+#### `Qwen3-0.6B Q8_0` CPU Decode (AMD EPYC 7642, CPU-only, `.asmbin` v2 `613.66 MiB`, `pp34 / tg64`)
 | Threads | `llm.asm` (`FAST_Q8=0`) | `llama.cpp` (`Q8_0`) | **`llm.asm` (`FAST_Q8=1`)** | **vs `llama.cpp`** | **Bare-Metal OS KVM** |
 |---:|---:|---:|---:|---:|---:|
 | **1** | 7.18 tok/s | 16.63 tok/s | **20.70 tok/s** | **1.24x (+24.5%)** | **23.67 tok/s** |
@@ -202,6 +202,8 @@ Beyond the flagship bare-metal GPU OS, `llm.asm` spans seven zero-bloat low-leve
 | **8** | 53.09 tok/s | 80.79 tok/s | **103.64 tok/s** | **1.28x (+28.3%)** | **118.08 tok/s** |
 | **16** | 77.50 tok/s | 103.03 tok/s | **121.86 tok/s** | **1.18x (+18.3%)** | **134.94 tok/s** |
 | **40** | 98.50 tok/s | 105.08 tok/s | **125.86 tok/s** *(peak 126.81)* | **1.20x (+19.8%)** | — |
+
+The Linux columns use three-run averages, with the peak marked separately. For the KVM run details and explicitly marked KVM peaks, see [Phase 2](02-baremetal-os/README.md). Use the [CPU comparison runner](01-qwen3-inference/README.md#run-a-new-cpu-comparison) to record a fresh Linux comparison with exact commands and samples.
 
 #### Phase 2 Bare-Metal CPU OS Captures
 <table>

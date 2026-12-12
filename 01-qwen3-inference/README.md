@@ -290,6 +290,22 @@ Head-to-head decode comparison on **AMD EPYC 7642** (47C online, 256 MiB L3, DDR
 
 *(Prefill note: `llama-bench` `pp34` uses batched GEMM (`56..1113 tok/s`), while `asm-llm` runs token-by-token GEMV (`26.7..160.8 tok/s` prefill at `1..40T`).)*
 
+### Run a new CPU comparison
+
+Use the published [Qwen3-0.6B-Q8_0 GGUF](https://huggingface.co/Qwen/Qwen3-0.6B-GGUF/blob/main/Qwen3-0.6B-Q8_0.gguf) in both runtimes. The importer above copies the GGUF weights into the engine layout without requantizing. Build `llama-bench` from a known [llama.cpp revision](https://github.com/ggml-org/llama.cpp/tree/b13093/tools/llama-bench) or use that revision's CPU release. Run both binaries on the same Linux x86-64 host:
+
+```bash
+make inference
+python3 scripts/export_gguf_qwen3.py --gguf models/Qwen3-0.6B-Q8_0.gguf --out models/qwen3-q8_0.asmbin
+python3 scripts/bench_cpu.py --asm-llm build/asm-llm --llama-bench /path/to/llama-bench \
+  --gguf models/Qwen3-0.6B-Q8_0.gguf --asmbin models/qwen3-q8_0.asmbin \
+  --tokens 32,32,32,32 --decode-steps 3 --threads 1 2 --repetitions 3 --report cpu-bench.json
+```
+
+The runner prints the commands and the mean and sample standard deviation. Its JSON saves the raw samples, llama.cpp build commit, and SHA-256 hashes of the two binaries and model files. For `P` prompt IDs and `G` decode passes, llama-bench runs `-p P -n 0 -d 0` and `-p 0 -n G -d P`, each with `-ngl 0 -dev none`. The depth `P` is filled outside the timed generation test. The ASM engine requests `G+1` emitted tokens because the first comes from prefill. If the engine stops early, choose other prompt IDs or lower the number of decode passes.
+
+The workloads have matching token counts and decode depth, but llama-bench uses synthetic tokens; asm-llm uses the supplied prompt IDs and includes greedy sampling and output in its decode timing. Use 34 prompt IDs and `--decode-steps 64` for the workload size above. The historical table does not record the exact llama.cpp commit or GGUF checksum, so treat new measurements as a separate run. For the OS experiment, see the KVM results in [Phase 2](../02-baremetal-os/README.md).
+
 ---
 
 ## AVX1 build for Sandy Bridge / Ivy Bridge (`AVX1=1`)
