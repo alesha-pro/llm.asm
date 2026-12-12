@@ -95,3 +95,5 @@ CI boots the `NET=1` kernel in QEMU on a virtio-net card with user-mode networki
 fewer than 16 receive or 8 transmit entries) cannot be tested: QEMU's `rx_queue_size` and `tx_queue_size` start
 at 256. They, the 64-bit BAR path (SeaBIOS puts the BARs below 4 GiB) and out-of-order transmit completion
 were checked by reading the code only.
+
+The `TLOG=1 NET=1` kernel is tested the same way (`scripts/test_qemu_boot.py tlog`): after one chat turn, `/tlog send` stores the log on `tools/tokhost.py`, which runs on the CI machine and is reached through QEMU's `10.0.2.2`. The test checks that the stored blob is the log (a `TLG1` header and the same ids that `/tlog dump` prints), and that `/tlog load` appends them again.

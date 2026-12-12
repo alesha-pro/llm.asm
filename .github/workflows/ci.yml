@@ -376,6 +376,12 @@ jobs:
           python3 scripts/test_qemu_boot.py net --accel kvm --kernel build/asm-llm-os-net.elf \
             --model "$MODEL" --ram "$RAM" --log "build/ci-logs/net-$SIZE.log"
 
+      - name: Token log over the network (/tlog send and /tlog load against tools/tokhost.py)
+        if: matrix.size == '0.6b' && matrix.quant == 'q8_0'
+        run: |
+          python3 scripts/test_qemu_boot.py tlog --accel kvm --kernel build/asm-llm-os-tlog-net.elf \
+            --model "$MODEL" --ram "$RAM" --log "build/ci-logs/tlog-$SIZE.log"
+
       - name: Build the GRUB ISO and boot it
         if: matrix.size == '0.6b' && matrix.quant == 'q8_0'
         run: |
