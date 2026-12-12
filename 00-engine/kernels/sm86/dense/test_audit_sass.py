@@ -1,16 +1,24 @@
-"""audit_sass.py --sm120 decoder and late-read checks on hand-written SASS lines."""
+"""audit_sass.py --sm120 decoder, late-read and guard-distance checks on hand-written SASS lines."""
+import audit_sass
 from audit_sass import check_late_reads, check_scoreboards, decode, parse_disassembly, successors
 
 NONE = 7
 
 
 def stream(*lines):
-    """lines: (text, write barrier, read barrier, wait mask) in pc order."""
+    """lines: (text, write barrier, read barrier, wait mask[, stall]) in pc order."""
     instructions, raw = {}, bytearray()
-    for pc, (text, write, read, wait) in enumerate(lines):
+    for pc, (text, write, read, wait, *stall) in enumerate(lines):
         instructions[pc * 16] = text
-        raw += bytes(8) + (write << 46 | read << 49 | wait << 52).to_bytes(8, "little")
+        high = write << 46 | read << 49 | wait << 52 | (stall[0] if stall else 0) << 41
+        raw += bytes(8) + high.to_bytes(8, "little")
     return instructions, bytes(raw)
+
+
+def guards(*lines):
+    """lines: (text, stall). Returns {(writer pc, predicate, guarded pc): (cycles, path)}."""
+    instructions, raw = stream(*((text, NONE, NONE, 0, stall) for text, stall in lines))
+    return audit_sass.guard_distances(instructions, raw, 0, len(raw))
 
 
 def late_reads(*lines):
@@ -262,6 +270,88 @@ def test_pre_12_9_annotations_are_dropped():
            "        /*0020*/                   LDS R4, [R4] ;\n")
     assert parse_disassembly(old) == parse_disassembly(new) == {
         0x0: "S2R R0, SR_TID.X", 0x10: "@!P0 BRA.INC 0x30", 0x20: "LDS R4, [R4]"}
+
+
+def test_guard_at_12_cycles_is_short_and_13_is_not():
+    for gap, cycles, short in ((6, 12, True), (7, 13, False)):
+        sites = guards(("ISETP.GE.AND P0, PT, R2, R3, PT", 6), ("IADD3 R4, R4, 0x1, RZ", gap),
+                       ("@P0 MOV R5, RZ", 1), ("EXIT", 1))
+        assert sites == {(0x0, "P0", 0x20): (cycles, [0x0, 0x10, 0x20])}, sites
+        assert audit_sass.short_guards(sites) == (sorted(sites.items()) if short else []), sites
+
+
+def test_writer_own_stall_counts():
+    # ptxas's own pattern: ISETP with stall 13, guard in the next slot.
+    for stall in (13, 12):
+        sites = guards(("ISETP.GE.AND P0, PT, R2, R3, PT", stall), ("@P0 BRA 0x0", 1), ("EXIT", 1))
+        assert sites == {(0x0, "P0", 0x10): (stall, [0x0, 0x10])}, sites
+        assert len(audit_sass.short_guards(sites)) == (stall < 13), sites
+    assert guards(("ISETP.GE.AND P0, PT, R2, R3, PT", 14), ("@P0 BRA 0x0", 1), ("EXIT", 1)) == {}
+
+
+def test_negated_guard():
+    sites = guards(("FSETP.GT.AND P2, PT, R2, R3, PT", 5), ("@!P2 EXIT", 1), ("EXIT", 1))
+    assert sites == {(0x0, "P2", 0x10): (5, [0x0, 0x10])}, sites
+
+
+def test_distance_across_a_taken_branch():
+    # 0x20 sits after an unconditional branch: no path reaches it. The guarded
+    # branch at 0x50 reaches 0x70 both ways; the taken side is shorter.
+    sites = guards(("ISETP.GE.AND P1, PT, R2, R3, PT", 4),   # 0x00
+                   ("BRA 0x40", 5),                          # 0x10
+                   ("@P1 MOV R5, RZ", 1),                    # 0x20
+                   ("EXIT", 1),                              # 0x30
+                   ("IADD3 R4, R4, 0x1, RZ", 1),             # 0x40
+                   ("@P3 BRA 0x70", 1),                      # 0x50
+                   ("IADD3 R4, R4, 0x1, RZ", 4),             # 0x60
+                   ("@!P1 MOV R5, RZ", 1),                   # 0x70
+                   ("EXIT", 1))
+    assert sites == {(0x0, "P1", 0x70): (11, [0x0, 0x10, 0x40, 0x50, 0x70])}, sites
+
+
+def test_distance_across_a_loop_back_edge():
+    # The loop head reads P0 that the tail of the previous iteration wrote.
+    for gap, cycles in ((3, 8), (8, 13)):
+        sites = guards(("MOV R2, RZ", 1),                          # 0x00
+                       ("@P0 IADD3 R2, R2, 0x1, RZ", 4),           # 0x10
+                       ("ISETP.LT.AND P0, PT, R2, R3, PT", 5),     # 0x20
+                       ("@P1 BRA 0x10", gap),                      # 0x30
+                       ("EXIT", 1))
+        assert sites == {(0x20, "P0", 0x10): (cycles, [0x20, 0x30, 0x10])}, sites
+
+
+def test_rewritten_predicate_ends_the_walk():
+    # The second ISETP owns the guard; the first is not reported through it.
+    sites = guards(("ISETP.GE.AND P0, PT, R2, R3, PT", 1), ("ISETP.LT.AND P0, PT, R2, R4, PT", 4),
+                   ("@P0 MOV R5, RZ", 1), ("EXIT", 1))
+    assert sites == {(0x10, "P0", 0x20): (4, [0x10, 0x20])}, sites
+    # A load that writes P0 rewrites it too (its guard waits on its scoreboard, not checked here).
+    sites = guards(("ISETP.GE.AND P0, PT, R2, R3, PT", 2), ("LDG.E.64 P0, R4, desc[UR4][R6.64]", 2),
+                   ("@P0 MOV R5, RZ", 1), ("EXIT", 1))
+    assert sites == {}, sites
+    # A guarded rewrite may not happen, so the first write still reaches the guard.
+    sites = guards(("ISETP.GE.AND P0, PT, R2, R3, PT", 1), ("@P3 ISETP.LT.AND P0, PT, R2, R4, PT", 4),
+                   ("@P0 MOV R5, RZ", 1), ("EXIT", 1))
+    assert sites == {(0x0, "P0", 0x20): (5, [0x0, 0x10, 0x20]),
+                     (0x10, "P0", 0x20): (4, [0x10, 0x20])}, sites
+
+
+def test_guard_walk_fails_closed():
+    for lines, fragment in (
+            ((("ISETP.GE.AND P0, PT, R2, R3, PT", 1), ("BRA 0x400", 1), ("EXIT", 1)),
+             "0x10: BRA 0x400: control leaves the kernel at 0x400"),
+            ((("ISETP.GE.AND P0, PT, R2, R3, PT", 1), ("@P0 BRA 0x0", 1)),
+             "0x10: @P0 BRA 0x0: control leaves the kernel at 0x20"),
+            ((("ISETP.GE.AND P0, PT, R2, R3, PT", 1), ("BRA 0x8", 1), ("EXIT", 1)),
+             "control leaves the kernel at 0x8"),
+            ((("ISETP.GE.AND P0, PT, R2, R3, PT", 1), ("BRX R2 -0x10", 1), ("EXIT", 1)),
+             "unsupported opcode")):
+        try:
+            guards(*lines)
+        except ValueError as error:
+            assert fragment in str(error), (lines, str(error))
+        else:
+            raise AssertionError(f"accepted {lines}")
 
 
 if __name__ == "__main__":

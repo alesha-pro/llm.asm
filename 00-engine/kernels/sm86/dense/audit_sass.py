@@ -249,17 +249,22 @@ def decode(text):
     return op, registers(dests[0], dest) if dests else [], sources, written
 
 
-def check_late_reads(instructions, raw, start, end):
-    # Pending reads: (register, read barrier, write barrier, guard, reader pc).
-    # Merge incoming paths, including loop backedges, as check_scoreboards does.
-    # An entry still live when control returns to its own reader is a read the
-    # previous iteration left pending, so reader == writer pc is checked too.
+def decode_kernel(instructions, start, end):
     decoded = {}
     for pc in range(start, end, 16):
         try:
             decoded[pc] = decode(instructions[pc])
         except ValueError as error:
             raise ValueError(f"{pc:#x}: {instructions[pc]}: {error}") from None
+    return decoded
+
+
+def check_late_reads(instructions, raw, start, end):
+    # Pending reads: (register, read barrier, write barrier, guard, reader pc).
+    # Merge incoming paths, including loop backedges, as check_scoreboards does.
+    # An entry still live when control returns to its own reader is a read the
+    # previous iteration left pending, so reader == writer pc is checked too.
+    decoded = decode_kernel(instructions, start, end)
     incoming = {start: frozenset()}
     pending = deque([start])
     races = set()
@@ -305,6 +310,82 @@ def parse_disassembly(assembly):
             re.findall(r"/\*([0-9a-f]+)\*/\s*([^;\n]+);", assembly)}
 
 
+# An SM120 guard (@P, @!P) reads its predicate at issue and does not wait for a
+# fixed-latency write of it: issued 11 or fewer cycles after the ISETP (12 or
+# fewer for a guarded LDG), it runs under the old value. ptxas sm_120 keeps 13,
+# and Mesa NAK's SM100 pred_raw.csv guard row gives 13 for every ALU and FMA
+# writer (PORTING_SM120 3.9). Decoupled writers (LDG P6, SHFL, ATOMG ... P) set
+# their predicate behind a scoreboard and are not checked here, nor are
+# predicate source operands (SEL, FSEL, IADD3.X carry in), which 3.9 does not cover.
+GUARD_CYCLES = 13
+
+
+def guard_distances(instructions, raw, start, end):
+    """Issue distance from each fixed-latency predicate write to each instruction
+    guarded by that predicate, up to GUARD_CYCLES.
+
+    Distance is the sum of the stall counts of the writer and of every instruction
+    issued before the guarded one on that path: the minimum issue distance. A
+    taken branch adds only its own stall, the yield bit nothing, so a real warp
+    is never closer. Every path is walked (fallthrough, both sides of a guarded
+    branch, loop back edges) until the predicate is rewritten by an unguarded
+    instruction or the distance passes GUARD_CYCLES. Control that leaves the
+    kernel stops the audit. Returns {(writer, predicate, reader): (cycles, path)}
+    with the shortest path for each triple."""
+    decoded = decode_kernel(instructions, start, end)
+
+    def stall(pc):
+        return int.from_bytes(raw[pc + 8:pc + 16], "little") >> 41 & 15
+
+    def successors(pc):
+        text = instructions[pc]
+        branch = re.search(r"\bBRA\s+(0x[\da-f]+)", text)
+        found = [int(branch[1], 16)] if branch else []
+        if text.startswith("@") or (not branch and not decoded[pc][0].startswith("EXIT")):
+            found.append(pc + 16)
+        for target in found:
+            if not start <= target < end or target % 16:
+                raise ValueError(f"{pc:#x}: {text}: control leaves the kernel at {target:#x}")
+        return found
+
+    sites = {}
+    for writer in range(start, end, 16):
+        op, _, _, written = decoded[writer]
+        if LATE_READER.match(op):
+            continue
+        for predicate in sorted(written):
+            best, pending = {}, deque()
+
+            def reach(target, cycles, previous):
+                if cycles <= GUARD_CYCLES and (target not in best or cycles < best[target][0]):
+                    best[target] = (cycles, previous)
+                    pending.append(target)
+
+            for target in successors(writer):
+                reach(target, stall(writer), writer)
+            while pending:
+                pc = pending.popleft()
+                text = instructions[pc]
+                guarded = text.startswith("@") and not text.startswith("@PT ")
+                if predicate in decoded[pc][3] and not guarded:
+                    continue
+                for target in successors(pc):
+                    reach(target, best[pc][0] + stall(pc), pc)
+            for pc, (cycles, _) in best.items():
+                guard = re.match(r"@!?(P[0-6])\s", instructions[pc])
+                if guard and guard[1] == predicate:
+                    path = [pc, best[pc][1]]
+                    while path[-1] != writer:
+                        path.append(best[path[-1]][1])
+                    sites[(writer, predicate, pc)] = (cycles, path[::-1])
+    return sites
+
+
+def short_guards(sites):
+    """The guard_distances sites under GUARD_CYCLES, sorted by writer."""
+    return sorted((site, found) for site, found in sites.items() if found[0] < GUARD_CYCLES)
+
+
 def audit(obj, executable, sm120=False):
     with tempfile.TemporaryDirectory() as folder:
         path = Path(folder) / "rodata.bin"
@@ -324,7 +405,7 @@ def audit(obj, executable, sm120=False):
         if (stall >= 12 or sm120 and stall == 0) and (high >> 45) & 1:
             raise ValueError(f"illegal stall/yield at {pc:#x}")
     ends = [pc for pc, _ in entries[1:]] + [len(raw)]
-    late = {}
+    late, early, guards = {}, {}, {}
     for (start, name), end in zip(entries, ends):
         collisions = check_scoreboards(instructions, raw, start, end)
         if collisions:
@@ -332,15 +413,31 @@ def audit(obj, executable, sm120=False):
         races = check_late_reads(instructions, raw, start, end) if sm120 else []
         if races:
             late[name] = races
+        sites = guard_distances(instructions, raw, start, end) if sm120 else {}
+        guards.update(sites)
+        short = short_guards(sites)
+        if short:
+            early[name] = short
     for name, races in late.items():
         print(f"{name}: {len(races)} writes of registers a decoupled read may still need "
               f"(reader pc, writer pc, register): {races}")
-    if late:
-        raise ValueError(f"{len(late)} kernels, {sum(map(len, late.values()))} late register reads")
+    for name, short in early.items():
+        for (writer, predicate, reader), (cycles, path) in short:
+            print(f"{name}: {reader:#x} {instructions[reader]} issues {cycles} cycles after "
+                  f"{writer:#x} {instructions[writer]} writes {predicate}, path "
+                  + " -> ".join(f"{pc:#x}" for pc in path))
+    if late or early:
+        raise ValueError(f"{len(late)} kernels, {sum(map(len, late.values()))} late register reads; "
+                         f"{len(early)} kernels, {sum(map(len, early.values()))} guards under "
+                         f"{GUARD_CYCLES} cycles after their predicate write")
+    at_limit = sum(cycles == GUARD_CYCLES for cycles, _ in guards.values())
+    closest = min((cycles for cycles, _ in guards.values()), default=None)
     print(f"{executable}: {len(entries)} kernels, {len(instructions)} "
           f"{'SM120' if sm120 else 'SM86'} slots, {len(raw)} bytes, zero illegal stall/yield "
           f"slots and zero XU write-barrier reuses"
-          + (", zero late register reads" if sm120 else ""))
+          + (f", zero late register reads, zero guards under {GUARD_CYCLES} cycles after their "
+             f"predicate write ({at_limit} at {GUARD_CYCLES}, minimum "
+             f"{closest if closest is not None else f'over {GUARD_CYCLES}'})" if sm120 else ""))
 
 
 if __name__ == "__main__":
