@@ -1,3 +1,4 @@
+// kd: name=gemv_q8 karg=44 lds=0 vgprs=96 rsrc2=RSRC2_KARG_TGIDX
 // Reference for gemv_q8_kernel.inc; assembled by verify_isa.sh with llvm-mc.
 // y[r] = (acc ? y[r] : 0) + sum_k W[r][k] * x[k], W in Q8_0-SoA (q bytes, then f16 scales); one wave = 4 rows
   s_load_dwordx8 s[4:11], s[0:1], 0x0

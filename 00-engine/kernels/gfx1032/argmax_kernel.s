@@ -1,3 +1,4 @@
+// kd: name=argmax karg=40 lds=64 vgprs=28 rsrc2=RSRC2_KARG_TGIDX
 // Reference for argmax_kernel.inc: per-group (value, index) max with lowest-index ties
   s_load_dwordx8 s[4:11], s[0:1], 0x0
   s_load_dwordx2 s[12:13], s[0:1], 0x20

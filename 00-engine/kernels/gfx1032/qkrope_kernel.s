@@ -1,3 +1,4 @@
+// kd: name=qkrope karg=64 lds=528 vgprs=16 rsrc2=RSRC2_KARG_TGIDX
 // Reference for qkrope_kernel.inc: per-head RMSNorm + NeoX RoPE on q/k, k and v rows to the KV cache
   s_load_dwordx8 s[4:11], s[0:1], 0x0
   s_load_dwordx8 s[12:19], s[0:1], 0x20

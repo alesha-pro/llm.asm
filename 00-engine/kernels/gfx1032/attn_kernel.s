@@ -1,3 +1,4 @@
+// kd: name=attn karg=52 lds=0 vgprs=80 rsrc2=RSRC2_KARG_TGIDX
 // Reference for attn_kernel.inc: one q head per 256-thread group; softmax(q K^T * scale) V over pos+1 rows
   s_load_dwordx8 s[4:11], s[0:1], 0x0
   s_load_dwordx4 s[12:15], s[0:1], 0x20

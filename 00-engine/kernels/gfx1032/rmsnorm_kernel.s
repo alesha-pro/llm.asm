@@ -1,3 +1,4 @@
+// kd: name=rmsnorm karg=32 lds=32 vgprs=16 rsrc2=RSRC2_KARG_TGIDX
 // Reference for rmsnorm_kernel.inc: out = x * rsqrt(mean(x^2) + eps) * w; one 256-thread group
   s_load_dwordx8 s[4:11], s[0:1], 0x0
   v_lshlrev_b32 v1, 2, v0

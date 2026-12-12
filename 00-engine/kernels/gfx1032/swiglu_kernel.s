@@ -1,3 +1,4 @@
+// kd: name=swiglu karg=20 lds=0 vgprs=8 rsrc2=RSRC2_KARG_TGIDX
 // Reference for swiglu_kernel.inc: out[i] = silu(g[i]) * u[i], g = gu[i], u = gu[n + i]
   s_load_dwordx4 s[4:7], s[0:1], 0x0
   s_load_dword s8, s[0:1], 0x10

@@ -1,3 +1,4 @@
+// kd: name=copy karg=16 lds=0 vgprs=4 rsrc2=RSRC2_KARG_TGIDX
 // Reference for copy_kernel.inc; assembled by verify_isa.sh with llvm-mc.
   s_load_dwordx4 s[4:7], s[0:1], 0x0
   s_lshl_b32 s8, s2, 8

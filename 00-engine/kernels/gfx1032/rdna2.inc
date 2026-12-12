@@ -107,6 +107,11 @@
     dd 0xB0000000 | (SOPK_MOVK_I32 << 23) | ((%1) << 16) | ((%2) & 0xFFFF)
 %endmacro
 
+; S_SOPK op, sdst, imm16
+%macro S_SOPK 3
+    dd 0xB0000000 | ((%1) << 23) | ((%2) << 16) | ((%3) & 0xFFFF)
+%endmacro
+
 ; ---------------------------------------------------------------- SOPC ------
 %define SOPC_CMP_EQ_U32 0x06
 %define SOPC_CMP_LG_U32 0x07
@@ -139,7 +144,10 @@
 %define VOP1_EXP_F32    0x25             ; 2^x
 %define VOP1_RCP_F32    0x2A
 %define VOP1_RSQ_F32    0x2E
-%define VOP1_CVT_F32_UBYTE0 0x11        ; ..UBYTE3 = 0x14
+%define VOP1_CVT_F32_UBYTE0 0x11
+%define VOP1_CVT_F32_UBYTE1 0x12
+%define VOP1_CVT_F32_UBYTE2 0x13
+%define VOP1_CVT_F32_UBYTE3 0x14
 
 ; V_VOP1 op, vdst, src0
 %macro V_VOP1 3
@@ -171,6 +179,9 @@
 %define VOPC_GT_F32     0x04
 %define VOPC_LT_U32     0xC1
 %define VOPC_GT_U32     0xC4
+%define VOP3_CMP_LT_U32 0xC1             ; VOPC in VOP3 form: same opcode
+%define VOP3_BFE_I32    0x149
+%define VOP3_AND_OR_B32 0x371
 
 ; V_VOPC op, src0, vsrc1   (writes VCC_LO in wave32)
 %macro V_VOPC 3
@@ -181,6 +192,14 @@
 %macro V_CMP_E64 4
     dd 0xD4000000 | ((%1) << 16) | (%2)
     dd (%3) | ((%4) << 9) | (IK(0) << 18)
+%endmacro
+
+; V_VOP3 op(10-bit), vdst, src0, src1, src2, mods_hi, mods_lo
+;   mods_hi = encoding bits 15:8 (clamp, op_sel, abs; or sdst for VOP3b)
+;   mods_lo = encoding bits 31:27 (neg, omod)
+%macro V_VOP3 7
+    dd 0xD4000000 | ((%1) << 16) | ((%6) << 8) | (%2)
+    dd (%3) | ((%4) << 9) | ((%5) << 18) | ((%7) << 27)
 %endmacro
 
 ; ------------------------------------------------------- FLAT / GLOBAL -----
@@ -239,6 +258,17 @@
 %macro DS_READ 4
     dd 0xD8000000 | ((%1) << 18) | ((%4) & 0xFFFF)
     dd ((%2) << 24) | (%3)
+%endmacro
+
+; DS_OP op, vdst, addr, data0, data1, offset16
+%macro DS_OP 6
+    dd 0xD8000000 | ((%1) << 18) | ((%6) & 0xFFFF)
+    dd ((%2) << 24) | ((%5) << 16) | ((%4) << 8) | (%3)
+%endmacro
+
+; S_SOPP op, imm16
+%macro S_SOPP 2
+    dd 0xBF800000 | ((%1) << 16) | ((%2) & 0xFFFF)
 %endmacro
 
 ; ------------------------------------------------ HSA kernel descriptor -----
