@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Write the replay seeds for fuzz_net.c into corpus/ (run from this directory).
+"""Write the replay seeds for fuzz_net.py into corpus/ (run from this directory).
 
 Each file is: mode byte, size byte for net_udp_recv's buffer, then the message
-(see the top of fuzz_net.c). The files are committed; this script says what each is."""
+(see the top of fuzz_net.py). The files are committed; this script says what each is."""
 import os, struct
 
 OUT = "corpus"
@@ -72,9 +72,9 @@ def opts(typ=2, server=SRV, mask=bytes([255, 255, 255, 0]), gw=SRV, lease=3600, 
     return o + tail
 
 
-def tkxf(typ=3, total=100, n=100, data=None, magic=b"TKXF"):
+def tkxf(typ=3, total=100, n=100, data=None, magic=b"TKXF", tid=b"\0\0\0"):
     data = bytes(range(256)) * 5 if data is None else data
-    return magic + bytes([typ, 0, 0, 0]) + struct.pack("<IIII", 0, 0, total, n) + data[:n if n < 1500 else 1500]
+    return magic + bytes([typ]) + tid + struct.pack("<IIII", 0, 0, total, n) + data[:n if n < 1500 else 1500]
 
 
 seeds = {
@@ -134,6 +134,10 @@ seeds = {
     "tok_fetch_len_huge": b"\x03\x7f" + tkxf(total=100, n=0xFFFFFFFF, data=bytes(8)),
     "tok_fetch_bad_magic": b"\x03\x7f" + tkxf(magic=b"TKXG"),
     "tok_fetch_runt": b"\x03\x7f" + tkxf()[:10],
+    # a reply that carries another transfer's id (the fuzzer leaves a nonzero id as it is): not an answer
+    "tok_fetch_stale_id": b"\x03\x7f" + tkxf(tid=b"\x01\x02\x03"),
+    "tok_fetch_stale_id_none": b"\x03\x7f" + tkxf(typ=4, tid=b"\x01\0\0"),
+    "tok_store_stale_id": b"\x04\x01" + tkxf(typ=5, total=0, n=0, tid=b"\0\0\x80"),
     "tok_store_small": b"\x04\x01" + tkxf(typ=5, total=0, n=0),
     "tok_store_five_chunks": b"\x04\x7f" + tkxf(typ=5, total=0, n=0),
     "tok_store_runt": b"\x04\x7f" + tkxf()[:6],

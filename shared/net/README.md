@@ -64,6 +64,10 @@ For a trusted LAN only. The stack authenticates nothing, and ARP is unauthentica
 Token logs (the conversation) cross the network readable. `tokxfer` takes replies only from the
 configured host and port, which a forged source address defeats; `tools/tokhost.py` listens on 127.0.0.1
 unless given `--bind ADDR`, and refuses to listen on every interface without `--allow ADDR`.
+Every transfer carries a 24-bit id that the host echoes: a late reply to an earlier transfer (same key and
+offset) is not taken for an answer, and the host stages each upload under its own id, so two clients, or an
+old and a new upload, never mix their chunks and a replayed chunk of an old upload cannot replace a newer blob.
+The id is not a secret (it travels in clear text); it keeps honest peers apart, it does not authenticate.
 With DHCP, whoever answers first chooses the address and the gateway; replies are taken only from the
 server that was asked, which a forged source address defeats.
 Malformed frames and DHCP messages are fuzzed in CI (`make fuzz-net`, `make fuzz-net-run`; see
@@ -78,7 +82,7 @@ and a reply with a bad magic or a short header. Taking out
 any one of eight checks (the IP total length against the frame, the UDP length against the IP length, the end of an
 option, the transaction id, and the address, mask, gateway-on-network and gateway-is-not-us tests) makes the replay
 fail, and so does each of the three `tokxfer` length checks (total against the buffer, chunk against the datagram,
-chunk against the total). Four more (`ihl >= 20`, `udp length < 8`, the option header bound, the 240-byte minimum) have a second check
+chunk against the total) and the transfer id comparison (seeds whose reply carries another id). Four more (`ihl >= 20`, `udp length < 8`, the option header bound, the 240-byte minimum) have a second check
 behind them, so removing one alone changes nothing a test can see.
 The drivers' descriptor handling is only read, not fuzzed.
 

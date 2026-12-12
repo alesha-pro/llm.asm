@@ -7,13 +7,19 @@
 ;
 ; Wire format, little-endian, in the UDP payload (24-byte header + data):
 ;   0  "TKXF"        magic
-;   4  u8 type       1 GET  2 PUT  3 DATA  4 NONE  5 ACK   (+3 pad bytes)
+;   4  u8 type       1 GET  2 PUT  3 DATA  4 NONE  5 ACK
+;   5  u24 id        names one transfer: new for every tok_fetch / tok_store call and
+;                    echoed in every reply, so a late reply to an earlier transfer
+;                    (same key and offset) is not taken for an answer to this one, and
+;                    the host keeps the uploads of two clients apart
 ;   8  u32 key       names the blob (e.g. a model hash)
 ;  12  u32 offset    first byte of this chunk
 ;  16  u32 total     whole blob size (PUT: what the client will send; DATA: what the host has)
 ;  20  u32 len       payload bytes (GET: bytes wanted)
 ;  GET(key, off)         -> DATA(key, off, total, bytes) or NONE
-;  PUT(key, off, total, bytes) -> ACK(key, off)     (off 0 truncates / creates)
+;  PUT(key, off, total, bytes) -> ACK(key, off)     (off 0 creates; a PUT is stored
+;                                                    only under its own id and replaces
+;                                                    the blob when its last chunk is in)
 ;
 ; API (System V, callee-saved rbx rbp r12-r15 preserved); needs netstack.asm
 ;   void tokxfer_init(uint32 host_ip /*edi*/, uint32 host_port /*esi*/)
@@ -114,6 +120,10 @@ rpc:
     cmp     eax, [rel g_host]
     jne     .t
 .from_ok:
+    mov     eax, [rel g_rxp + 4]        ; this transfer's id (the type byte is the low one)
+    shr     eax, 8
+    cmp     eax, [rel g_tid]
+    jne     .t
     mov     eax, [rel g_rxp + 8]
     cmp     eax, [rel g_key]
     jne     .t
@@ -150,12 +160,31 @@ rpc:
 hdr:
     lea     rax, [rel g_txp]
     mov     dword [rax], 'TKXF'
+    mov     r8d, [rel g_tid]
+    shl     r8d, 8
+    or      edi, r8d                    ; type | id << 8
     mov     [rax + 4], edi
     mov     edi, [rel g_key]
     mov     [rax + 8], edi
     mov     [rax + 12], esi
     mov     [rax + 16], edx
     mov     [rax + 20], ecx
+    ret
+
+; a fresh 24-bit transfer id, never the one before (the time stamp counter is the entropy)
+new_tid:
+    rdtsc
+    xor     eax, edx
+    mov     edx, eax
+    shr     edx, 24
+    add     eax, edx                    ; the top byte of the mix still counts
+    and     eax, 0xFFFFFF
+    cmp     eax, [rel g_tid]
+    jne     .ok
+    inc     eax
+    and     eax, 0xFFFFFF
+.ok:
+    mov     [rel g_tid], eax
     ret
 
 ; ---------------------------------------------------------------------------
@@ -168,6 +197,7 @@ tok_fetch:
     mov     r12, rdi                    ; destination
     mov     r13d, esi                   ; capacity
     mov     [rel g_key], edx
+    call    new_tid
     xor     r14d, r14d                  ; offset
     xor     r15d, r15d                  ; total (from the first reply)
 .next:
@@ -240,6 +270,7 @@ tok_store:
     mov     r12, rdi                    ; source
     mov     r13d, esi                   ; length
     mov     [rel g_key], edx
+    call    new_tid
     xor     r14d, r14d                  ; offset
 .next:
     mov     [rel g_off], r14d
@@ -286,6 +317,7 @@ g_rxp:          resb 1504
 g_alive:        resb 1
 g_rxlen:        resd 1
 g_key:          resd 1
+g_tid:          resd 1
 g_off:          resd 1
 g_host:         resd 1
 g_ports:        resd 1

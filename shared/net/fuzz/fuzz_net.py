@@ -121,6 +121,7 @@ class Card:
         self.ack = b""
         self.put_end = 0
         self.error = None
+        self.stale = False
 
     def nic_send(self, frame, n):
         try:
@@ -204,6 +205,10 @@ class Card:
             d = bytearray(self.msg[:1472])
             if len(d) >= 16:
                 d[8:16] = t[50:58]                          # our key and offset
+                if d[5:8] == b"\0\0\0":
+                    d[5:8] = t[47:50]                       # and the id of this transfer
+                else:
+                    self.stale = True                       # a seed that carries another id: a late reply
             if self.mode == 4 and len(d) >= 5:
                 d[4] = 5                                    # every PUT is acknowledged
             self.answered = True
@@ -373,6 +378,8 @@ def run_one(data):
                 r = result = lib.tok_fetch(g.addr, size, 0x544C0000)
                 if r > size:
                     bad("tok_fetch returned more than the buffer", r, size)
+                if card.stale and r >= 0:
+                    bad("tok_fetch took a reply that carries another transfer's id", r)
                 if r > 0:
                     total = u32(msg, 16) if len(msg) >= 24 else -1
                     if r != total:
@@ -386,6 +393,8 @@ def run_one(data):
             else:
                 ctypes.memset(g.addr, 7, size)
                 r = result = lib.tok_store(g.addr, size, 0x544C0000)
+                if card.stale and r == 0:
+                    bad("tok_store took an ACK that carries another transfer's id")
                 if r == 0 and card.put_end != size:
                     bad("tok_store said stored, but the chunks sent do not cover the blob", card.put_end, size)
             g.close()

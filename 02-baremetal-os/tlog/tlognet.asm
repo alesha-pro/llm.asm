@@ -59,6 +59,9 @@ extern net_print_ip
 %define putu net_print_u
 %define pip net_print_ip
 
+; the largest blob (the 16-byte TLG1 header and the tokens): a full tlog=16384 ring is 16 MiB of ids
+%define LOAD_CAP ((16 << 20) + 16)
+
 section .text
 
 ; ---------------------------------------------------------------------------
@@ -333,6 +336,25 @@ nolink:
     jmp     puts
 
 ; ---------------------------------------------------------------------------
+; tl_buf: rax = the buffer /tlog send and /tlog load share, 0 if there is no memory. It is
+; LOAD_CAP bytes, taken on first use and then kept: the boot arena is never given back, so a
+; buffer per call (or one that grows with the log) would use it up.
+tl_buf:
+    sub     rsp, 8                      ; keep the stack 16-byte aligned at calls
+    mov     rax, [rel g_buf]
+    test    rax, rax
+    jnz     .r
+    mov     edi, LOAD_CAP
+    call    sys_mmap_anon
+    cmp     rax, -1
+    jne     .m
+    xor     eax, eax
+    jmp     .r
+.m: mov     [rel g_buf], rax
+.r: add     rsp, 8
+    ret
+
+; ---------------------------------------------------------------------------
 tlognet_send:
     push    rbx
     push    rbp
@@ -354,22 +376,22 @@ tlognet_send:
     call    tl_ready                    ; no point exporting the ring if the network is not up
     test    eax, eax
     jnz     .out
-    ; buffer for header + tokens (kept for the next call if it is big enough)
+    ; header + tokens go through the one transfer buffer
     lea     r15, [r13*4 + 16]
-    cmp     r15, [rel g_bufsz]
-    jbe     .buf
-    mov     rdi, r15
-    call    sys_mmap_anon
-    cmp     rax, -1
-    jne     .mapped
+    cmp     r15, LOAD_CAP
+    jbe     .fits
+    lea     rsi, [rel s_big]
+    call    puts
+    jmp     .out
+.fits:
+    call    tl_buf
+    test    rax, rax
+    jnz     .buf
     lea     rsi, [rel s_oom]
     call    puts
     jmp     .out
-.mapped:
-    mov     [rel g_buf], rax
-    mov     [rel g_bufsz], r15
 .buf:
-    mov     rbx, [rel g_buf]
+    mov     rbx, rax
     mov     dword [rbx], 'TLG1'
     mov     [rbx + 4], r12d
     mov     [rbx + 8], r13d
@@ -420,7 +442,6 @@ tlognet_send:
     ret
 
 ; ---------------------------------------------------------------------------
-%define LOAD_CAP (16 << 20)             ; largest blob /tlog load takes
 tlognet_load:
     push    rbx
     push    r12
@@ -429,21 +450,14 @@ tlognet_load:
     call    tl_ready
     test    eax, eax
     jnz     .out
-    mov     rbx, [rel g_buf]
-    cmp     qword [rel g_bufsz], LOAD_CAP
-    jae     .have
-    mov     edi, LOAD_CAP
-    call    sys_mmap_anon
-    cmp     rax, -1
-    jne     .mapped
+    call    tl_buf
+    test    rax, rax
+    jnz     .have
     lea     rsi, [rel s_oom]
     call    puts
     jmp     .out
-.mapped:
-    mov     [rel g_buf], rax
-    mov     qword [rel g_bufsz], LOAD_CAP
-    mov     rbx, rax
 .have:
+    mov     rbx, rax
     lea     rsi, [rel s_load1]
     call    puts
     call    phost
@@ -533,7 +547,8 @@ s_nohost:   db "No receiver: /tlog host=a.b.c.d (the machine running tools/tokho
 s_c_unknown: db "Unknown option: ", 0
 s_c_bad:    db "Bad value for: ", 0
 s_empty:    db "Token log: nothing to send (empty or off).", 10, 0
-s_oom:      db "Token log: no memory for the send buffer.", 10, 0
+s_oom:      db "Token log: no memory for the transfer buffer.", 10, 0
+s_big:      db "Token log: too large to send (the limit is 16 MiB of tokens, tlog=16384).", 10, 0
 s_short:    db "Token log: could not export the ring.", 10, 0
 s_send1:    db "Sending ", 0
 s_send2:    db " tokens to ", 0
@@ -557,5 +572,4 @@ g_port:     dd 5555
 section .bss
 align 8
 g_buf:      resq 1
-g_bufsz:    resq 1
 g_host:     resd 1
