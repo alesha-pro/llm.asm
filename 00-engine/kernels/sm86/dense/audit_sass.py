@@ -337,21 +337,18 @@ def guard_distances(instructions, raw, start, end):
     def stall(pc):
         return int.from_bytes(raw[pc + 8:pc + 16], "little") >> 41 & 15
 
-    def successors(pc):
-        text = instructions[pc]
-        branch = re.search(r"\bBRA\s+(0x[\da-f]+)", text)
-        found = [int(branch[1], 16)] if branch else []
-        if text.startswith("@") or (not branch and not decoded[pc][0].startswith("EXIT")):
-            found.append(pc + 16)
+    def inside(pc):
+        found = successors(pc, instructions[pc])
         for target in found:
             if not start <= target < end or target % 16:
-                raise ValueError(f"{pc:#x}: {text}: control leaves the kernel at {target:#x}")
+                raise ValueError(f"{pc:#x}: {instructions[pc]}: control leaves the kernel at {target:#x}")
         return found
 
     sites = {}
     for writer in range(start, end, 16):
         op, _, _, written = decoded[writer]
-        if LATE_READER.match(op):
+        # A writer under @!PT never runs.
+        if LATE_READER.match(op) or instructions[writer].startswith("@!PT "):
             continue
         for predicate in sorted(written):
             best, pending = {}, deque()
@@ -361,7 +358,7 @@ def guard_distances(instructions, raw, start, end):
                     best[target] = (cycles, previous)
                     pending.append(target)
 
-            for target in successors(writer):
+            for target in inside(writer):
                 reach(target, stall(writer), writer)
             while pending:
                 pc = pending.popleft()
@@ -369,7 +366,7 @@ def guard_distances(instructions, raw, start, end):
                 guarded = text.startswith("@") and not text.startswith("@PT ")
                 if predicate in decoded[pc][3] and not guarded:
                     continue
-                for target in successors(pc):
+                for target in inside(pc):
                     reach(target, best[pc][0] + stall(pc), pc)
             for pc, (cycles, _) in best.items():
                 guard = re.match(r"@!?(P[0-6])\s", instructions[pc])

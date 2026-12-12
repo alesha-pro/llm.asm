@@ -354,6 +354,30 @@ def test_guard_walk_fails_closed():
             raise AssertionError(f"accepted {lines}")
 
 
+def test_guard_walk_follows_every_branch_form():
+    # ISETP -> BRA.INC/BRA.DEC over EXIT -> @P0 MOV: 5 cycles on every BRA form.
+    for branch in ("BRA", "BRA.INC", "BRA.DEC"):
+        sites = guards(("ISETP.GE.AND P0, PT, R2, R3, PT", 1), (f"{branch} 0x30", 4),
+                       ("EXIT", 1), ("@P0 MOV R5, RZ", 1), ("EXIT", 1))
+        assert sites == {(0x0, "P0", 0x30): (5, [0x0, 0x10, 0x30])}, (branch, sites)
+        assert len(audit_sass.short_guards(sites)) == 1, branch
+
+
+def test_constant_guards():
+    # An ISETP under @!PT never writes P0; one under @PT always does.
+    lines = [("@!PT ISETP.GE.AND P0, PT, R2, R3, PT", 1), ("@P0 MOV R5, RZ", 1), ("EXIT", 1)]
+    assert guards(*lines) == {}, guards(*lines)
+    lines[0] = ("@PT ISETP.GE.AND P0, PT, R2, R3, PT", 1)
+    assert guards(*lines) == {(0x0, "P0", 0x10): (1, [0x0, 0x10])}, guards(*lines)
+    # An @!PT branch is never taken and an @PT one always is.
+    sites = guards(("ISETP.GE.AND P0, PT, R2, R3, PT", 1), ("@!PT BRA 0x30", 4), ("EXIT", 1),
+                   ("@P0 MOV R5, RZ", 1), ("EXIT", 1))
+    assert sites == {}, sites
+    sites = guards(("ISETP.GE.AND P0, PT, R2, R3, PT", 1), ("@PT BRA 0x30", 4), ("@P0 MOV R5, RZ", 1),
+                   ("@P0 MOV R6, RZ", 1), ("EXIT", 1))
+    assert sites == {(0x0, "P0", 0x30): (5, [0x0, 0x10, 0x30])}, sites
+
+
 if __name__ == "__main__":
     tests = [(name, fn) for name, fn in globals().items() if name.startswith("test_")]
     for name, fn in tests:
