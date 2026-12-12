@@ -375,6 +375,9 @@ tcp_retransmit_head:
 net_tcp_rx:
     cmp edx,20
     jb .ret
+%ifdef NET_TCP_CLIENT
+    TCPC_HOOK                           ; net/tcp_client.inc: the client's peer
+%endif
     ; Verify TCP pseudo-header checksum == 0
     push rbx
     push rbp

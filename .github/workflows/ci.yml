@@ -46,6 +46,8 @@ jobs:
         run: |
           make bmnet
           make bmnet-test
+          make test-bmload
+          make bmload-test
       - name: x86-64 baseline host build (SSE2=1), ISA scan and parity with the AVX2 build
         working-directory: 00-engine/kernels/sm86/dense
         run: make -j2 verify-sse2 test-sse2-parity
