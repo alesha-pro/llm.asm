@@ -810,6 +810,7 @@ bm_plan_weights:
     jae .cache_done
     bts [wt_map],rdx
     jc .fnext                           ; already resident
+    add r15,1<<21                      ; account for the newly cached chunk
     dec rcx
     jz .cache_done
 .fnext:
