@@ -1205,7 +1205,16 @@ ga102_run_m2:
         jz %%skip
         cmp eax,-1
         je %%skip
-        mov rbp,rax                     ; exact size for PROMOTE_CTX (GSP computes header = size - 0x40600!)
+        mov rbp,rax                     ; size for PROMOTE_CTX
+        %if %1 == 0
+        ; MAIN: size it like RM's kgraphicsGetMainCtxBufferSize: align(size,4K)
+        ; + 4K per VEID (64) so GSP's per-subctx headers land past the ctx image.
+        ; Without this the headers overwrite the tail of the image; on GA104
+        ; (RTX 3070) the first SET_OBJECT then stalls in the PBDMA (step 20).
+        add rbp,4095
+        and rbp,-4096
+        add rbp,0x40000
+        %endif
         lea rbx,[rax+(%4)]              ; mapped size with headroom AFTER size so FECS never walks off end!
     %ifdef GPU_TARGET_AD10X
         %if %1 == 0
