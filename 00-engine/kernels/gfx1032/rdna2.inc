@@ -359,3 +359,5 @@ align 256
 %define VOP3_MED3_I32            0x158
 %define GLOBAL_STORE_SHORT       0x1a
 %define VOP1_CVT_F16_F32         0x0a
+%define SOPC_CMP_EQ_U64          0x12
+%define SOP1_MOV_B64             0x04

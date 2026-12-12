@@ -4,13 +4,15 @@
 ;   Picks the 8 largest logits (ties: lower expert id, as a stable sort does),
 ;   weights w_k = exp(l_k - l_max) / sum over the 8 picks (softmax over all
 ;   experts renormalized to the picks), wts[8] = sigmoid(logits[256]).
-;   kernarg: +0 logits f32[257], +8 ids u32[8] out, +16 wts f32[9] out
+;   kernarg: +0 logits f32[257], +8 ids u32[8] out, +16 wts f32[9] out,
+;   +24 ids, +32 wts: second copies (host memory, for the CPU experts)
 ; Generated from moe_topk_kernel.s by tools/s2inc.py; verify_isa.sh checks the bytes.
 
-AMD_KD amd_moe_topk_kd, amd_moe_topk_code, 24, 0, RSRC1_GFX10(40), RSRC2_KARG_TGIDX
+AMD_KD amd_moe_topk_kd, amd_moe_topk_code, 40, 0, RSRC1_GFX10(40), RSRC2_KARG_TGIDX
 amd_moe_topk_code:
     S_LOAD      SMEM_LOAD_DWORDX4, 4, 0, 0x0                   ; s_load_dwordx4 s[4:7], s[0:1], 0x0
     S_LOAD      SMEM_LOAD_DWORDX2, 8, 0, 0x10                  ; s_load_dwordx2 s[8:9], s[0:1], 0x10
+    S_LOAD      SMEM_LOAD_DWORDX4, 12, 0, 0x18                 ; s_load_dwordx4 s[12:15], s[0:1], 0x18
     V_VOP2      VOP2_LSHLREV_B32, 1, IK(2), 0                  ; v_lshlrev_b32_e32 v1, 2, v0
     S_SOP1      SOP1_MOV_B32, 33, LIT                          ; s_mov_b32 s33, 0xff800000
     dd          0xFF800000
@@ -814,6 +816,11 @@ amd_moe_topk_code:
     G_STOREX    GLOBAL_STORE_DWORDX4, 11, 23, 8, 0             ; global_store_dwordx4 v11, v[23:26], s[8:9]
     G_STOREX    GLOBAL_STORE_DWORDX4, 11, 27, 8, 16            ; global_store_dwordx4 v11, v[27:30], s[8:9] offset:16
     G_STOREX    GLOBAL_STORE_DWORD, 11, 12, 8, 32              ; global_store_dword v11, v12, s[8:9] offset:32
+    G_STOREX    GLOBAL_STORE_DWORDX4, 11, 31, 12, 0            ; global_store_dwordx4 v11, v[31:34], s[12:13]
+    G_STOREX    GLOBAL_STORE_DWORDX4, 11, 35, 12, 16           ; global_store_dwordx4 v11, v[35:38], s[12:13] offset:16
+    G_STOREX    GLOBAL_STORE_DWORDX4, 11, 23, 14, 0            ; global_store_dwordx4 v11, v[23:26], s[14:15]
+    G_STOREX    GLOBAL_STORE_DWORDX4, 11, 27, 14, 16           ; global_store_dwordx4 v11, v[27:30], s[14:15] offset:16
+    G_STOREX    GLOBAL_STORE_DWORD, 11, 12, 14, 32             ; global_store_dword v11, v12, s[14:15] offset:32
     S_ENDPGM                                                   ; s_endpgm
 amd_moe_topk_code_end:
     S_CODE_END_PAD

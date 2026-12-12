@@ -329,6 +329,23 @@ upload_k:
 
 ; pk_add(rdi = kd VA, esi = grid, edx = wg, ecx = lds) -> rax = kernarg slot (zeroed)
 pk_add:
+%ifdef PK_HCC_PEND
+    cmp     qword [hcc_pend], 0             ; anything else first emits a pending HCCOMB
+    je      .go
+    mov     qword [hcc_pend], 0
+    push    rdi
+    push    rsi
+    push    rdx
+    push    rcx
+    sub     rsp, 8
+    call    pk_hccomb_now
+    add     rsp, 8
+    pop     rcx
+    pop     rdx
+    pop     rsi
+    pop     rdi
+.go:
+%endif
     mov     r8, [m_npk]
     imul    r9, r8, PK_SIZE
     lea     r10, [m_pkts]

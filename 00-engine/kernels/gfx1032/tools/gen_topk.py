@@ -6,15 +6,17 @@ logits[0..255] are the router outputs, logits[256] the shared-expert gate.
 Picks the 8 largest logits (ties: lower expert id, as a stable sort does),
 weights w_k = exp(l_k - l_max) / sum over the 8 picks (softmax over all
 experts renormalized to the picks), wts[8] = sigmoid(logits[256]).
-kernarg: +0 logits f32[257], +8 ids u32[8] out, +16 wts f32[9] out
+kernarg: +0 logits f32[257], +8 ids u32[8] out, +16 wts f32[9] out,
++24 ids, +32 wts: second copies (host memory, for the CPU experts)
 """
 o = []
 e = o.append
-e("// kd: name=moe_topk karg=24 lds=0 vgprs=40 rsrc2=RSRC2_KARG_TGIDX")
+e("// kd: name=moe_topk karg=40 lds=0 vgprs=40 rsrc2=RSRC2_KARG_TGIDX")
 for line in __doc__.strip().splitlines()[2:]:
     e("// doc: " + line if line else "// doc:")
 e("  s_load_dwordx4 s[4:7], s[0:1], 0x0")
 e("  s_load_dwordx2 s[8:9], s[0:1], 0x10")
+e("  s_load_dwordx4 s[12:15], s[0:1], 0x18")
 e("  v_lshlrev_b32 v1, 2, v0")
 e("  s_mov_b32 s33, 0xff800000")
 e("  s_waitcnt lgkmcnt(0)")
@@ -77,5 +79,10 @@ e("  global_store_dwordx4 v11, v[35:38], s[6:7] offset:16")
 e("  global_store_dwordx4 v11, v[23:26], s[8:9]")
 e("  global_store_dwordx4 v11, v[27:30], s[8:9] offset:16")
 e("  global_store_dword v11, v12, s[8:9] offset:32")
+e("  global_store_dwordx4 v11, v[31:34], s[12:13]")
+e("  global_store_dwordx4 v11, v[35:38], s[12:13] offset:16")
+e("  global_store_dwordx4 v11, v[23:26], s[14:15]")
+e("  global_store_dwordx4 v11, v[27:30], s[14:15] offset:16")
+e("  global_store_dword v11, v12, s[14:15] offset:32")
 e("  s_endpgm")
 print("\n".join(o))

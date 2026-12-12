@@ -1,12 +1,14 @@
-// kd: name=moe_topk karg=24 lds=0 vgprs=40 rsrc2=RSRC2_KARG_TGIDX
+// kd: name=moe_topk karg=40 lds=0 vgprs=40 rsrc2=RSRC2_KARG_TGIDX
 // doc: One wave (32 work-items, no LDS, no barriers). Lane l holds experts l + 32 j.
 // doc: logits[0..255] are the router outputs, logits[256] the shared-expert gate.
 // doc: Picks the 8 largest logits (ties: lower expert id, as a stable sort does),
 // doc: weights w_k = exp(l_k - l_max) / sum over the 8 picks (softmax over all
 // doc: experts renormalized to the picks), wts[8] = sigmoid(logits[256]).
-// doc: kernarg: +0 logits f32[257], +8 ids u32[8] out, +16 wts f32[9] out
+// doc: kernarg: +0 logits f32[257], +8 ids u32[8] out, +16 wts f32[9] out,
+// doc: +24 ids, +32 wts: second copies (host memory, for the CPU experts)
   s_load_dwordx4 s[4:7], s[0:1], 0x0
   s_load_dwordx2 s[8:9], s[0:1], 0x10
+  s_load_dwordx4 s[12:15], s[0:1], 0x18
   v_lshlrev_b32 v1, 2, v0
   s_mov_b32 s33, 0xff800000
   s_waitcnt lgkmcnt(0)
@@ -795,4 +797,9 @@
   global_store_dwordx4 v11, v[23:26], s[8:9]
   global_store_dwordx4 v11, v[27:30], s[8:9] offset:16
   global_store_dword v11, v12, s[8:9] offset:32
+  global_store_dwordx4 v11, v[31:34], s[12:13]
+  global_store_dwordx4 v11, v[35:38], s[12:13] offset:16
+  global_store_dwordx4 v11, v[23:26], s[14:15]
+  global_store_dwordx4 v11, v[27:30], s[14:15] offset:16
+  global_store_dword v11, v12, s[14:15] offset:32
   s_endpgm

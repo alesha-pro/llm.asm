@@ -68,6 +68,8 @@ cm_t:       resq 1
 alignb 32
 cm_x:       resd 2048
 cm_ids:     resd 8
+cm_nk:      resd 1                      ; experts this call (misses of the VRAM cache)
+cm_nu:      resd 1                      ; their units: 16 per expert
 cm_wts:     resd 8
 alignb 64
 cm_next1:   resd 16                     ; next phase-1 unit (64 gate|up rows)
@@ -186,12 +188,59 @@ cm_worker:
     mov     [rcx + rax], r13d
     jmp     .wait
 
-; cm_layer(rdi = in, rsi = out, rdx = desc)
+; cm_layer(rdi = in, rsi = out, rdx = desc, ecx = mask of the picks the GPU
+; serves from its VRAM expert cache): out = sum of the other picks' wts * Y
 cm_layer:
     push    rbx
     push    r12
     push    r13
     mov     r12, rsi
+    ; the picks left to the CPU, packed
+    xor     r8d, r8d
+    xor     r9d, r9d
+.pk:
+    bt      ecx, r9d
+    jc      .pkn
+    mov     eax, [rdi + 8192 + r9 * 4]
+    and     eax, 255
+    lea     r10, [cm_ids]
+    mov     [r10 + r8 * 4], eax
+    mov     eax, [rdi + 8448 + r9 * 4]
+    lea     r10, [cm_wts]
+    mov     [r10 + r8 * 4], eax
+    inc     r8d
+.pkn:
+    inc     r9d
+    cmp     r9d, 8
+    jb      .pk
+    mov     [cm_nk], r8d
+    mov     eax, r8d
+    shl     eax, 4
+    mov     [cm_nu], eax
+    lea     r10, [cm_wts]
+.wz:
+    cmp     r8d, 8
+    jae     .wzd
+    mov     dword [r10 + r8 * 4], 0         ; the unrolled sum skips them
+    inc     r8d
+    jmp     .wz
+.wzd:
+    cmp     dword [cm_nk], 0
+    jne     .work
+    vxorps  ymm0, ymm0, ymm0                ; all from the cache: out = 0
+    xor     ecx, ecx
+.z:
+    vmovups [r12 + rcx], ymm0
+    add     ecx, 32
+    cmp     ecx, 8192
+    jb      .z
+    sfence
+    vzeroupper
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+.work:
     push    rdx
     push    rdi
     rdtsc
@@ -217,10 +266,6 @@ cm_layer:
     add     ecx, 64
     cmp     ecx, 8192
     jb      .cp
-    vmovntdqa ymm0, [rdi + 8192]
-    vmovdqa [cm_ids], ymm0
-    vmovntdqa ymm0, [rdi + 8448]
-    vmovdqa [cm_wts], ymm0
     ; start the workers
     mov     dword [cm_next1], 0
     mov     dword [cm_next2], 0
@@ -323,7 +368,7 @@ cm_work:
 .p1:
     mov     eax, 1
     lock xadd [cm_next1], eax
-    cmp     eax, 128
+    cmp     eax, [cm_nu]
     jae     .p1_done
     mov     ebx, eax
     shr     ebx, 4                          ; slot
@@ -405,12 +450,12 @@ cm_work:
     cmp     ecx, 16
     jb      .hs
     inc     ebx
-    cmp     ebx, 8
+    cmp     ebx, [cm_nk]
     jb      .hk
 .p2:
     mov     eax, 1
     lock xadd [cm_next2], eax
-    cmp     eax, 128
+    cmp     eax, [cm_nu]
     jae     .p2_done
     mov     ebx, eax
     shr     ebx, 4                          ; slot

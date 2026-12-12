@@ -168,5 +168,6 @@
 %define KA_HOST             1       ; GTT, CPU-mapped at the same VA
 %define KA_EXEC             2
 %define KA_USERPTR          4       ; anonymous host pages, CPU VA == GPU VA
+%define KA_PUBLIC           8       ; VRAM, also CPU-mapped (BAR) at the same VA
 
 %endif

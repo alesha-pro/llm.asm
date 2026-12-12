@@ -5,7 +5,7 @@
 ;   mode 1 HCMIX   out[i] = s * sum_t a[t*n+i] * sigmoid(b[t*n+i]), t < 4
 ;   mode 2 HCCOMB  out[t*n+i] += 2 * sigmoid(s * c[t]) * a[i], t < 4
 ;   mode 3 SWIGLU8 out[i] = silu(a[(i>>9)*1024 + (i&511)]) * a[(i>>9)*1024 + 512 + (i&511)]
-;   mode 4 MOECOMB out[i] = sum_k c[k] * a[k*n+i] + c[8] * b[i], k < 8
+;   mode 4 MOECOMB out[i] = sum_k c[k] * a[k*n+i] + c[8] * b[i] (+ d[i] if d), k < 8
 ;   mode 5 BCAST4  out[t*n+i] = a[i], t < 4
 ;   mode 6 GDNCONV x = a[i], st = b[3][n], w = c[i][4]: out[i] = silu(w.(st0,st1,st2,x)); st shifts
 ;   mode 7 PLECONV x = a[i], ring b[9][n], w = c[i][4], gated = d: taps at pos-9, -6, -3, 0;
@@ -179,39 +179,37 @@ amd_q4ew_code:
     S_LOAD      SMEM_LOAD_DWORD, 32, 8, 0x20                   ; s_load_dword s32, s[8:9], 0x20
     G_LOADX     GLOBAL_LOAD_DWORD, 3, 2, 6, 0                  ; global_load_dword v3, v2, s[6:7]
     V_VOP1      VOP1_MOV_B32, 6, V(2)                          ; v_mov_b32_e32 v6, v2
+    G_LOADX     GLOBAL_LOAD_DWORD, 7, 6, 4, 0                  ; global_load_dword v7, v6, s[4:5]
+    V_VOP2      VOP2_ADD_NC_U32, 6, 22, 6                      ; v_add_nc_u32_e32 v6, s22, v6
+    G_LOADX     GLOBAL_LOAD_DWORD, 8, 6, 4, 0                  ; global_load_dword v8, v6, s[4:5]
+    V_VOP2      VOP2_ADD_NC_U32, 6, 22, 6                      ; v_add_nc_u32_e32 v6, s22, v6
+    G_LOADX     GLOBAL_LOAD_DWORD, 9, 6, 4, 0                  ; global_load_dword v9, v6, s[4:5]
+    V_VOP2      VOP2_ADD_NC_U32, 6, 22, 6                      ; v_add_nc_u32_e32 v6, s22, v6
+    G_LOADX     GLOBAL_LOAD_DWORD, 10, 6, 4, 0                 ; global_load_dword v10, v6, s[4:5]
+    V_VOP2      VOP2_ADD_NC_U32, 6, 22, 6                      ; v_add_nc_u32_e32 v6, s22, v6
+    G_LOADX     GLOBAL_LOAD_DWORD, 11, 6, 4, 0                 ; global_load_dword v11, v6, s[4:5]
+    V_VOP2      VOP2_ADD_NC_U32, 6, 22, 6                      ; v_add_nc_u32_e32 v6, s22, v6
+    G_LOADX     GLOBAL_LOAD_DWORD, 12, 6, 4, 0                 ; global_load_dword v12, v6, s[4:5]
+    V_VOP2      VOP2_ADD_NC_U32, 6, 22, 6                      ; v_add_nc_u32_e32 v6, s22, v6
+    G_LOADX     GLOBAL_LOAD_DWORD, 13, 6, 4, 0                 ; global_load_dword v13, v6, s[4:5]
+    V_VOP2      VOP2_ADD_NC_U32, 6, 22, 6                      ; v_add_nc_u32_e32 v6, s22, v6
+    G_LOADX     GLOBAL_LOAD_DWORD, 14, 6, 4, 0                 ; global_load_dword v14, v6, s[4:5]
+    V_VOP1      VOP1_MOV_B32, 15, IK(0)                        ; v_mov_b32_e32 v15, 0
+    S_SOPC      SOPC_CMP_EQ_U64, 16, IK(0)                     ; s_cmp_eq_u64 s[16:17], 0
+    S_CBRANCH   SOPP_CBRANCH_SCC1, .mcgo                       ; s_cbranch_scc1 .Lmcgo
+    G_LOADX     GLOBAL_LOAD_DWORD, 15, 2, 16, 0                ; global_load_dword v15, v2, s[16:17]
+.mcgo:
     S_WAITCNT   0, 7, 0                                        ; s_waitcnt vmcnt(0) lgkmcnt(0)
     V_VOP2      VOP2_MUL_F32, 5, 32, 3                         ; v_mul_f32_e32 v5, s32, v3
-    G_LOADX     GLOBAL_LOAD_DWORD, 3, 6, 4, 0                  ; global_load_dword v3, v6, s[4:5]
-    V_VOP2      VOP2_ADD_NC_U32, 6, 22, 6                      ; v_add_nc_u32_e32 v6, s22, v6
-    S_WAITCNT   0, 7, 63                                       ; s_waitcnt vmcnt(0)
-    V_VOP2      VOP2_FMAC_F32, 5, 24, 3                        ; v_fmac_f32_e32 v5, s24, v3
-    G_LOADX     GLOBAL_LOAD_DWORD, 3, 6, 4, 0                  ; global_load_dword v3, v6, s[4:5]
-    V_VOP2      VOP2_ADD_NC_U32, 6, 22, 6                      ; v_add_nc_u32_e32 v6, s22, v6
-    S_WAITCNT   0, 7, 63                                       ; s_waitcnt vmcnt(0)
-    V_VOP2      VOP2_FMAC_F32, 5, 25, 3                        ; v_fmac_f32_e32 v5, s25, v3
-    G_LOADX     GLOBAL_LOAD_DWORD, 3, 6, 4, 0                  ; global_load_dword v3, v6, s[4:5]
-    V_VOP2      VOP2_ADD_NC_U32, 6, 22, 6                      ; v_add_nc_u32_e32 v6, s22, v6
-    S_WAITCNT   0, 7, 63                                       ; s_waitcnt vmcnt(0)
-    V_VOP2      VOP2_FMAC_F32, 5, 26, 3                        ; v_fmac_f32_e32 v5, s26, v3
-    G_LOADX     GLOBAL_LOAD_DWORD, 3, 6, 4, 0                  ; global_load_dword v3, v6, s[4:5]
-    V_VOP2      VOP2_ADD_NC_U32, 6, 22, 6                      ; v_add_nc_u32_e32 v6, s22, v6
-    S_WAITCNT   0, 7, 63                                       ; s_waitcnt vmcnt(0)
-    V_VOP2      VOP2_FMAC_F32, 5, 27, 3                        ; v_fmac_f32_e32 v5, s27, v3
-    G_LOADX     GLOBAL_LOAD_DWORD, 3, 6, 4, 0                  ; global_load_dword v3, v6, s[4:5]
-    V_VOP2      VOP2_ADD_NC_U32, 6, 22, 6                      ; v_add_nc_u32_e32 v6, s22, v6
-    S_WAITCNT   0, 7, 63                                       ; s_waitcnt vmcnt(0)
-    V_VOP2      VOP2_FMAC_F32, 5, 28, 3                        ; v_fmac_f32_e32 v5, s28, v3
-    G_LOADX     GLOBAL_LOAD_DWORD, 3, 6, 4, 0                  ; global_load_dword v3, v6, s[4:5]
-    V_VOP2      VOP2_ADD_NC_U32, 6, 22, 6                      ; v_add_nc_u32_e32 v6, s22, v6
-    S_WAITCNT   0, 7, 63                                       ; s_waitcnt vmcnt(0)
-    V_VOP2      VOP2_FMAC_F32, 5, 29, 3                        ; v_fmac_f32_e32 v5, s29, v3
-    G_LOADX     GLOBAL_LOAD_DWORD, 3, 6, 4, 0                  ; global_load_dword v3, v6, s[4:5]
-    V_VOP2      VOP2_ADD_NC_U32, 6, 22, 6                      ; v_add_nc_u32_e32 v6, s22, v6
-    S_WAITCNT   0, 7, 63                                       ; s_waitcnt vmcnt(0)
-    V_VOP2      VOP2_FMAC_F32, 5, 30, 3                        ; v_fmac_f32_e32 v5, s30, v3
-    G_LOADX     GLOBAL_LOAD_DWORD, 3, 6, 4, 0                  ; global_load_dword v3, v6, s[4:5]
-    S_WAITCNT   0, 7, 63                                       ; s_waitcnt vmcnt(0)
-    V_VOP2      VOP2_FMAC_F32, 5, 31, 3                        ; v_fmac_f32_e32 v5, s31, v3
+    V_VOP2      VOP2_FMAC_F32, 5, 24, 7                        ; v_fmac_f32_e32 v5, s24, v7
+    V_VOP2      VOP2_FMAC_F32, 5, 25, 8                        ; v_fmac_f32_e32 v5, s25, v8
+    V_VOP2      VOP2_FMAC_F32, 5, 26, 9                        ; v_fmac_f32_e32 v5, s26, v9
+    V_VOP2      VOP2_FMAC_F32, 5, 27, 10                       ; v_fmac_f32_e32 v5, s27, v10
+    V_VOP2      VOP2_FMAC_F32, 5, 28, 11                       ; v_fmac_f32_e32 v5, s28, v11
+    V_VOP2      VOP2_FMAC_F32, 5, 29, 12                       ; v_fmac_f32_e32 v5, s29, v12
+    V_VOP2      VOP2_FMAC_F32, 5, 30, 13                       ; v_fmac_f32_e32 v5, s30, v13
+    V_VOP2      VOP2_FMAC_F32, 5, 31, 14                       ; v_fmac_f32_e32 v5, s31, v14
+    V_VOP2      VOP2_ADD_F32, 5, V(5), 15                      ; v_add_f32_e32 v5, v5, v15
     G_STOREX    GLOBAL_STORE_DWORD, 2, 5, 10, 0                ; global_store_dword v2, v5, s[10:11]
     S_CBRANCH   SOPP_BRANCH, .end                              ; s_branch .Lend
 .bcast:
