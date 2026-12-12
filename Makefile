@@ -112,6 +112,12 @@ endif
 ifeq ($(filter 0 1,$(NET)),)
 $(error NET must be 0 or 1)
 endif
+ifneq ($(words $(TLOG)),1)
+$(error TLOG must be 0 or 1)
+endif
+ifeq ($(filter 0 1,$(TLOG)),)
+$(error TLOG must be 0 or 1)
+endif
 
 # Stamp file tracks FAST_Q8 / AVX1 / SSE2 compile-time toggles so toggling rebuilds cleanly
 FAST_Q8_STAMP := $(BUILD)/.cfg_q8_$(FAST_Q8)_avx1_$(AVX1)_sse2_$(SSE2)
@@ -199,6 +205,9 @@ OS_OBJS := \
 	$(OS_BUILD)/xhci_drivers_hid.o
 ifeq ($(TLOG),1)
 OS_OBJS += $(OS_BUILD)/tlog.o $(OS_BUILD)/tlogcmd.o
+ifeq ($(NET),1)
+OS_OBJS += $(OS_BUILD)/tlognet.o $(OS_BUILD)/tokxfer.o   # /tlog send, load, host=
+endif
 endif
 
 # NET=1 adds the network drivers (shared/net/) and /net (02-baremetal-os/net/)
@@ -333,7 +342,13 @@ $(OS_BUILD)/tlog.o: $(SHARED_DIR)/tlog/tlog.asm | $(OS_BUILD)
 $(OS_BUILD)/tlogcmd.o: $(P2_DIR)/tlog/tlogcmd.asm $(P2_DIR)/os_constants.inc | $(OS_BUILD)
 	$(NASM) $(OS_AFLAGS) $< -o $@
 
+$(OS_BUILD)/tlognet.o: $(P2_DIR)/tlog/tlognet.asm | $(OS_BUILD)
+	$(NASM) $(OS_AFLAGS) $< -o $@
+
 $(OS_BUILD)/netcmd.o: $(P2_DIR)/net/netcmd.asm | $(OS_BUILD)
+	$(NASM) $(OS_AFLAGS) $< -o $@
+
+$(OS_BUILD)/tokxfer.o: $(SHARED_DIR)/net/tokxfer.asm | $(OS_BUILD)
 	$(NASM) $(OS_AFLAGS) $< -o $@
 
 $(foreach m,$(NET_CORE),$(OS_BUILD)/$(m).o): $(OS_BUILD)/%.o: $(SHARED_DIR)/net/%.asm | $(OS_BUILD)
@@ -465,14 +480,14 @@ $(BUILD)/test_bpe_os.so: $(OS_BUILD)/tokenizer.o $(BUILD)/test_bpe_bind.o
 bpe-check: $(BUILD)/test_bpe_host.so $(BUILD)/test_bpe_os.so
 	python3 scripts/test_bpe.py $^
 
-# Parser fuzzers for the network stack (shared/net/fuzz/): the real netstack.asm and dhcp.asm are
-# linked into a shared object with a stand-in for the card, and fuzz_net.py drives them
-# through ctypes. `fuzz-net` replays the committed seeds (the CI gate); `fuzz-net-run`
+# Parser fuzzers for the network stack (shared/net/fuzz/): the real netstack.asm, dhcp.asm and
+# tokxfer.asm are linked into a shared object with a stand-in for the card, and fuzz_net.py drives
+# them through ctypes. `fuzz-net` replays the committed seeds (the CI gate); `fuzz-net-run`
 # mutates them for FUZZ_SECONDS. Needs nasm, ld and python3 only.
 FUZZ_SECONDS ?= 30
 NETFUZZ_DIR  := shared/net/fuzz
 NETFUZZ_SO   := $(BUILD)/netfuzz/libnetfuzz.so
-NETFUZZ_OBJ  := $(addprefix $(BUILD)/netfuzz/,nicshim.o netstack.o dhcp.o)
+NETFUZZ_OBJ  := $(addprefix $(BUILD)/netfuzz/,nicshim.o netstack.o dhcp.o tokxfer.o)
 
 $(BUILD)/netfuzz/nicshim.o: $(NETFUZZ_DIR)/nicshim.asm
 	mkdir -p $(BUILD)/netfuzz
