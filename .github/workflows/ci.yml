@@ -195,6 +195,8 @@ jobs:
           python3 scripts/test_math.py
           make test-q4
           make test-q8r
+      - name: Test batched-prefill allocation fallbacks
+        run: make test-bb-failures
       - name: Kernel is a valid Multiboot 1 image
         run: |
           sudo apt-get install -y --no-install-recommends grub-common
