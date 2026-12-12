@@ -35,6 +35,8 @@ jobs:
         run: python3 -B -m unittest discover -s 00-engine/tools/sass-toolchain
       - name: Test functional SASS emulator against in-tree dense kernels
         run: make -C 00-engine/kernels/sm86/qwen35-moe test-emu
+      - name: Check SM120 decode verification scripts
+        run: make -C 00-engine/kernels/sm86/qwen35-moe test-decode-checks
       - name: Test Safetensors shard merge
         run: python3 -B scripts/test_merge_safetensors.py
       - name: Test Tiny C and the bare-metal HTTP handler
