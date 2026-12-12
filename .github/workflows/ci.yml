@@ -90,6 +90,13 @@ jobs:
           tar -xJf cuda_nvcc-linux-x86_64-11.4.152-archive.tar.xz --strip-components=2 cuda_nvcc-linux-x86_64-11.4.152-archive/bin/ptxas
           ./nvdisasm --version | tail -n 1
           ./ptxas --version | tail -n 1
+      - name: Build the GK210 host helpers and verify the SM37 smoke pack
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends nasm binutils
+          make -C 00-engine TARGET=nvidia-gk210 verify-static verify-sse2
+          make -C 00-engine/kernels/sm37 test
+          make -C 00-engine TARGET=nvidia-gk210 verify-sass NVDISASM="$RUNNER_TEMP/cuda114/nvdisasm"
       - name: Test the SM37 codec against nvdisasm, and the reference kernels against ptxas
         working-directory: 00-engine/tools/sass-toolchain
         env:
