@@ -138,9 +138,9 @@ def infer(cmd, model, threads, logits, dump_all, no_batch=False, tokens=PROMPT):
     p = subprocess.run(argv, capture_output=True, timeout=120)
     assert p.returncode == 0, (model, threads, p.returncode, p.stderr)
     assert f"threads={threads})".encode() in p.stderr, p.stderr
-    tokens = re.search(rb"^GEN_TOKENS:([0-9,]+)$", p.stderr, flags=re.M)
-    assert tokens, p.stderr
-    ids = tuple(map(int, tokens[1].split(b",")))
+    token_match = re.search(rb"^GEN_TOKENS:([0-9,]+)$", p.stderr, flags=re.M)
+    assert token_match, p.stderr
+    ids = tuple(map(int, token_match[1].split(b",")))
     assert len(ids) == N_GEN, ids
     data = logits.read_bytes()
     assert len(data) == LOGIT_BYTES * (len(tokens) if dump_all else 1), len(data)
