@@ -20,7 +20,13 @@ _start:
     je test_tools
     cmp byte [rsi],'e'
     je test_entropy
+    cmp byte [rsi],'m'
+    je .with_model
     jmp .slot
+.with_model:
+    lea rdi,[fixture_model]
+    call http_set_model_name
+    jmp .with_token
 .with_token:
     lea rsi,[fixture_token]
     lea rdi,[http_token]
@@ -152,6 +158,7 @@ section .rodata
 %include "net/web_ui.inc"
 fixture_token: db '0123456789abcdef0123456789abcdef'
 fixture_app: db 'ok'
+fixture_model: db 'bmnet-snp-mock',0
 
 section .data
 rx: times TCP_RX_BUF_CAP db 0

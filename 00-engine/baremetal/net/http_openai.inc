@@ -38,6 +38,30 @@ http_register_engine:
     ret
 
 ; ----------------------------------------------------------------------------
+; http_set_model_name(rdi = NUL-terminated model name string)
+; ----------------------------------------------------------------------------
+http_set_model_name:
+    mov [http_model_name],rdi
+    ret
+
+; ----------------------------------------------------------------------------
+; http_model_ptr -> rsi = NUL-terminated model name string
+; Priority: http_model_name, else llm_info_cur (QWEN35_ENGINE), else k_models_def.
+; ----------------------------------------------------------------------------
+http_model_ptr:
+    mov rsi,[http_model_name]
+    test rsi,rsi
+    jnz .done
+%ifdef QWEN35_ENGINE
+    mov rsi,[llm_info_cur+LLM_INFO_NAME_PTR]
+    test rsi,rsi
+    jnz .done
+%endif
+    lea rsi,[k_models_def]
+.done:
+    ret
+
+; ----------------------------------------------------------------------------
 ; Buffer append helpers (all bounds-checked against r14 = dst_end):
 ;   rdi = cursor, r14 = dst_end -> returns updated rdi
 ; ----------------------------------------------------------------------------
@@ -989,13 +1013,7 @@ http_sse_emit_bytes:
     lea r14,[rdi+HTTP_SSE_BUF_CAP-4]
     lea rsi,[k_sse_pre_a]
     call http_buf_puts
-%ifdef QWEN35_ENGINE
-    mov rsi,[llm_info_cur+LLM_INFO_NAME_PTR]
-    test rsi,rsi
-    jnz .sse_mn
-%endif
-    lea rsi,[k_models_def]
-.sse_mn:
+    call http_model_ptr
     call http_buf_puts
     lea rsi,[k_sse_pre_b]
     call http_buf_puts
@@ -1305,13 +1323,7 @@ http_handle_chat:
     lea r14,[rdi+HTTP_SSE_BUF_CAP-4]
     lea rsi,[k_sse_done_a]
     call http_buf_puts
-%ifdef QWEN35_ENGINE
-    mov rsi,[llm_info_cur+LLM_INFO_NAME_PTR]
-    test rsi,rsi
-    jnz .sd_mn
-%endif
-    lea rsi,[k_models_def]
-.sd_mn:
+    call http_model_ptr
     call http_buf_puts
     lea rsi,[k_sse_done_stop_b]
     cmp qword [http_gen_stats+HSTAT_FINISH],1
@@ -1340,13 +1352,7 @@ http_handle_chat:
     lea r14,[rdi+HTTP_RESP_BUF_CAP-4]
     lea rsi,[k_cmpl_0a]
     call http_buf_puts
-%ifdef QWEN35_ENGINE
-    mov rsi,[llm_info_cur+LLM_INFO_NAME_PTR]
-    test rsi,rsi
-    jnz .cm_mn
-%endif
-    lea rsi,[k_models_def]
-.cm_mn:
+    call http_model_ptr
     call http_buf_puts
     lea rsi,[k_cmpl_0b]
     call http_buf_puts
@@ -1807,16 +1813,11 @@ http_try_handle:
     jz .chk_apps
     test ebp,HTTP_AUTHORIZED
     jz .unauthorized
-%ifdef QWEN35_ENGINE
     lea rdi,[http_resp_buf]
     lea r14,[rdi+512]
     lea rsi,[k_models_0]
     call http_buf_puts
-    mov rsi,[llm_info_cur+LLM_INFO_NAME_PTR]
-    test rsi,rsi
-    jnz .mod_nm
-    lea rsi,[k_models_def]
-.mod_nm:
+    call http_model_ptr
     call http_buf_puts
     lea rsi,[k_models_1]
     call http_buf_puts
@@ -1827,14 +1828,6 @@ http_try_handle:
     lea rsi,[k_http_200]
     lea rdx,[k_ct_json]
     call http_send_simple
-%else
-    mov rdi,rbx
-    lea rsi,[k_http_200]
-    lea rdx,[k_ct_json]
-    lea rcx,[k_models_json]
-    mov r8d,K_MODELS_JSON_LEN
-    call http_send_simple
-%endif
     jmp .finish_conn
 
 .chk_apps:

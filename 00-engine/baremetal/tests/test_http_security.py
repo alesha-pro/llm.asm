@@ -124,5 +124,15 @@ class HttpSecurity(unittest.TestCase):
         self.exchange(request(CHAT, HOST, AUTH, CT, b"Content-Length: 3")[:-1], None)
 
 
+    def test_custom_model_name_and_auth(self):
+        # Standalone UEFI SNP images (bmnet) register a model name via http_set_model_name
+        # and share the same bearer-token authentication gate.
+        self.exchange(request(b"GET /v1/models HTTP/1.1", HOST), 401, "model")
+        _, body = self.exchange(request(b"GET /v1/models HTTP/1.1", HOST, AUTH), 200, "model")
+        self.assertEqual(json.loads(body)["data"][0]["id"], "bmnet-snp-mock")
+        field = b"Content-Length: " + str(len(MESSAGES)).encode()
+        _, reply = self.exchange(request(CHAT, HOST, AUTH, CT, field, body=MESSAGES), 200, "model")
+        self.assertEqual(json.loads(reply)["model"], "bmnet-snp-mock")
+
 if __name__ == "__main__":
     unittest.main()
