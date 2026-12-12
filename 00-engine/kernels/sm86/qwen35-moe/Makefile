@@ -40,3 +40,8 @@ verify: $(BUILD)/qwen35
 	python3 tests/verify_sass.py $(BUILD)/sm86.bin $(BUILD)/sm86.dis
 	! readelf -l $(BUILD)/qwen35 | grep INTERP
 	wc -c $(BUILD)/sm86.bin $(BUILD)/qwen35
+
+.PHONY: test-emu
+test-emu:
+	$(MAKE) -C ../dense build/kernels_sm86.o
+	python3 -B -m unittest -v tests/test_sass_emu.py
