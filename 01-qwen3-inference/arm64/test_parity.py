@@ -10,13 +10,18 @@ import tempfile
 FIXTURES = Path("build/export-test")
 X86 = ["build/asm-llm", "-t", "1"]
 
-# Single-threaded x86-64 results for the default tiny BF16 fixture.
+# Single-threaded x86-64 results for the default-seed BF16 fixtures.
 # Check these against a live x86-64 run in CI and reuse them on the Pi.
 REFERENCE = {
     "1,2": [83171, 83171, 115621, 115621, 115621, 70712, 112405, 112405],
     "0": [132502, 78881, 78881, 77219, 65799, 67888, 77219, 52031],
     "23,42,151935,7,9": [19850, 39906, 147983, 136155, 80821, 9203, 75346, 43952],
     ",".join(map(str, range(40))): [44364, 113223, 104104, 12523, 80071, 114607, 32937, 24807],
+}
+
+HD128_REFERENCE = {
+    ",".join(map(str, range(32))): [90036, 53980, 139699, 25425, 78681, 106877, 23653, 128402],
+    ",".join(map(str, range(65))): [65410, 82263, 80479, 55871, 135950, 12815, 138415, 135211],
 }
 
 
@@ -61,29 +66,47 @@ def edit(path, offset, value, fmt="I"):
         output.write(struct.pack("<" + fmt, value))
 
 
-def smoke(arm, tmp):
-    """Generate one small model without requiring an x86-64 executable."""
-    hf = tmp / "hf"
-    model = tmp / "tiny.asmbin"
+def make_model(tmp, shape):
+    hf = tmp / shape
+    model = tmp / (shape + ".asmbin")
     subprocess.run([sys.executable, "scripts/make_synth_hf.py", "--out", hf,
-                    "--shape", "tiny"], check=True)
+                    "--shape", shape], check=True)
     subprocess.run([sys.executable, "scripts/export_weights.py", "--model-dir", hf,
                     "--scale-dtype", "fp16", "--out", model], check=True)
-    for prompt, expected in REFERENCE.items():
-        got = tokens(arm, model, prompt, len(expected))
-        if got != expected:
-            raise AssertionError((prompt, expected, got))
-        print("PASS", prompt, got)
-    check_bounds(arm, model, tmp)
-    print("PASS 4 prompts / 32 token IDs")
+    return model
+
+
+def check_references(arm, tmp, base, *, live):
+    wide = make_model(tmp, "hd128")
+    # Verify the exported Q/KV head counts and head width before decoding.
+    with wide.open("rb") as source:
+        geometry = struct.unpack_from("<III", source.read(32), 20)
+    if geometry != (16, 8, 128):
+        raise AssertionError((wide, geometry))
+
+    prompts = total = 0
+    for model, cases in ((base, REFERENCE), (wide, HD128_REFERENCE)):
+        for prompt, expected in cases.items():
+            if live:
+                got = compare(arm, model, prompt, len(expected))
+            else:
+                got = tokens(arm, model, prompt, len(expected))
+            if got != expected:
+                raise AssertionError((model, prompt, expected, got))
+            prompts += 1
+            total += len(got)
+    print(f"PASS {prompts} prompts / {total} token IDs")
+
+
+def smoke(arm, tmp):
+    base = make_model(tmp, "tiny")
+    check_bounds(arm, base, tmp)
+    check_references(arm, tmp, base, live=False)
 
 
 def check(arm, tmp):
     base = FIXTURES / "new-fp16.asmbin"
-    for prompt, expected in REFERENCE.items():
-        actual = compare(arm, base, prompt, len(expected))
-        if actual != expected:
-            raise AssertionError(("x86-64 reference changed", prompt, expected, actual))
+    check_references(arm, tmp, base, live=True)
 
     for name in ("new-fp32", "s4a", "untied"):
         model = FIXTURES / (name + ".asmbin")

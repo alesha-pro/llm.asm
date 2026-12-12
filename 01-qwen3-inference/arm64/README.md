@@ -16,9 +16,12 @@ make -C shared/arm64 test
 make -C 01-qwen3-inference/arm64 smoke
 ```
 
-The smoke test builds a tiny synthetic model in a temporary directory.
-It checks 32 generated token IDs against recorded x86-64 results,
-including a 40-token prompt that exercises RMSNorm reduction order.
+The smoke test builds two small synthetic models in a temporary directory
+and checks 48 generated token IDs against recorded x86-64 results.
+The original 32-wide heads cover a 40-token RMSNorm regression.
+The second model uses Qwen3-0.6B's 16 query heads, 8 KV heads and
+128 values per head with a reduced embedding, MLP and layer count.
+Prompts of 32 and 65 tokens exercise prefill and subsequent decoding.
 The x86-64 CI test below also verifies those reference IDs.
 
 The same smoke run checks both EOS fields, CLI limits, malformed headers,
@@ -37,7 +40,7 @@ PASS: short input, large angles, Q8 rounding and FP32/FP16 scale edges
 PASS prompt and generation bounds
 PASS both EOS tokens
 PASS malformed headers, tensor ranges, context and truncated files
-PASS 4 prompts / 32 token IDs
+PASS 6 prompts / 48 token IDs
 ```
 
 `readelf -d 01-qwen3-inference/arm64/build/asm-llm` reported
