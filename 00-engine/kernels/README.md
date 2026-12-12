@@ -5,6 +5,7 @@ All hand-assembled GPU machine-code backends live here, organized by target GPU 
 | ISA Folder | Target Hardware | Engines Included | Status |
 |---|---|---|---|
 | `sm86/` | NVIDIA Ampere (`RTX 3060`–`3090 Ti`, `A40`, `A4000`–`A6000`) | `dense/` (Qwen3), `qwen35-moe/` (Qwen3.5 MoE + DeltaNet), `multi-arch/` (Llama 3 / Qwen2.5 / Qwen3), `quant-lab/` | **Production** (beats `llama.cpp` CUDA 28/28 tests) |
+| `sm37/` | NVIDIA Kepler GK210 (Tesla K80) | `k_smoke` only, for now ([`sm37/README.md`](sm37/README.md)) | **In progress** (no driver path yet; nothing has run on a K80) |
 | `sm89/` | NVIDIA Ada Lovelace (`RTX 4070`–`4090`, `L40S`) | — | **Help Wanted** (encoding base already in `tools/sass-toolchain/`) |
 | `sm120/` | NVIDIA Blackwell (`RTX 5080`–`5090`) | — | **Help Wanted** |
 | `rdna3/` | AMD RDNA 3 (`RX 7900 XTX` / `gfx1100`) | — | **Help Wanted** |
