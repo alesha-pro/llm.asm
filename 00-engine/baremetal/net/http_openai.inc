@@ -637,6 +637,7 @@ http_parse_chat_json:
     push r15
 
     mov byte [http_req_stream],0
+    mov byte [http_req_think],0
     mov qword [http_req_max_tokens],1024
     mov qword [http_req_msg_count],0
     lea rax,[http_msg_text_buf]
@@ -712,7 +713,7 @@ http_parse_chat_json:
 .is_mt:
     pop rsi
     test eax,eax
-    jz .chk_msgs
+    jz .chk_reason
     call json_parse_int
     cmp rax,1
     jae .mt_lo
@@ -724,6 +725,46 @@ http_parse_chat_json:
 .mt_hi:
     mov [http_req_max_tokens],rax
     call json_skip_value                ; skip any fractional suffix if present
+    jmp .top_lp
+
+    ; Match "reasoning_effort" (OpenAI): "none"/"minimal" -> no <think>,
+    ; "low"/"medium"/"high" -> think. Other values keep the server default.
+.chk_reason:
+    push rsi
+    lea rdi,[http_json_key]
+    mov esi,r12d
+    lea rdx,[k_jk_reasoning]
+    call http_slice_eq
+    pop rsi
+    test eax,eax
+    jz .chk_msgs
+    cmp rsi,r15
+    jae .fail
+    cmp byte [rsi],'"'
+    jne .skip_top_val                   ; null etc.: server default
+    lea rdi,[http_json_key]             ; key already matched: reuse buffer
+    mov edx,60
+    call json_parse_string
+    cmp rax,-1
+    je .fail
+    cmp rax,2
+    jb .top_lp
+    mov ax,[http_json_key]
+    cmp al,'n'
+    je .re_off                          ; none
+    cmp ax,'mi'
+    je .re_off                          ; minimal
+    cmp al,'l'
+    je .re_on                           ; low
+    cmp ax,'me'
+    je .re_on                           ; medium
+    cmp al,'h'
+    jne .top_lp                         ; high
+.re_on:
+    mov byte [http_req_think],2
+    jmp .top_lp
+.re_off:
+    mov byte [http_req_think],1
     jmp .top_lp
 
 .chk_msgs:

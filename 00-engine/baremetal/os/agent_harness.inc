@@ -2404,6 +2404,13 @@ agent_http_generate:
 .enc_open:
     mov rdi,[agent_fam_ptr]
     movzx esi,byte [agent_no_think]
+    movzx eax,byte [http_req_think]     ; per-request reasoning_effort wins
+    test eax,eax
+    jz .think_set
+    xor esi,esi
+    cmp eax,1
+    sete sil                            ; 1 = off -> no_think
+.think_set:
     mov rdx,rbx
     mov rcx,r15
     call chat_fam_emit_asst_open

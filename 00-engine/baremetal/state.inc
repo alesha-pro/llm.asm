@@ -358,7 +358,8 @@ http_req_max_tokens: resq 1
 http_req_msg_count: resq 1
 http_msg_text_cur:  resq 1
 http_req_stream:    resb 1
-resb 3
+http_req_think:     resb 1              ; 0 = server default, 1 = off, 2 = on
+resb 2
 http_utf8_len:      resd 1
 http_gen_len:       resd 1
 resd 1
