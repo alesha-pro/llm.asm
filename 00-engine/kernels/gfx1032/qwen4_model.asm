@@ -32,7 +32,7 @@ extern gg_parse
 extern sys_openat_ro, sys_fstat, sys_mmap_file, sys_close, sys_mmap_anon
 extern init_rope_freqs, compute_rope_cs
 extern sample_temp
-extern cm_init, cm_layer, cm_prof, kfd_csig, kfd_enqueue_barrier, kfd_now_ns
+extern cm_init, cm_layer, cm_batch, cm_prof, cb_prof, kfd_csig, kfd_enqueue_barrier, kfd_now_ns
 
 global g_ctx, g_gmod, g_gpu, kv_fp16, pp_serial
 global gpu_model_init, gpu_forward, gpu_prefill_batch, gpu_dma_copy
@@ -73,8 +73,25 @@ global gpu_model_init, gpu_forward, gpu_prefill_batch, gpu_dma_copy
 %define P_KARG_UPLOAD   2048
 %define STAGE_BYTES     (32 << 20)
 %define STAGE_HALF      (STAGE_BYTES / 2)
-%define MAX_PKTS        1400
+%define DEC_PKTS        1400            ; decode chain records [0, DEC_PKTS)
+%ifndef PF_T
+%define PF_T            256             ; prompt tokens per prefill chunk
+%endif
+%define PF_PKMAX        8192            ; records per prefill sub-chain (the ring refills as it drains)
+%ifndef PF_W
+%define PF_W            64              ; tokens per sub-batch (work blocks, batched GEMVs)
+%endif
+%define PF_STG0         (DEC_PKTS + PF_PKMAX + 256) ; staging records of one sub-batch's layer
+%define PF_STGMAX       (PF_W * 96 + 512)
+%define PF_MAXSEG       12              ; segments (GEMV boundaries + 1) per token and layer
+%define PF_HCUP         0x100           ; marker type of a pk_hcmix6 up (hcup_mt)
+%define PF_MAXMK        12              ; batched GEMV markers per token and layer
+%define MAX_PKTS        (PF_STG0 + PF_STGMAX)
+%define PF_SLOT_XF      16384           ; host bytes per token: emb | PLE emb
+%define PF_SLOT_HX      16384           ; x | ids | wts for the CPU experts
+%define PF_SLOT_HY      8192            ; routed expert sum
 %define PK_SIZE         48              ; kd, karg, grid | wg, lds, flags, signal
+%define KQ_SERIAL       0x1000          ; prefill: keeps its barrier for every token (state)
 %define PK_BARRIER      0x100           ; packet record is a BARRIER_AND on its signal
 %define KA_SLOT         64
 %define ARGMAX_GROUPS   64
@@ -151,6 +168,12 @@ rk_start:
 %include "q4ew_kernel.inc"
 %include "tstamp_kernel.inc"
 %include "hcup_kernel.inc"
+%include "gemv_q8_mt_kernel.inc"
+%include "gemv_q5k_mt_kernel.inc"
+%include "gemv_f32_mt_kernel.inc"
+%include "gemv_f16_mt_kernel.inc"
+%include "gemv_bf16_mt_kernel.inc"
+%include "hcup_mt_kernel.inc"
 %include "rmsrows_kernel.inc"
 %include "gdn_rec_kernel.inc"
 %include "qsaprep_kernel.inc"
@@ -158,6 +181,8 @@ rk_start:
 %include "qsascore_kernel.inc"
 %include "qsasel_kernel.inc"
 %include "attn256_kernel.inc"
+%include "attn256s_kernel.inc"
+%include "attncomb_kernel.inc"
 %include "moe_topk_kernel.inc"
 %include "plegate_kernel.inc"
 rk_end:
@@ -177,6 +202,8 @@ msg_exph:    db " on the CPU from RAM ", 0
 msg_free:    db "[qwen4] free VRAM MiB ", 0
 msg_nl:      db 10, 0
 msg_timeout: db "[qwen4] GPU step timed out", 10, 0
+msg_pfover:  db "[qwen4] prefill staging: too many GEMV markers or segments", 10, 0
+msg_pfmis:   db "[qwen4] prefill staging: tokens baked different layer graphs", 10, 0
 msg_miss:    db "[qwen4] missing or unexpected tensor: ", 0
 msg_ple:     db "[qwen4] PLE table file: ", 0
 msg_load:    db "[qwen4] uploading experts, layer ", 0
@@ -260,7 +287,7 @@ align 4
 f_quarter:  dd 0.25
 f_attscale: dd 0.0625
 
-section .bss
+section .bss nobits alloc noexec write align=4096
 alignb 64
 g_ctx:      resb CTX_SIZE
 alignb 64
@@ -274,9 +301,10 @@ m_stage:    resq 1
 m_P:        resq 1
 kp_t0:      resq 1
 kp_n:       resd 2
-kp_kd:      resq 64
-kp_ns:      resq 64
-kp_cnt:     resq 64
+ts_cpu:     resq 1
+kp_kd:      resq 256
+kp_ns:      resq 256
+kp_cnt:     resq 256
 ca_err:     resq 1
 ts_arg:     resq 1
 ts_buf:     resq 1
@@ -285,11 +313,41 @@ st_cnt:     resd Q_NL * 256
 %endif
 m_others:   resq 1                      ; VRAM used by other processes at start
 m_reserve:  resq 1                      ; VRAM always left free
-m_iscore:   resq 1                      ; QSA indexer scores (shared by the layers)
-m_ilist:    resq 1                      ; QSA cell list
 m_karg:     resq 1
 m_xfer:     resq 1                      ; host: emb f32[2048] | ple emb f32[2048]
 m_act:      resq 1
+m_slot:     resq 1                      ; per-token block being baked (m_act in decode)
+m_pk0:      resq 1                      ; first record q4_run sends
+pf_mode:    resq 1                      ; baking a prefill chain: no CPU handoff packets
+pf_tokb:    resq 1                      ; VRAM [PF_T][PT_BYTES]
+pf_P:       resq 1                      ; host [PF_T][4096]
+pf_xf:      resq 1
+pf_hx:      resq 1
+pf_hy:      resq 1
+pf_sv:      resq 5                      ; decode m_slot, m_P, m_xfer, m_hx, m_hy
+pf_n:       resq 1
+m_wslot:    resq 1                      ; work block of the token being baked, - PT_BYTES
+pf_wk:      resq 1                      ; VRAM [PF_W][WK_BYTES]
+pf_collect: resq 1                      ; staging: big Q8_0 / Q5_K GEMVs become markers
+pf_mknpk:   resq 1                      ; m_npk at the last marker (NOBAR skips it)
+pf_cpos:    resq 1                      ; chain position while staging
+pf_j:       resq 1                      ; sub-batch index of the token being staged
+pf_nb:      resq 1                      ; tokens in this sub-batch
+pf_half:    resq 1
+pf_r0:      resq 1                      ; token range of the half being baked
+pf_r1:      resq 1
+pf_pend:    resq 1                      ; CPU expert layer still to run, or -1
+pf_pr0:     resq 1                      ; ... for tokens [pf_pr0, pf_pr1)
+pf_pr1:     resq 1
+pf_async:   resq 1                      ; q4_run returns after the doorbell
+pf_inflight: resq 1
+pf_p2:      resq 1                      ; third pointer of the marker being recorded
+pf_nseg:    resd PF_W                   ; per token: segments
+pf_nmk:     resd PF_W                   ; per token: markers
+pf_seg:     resq PF_W * (PF_MAXSEG + 1) ; per token: staging index where segment s starts
+pf_mk:      resb PF_W * PF_MAXMK * 64   ; per token: markers (type, N, K, boundary, W, x, y)
+pf_tg:      resq 1                      ; Q4PROF: ns in GPU sub-chains
+pf_tc:      resq 1                      ; ns in cm_batch
 m_npk:      resq 1
 m_npk_body: resq 1
 m_wbytes:   resq 1
@@ -363,40 +421,49 @@ m_pkts:     resb MAX_PKTS * PK_SIZE
 %assign %1 _o * 4
 %assign _o _o + %2
 %endmacro
-ACT A_RES, 8192
+ACT A_RES, 8192                         ; per token (kept across layers)
+ACT A_LI, 512                           ; per token: hc lo | inject (inject read after the CPU)
+ACT A_IDS, 64                           ; per token: picks | weights -> host
+ACT A_WTS, 64
+ACT A_SHY, 2048                         ; per token: shared expert output
+%assign PT_BYTES ((_o * 4 + 255) & ~255)
+%assign _o PT_BYTES / 4
 ACT A_XN, 8192
-ACT A_LI, 512
-ACT A_LO, 256
-ACT A_GATE, 8192
 ACT A_X, 2048
 ACT A_OUT, 2048
 ACT A_QKVZ, 12288
 ACT A_BA, 256
-ACT A_CO, 8192
-ACT A_O, 4096
 ACT A_ON, 4096
 ACT A_QKV, 9216
-ACT A_Q, 4096
 ACT A_ATT, 4096
-ACT A_IQK, 640
-ACT A_IQO, 512
 ACT A_RL, 512
-ACT A_IDS, 64
-ACT A_WTS, 64
-ACT A_GU8, 8192
-ACT A_H8, 4096
 ACT A_Y8, 16384
 ACT A_SGU, 1024
 ACT A_SH, 512
-ACT A_SHY, 2048
+ACT A_IQK, 640
 ACT A_PKEY, 8192
 ACT A_PVAL, 2048
+ACT A_PX, 2048
+ACT A_LO, 256
+ACT A_GATE, 8192
+ACT A_CO, 8192
+ACT A_O, 4096
+ACT A_Q, 4096
+ACT A_IQO, 512
+ACT A_GU8, 8192
+ACT A_H8, 4096
 ACT A_PKN, 8192
 ACT A_PQN, 8192
 ACT A_PGATED, 8192
 ACT A_PNRM, 8192
 ACT A_PV, 16384
 ACT A_PI, 16384
+ACT A_ISC, (Q4_MAX_SEQ / 4 + 1024)    ; QSA indexer scores
+ACT A_ILIST, (4 * QSA_NTOP + 8 + 256)   ; QSA cell list
+ACT A_APART, (16 * 17 * 260)            ; attn256s parts
+%assign WK_END ((_o * 4 + 255) & ~255)
+%assign WK_BYTES (WK_END - PT_BYTES)
+%assign _o WK_END / 4
 ACT A_LOGITS, 248320
 %assign ACT_FLOATS _o
 
@@ -408,13 +475,29 @@ section .text
 %endmacro
 %macro NOBAR 0                          ; the last packet needs nothing still running
     mov     rax, [m_npk]
+    cmp     rax, [pf_mknpk]                 ; the last call was a batched GEMV marker
+    je      %%skip
     dec     rax
     imul    rax, rax, PK_SIZE
     lea     rcx, [m_pkts]
     or      dword [rcx + rax + 32], KQ_NOBAR
+%%skip:
+%endmacro
+%macro SERIAL 0                         ; the last packet updates a state token after token
+    mov     rax, [m_npk]
+    dec     rax
+    imul    rax, rax, PK_SIZE
+    lea     rcx, [m_pkts]
+    or      dword [rcx + rax + 32], KQ_SERIAL
 %endmacro
 %macro ACTP 2                           ; reg, activation offset -> VA
+%if (%2) < PT_BYTES
+    mov     %1, [m_slot]                    ; the token's own block (whole prompt chunk)
+%elif (%2) < WK_END
+    mov     %1, [m_wslot]                   ; the token's work block - PT_BYTES (sub-batch)
+%else
     mov     %1, [m_act]
+%endif
     add     %1, %2
 %endmacro
 
@@ -1380,6 +1463,37 @@ pk_gemv:
     mov     r14, rcx
     mov     r15, r8
     mov     rbp, r9
+    cmp     qword [pf_collect], 0
+    je      .direct
+    call    pf_marker
+    test    eax, eax
+    jnz     .out
+.direct:
+%ifdef PF_MTDEC
+    cmp     ebx, GGML_Q8_0
+    jne     .nomt
+    test    r14d, 1023
+    jnz     .nomt
+    test    r13d, 3
+    jnz     .nomt
+    KD      rdi, gemv_q8_mt
+    mov     esi, r13d
+    shl     esi, 3
+    mov     edx, 256
+    xor     ecx, ecx
+    call    pk_add
+    mov     [rax + 0], r12
+    mov     r8, r13
+    imul    r8, r14
+    add     r8, r12
+    mov     [rax + 8], r8
+    mov     [rax + 16], r15
+    mov     [rax + 24], rbp
+    mov     [rax + 32], r14d
+    mov     dword [rax + 36], 1
+    jmp     .out
+.nomt:
+%endif
     cmp     ebx, GGML_F32
     je      .dense
     cmp     ebx, GGML_F16
@@ -1496,6 +1610,150 @@ pk_gemv:
     pop     rbx
     ret
 
+; pf_marker(ebx = type, r12 = W, r13 = N, r14 = K, r15 = x, rbp = y) -> eax = 1 when
+; the GEMV was recorded as a marker of the staged token (to be run for the whole
+; sub-batch by a multi-token kernel), 0 when it must be baked as it is.
+pf_marker:
+    xor     eax, eax
+%ifdef PF_NOMK
+    ret
+%endif
+    cmp     ebx, GGML_Q8_0
+    je      .t
+    cmp     ebx, GGML_Q5_K
+    je      .t
+    cmp     ebx, GGML_F32
+    je      .d
+    cmp     ebx, GGML_F16
+    je      .d
+    cmp     ebx, GGML_BF16
+    jne     .r
+.d:
+    test    r14d, 255
+    jnz     .r
+    jmp     .p
+.t:
+    test    r14d, 1023
+    jnz     .r
+    test    r13d, 3
+    jnz     .r
+.p:
+    mov     rdi, r15
+    call    pf_tier
+    test    eax, eax
+    jz      .r
+    mov     rdi, rbp
+    call    pf_tier
+    test    eax, eax
+    jz      .r
+    mov     [pf_p2], rbp
+    jmp     pf_mkrec
+.r:
+    ret
+
+; pf_mark_hcup(rdi = U, rsi = li, rdx = xn, rcx = out) -> eax = 1 when recorded
+pf_mark_hcup:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    push    rbp
+    sub     rsp, 8
+    mov     ebx, PF_HCUP
+    mov     r12, rdi
+    mov     r13d, Q_D
+    mov     r14d, 256
+    mov     r15, rsi
+    mov     rbp, rdx
+    mov     [pf_p2], rcx
+    xor     eax, eax
+    mov     rdi, rsi
+    call    pf_tier
+    test    eax, eax
+    jz      .o
+    mov     rdi, rbp
+    call    pf_tier
+    test    eax, eax
+    jz      .o
+    mov     rdi, [pf_p2]
+    call    pf_tier
+    test    eax, eax
+    jz      .o
+    call    pf_mkrec
+.o:
+    add     rsp, 8
+    pop     rbp
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; pf_mkrec(ebx = type, r12 = W, r13 = N, r14 = K, r15 / rbp / [pf_p2] = pointers)
+; -> eax = 1: the marker of the staged token [pf_j]
+pf_mkrec:
+    mov     rcx, [pf_j]
+    mov     rax, [m_npk]
+    cmp     rax, [pf_mknpk]
+    je      .same                           ; right after another marker: same boundary
+    mov     edx, [pf_nseg + rcx * 4]        ; close segment nseg - 1, open nseg
+    cmp     edx, PF_MAXSEG
+    jae     .over
+    imul    r8, rcx, (PF_MAXSEG + 1) * 8
+    lea     r9, [pf_seg]
+    add     r8, r9
+    mov     [r8 + rdx * 8], rax
+    inc     dword [pf_nseg + rcx * 4]
+.same:
+    mov     [pf_mknpk], rax
+    mov     edx, [pf_nmk + rcx * 4]
+    cmp     edx, PF_MAXMK
+    jae     .over
+    inc     dword [pf_nmk + rcx * 4]
+    imul    r8, rcx, PF_MAXMK * 64
+    shl     edx, 6
+    add     r8, rdx
+    lea     r9, [pf_mk]
+    add     r8, r9
+    mov     [r8 + 0], ebx
+    mov     [r8 + 4], r13d
+    mov     [r8 + 8], r14d
+    mov     edx, [pf_nseg + rcx * 4]
+    dec     edx
+    mov     [r8 + 12], edx                  ; boundary: before segment edx
+    mov     [r8 + 16], r12
+    mov     [r8 + 24], r15
+    mov     [r8 + 32], rbp
+    mov     rax, [pf_p2]
+    mov     [r8 + 40], rax
+    mov     eax, 1
+    ret
+.over:
+    lea     rdi, [msg_pfover]
+    call    kfd_puts
+    mov     eax, SYS_exit_group
+    mov     edi, 6
+    syscall
+
+; pf_tier(rdi = VA) -> eax = 1 when inside the token's own or work block
+pf_tier:
+    mov     rax, rdi
+    sub     rax, [m_slot]
+    cmp     rax, PT_BYTES
+    jb      .y
+    mov     rax, rdi
+    sub     rax, [m_wslot]
+    sub     rax, PT_BYTES
+    cmp     rax, WK_BYTES
+    jb      .y
+    xor     eax, eax
+    ret
+.y:
+    mov     eax, 1
+    ret
+
 ; pk_hcmix(rdi = norm w, rsi = down|inject (Q8_0, N rows), rdx = up f16, ecx = N)
 ; res -> A_X (mixed), A_LI (lo | inject, raw)
 pk_hcmix:
@@ -1575,6 +1833,16 @@ pk_hcmix6:
     ACTP    r8, A_XN
     ACTP    r9, A_LI
     call    pk_gemv
+    cmp     qword [pf_collect], 0
+    je      .hdirect
+    mov     rdi, r13
+    ACTP    rsi, A_LI
+    ACTP    rdx, A_XN
+    ACTP    rcx, A_X
+    call    pf_mark_hcup
+    test    eax, eax
+    jnz     .hdone
+.hdirect:
     KD      rdi, hcup
     mov     esi, Q_D * 32
     mov     edx, 256
@@ -1590,6 +1858,7 @@ pk_hcmix6:
     mov     ecx, [f_quarter]
     mov     [rax + 32], ecx
     mov     [rax + 36], ecx
+.hdone:
     pop     r14
     pop     r13
     pop     r12
@@ -2018,15 +2287,6 @@ gpu_model_init:
     mov     ecx, -32
     js      .fail_ecx
     mov     [m_P], rax
-    mov     rdi, [rbx + CTX_MAX_SEQ]
-    add     rdi, 4096
-    mov     esi, KA_VRAM
-    call    vbytes
-    mov     [m_iscore], rax
-    mov     edi, 4 * (4 * QSA_NTOP + 8) + 1024
-    mov     esi, KA_VRAM
-    call    vbytes
-    mov     [m_ilist], rax
 %ifdef Q4TS
     mov     edi, MAX_PKTS * KA_SLOT
     mov     esi, KA_HOST
@@ -2087,6 +2347,41 @@ gpu_model_init:
     mov     esi, KA_VRAM
     call    vbytes
     mov     [m_act], rax
+    mov     [m_slot], rax
+    mov     [m_wslot], rax
+    mov     qword [pf_mknpk], -1
+    mov     edi, PF_W * WK_BYTES
+    mov     esi, KA_VRAM
+    call    vbytes
+    mov     [pf_wk], rax
+    mov     edi, PF_T * PT_BYTES
+    mov     esi, KA_VRAM
+    call    vbytes
+    mov     [pf_tokb], rax
+    mov     edi, PF_T * 4096
+    mov     esi, KA_HOST
+    call    valloc
+    mov     ecx, -40
+    js      .fail_ecx
+    mov     [pf_P], rax
+    mov     edi, PF_T * PF_SLOT_XF
+    mov     esi, KA_HOST
+    call    valloc
+    mov     ecx, -40
+    js      .fail_ecx
+    mov     [pf_xf], rax
+    mov     edi, PF_T * PF_SLOT_HX
+    mov     esi, KA_HOST
+    call    valloc
+    mov     ecx, -40
+    js      .fail_ecx
+    mov     [pf_hx], rax
+    mov     edi, PF_T * PF_SLOT_HY
+    mov     esi, KA_HOST
+    call    valloc
+    mov     ecx, -40
+    js      .fail_ecx
+    mov     [pf_hy], rax
 
     ; ---- global weights
     mov     edi, -1
@@ -2626,88 +2921,8 @@ gpu_model_init:
     imul    r13, r12, L_SIZE
     lea     rax, [m_lw]
     add     r13, rax
-    cmp     r12d, Q_PLE_LAYER
-    jne     .no_ple
-    call    bake_ple
-.no_ple:
-    mov     rdi, [r13 + L_HCA_N]
-    mov     rsi, [r13 + L_HCA_DI]
-    mov     rdx, [r13 + L_HCA_UP]
-    mov     ecx, Q_DINJ
-    call    pk_hcmix6
-%ifdef Q4DBG
     mov     edi, r12d
-    mov     esi, A_LI
-    mov     edx, 260
-    mov     ecx, Q_HCD + 7168
-    call    pk_dbgc
-%endif
-    cmp     qword [r13 + L_RECR], 0
-    je      .bake_attn
-    mov     rdi, r13
-    call    bake_gdn
-    jmp     .bake_mixed
-.bake_attn:
-    mov     rdi, r13
-    call    bake_qsa
-.bake_mixed:
-%ifdef Q4DBG
-    mov     edi, r12d
-    mov     esi, A_OUT
-    mov     edx, Q_D
-    mov     ecx, Q_HCD + 1024
-    call    pk_dbgc
-%endif
-    call    pk_hccomb
-    mov     rdi, [r13 + L_HCF_N]
-    mov     rsi, [r13 + L_HCF_DI]
-    mov     rdx, [r13 + L_HCF_UP]
-    mov     ecx, Q_DINJ
-    call    pk_hcmix6
-%ifdef Q4DBG
-    mov     edi, r12d
-    mov     esi, A_X
-    mov     edx, Q_D
-    mov     ecx, Q_HCD + 3072
-    call    pk_dbgc
-%endif
-    mov     rdi, r13
-    cmp     r12, [m_expv]
-    jae     .moe_cpu
-    call    bake_moe
-    jmp     .moe_done
-.moe_cpu:
-    mov     esi, r12d
-    call    bake_moe_cpu
-.moe_done:
-%ifdef Q4DBG
-    mov     edi, r12d
-    mov     esi, A_OUT
-    mov     edx, Q_D
-    mov     ecx, Q_HCD + 5120
-    call    pk_dbgc
-%endif
-%ifdef Q4DBG
-    test    r12d, r12d
-    jnz     .no_moedbg
-%macro DBGP 3                               ; act offset, floats, float offset in records 40..42
-    mov     edi, 40
-    mov     esi, %1
-    mov     edx, %2
-    mov     ecx, %3
-    call    pk_dbgc
-%endmacro
-    DBGP    A_GU8, 8192, 0
-    DBGP    A_H8, 4096, 8192
-    DBGP    A_Y8, 16384, 12288
-    DBGP    A_SGU, 1024, 28672
-    DBGP    A_SH, 512, 29696
-    DBGP    A_SHY, 2048, 30208
-    DBGP    A_WTS, 64, 32256
-    DBGP    A_IDS, 64, 32320
-    DBGP    A_RL, 512, 32384
-.no_moedbg:
-%endif
+    call    bake_layer
     call    pk_hccomb
 %ifdef Q4DBG
     mov     edi, r12d
@@ -2718,48 +2933,7 @@ gpu_model_init:
 .bake_tail:
     mov     rax, [m_npk]
     mov     [m_npk_body], rax
-    mov     rdi, [w_ohn]
-    mov     rsi, [w_ohd]
-    mov     rdx, [w_ohu]
-    mov     ecx, 256
-    call    pk_hcmix
-    mov     edi, GGML_Q6_K
-    mov     rsi, [w_out]
-    mov     rdx, [rbx + CTX_VOCAB_SIZE]
-    mov     ecx, Q_D
-    ACTP    r8, A_X
-    ACTP    r9, A_LOGITS
-    call    pk_gemv
-    KD      rdi, argmax
-    mov     esi, ARGMAX_GROUPS * 256
-    mov     edx, 256
-    mov     ecx, 64
-    call    pk_add
-    ACTP    rcx, A_LOGITS
-    mov     [rax + 0], rcx
-    ACTP    rcx, A_PV
-    mov     [rax + 16], rcx
-    ACTP    rcx, A_PI
-    mov     [rax + 24], rcx
-    mov     rcx, [rbx + CTX_VOCAB_SIZE]
-    mov     [rax + 32], ecx
-    mov     dword [rax + 36], ARGMAX_GROUPS * 256
-    KD      rdi, argmax
-    mov     esi, 256
-    mov     edx, 256
-    mov     ecx, 64
-    call    pk_add
-    ACTP    rcx, A_PV
-    mov     [rax + 0], rcx
-    ACTP    rcx, A_PI
-    mov     [rax + 8], rcx
-    mov     rcx, [m_P]
-    lea     rdx, [rcx + P_RES_V]
-    mov     [rax + 16], rdx
-    lea     rdx, [rcx + P_RES_I]
-    mov     [rax + 24], rdx
-    mov     dword [rax + 32], ARGMAX_GROUPS
-    mov     dword [rax + 36], 256
+    call    bake_tail
     mov     rax, [m_npk]
     mov     [g_gmod + GMOD_NUM_PKTS], eax
 
@@ -2896,20 +3070,28 @@ dbg_write:
 
 ; bake_ple(): PLE block on res (layer 1, before its mixer)
 bake_ple:
+    KD      rdi, copy                       ; the n-gram row: host -> VRAM, read once
+    mov     esi, Q_D
+    mov     edx, 256
+    xor     ecx, ecx
+    call    pk_add
+    mov     rcx, [m_xfer]
+    add     rcx, Q_D * 4
+    mov     [rax + 0], rcx
+    ACTP    rcx, A_PX
+    mov     [rax + 8], rcx
     mov     edi, GGML_F32
     mov     rsi, [w_pk]
     mov     edx, Q_HCD
     mov     ecx, Q_D
-    mov     r8, [m_xfer]
-    add     r8, Q_D * 4
+    ACTP    r8, A_PX
     ACTP    r9, A_PKEY
     call    pk_gemv
     mov     edi, GGML_F32
     mov     rsi, [w_pv]
     mov     edx, Q_D
     mov     ecx, Q_D
-    mov     r8, [m_xfer]
-    add     r8, Q_D * 4
+    ACTP    r8, A_PX
     ACTP    r9, A_PVAL
     call    pk_gemv
     ACTP    rdi, A_PKEY
@@ -2959,6 +3141,7 @@ bake_ple:
     mov     r9d, Q_HCD
     vxorps  xmm0, xmm0, xmm0
     call    pk_ew
+    SERIAL
     mov     qword [ew_d], 0
     mov     qword [ew_pos], 0
     ret
@@ -2990,6 +3173,7 @@ bake_gdn:
     mov     r9d, Q_HCD
     vxorps  xmm0, xmm0, xmm0
     call    pk_ew
+    SERIAL
     KD      rdi, gdn_rec
     mov     esi, 32 * 128
     mov     edx, 128
@@ -3009,6 +3193,7 @@ bake_gdn:
     mov     [rax + 40], rcx
     mov     ecx, [q4_eps]
     mov     [rax + 48], ecx
+    SERIAL
     ACTP    rax, A_QKVZ + 8192 * 4
     mov     [rms_z], rax
     ACTP    rdi, A_O
@@ -3108,7 +3293,7 @@ bake_qsa:
     mov     [rax + 8], rcx
     mov     rcx, [m_P]
     mov     [rax + 16], rcx
-    mov     rcx, [m_iscore]
+    ACTP    rcx, A_ISC
     mov     [rax + 24], rcx
     mov     dword [rax + 32], QSA_NTOP
     KD      rdi, qsasel
@@ -3116,17 +3301,17 @@ bake_qsa:
     mov     edx, 256
     mov     ecx, 33024
     call    pk_add
-    mov     rcx, [m_iscore]
+    ACTP    rcx, A_ISC
     mov     [rax + 0], rcx
     mov     rcx, [m_P]
     mov     [rax + 8], rcx
-    mov     rcx, [m_ilist]
+    ACTP    rcx, A_ILIST
     mov     [rax + 16], rcx
     mov     dword [rax + 24], QSA_NTOP
-    KD      rdi, attn256
-    mov     esi, 16 * 256
+    KD      rdi, attn256s
+    mov     esi, 16 * 17 * 256
     mov     edx, 256
-    mov     ecx, 9536
+    mov     ecx, 1664
     call    pk_add
     ACTP    rcx, A_Q
     mov     [rax + 0], rcx
@@ -3134,7 +3319,7 @@ bake_qsa:
     mov     [rax + 8], rcx
     mov     rcx, [rbx + L_SST]
     mov     [rax + 16], rcx
-    ACTP    rcx, A_ATT
+    ACTP    rcx, A_APART
     mov     [rax + 24], rcx
     mov     rcx, [m_P]
     mov     [rax + 32], rcx
@@ -3144,8 +3329,21 @@ bake_qsa:
     mov     [rax + 44], ecx
     ACTP    rcx, A_QKV
     mov     [rax + 48], rcx
-    mov     rcx, [m_ilist]
+    ACTP    rcx, A_ILIST
     mov     [rax + 56], rcx
+    KD      rdi, attncomb
+    mov     esi, 16 * 256
+    mov     edx, 256
+    xor     ecx, ecx
+    call    pk_add
+    ACTP    rcx, A_APART
+    mov     [rax + 0], rcx
+    ACTP    rcx, A_ATT
+    mov     [rax + 8], rcx
+    ACTP    rcx, A_QKV
+    mov     [rax + 16], rcx
+    ACTP    rcx, A_ILIST
+    mov     [rax + 24], rcx
     mov     edi, GGML_Q8_0
     mov     rsi, [rbx + L_OUT]
     mov     edx, Q_D
@@ -3214,8 +3412,11 @@ bake_moe_cpu:
     mov     rcx, [m_hx]
     add     rcx, 8192
     mov     [rax + 8], rcx
+    cmp     qword [pf_mode], 0
+    jne     .nosig
     mov     dword [r9 + 32], KQ_SYSTEM | KQ_CSIG
     mov     [r9 + 40], r12
+.nosig:
     KD      rdi, swiglu
     mov     esi, 512
     mov     edx, 256
@@ -3233,6 +3434,8 @@ bake_moe_cpu:
     ACTP    r8, A_SH
     ACTP    r9, A_SHY
     call    pk_gemv
+    cmp     qword [pf_mode], 0
+    jne     .pre_only
     ; wait for the CPU (a packet record with no kernel)
     xor     edi, edi
     xor     esi, esi
@@ -3243,6 +3446,159 @@ bake_moe_cpu:
     mov     [r9 + 36], r13d
     lea     rcx, [r12 + 64]
     mov     [r9 + 40], rcx
+    call    bake_moe_add
+.pre_only:
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; bake_layer(edi = layer): one layer up to its MoE output in A_OUT (no final
+; combine). For a CPU expert layer in prefill mode, up to the handoff only.
+bake_layer:
+    push    r12
+    push    r13
+    mov     r12d, edi
+    imul    r13, r12, L_SIZE
+    lea     rax, [m_lw]
+    add     r13, rax
+    cmp     r12d, Q_PLE_LAYER
+    jne     .no_ple
+    call    bake_ple
+.no_ple:
+    mov     rdi, [r13 + L_HCA_N]
+    mov     rsi, [r13 + L_HCA_DI]
+    mov     rdx, [r13 + L_HCA_UP]
+    mov     ecx, Q_DINJ
+    call    pk_hcmix6
+%ifdef Q4DBG
+    mov     edi, r12d
+    mov     esi, A_LI
+    mov     edx, 260
+    mov     ecx, Q_HCD + 7168
+    call    pk_dbgc
+%endif
+    cmp     qword [r13 + L_RECR], 0
+    je      .bake_attn
+    mov     rdi, r13
+    call    bake_gdn
+    jmp     .bake_mixed
+.bake_attn:
+    mov     rdi, r13
+    call    bake_qsa
+.bake_mixed:
+%ifdef Q4DBG
+    mov     edi, r12d
+    mov     esi, A_OUT
+    mov     edx, Q_D
+    mov     ecx, Q_HCD + 1024
+    call    pk_dbgc
+%endif
+    call    pk_hccomb
+    mov     rdi, [r13 + L_HCF_N]
+    mov     rsi, [r13 + L_HCF_DI]
+    mov     rdx, [r13 + L_HCF_UP]
+    mov     ecx, Q_DINJ
+    call    pk_hcmix6
+%ifdef Q4DBG
+    mov     edi, r12d
+    mov     esi, A_X
+    mov     edx, Q_D
+    mov     ecx, Q_HCD + 3072
+    call    pk_dbgc
+%endif
+    mov     rdi, r13
+    cmp     r12, [m_expv]
+    jae     .moe_cpu
+    call    bake_moe
+    jmp     .moe_done
+.moe_cpu:
+    mov     esi, r12d
+    call    bake_moe_cpu
+.moe_done:
+%ifdef Q4DBG
+    mov     edi, r12d
+    mov     esi, A_OUT
+    mov     edx, Q_D
+    mov     ecx, Q_HCD + 5120
+    call    pk_dbgc
+%endif
+%ifdef Q4DBG
+    test    r12d, r12d
+    jnz     .no_moedbg
+%macro DBGP 3                               ; act offset, floats, float offset in records 40..42
+    mov     edi, 40
+    mov     esi, %1
+    mov     edx, %2
+    mov     ecx, %3
+    call    pk_dbgc
+%endmacro
+    DBGP    A_GU8, 8192, 0
+    DBGP    A_H8, 4096, 8192
+    DBGP    A_Y8, 16384, 12288
+    DBGP    A_SGU, 1024, 28672
+    DBGP    A_SH, 512, 29696
+    DBGP    A_SHY, 2048, 30208
+    DBGP    A_WTS, 64, 32256
+    DBGP    A_IDS, 64, 32320
+    DBGP    A_RL, 512, 32384
+.no_moedbg:
+%endif
+    pop     r13
+    pop     r12
+    ret
+
+; bake_tail(): output hyper-connection, lm head and argmax into [m_P] + P_RES_*
+bake_tail:
+    push    rbx
+    lea     rbx, [g_ctx]
+    mov     rdi, [w_ohn]
+    mov     rsi, [w_ohd]
+    mov     rdx, [w_ohu]
+    mov     ecx, 256
+    call    pk_hcmix
+    mov     edi, GGML_Q6_K
+    mov     rsi, [w_out]
+    mov     rdx, [rbx + CTX_VOCAB_SIZE]
+    mov     ecx, Q_D
+    ACTP    r8, A_X
+    ACTP    r9, A_LOGITS
+    call    pk_gemv
+    KD      rdi, argmax
+    mov     esi, ARGMAX_GROUPS * 256
+    mov     edx, 256
+    mov     ecx, 64
+    call    pk_add
+    ACTP    rcx, A_LOGITS
+    mov     [rax + 0], rcx
+    ACTP    rcx, A_PV
+    mov     [rax + 16], rcx
+    ACTP    rcx, A_PI
+    mov     [rax + 24], rcx
+    mov     rcx, [rbx + CTX_VOCAB_SIZE]
+    mov     [rax + 32], ecx
+    mov     dword [rax + 36], ARGMAX_GROUPS * 256
+    KD      rdi, argmax
+    mov     esi, 256
+    mov     edx, 256
+    mov     ecx, 64
+    call    pk_add
+    ACTP    rcx, A_PV
+    mov     [rax + 0], rcx
+    ACTP    rcx, A_PI
+    mov     [rax + 8], rcx
+    mov     rcx, [m_P]
+    lea     rdx, [rcx + P_RES_V]
+    mov     [rax + 16], rdx
+    lea     rdx, [rcx + P_RES_I]
+    mov     [rax + 24], rdx
+    mov     dword [rax + 32], ARGMAX_GROUPS
+    mov     dword [rax + 36], 256
+    pop     rbx
+    ret
+
+; bake_moe_add(): A_OUT = shared expert (A_SHY) + routed sum from the CPU ([m_hy])
+bake_moe_add:
     mov     edi, EW_ADDSG
     mov     rsi, [m_hy]
     ACTP    rdx, A_SHY
@@ -3250,11 +3606,7 @@ bake_moe_cpu:
     ACTP    r8, A_OUT
     mov     r9d, Q_D
     vxorps  xmm0, xmm0, xmm0
-    call    pk_ew
-    pop     r13
-    pop     r12
-    pop     rbx
-    ret
+    jmp     pk_ew
 
 ; bake_moe(rdi = layer): A_X -> A_OUT
 bake_moe:
@@ -3370,8 +3722,10 @@ q4_run:
     push    r14
     push    r15
     mov     r13, [m_npk]
-    lea     r14, [m_pkts]
-    xor     r15d, r15d
+    mov     r15, [m_pk0]
+    imul    r14, r15, PK_SIZE
+    lea     rax, [m_pkts]
+    add     r14, rax
 .pk:
 %ifdef Q4TS
     mov     rdi, r15
@@ -3393,8 +3747,8 @@ q4_run:
     jmp     .next
 .disp:
     xor     r9d, r9d
-    test    r15, r15
-    jnz     .notfirst
+    cmp     r15, [m_pk0]
+    jne     .notfirst
     mov     r9d, KQ_SYSTEM
 .notfirst:
     lea     rax, [r15 + 1]
@@ -3483,6 +3837,11 @@ q4_run:
     call    q4_ts
 %endif
     call    kfd_submit
+    cmp     qword [pf_async], 0
+    je      .sync
+    xor     eax, eax
+    jmp     .out
+.sync:
 %ifndef Q4DBG
     cmp     qword [m_service], 0
     je      .wait
@@ -3503,7 +3862,11 @@ q4_run:
     mov     edi, 20000
     call    kfd_wait
     push    rax
+%ifdef Q4TSB
+    call    q4_tsacc
+%else
     call    q4_tsreport
+%endif
     pop     rax
     jmp     .out
 %endif
@@ -3589,12 +3952,19 @@ q4_ts:
 ; q4_tsreport: per (kd offset, grid) sums of ts[r + 1] - ts[r] (10 ns units -> us),
 ; CPU barrier records summed apart.
 q4_tsreport:
+    mov     dword [kp_n], 0
+    mov     qword [ts_cpu], 0
+    call    q4_tsacc
+    jmp     q4_tsprint
+; q4_tsacc: add the last run's packets [m_pk0, m_npk) to the table
+q4_tsacc:
     push    rbx
     push    r12
     push    r13
-    mov     dword [kp_n], 0
-    xor     r12d, r12d
-    lea     r13, [m_pkts]
+    mov     r12, [m_pk0]
+    imul    r13, r12, PK_SIZE
+    lea     rax, [m_pkts]
+    add     r13, rax
     xor     ebx, ebx                        ; CPU wait total
 .r:
     cmp     r12, [m_npk]
@@ -3635,6 +4005,16 @@ q4_tsreport:
     inc     r12
     jmp     .r
 .print:
+    add     [ts_cpu], rbx
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+q4_tsprint:
+    push    rbx
+    push    r12
+    push    r13
+    mov     rbx, [ts_cpu]
     xor     r12d, r12d
 .p:
     cmp     r12d, [kp_n]
@@ -3783,47 +4163,12 @@ gpu_forward:
     push    r14
     push    r15
     mov     r12d, edx
+    mov     edx, edi
+    mov     ecx, esi
+    mov     rdi, [m_P]
+    mov     rsi, [m_xfer]
+    call    q4_prep
     mov     rbx, [m_P]
-    mov     [rbx + P_TOK], edi
-    mov     [rbx + P_POS], esi
-    lea     eax, [rsi + 1]
-    mov     [rbx + P_N], eax
-    lea     rdi, [rbx + P_COS]
-    lea     rsi, [rbx + P_SIN]
-    lea     rdx, [m_invf]
-    mov     ecx, 32
-    mov     r8d, [rbx + P_POS]
-    call    compute_rope_cs
-    lea     rdi, [rbx + P_COS2]
-    lea     rsi, [rbx + P_SIN2]
-    lea     rdx, [m_invf]
-    mov     ecx, 32
-    mov     r8d, [rbx + P_POS]
-    sub     r8d, 3
-    xor     eax, eax
-    test    r8d, r8d
-    cmovs   r8d, eax
-    call    compute_rope_cs
-    ; embedding row (Q5_K) and the PLE n-gram embedding, both on the CPU
-    mov     rax, [m_tok]
-    mov     edi, [rax + te.type]
-    mov     rsi, [rax + te.dims]
-    call    q4_rowbytes
-    mov     ecx, [rbx + P_TOK]
-    imul    rax, rcx
-    mov     rcx, [m_tok]
-    mov     rsi, [rcx + te.data]
-    add     rsi, rax
-    mov     rdx, [m_xfer]
-    mov     edi, [rcx + te.type]
-    mov     rcx, [rcx + te.dims]
-    call    kq_dequant_row
-    mov     edi, [rbx + P_TOK]
-    mov     esi, [rbx + P_POS]
-    mov     rdx, [m_xfer]
-    add     rdx, Q_D * 4
-    call    ple_emb
-    sfence
     mov     r13, [m_npk_body]
     test    r12d, r12d
     jz      .count
@@ -3882,7 +4227,7 @@ gpu_forward:
     shr     rdi, 10
     call    kfd_putu                        ; CPU experts
 %assign q 0
-%rep 4
+%rep 6
     lea     rdi, [msg_sp]
     call    kfd_puts
     mov     rdi, [cm_prof + 8 * q]
@@ -3918,7 +4263,58 @@ gpu_forward:
     mov     edi, 3
     syscall
 
+; q4_prep(rdi = P block, rsi = xfer slot, edx = token, ecx = pos): per-token
+; parameters (pos, RoPE tables) and the embedding | PLE embedding rows
+q4_prep:
+    push    rbx
+    push    r12
+    mov     rbx, rdi
+    mov     r12, rsi
+    mov     [rbx + P_TOK], edx
+    mov     [rbx + P_POS], ecx
+    lea     eax, [rcx + 1]
+    mov     [rbx + P_N], eax
+    lea     rdi, [rbx + P_COS]
+    lea     rsi, [rbx + P_SIN]
+    lea     rdx, [m_invf]
+    mov     ecx, 32
+    mov     r8d, [rbx + P_POS]
+    call    compute_rope_cs
+    lea     rdi, [rbx + P_COS2]
+    lea     rsi, [rbx + P_SIN2]
+    lea     rdx, [m_invf]
+    mov     ecx, 32
+    mov     r8d, [rbx + P_POS]
+    sub     r8d, 3
+    xor     eax, eax
+    test    r8d, r8d
+    cmovs   r8d, eax
+    call    compute_rope_cs
+    ; embedding row (Q5_K) and the PLE n-gram embedding, both on the CPU
+    mov     rax, [m_tok]
+    mov     edi, [rax + te.type]
+    mov     rsi, [rax + te.dims]
+    call    q4_rowbytes
+    mov     ecx, [rbx + P_TOK]
+    imul    rax, rcx
+    mov     rcx, [m_tok]
+    mov     rsi, [rcx + te.data]
+    add     rsi, rax
+    mov     rdx, r12
+    mov     edi, [rcx + te.type]
+    mov     rcx, [rcx + te.dims]
+    call    kq_dequant_row
+    mov     edi, [rbx + P_TOK]
+    mov     esi, [rbx + P_POS]
+    lea     rdx, [r12 + Q_D * 4]
+    call    ple_emb
+    sfence
+    pop     r12
+    pop     rbx
+    ret
+
 ; gpu_prefill_batch(rdi = token ids, rsi = n, rdx = first pos, ecx = compute_logits)
+; -> eax = next token when compute_logits. Chunks of up to PF_T tokens; see pf_chunk.
 gpu_prefill_batch:
     push    rbx
     push    r12
@@ -3929,11 +4325,102 @@ gpu_prefill_batch:
     mov     r12, rsi
     mov     r13, rdx
     mov     r14d, ecx
+%ifdef Q4SERIALPF
+    jmp     .serial
+%endif
+%ifdef Q4TS
+%ifndef Q4TSB
+    jmp     .serial
+%endif
+%endif
+%ifdef Q4DBG
+    jmp     .serial
+%endif
+    ; decode pointers out of the way: pf_slot repoints them per token
+    mov     rax, [m_slot]
+    mov     [pf_sv], rax
+    mov     rax, [m_P]
+    mov     [pf_sv + 8], rax
+    mov     rax, [m_xfer]
+    mov     [pf_sv + 16], rax
+    mov     rax, [m_hx]
+    mov     [pf_sv + 24], rax
+    mov     rax, [m_hy]
+    mov     [pf_sv + 32], rax
+    push    qword [m_npk]
+    sub     rsp, 8
+    mov     qword [m_pk0], DEC_PKTS
+    mov     qword [pf_mode], 1
+    mov     qword [m_service], 0
+    xor     r15d, r15d
+.chunk:
+    test    r12, r12
+    jz      .cdone
+    mov     esi, PF_T
+    cmp     r12, rsi
+    cmovb   esi, r12d
+    xor     ecx, ecx
+    cmp     r12, rsi
+    cmove   ecx, r14d                       ; logits only after the last chunk
+    mov     [rsp], rsi
+    mov     rdi, rbx
+    mov     rdx, r13
+    call    pf_chunk
+    mov     r15d, eax
+    mov     rsi, [rsp]
+    lea     rbx, [rbx + rsi * 4]
+    add     r13, rsi
+    sub     r12, rsi
+    jmp     .chunk
+.cdone:
+%ifdef Q4TSB
+    call    q4_tsprint
+%endif
+%ifdef Q4PROF
+    mov     rdi, [pf_tg]
+    shr     rdi, 20
+    call    kfd_putu                        ; prefill: GPU ms
+    lea     rdi, [msg_sp]
+    call    kfd_puts
+    mov     rdi, [pf_tc]
+    shr     rdi, 20
+    call    kfd_putu                        ; CPU experts ms
+%assign q 0
+%rep 6
+    lea     rdi, [msg_sp]
+    call    kfd_puts
+    mov     rdi, [cb_prof + 8 * q]
+%if q < 4
+    shr     rdi, 22                         ; ~ms at 4.2 GHz
+%endif
+    call    kfd_putu
+%assign q q + 1
+%endrep
+    lea     rdi, [msg_nl]
+    call    kfd_puts
+%endif
+    add     rsp, 8
+    pop     qword [m_npk]
+    mov     qword [m_pk0], 0
+    mov     qword [pf_mode], 0
+    mov     rax, [pf_sv]
+    mov     [m_slot], rax
+    mov     rax, [pf_sv + 8]
+    mov     [m_P], rax
+    mov     rax, [pf_sv + 16]
+    mov     [m_xfer], rax
+    mov     rax, [pf_sv + 24]
+    mov     [m_hx], rax
+    mov     rax, [pf_sv + 32]
+    mov     [m_hy], rax
+    mov     eax, r15d
+    jmp     .out
+.serial:
     xor     r15d, r15d
     xor     eax, eax
 .tok:
     cmp     r15, r12
-    jae     .done
+    jae     .out
     mov     edi, [rbx + r15 * 4]
     lea     rsi, [r13 + r15]
     xor     edx, edx
@@ -3943,10 +4430,697 @@ gpu_prefill_batch:
     call    gpu_forward
     inc     r15
     jmp     .tok
-.done:
+.out:
     pop     r15
     pop     r14
     pop     r13
     pop     r12
+    pop     rbx
+    ret
+
+; pf_slot(edi = token slot, esi = sub-batch index): point the bake globals at
+; that token's buffers
+pf_slot:
+    imul    rcx, rsi, WK_BYTES
+    add     rcx, [pf_wk]
+    sub     rcx, PT_BYTES
+    mov     [m_wslot], rcx
+    mov     eax, edi
+    imul    rcx, rax, PT_BYTES
+    add     rcx, [pf_tokb]
+    mov     [m_slot], rcx
+    mov     rcx, rax
+    shl     rcx, 12
+    add     rcx, [pf_P]
+    mov     [m_P], rcx
+    imul    rcx, rax, PF_SLOT_XF
+    add     rcx, [pf_xf]
+    mov     [m_xfer], rcx
+    imul    rcx, rax, PF_SLOT_HX
+    add     rcx, [pf_hx]
+    mov     [m_hx], rcx
+    imul    rcx, rax, PF_SLOT_HY
+    add     rcx, [pf_hy]
+    mov     [m_hy], rcx
+    ret
+
+; pf_flush(): run the baked prefill records and start a new sub-chain
+pf_flush:
+    mov     rax, [m_npk]
+    cmp     rax, DEC_PKTS
+    jbe     .r
+%ifdef Q4PROF
+    call    kfd_now_ns
+    sub     [pf_tg], rax
+%endif
+    call    q4_run
+    test    rax, rax
+    js      .timeout
+%ifdef Q4PROF
+    call    kfd_now_ns
+    add     [pf_tg], rax
+%endif
+    mov     qword [m_npk], DEC_PKTS
+.r:
+    ret
+.timeout:
+    lea     rdi, [msg_timeout]
+    call    kfd_puts
+    mov     eax, SYS_exit_group
+    mov     edi, 3
+    syscall
+
+; pf_go(): send the baked records without waiting (pf_join waits)
+pf_go:
+%ifdef Q4TSB
+    jmp     pf_flush
+%endif
+    cmp     qword [m_npk], DEC_PKTS
+    jbe     .r
+    mov     qword [pf_async], 1
+    call    q4_run
+    mov     qword [pf_async], 0
+    test    rax, rax
+    js      pf_flush.timeout
+    mov     qword [pf_inflight], 1
+    mov     qword [m_npk], DEC_PKTS
+.r:
+    ret
+
+pf_join:
+    cmp     qword [pf_inflight], 0
+    je      .r
+%ifdef Q4PROF
+    call    kfd_now_ns
+    sub     [pf_tg], rax
+%endif
+    mov     edi, 20000
+    call    kfd_wait
+    test    rax, rax
+    js      pf_flush.timeout
+%ifdef Q4PROF
+    call    kfd_now_ns
+    add     [pf_tg], rax
+%endif
+    mov     qword [pf_inflight], 0
+.r:
+    ret
+
+; pf_cpu_pend(): the pending CPU expert layer for its tokens
+pf_cpu_pend:
+    mov     rax, [pf_pend]
+    cmp     rax, -1
+    je      .r
+    mov     rdi, [pf_pr0]
+    imul    rdi, rdi, PF_SLOT_HX
+    add     rdi, [pf_hx]
+    mov     rsi, [pf_pr0]
+    imul    rsi, rsi, PF_SLOT_HY
+    add     rsi, [pf_hy]
+    imul    edx, eax, L_SIZE
+    lea     rcx, [m_lw]
+    lea     rdx, [rcx + rdx + L_CDESC]
+    mov     rcx, [pf_pr1]
+    sub     rcx, [pf_pr0]
+%ifdef Q4PROF
+    push    rdi
+    push    rsi
+    push    rdx
+    push    rcx
+    call    kfd_now_ns
+    sub     [pf_tc], rax
+    pop     rcx
+    pop     rdx
+    pop     rsi
+    pop     rdi
+%endif
+    call    cm_batch
+%ifdef Q4PROF
+    call    kfd_now_ns
+    add     [pf_tc], rax
+%endif
+    mov     qword [pf_pend], -1
+.r:
+    ret
+
+; pf_room(): flush when the sub-chain cannot take another token's layer
+pf_room:
+    cmp     qword [m_npk], DEC_PKTS + PF_PKMAX - 160
+    jae     pf_flush
+    ret
+
+; pf_emit(): the staged sub-batch into the chain, segment by segment: the
+; markers before segment s as multi-token GEMVs, then every token's records
+; of segment s (token order). A segment's first record keeps its barrier.
+pf_emit:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 8
+    ; every token must have baked the same graph
+    mov     eax, [pf_nseg]
+    mov     edx, [pf_nmk]
+    xor     ecx, ecx
+.chk:
+    cmp     rcx, [pf_nb]
+    jae     .chkd
+    cmp     eax, [pf_nseg + rcx * 4]
+    jne     .mis
+    cmp     edx, [pf_nmk + rcx * 4]
+    jne     .mis
+    inc     ecx
+    jmp     .chk
+.chkd:
+    xor     r12d, r12d                      ; segment
+.seg:
+    cmp     r12d, [pf_nseg]
+    jae     .done
+    ; markers whose boundary is this segment
+    xor     r13d, r13d
+.mk:
+    cmp     r13d, [pf_nmk]
+    jae     .mkd
+    mov     rdi, r13
+    shl     rdi, 6
+    lea     rax, [pf_mk]
+    add     rdi, rax                        ; token 0's marker
+    cmp     [rdi + 12], r12d
+    jne     .mkn
+    mov     rsi, rdi
+    cmp     qword [pf_nb], 1
+    jbe     .one
+    add     rsi, PF_MAXMK * 64              ; token 1's marker: strides
+.one:
+    call    pf_gemm
+.mkn:
+    inc     r13d
+    jmp     .mk
+.mkd:
+    ; same record count for every token: record r of all tokens, then r + 1
+    imul    rax, r12, 8
+    lea     rcx, [pf_seg]
+    mov     rbx, [rcx + rax + 8]
+    sub     rbx, [rcx + rax]                ; records of token 0
+    mov     edx, 1
+.cnt:
+    cmp     rdx, [pf_nb]
+    jae     .col0
+    imul    rax, rdx, (PF_MAXSEG + 1) * 8
+    add     rax, rcx
+    mov     rsi, [rax + r12 * 8 + 8]
+    sub     rsi, [rax + r12 * 8]
+    cmp     rsi, rbx
+    jne     .torder
+    inc     edx
+    jmp     .cnt
+.col0:
+%ifdef PF_TOKORDER
+    jmp     .torder
+%endif
+    xor     r13d, r13d                      ; record
+.col:
+    cmp     r13, rbx
+    jae     .tkd
+    call    pf_room
+    xor     ebp, ebp                        ; token
+.ct:
+    cmp     rbp, [pf_nb]
+    jae     .ctd
+    imul    rax, rbp, (PF_MAXSEG + 1) * 8
+    lea     rcx, [pf_seg]
+    add     rax, rcx
+    mov     r14, [rax + r12 * 8]
+    add     r14, r13                        ; the staged record
+    mov     rax, [m_npk]
+    imul    rdi, rax, PK_SIZE
+    lea     rcx, [m_pkts]
+    add     rdi, rcx
+    imul    rsi, r14, PK_SIZE
+    add     rsi, rcx
+    vmovdqu ymm0, [rsi]
+    vmovdqu xmm1, [rsi + 32]
+    vmovdqu [rdi], ymm0
+    vmovdqu [rdi + 32], xmm1
+    shl     rax, 6
+    add     rax, [m_karg]
+    mov     rdx, r14
+    shl     rdx, 6
+    add     rdx, [m_karg]
+    vmovdqu ymm0, [rdx]
+    vmovdqu ymm1, [rdx + 32]
+    vmovdqu [rax], ymm0
+    vmovdqu [rax + 32], ymm1
+    mov     [rdi + 8], rax
+    test    rbp, rbp
+    jnz     .cto
+    test    r13, r13
+    jnz     .cnx
+    and     dword [rdi + 32], ~KQ_NOBAR     ; the segment's first record waits
+    jmp     .cnx
+.cto:
+    test    dword [rdi + 32], KQ_SERIAL
+    jz      .cfree
+    and     dword [rdi + 32], ~KQ_NOBAR     ; after the token before it
+    jmp     .cnx
+.cfree:
+    or      dword [rdi + 32], KQ_NOBAR      ; beside the other tokens' copies
+.cnx:
+    inc     qword [m_npk]
+    inc     rbp
+    jmp     .ct
+.ctd:
+    inc     r13
+    jmp     .col
+.torder:
+    xor     r13d, r13d                      ; token
+.tk:
+    cmp     r13, [pf_nb]
+    jae     .tkd
+    imul    rax, r13, (PF_MAXSEG + 1) * 8
+    lea     rcx, [pf_seg]
+    add     rax, rcx
+    mov     r14, [rax + r12 * 8]            ; first staged record
+    mov     r15, [rax + r12 * 8 + 8]        ; end
+    mov     ebx, 1                          ; first record of the segment
+.rec:
+    cmp     r14, r15
+    jae     .recd
+    mov     rax, [m_npk]
+    imul    rdi, rax, PK_SIZE
+    lea     rcx, [m_pkts]
+    add     rdi, rcx
+    imul    rsi, r14, PK_SIZE
+    add     rsi, rcx
+    vmovdqu ymm0, [rsi]
+    vmovdqu xmm1, [rsi + 32]
+    vmovdqu [rdi], ymm0
+    vmovdqu [rdi + 32], xmm1
+    shl     rax, 6
+    add     rax, [m_karg]
+    mov     rdx, r14
+    shl     rdx, 6
+    add     rdx, [m_karg]
+    vmovdqu ymm0, [rdx]
+    vmovdqu ymm1, [rdx + 32]
+    vmovdqu [rax], ymm0
+    vmovdqu [rax + 32], ymm1
+    mov     [rdi + 8], rax                  ; its kernarg moved with it
+    test    ebx, ebx
+    jz      .keep
+    and     dword [rdi + 32], ~KQ_NOBAR
+.keep:
+    xor     ebx, ebx
+    inc     qword [m_npk]
+    inc     r14
+    jmp     .rec
+.recd:
+    call    pf_room
+    inc     r13
+    jmp     .tk
+.tkd:
+    inc     r12d
+    jmp     .seg
+.done:
+    vzeroupper
+    add     rsp, 8
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+.mis:
+    lea     rdi, [msg_pfmis]
+    call    kfd_puts
+    mov     eax, SYS_exit_group
+    mov     edi, 6
+    syscall
+
+; pf_gemm(rdi = token 0's marker, rsi = token 1's marker): the marker's GEMV
+; (or hcup) for all [pf_nb] tokens, 4 per launch; strides from the two tokens'
+; pointers
+pf_gemm:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    push    rbp
+    sub     rsp, 8
+    mov     rbx, rdi
+    mov     r12, [rsi + 24]
+    sub     r12, [rbx + 24]                 ; p0 stride
+    mov     r13, [rsi + 32]
+    sub     r13, [rbx + 32]                 ; p1 stride
+    mov     rbp, [rsi + 40]
+    sub     rbp, [rbx + 40]                 ; p2 stride
+    xor     r14d, r14d                      ; first token of the launch
+.g:
+    cmp     r14, [pf_nb]
+    jae     .d
+    call    pf_room
+    mov     r15, [pf_nb]
+    sub     r15, r14
+    mov     eax, 4
+    cmp     r15, rax
+    cmova   r15, rax                        ; tokens in this launch
+    mov     eax, [rbx]
+    cmp     eax, PF_HCUP
+    je      .hcup
+    cmp     eax, GGML_Q8_0
+    je      .q8
+    cmp     eax, GGML_Q5_K
+    je      .q5
+    KD      rdi, gemv_f32_mt
+    cmp     eax, GGML_F16
+    jne     .nf16
+    KD      rdi, gemv_f16_mt
+.nf16:
+    cmp     eax, GGML_BF16
+    jne     .nbf
+    KD      rdi, gemv_bf16_mt
+.nbf:
+    mov     esi, [rbx + 4]
+    shl     esi, 5                          ; a wave per row
+    call    .add
+    jmp     .n
+.q8:
+    KD      rdi, gemv_q8_mt
+    jmp     .qk
+.q5:
+    KD      rdi, gemv_q5k_mt
+.qk:
+    mov     esi, [rbx + 4]
+    shl     esi, 3
+    call    .add
+    mov     r9d, [rbx + 4]
+    mov     ecx, [rbx + 8]
+    imul    r9, rcx                         ; N * K
+    mov     r8, [rbx + 16]
+    cmp     dword [rbx], GGML_Q5_K
+    je      .k5
+    add     r8, r9
+    mov     [rax + 8], r8                   ; f16 scales
+    jmp     .n
+.k5:
+    mov     r10, r9
+    shr     r10, 1
+    add     r8, r10
+    mov     [rax + 8], r8                   ; QH
+    mov     r10, r9
+    shr     r10, 3
+    add     r8, r10
+    mov     [rax + 48], r8                  ; S
+    mov     r10, r9
+    shr     r10, 4
+    add     r8, r10
+    mov     [rax + 56], r8                  ; D
+    jmp     .n
+.hcup:
+    KD      rdi, hcup_mt
+    mov     esi, Q_D * 32
+    mov     edx, 256
+    xor     ecx, ecx
+    call    pk_add
+    mov     rcx, [rbx + 16]
+    mov     [rax + 0], rcx                  ; U
+    mov     rcx, r12
+    imul    rcx, r14
+    add     rcx, [rbx + 24]
+    mov     [rax + 8], rcx                  ; li
+    mov     rcx, r13
+    imul    rcx, r14
+    add     rcx, [rbx + 32]
+    mov     [rax + 16], rcx                 ; xn
+    mov     rcx, rbp
+    imul    rcx, r14
+    add     rcx, [rbx + 40]
+    mov     [rax + 24], rcx                 ; out
+    mov     ecx, [f_quarter]
+    mov     [rax + 32], ecx
+    mov     [rax + 36], ecx
+    mov     [rax + 40], r12d
+    mov     [rax + 44], r13d
+    mov     [rax + 48], ebp
+    mov     [rax + 52], r15d
+.n:
+    add     r14, 4
+    jmp     .g
+.d:
+    add     rsp, 8
+    pop     rbp
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+; .add(rdi = kd, esi = grid) -> rax = karg with W, x, y, K, ntok and strides
+.add:
+    mov     edx, 256
+    xor     ecx, ecx
+    call    pk_add
+    mov     rcx, [rbx + 16]
+    mov     [rax + 0], rcx                  ; W0
+    mov     rcx, r12
+    imul    rcx, r14
+    add     rcx, [rbx + 24]
+    mov     [rax + 16], rcx                 ; x of token r14
+    mov     rcx, r13
+    imul    rcx, r14
+    add     rcx, [rbx + 32]
+    mov     [rax + 24], rcx
+    mov     ecx, [rbx + 8]
+    mov     [rax + 32], ecx                 ; K
+    mov     [rax + 36], r15d                ; tokens in this launch
+    mov     [rax + 40], r12d
+    mov     [rax + 44], r13d
+    ret
+
+; pf_chunk(rdi = ids, esi = n <= PF_T, rdx = first pos, ecx = logits) -> eax
+; Layer by layer: the GPU runs the layer for every token (in token order, so
+; the recurrent states and caches see them in sequence); for a CPU expert
+; layer it stops at the handoff, the CPU runs the experts of all n tokens at
+; once (cm_batch: each picked expert is read once), then the next sub-chain
+; starts with the tokens' MoE combines.
+pf_chunk:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 8
+    mov     rbx, rdi
+    mov     r12d, esi
+    mov     r13, rdx
+    mov     r14d, ecx
+    mov     [pf_n], r12
+    xor     ebp, ebp
+.prep:
+    cmp     ebp, r12d
+    jae     .prepd
+    mov     rdi, rbp
+    shl     rdi, 12
+    add     rdi, [pf_P]
+    imul    rsi, rbp, PF_SLOT_XF
+    add     rsi, [pf_xf]
+    mov     edx, [rbx + rbp * 4]
+    lea     rcx, [r13 + rbp]
+    call    q4_prep
+    inc     ebp
+    jmp     .prep
+.prepd:
+    mov     qword [m_npk], DEC_PKTS
+    xor     ebp, ebp
+.emb:
+    cmp     ebp, r12d
+    jae     .embd
+    mov     edi, ebp
+    xor     esi, esi
+    call    pf_slot
+    mov     edi, EW_BCAST4                  ; res = 4 copies of the embedding
+    mov     rsi, [m_xfer]
+    xor     edx, edx
+    xor     ecx, ecx
+    ACTP    r8, A_RES
+    mov     r9d, Q_D
+    vxorps  xmm0, xmm0, xmm0
+    call    pk_ew
+    call    pf_room
+    inc     ebp
+    jmp     .emb
+.embd:
+    mov     qword [pf_pend], -1
+    xor     r15d, r15d                      ; layer
+.layer:
+    cmp     r15d, Q_NL
+    jae     .last
+    mov     qword [pf_half], 0
+.half:
+    ; the chunk's two halves [0, h) and [h, n), h = (n + 1) / 2, pipelined:
+    ; the GPU runs (layer, half) while the CPU runs the experts of the step
+    ; before it
+    lea     eax, [r12 + 1]
+    shr     eax, 1
+    xor     ecx, ecx
+    mov     edx, eax
+    cmp     qword [pf_half], 0
+    je      .hr
+    mov     ecx, eax
+    mov     edx, r12d
+.hr:
+    mov     [pf_r0], rcx
+    mov     [pf_r1], rdx
+    cmp     ecx, edx
+    jae     .hnext
+    mov     ebp, ecx                        ; first token of the sub-batch
+.sb:
+    cmp     rbp, [pf_r1]
+    jae     .tokd
+    mov     rax, [pf_r1]
+    sub     eax, ebp
+    mov     ecx, PF_W
+    cmp     eax, ecx
+    cmova   eax, ecx
+    mov     [pf_nb], rax
+    ; stage every token's records of this layer, big GEMVs as markers
+    mov     rax, [m_npk]
+    mov     [pf_cpos], rax
+    mov     qword [m_npk], PF_STG0
+    mov     qword [pf_collect], 1
+    xor     r8d, r8d
+.stg:
+    cmp     r8, [pf_nb]
+    jae     .stgd
+    mov     [pf_j], r8
+    lea     edi, [rbp + r8]
+    mov     esi, r8d
+    call    pf_slot
+    mov     rcx, [pf_j]
+    mov     qword [pf_mknpk], -1
+    mov     dword [pf_nseg + rcx * 4], 1
+    mov     dword [pf_nmk + rcx * 4], 0
+    imul    rdx, rcx, (PF_MAXSEG + 1) * 8
+    lea     rax, [pf_seg]
+    mov     rdi, [m_npk]
+    mov     [rax + rdx], rdi                ; segment 0 starts here
+    test    r15d, r15d
+    jz      .nopost
+    lea     eax, [r15 - 1]
+    cmp     rax, [m_expv]
+    jb      .nopost
+    call    bake_moe_add                    ; finish the previous CPU layer
+    call    pk_hccomb
+.nopost:
+    mov     edi, r15d
+    call    bake_layer
+    cmp     r15, [m_expv]
+    jae     .cpu
+    call    pk_hccomb
+.cpu:
+    mov     rcx, [pf_j]
+    mov     eax, [pf_nseg + rcx * 4]
+    imul    rdx, rcx, (PF_MAXSEG + 1) * 8
+    lea     r8, [pf_seg]
+    add     rdx, r8
+    mov     rdi, [m_npk]
+    mov     [rdx + rax * 8], rdi            ; end of the last segment
+    cmp     rdi, PF_STG0 + PF_STGMAX - 128
+    jae     .stgover
+    lea     r8, [rcx + 1]
+    jmp     .stg
+.stgover:
+    lea     rdi, [msg_pfover]
+    call    kfd_puts
+    mov     eax, SYS_exit_group
+    mov     edi, 6
+    syscall
+.stgd:
+    mov     qword [pf_collect], 0
+    mov     qword [pf_mknpk], -1
+    mov     rax, [pf_cpos]
+    mov     [m_npk], rax
+    call    pf_emit
+    add     rbp, [pf_nb]
+    jmp     .sb
+.tokd:
+    ; this step's combines read the experts of (layer - 1, same half): run them
+    ; first if they are still pending
+    mov     rax, [pf_pend]
+    cmp     rax, -1
+    je      .go
+    lea     ecx, [r15 - 1]
+    cmp     rax, rcx
+    jne     .go
+    mov     rax, [pf_pr0]
+    cmp     rax, [pf_r0]
+    jne     .go
+    call    pf_cpu_pend
+.go:
+%ifdef PF_NOOVL
+    call    pf_cpu_pend
+%endif
+    call    pf_go
+    call    pf_cpu_pend                     ; overlaps the GPU
+    call    pf_join
+    cmp     r15, [m_expv]
+    jb      .hnext
+    mov     [pf_pend], r15
+    mov     rax, [pf_r0]
+    mov     [pf_pr0], rax
+    mov     rax, [pf_r1]
+    mov     [pf_pr1], rax
+.hnext:
+    inc     qword [pf_half]
+    cmp     qword [pf_half], 2
+    jb      .half
+    inc     r15d
+    jmp     .layer
+.last:
+    call    pf_cpu_pend
+    mov     eax, Q_NL - 1
+    cmp     rax, [m_expv]
+    jb      .tail
+    xor     ebp, ebp
+.lpost:
+    cmp     ebp, r12d
+    jae     .tail
+    mov     edi, ebp
+    xor     esi, esi
+    call    pf_slot
+    call    bake_moe_add
+    call    pk_hccomb
+    call    pf_room
+    inc     ebp
+    jmp     .lpost
+.tail:
+    xor     eax, eax
+    test    r14d, r14d
+    jz      .run
+    lea     edi, [r12 - 1]
+    xor     esi, esi
+    call    pf_slot
+    call    bake_tail
+.run:
+    call    pf_flush
+    xor     eax, eax
+    test    r14d, r14d
+    jz      .out
+    lea     eax, [r12 - 1]
+    shl     rax, 12
+    add     rax, [pf_P]
+    mov     eax, [rax + P_RES_I]
+.out:
+    add     rsp, 8
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
     pop     rbx
     ret

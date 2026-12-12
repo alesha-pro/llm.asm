@@ -349,3 +349,5 @@ align 256
 %define VOP2_SUBREV_NC_U32       0x27
 %define VOP3_CMP_LE_U32          0xc3
 %define VOP3_LSHL_OR_B32         0x36f
+%define SOP2_MIN_U32             0x07
+%define VOP3_READLANE_B32        0x360
