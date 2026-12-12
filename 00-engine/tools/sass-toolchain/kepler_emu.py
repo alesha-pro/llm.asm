@@ -99,7 +99,7 @@ class Memory:
             raise EmulatorError(f"{what}: unaligned {size}-byte access at {int(bad):#x}")
         # Addresses below the base wrap to large values and fail the bound.
         off = addrs - np.uint64(self.base)
-        out = off + np.uint64(size) > np.uint64(self.top)
+        out = (off > np.uint64(self.top)) | (off + np.uint64(size) > np.uint64(self.top))
         if out.any():
             raise EmulatorError(f"{what}: {size}-byte access at {int(addrs[out][0]):#x}"
                                 " is outside allocated memory")
