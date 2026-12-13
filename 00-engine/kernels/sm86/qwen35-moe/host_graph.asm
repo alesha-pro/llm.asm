@@ -5921,8 +5921,10 @@ emit_decode_quant:
     ; RDI is the FP32 input and ECX is the number of elements.
     cmp rdi,[decode_q_input]
     jne .quantize
-    ; The length matters only for the two-token MTP verify. At batch 1 the SM120
-    ; inline-Q8 writers set decode_q_input without a length, and already cover it.
+    ; The length matters only for the two-token MTP verify. The SM120 inline-Q8
+    ; writers set decode_q_input without a length: D2's run at batch 1 only, and
+    ; D8's head norm quantizes every batch row, so a stale length there only costs
+    ; a redundant quantize of the same FP32 rows.
     cmp qword [batch],1
     jbe .done
     cmp ecx,[decode_q_len]

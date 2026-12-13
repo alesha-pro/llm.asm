@@ -46,7 +46,13 @@ q4_mtp_hcu:     db 'blk.40.nextn.hc_head_up.weight',0
 %ifndef MTP_K
 %define MTP_K 1
 %endif
+; SM120 runs the block-40 bridge in 512-token chunks on flash prefill (measured);
+; SM86 keeps 64, not measured there.
+%ifdef SASS_SM120
 %define MTP_CHUNK 512
+%else
+%define MTP_CHUNK 64
+%endif
 ; Hyper-connection reads are 8192 wide with few rows, so on SM120 four warps share
 ; a row. Not measured on SM86, which keeps one warp per row.
 %ifdef SASS_SM120
@@ -1547,6 +1553,7 @@ mtp_after_forward:
     jbe .af_fin
     xor ebx,ebx                     ; idx = 0
     lea r14d,[r13d-1]               ; total_pairs = L - 1
+%ifdef SASS_SM120
     ; Flash prefill needs the position and the batch to be multiples of 16, and a full
     ; chunk has 511 pairs. Round up with a placeholder pair: attention is causal, so it
     ; changes no other pair, and the next bridge or draft rewrites its KV position.
@@ -1556,6 +1563,7 @@ mtp_after_forward:
     jnz .af_lp
     mov r14d,r13d
     mov byte [mtp_pad_last],1
+%endif
 .af_lp:
     cmp ebx,r14d
     jae .af_fin
@@ -1565,12 +1573,14 @@ mtp_after_forward:
     jbe .af_n_ok
     mov edx,MTP_CHUNK
 .af_n_ok:
+%ifdef SASS_SM120
     test dword [mtp_pos],15
     jnz .af_n_set
     cmp edx,16
     jb .af_n_set
     and edx,~15                     ; keep the batch on flash prefill, leave the rest
 .af_n_set:
+%endif
     push rdx
     mov rdi,[hc_dim]
     shl rdi,2
