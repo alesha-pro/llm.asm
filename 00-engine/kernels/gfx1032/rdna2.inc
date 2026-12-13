@@ -192,6 +192,8 @@
 %endmacro
 
 ; V_CMP_E64 op, sdst, src0, src1 - VOPC in VOP3 form, result to an SGPR
+; src2 is unused and ignored by the hardware; it is set to inline 0 (0x80) as
+; LLVM 23 does. Older llvm-mc writes 0 there; verify_isa.sh masks the field.
 %macro V_CMP_E64 4
     dd 0xD4000000 | ((%1) << 16) | (%2)
     dd (%3) | ((%4) << 9) | (IK(0) << 18)

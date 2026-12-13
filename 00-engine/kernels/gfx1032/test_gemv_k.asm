@@ -122,6 +122,9 @@ copy_to:
     mov     ecx, 256
     xor     r8d, r8d
     call    kfd_dispatch
+    mov     ebx, 12
+    test    rax, rax
+    js      die
     mov     edi, 10000
     call    kfd_wait
     mov     ebx, 12
@@ -411,6 +414,9 @@ run:
     mov     ecx, 256
     xor     r8d, r8d
     call    kfd_dispatch
+    mov     ebx, 20
+    test    rax, rax
+    js      die
     mov     edi, 10000
     call    kfd_wait
     mov     ebx, 20

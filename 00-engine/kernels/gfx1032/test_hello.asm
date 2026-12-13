@@ -259,11 +259,15 @@ alloc_or_die:
     call    kfd_puts
     jmp     fail_exit
 
+; rax = kfd_dispatch's result: on error nothing was queued, so do not wait
 wait_or_die:
+    test    rax, rax
+    js      .tmo
     mov     edi, 2000
     call    kfd_wait
     test    rax, rax
     jns     .ok
+.tmo:
     lea     rdi, [msg_tmo]
     call    kfd_puts
     mov     rax, [g_kfd + KFD_PTRS]

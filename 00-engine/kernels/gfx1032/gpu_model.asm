@@ -181,8 +181,12 @@ stage_copy:
     mov     ecx, 256
     xor     r8d, r8d
     call    kfd_dispatch
+    test    rax, rax
+    js      .out
     mov     edi, 10000
     jmp     kfd_wait
+.out:
+    ret
 
 ; upload_q8(rdi = dst SoA base, rsi = N rows in dst, rdx = first dst row, rcx = gt view)
 ; Splits GGUF {f16 d, i8 q[32]} rows into the q region (dst + r*K) and the

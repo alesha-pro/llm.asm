@@ -178,6 +178,25 @@ jobs:
           PTXAS_SM37: ${{ runner.temp }}/cuda114/ptxas
         run: python3 -B -m unittest -v test_kepler_emu
 
+  # Build the RX 6600 (gfx1032) amdkfd engine and its test programs, and check
+  # every hand-encoded RDNA2 kernel byte for byte against llvm-mc. No GPU needed:
+  # nothing here opens /dev/kfd.
+  engine-gfx1032:
+    name: 00-engine gfx1032 (RX 6600) build and llvm-mc ISA check
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends nasm binutils llvm python3
+          llvm-mc --version
+      - name: Build the gfx1032 engine and test programs
+        run: make -C 00-engine/kernels/gfx1032
+      - name: Check the RDNA2 kernel encodings against llvm-mc
+        run: make -C 00-engine/kernels/gfx1032 verify-isa
+
   # Fuzz the untrusted on-wire parsers (HTTP headers, chat JSON, DHCP options, and the 02 network
   # stack's frames and DHCP messages) with a
   # guard-page oracle: replay the committed corpus, then a short bounded libFuzzer run.

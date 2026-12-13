@@ -120,6 +120,9 @@ bench:
     mov     ecx, 256
     xor     r8d, r8d
     call    kfd_dispatch
+    mov     ebx, 6
+    test    rax, rax
+    js      fail
     mov     edi, 5000
     call    kfd_wait
     mov     ebx, 6

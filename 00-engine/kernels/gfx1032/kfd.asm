@@ -695,10 +695,15 @@ kfd_alloc:
 ; -------------------------------------------------------------- dispatch ---
 ; kfd_dispatch(rdi = kd VA, rsi = kernarg VA, edx = grid_x, ecx = wg_x, r8d = LDS)
 ; Completion: amd_signal_t at g_kfd.SIGNAL counts down to 0.
+; -> rax = 0, or -EAGAIN if the ring stayed full. On error nothing was
+; enqueued and the signal was not armed, so the caller must not kfd_wait:
+; the signal still holds 0 from the last dispatch and the wait would succeed.
 kfd_dispatch:
     mov     r9d, KQ_SIGNAL | KQ_SYSTEM
     call    kfd_enqueue
-    jmp     kfd_submit
+    test    rax, rax
+    jz      kfd_submit
+    ret
 
 ; kfd_enqueue(rdi = kernel descriptor VA, rsi = kernarg VA, edx = grid_x,
 ;             ecx = workgroup_x, r8d = LDS bytes, r9d = KQ_* flags)
