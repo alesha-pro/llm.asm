@@ -28,6 +28,52 @@ one transcript line per case. Transcripts: build/qemu/<case>.log.
                         then the S7 unload; a failed alloc (24) or a missing
                         control reply (25) still frees the client and unloads,
                         and resets at the M1-failed code (180 with base 0)
+  s9, s9-fault-26..36  SIM plain S9 (M2 inside M1): arena + MMU v3 tables, golden
+                        and user GR channels, objects, promotes, TSG schedule,
+                        tokens; the sim runs each W12 doorbell's GPFIFO through
+                        those tables, host semaphores, the QMD v05 launch (read at
+                        clcec0qmd.h positions) and the copy; hello 256/256 and
+                        copy 256/256. GRCTX refused (26), doorbell ignored (27,
+                        semaphore timeout) and a wrong thread result (28) each
+                        stop M2, free the client and the arena, unload, and reset
+                        at the M1-or-M2-failed code (180). The default sim
+                        refuses sysmem instance blocks (S9 HW RESULT), so the
+                        golden and user channels land on their FB shape (2);
+                        29 takes sysmem too (shape 1 throughout, PASS); 30
+                        refuses golden shapes 4 and 3 (step 05, 0x1F).
+                        S9c: W13 after B9 puts BAR1 back to physical, and the
+                        console runs live from the BAR1 block line on (every
+                        replay and final line shows live too); REPLAY START is
+                        the last line before the first page; 31 ignores W13, so
+                        nothing shows until REPLAY START (PASS).
+                        S9d: GR ctx buffers on the FB slab (VID PTEs, physAttr
+                        VIDMEM), page walk again after RESERVED_PDES and the
+                        golden promote. S9e: the S9 client is internal
+                        (C1E00004). 32: GSP takes the golden CEC0 alloc and
+                        never answers again (S9c on HW): S9f read-only dumps at
+                        3 s and at 10 s (MMU fault registers, logs), free and
+                        unload time out (140). 33: VIDMEM
+                        promote refused, RTV CB absent: promote again in
+                        sysmem, PASS. S9l: page tables in the FB slab, written
+                        through BAR1 (fb_page) and read back; the sim GPU walks
+                        that FB copy. 31 (BAR1 never physical) now stops M2 at
+                        step 02, as do 34 (WPR2 over the table window) and 35
+                        (a BAR1 write lost: read-back differs)
+                        S9m: 36 = S9l on HW: the golden CAB5 alloc draws
+                        MMU_FAULT_QUEUED, OS_ERROR_LOG (FECS UCODE Fatal Error),
+                        RECOVERY_ACTION, RC_TRIGGERED: M2 stops at step 08 with
+                        the read-only event dump; the free decodes the payloads.
+                        S9n: no golden CAB5 (CPU-RM's one GR object), so 36
+                        fires at the copy channel's CAB5 and M2 stops at step 18
+                        S9o: golden object 3D CE97 and CPU-RM's 3D promote set
+                        (adds GFXP pool and control block)
+                        S9p: the table check also runs after the golden object
+                        S9q: a client shadow fault buffer is registered after
+                        step 02 (a multi-slot control); 36 also writes one
+                        fault packet, shown on event 1005; unregistered before
+                        the client free
+                        S9r: the shadow buffer takes the arena's last 2 MB
+                        (arena 0x800000 -> 0xA00000 in the sim)
   probe-*               SIM S6 BMB_PROBE=1: no console output from the B8 marker
                         to the exit screen and after it, no BAR0 access while
                         silent, and the guest reset at the outcome's time after
@@ -200,8 +246,164 @@ M1_PASS = M1_START + ["alloc class 2080 handle C1000003", "control 20800110",
                       "engine type 13 runlist 04 NVDEC0", "engine type 01 runlist 01 GR0", "engine type 09 runlist 02 CE0",
                       " runlist GR0 00000001 COPY0 00000002", "alloc class 90F1 handle C1000004", "client freed.",
                       "M1 ok: client, device, subdevice, VAS allocated; name and arch read back; client freed."]
+# S9e: the S9 client is an internal one (C1E00004); S8 keeps C1000001.
+M1_PASS9 = [l.replace("handle C1000001", "handle C1E00004") for l in M1_PASS]
 M1_NEVER = ["SIM: unload with RM objects still allocated.", "SIM: RPC function not modelled"]
 M1_FAIL_OUT = "M1 failed; unload ok, GSP halted, bus master off"
+LOG_KEY9 = [LOG_KEY[0].replace("S7 RAM log", "S9 RAM log")] + LOG_KEY[1:5] + [
+    "  180 M1 or M2 failed (unload ok; M2 PASS shows as 100)",
+    "  200-340 watchdog: stuck in the replay (T + 160). Codes 20 s apart:"]
+# S9t gr_regs: GR interrupt state, reads only (the sim reads them as 0); S9u adds GPC 6..10 at
+# stride 0x10000 and three earlier blocks (M2 start, after the golden channel, after the promote).
+GR_ZERO = ["GR 400100 400108 400118 FECS 409C18 4096E4:" + " 00000000" * 5,
+           "FECS mailbox 409800..83C:" + " 00000000" * 16,
+           "GPC0..10 exception 2C90:" + " 00000000" * 11, "GPC0..10 2C98:" + " 00000000" * 11,
+           "GPC6..10 at stride 10000, 2C90 2C98 pairs:" + " 00000000" * 10]
+M2_START = ["M2 channels and the SM120 hello kernel", "GR state at M2 start, before any M2 RPC (reads only):"] + GR_ZERO + [
+    "control 20800A32 handle C1000003"]
+# S9d: ctx buffers on the FB slab (VID PTEs); the walk reruns after RESERVED_PDES and after the promote.
+WALK_OK = "page walk ok: every fixed page and buffer edge maps as built."
+# S9l: page tables in the FB slab at +0x100000 through BAR1 (fb_page), read back; the sim GSP puts its
+# server-reserved PDE in our empty PD1[128] at RESERVED_PDES, and every later check shows it.
+# S9s: the server range moves to 4 GB (PD1[8] -> its own PD0 at A_RPD0 0x5000, page tables from 0x6000) and
+# RESERVED_PDES hands over PD4..PD0 with a 2 MB page size (CPU-RM 610); the sim GSP fills the first PD0 entry.
+FB_SLAB = "FB slab (CPU writes only its page tables) 0000000010000000"
+VRAM_OK = "page tables in FB 0000000010100000 bytes 0000B000, written through BAR1 and read back."
+GSP_FILL = "FB table qword 00005008 filled by GSP 00000007BFE00012"
+VRAM_REFUSED = "M2: BAR1 page refused or failed at FB 0000000010100000"
+# S9q: client shadow fault buffer registered after step 02 (sim GMMU info as HW: 0x1E12C0, no metadata).
+SFB_REG = ["control 20800A59 handle C1000003", "shadow fault buffer bytes 001E12C0 metadata 00000000",
+           "control 20800A9D handle C1000003",
+           "shadow fault buffer registered (non-replayable): 1005 packets will show."]
+M2_PRE = [
+    "ctx buf 00 at 00200000 size 00043000", "ctx buf 04 at 00400000 size 00200000", "arena bytes 00A00000",
+    FB_SLAB, VRAM_OK, WALK_OK] + SFB_REG + [
+    "alloc class 90F1 handle C1000005", "control 90F10106 handle C1000005", GSP_FILL, WALK_OK]
+M2_STEP02 = lambda line: (M2_START + ["arena bytes 00A00000", FB_SLAB, line, "M2 FAIL at step 02"] + M2_END
+                          + ["arena freed."])
+# Default sim (S9 HW RESULT 22:51:15Z): sysmem instance blocks refused with rpc_result 0x1F, FB accepted.
+M2_REFUSED = "event 0067 len 000001B8 result 0000001F"
+# S9k: golden shape 4 (sysmem, flags 0) first, then 3 (FB slab). The default sim refuses sysmem
+# instance blocks (as HW did shape 1), so 4 is refused and 3 kept; fault 29 accepts sysmem, so 4 is kept.
+M2_GOLD_FB = ["golden channel shape 4", "alloc class C96F handle C1000006", M2_REFUSED,
+              "golden channel shape 3", "alloc class C96F handle C1000006", "golden channel accepted, shape 3"]
+M2_GOLD_SYS = ["golden channel shape 4", "alloc class C96F handle C1000006", "golden channel accepted, shape 4"]
+M2_USER_FB = [["user channel shape 1", f"alloc class C96F handle {h}", M2_REFUSED, "user channel shape 2",
+               f"alloc class C96F handle {h}"] for h in ("C100000C", "C100000E")]
+M2_USER_SYS = [["user channel shape 1", f"alloc class C96F handle {h}"] for h in ("C100000C", "C100000E")]
+def m2_rm(gold, user):
+    return M2_START + M2_PRE + gold + ["GR state after the golden channel, before the promote:"] + GR_ZERO + [
+        "control 2080012B handle C1000003", WALK_OK, "GR state after the promote, before CE97:"] + GR_ZERO + [
+        "alloc class CE97 handle C1000007", GSP_FILL, WALK_OK,
+        "alloc class 90F1 handle C1000009", "set page directory (RPC 0036)", "event 0036 len 00000050 result 00000000",
+        "alloc class A06C handle C100000A", "alloc class 9067 handle C100000B"] + user[0] + [
+        "alloc class CEC0 handle C100000D"] + user[1] + [
+        "alloc class CAB5 handle C100000F", "control A06C0101 handle C100000A",
+        "control C36F0108 handle C100000C", "control C36F0108 handle C100000E",
+        "token compute 40010021 copy 40010022", "compute SET_OBJECT + semaphore"]
+M2_RM = m2_rm(M2_GOLD_FB, M2_USER_FB)
+M2_SIM_BAD = ["SIM: page directory root", "SIM: W12 doorbell", "SIM: GPU access", "SIM: pushbuffer header",
+              "SIM: method not modelled", "SIM: QMD refused", "arena kept"]
+M2_FAIL_OUT = "M1 or M2 failed; unload ok, GSP halted, bus master off"
+M2_END = ["client freed.", "M1 ok: client, device, subdevice, VAS allocated; name and arch read back; client freed."]
+M2_FINAL = ["M1 PASS (RM objects, readback, free). runlist GR0 00000001 COPY0 00000002"]
+# S9c W13: BAR1 bound virtual at INIT_DONE (sim 7FFE0200), back to physical after B9 and again at x1.
+S9_LIVE = "BAR1 block 7FFE0200 -> 00000000 physical: console live from here; the RAM log replays after unload."
+S9_EXIT = "BAR1 block 00000000 -> 00000000 physical at exit."
+S9_DARK = ("s9-fault-31",)
+def gold(n):
+    return f"M2 golden channel shape kept (0: none) {n}"
+X2 = ["X2: GSP halted, bus master off; freeing buffers."]
+# S9f stuck dumps: the MMU's latched fault registers and fault buffers 0/1 (the sim reads them as 0).
+ST_MMU = "MMU fault addr lo hi inst lo hi info status; buf0 lo hi get put size; buf1 lo hi get put size:"
+ST_MMU_ZERO = " 00000000" * 16
+ST_FL = "Falcon regs at offsets 100 700 604 380 384 390 144:"
+ST_FL_ZERO = "%s:" + " 00000000" * 7
+GR_GOLD = ["GR state after the golden object (reads only):"] + GR_ZERO + ["GR state 200 ms later:"]
+GR_DUMP = ["GR state in this dump (reads only):"] + GR_ZERO
+log_cases += [
+    ("s9", "", "unload ok, GSP halted, bus master off", 100,
+     M1_PASS9[:-2] + M2_RM + GR_GOLD + ["copy SET_OBJECT + semaphore", "launch hello kernel (QMD v05, 256 threads)",
+                             "out[0] 00001000 out[255] 000012FD 256/256 ok", "copy engine out -> out2 + semaphore",
+                             "M2 ok: compute and copy channels, semaphores seen, hello kernel 256/256, copy 256/256."]
+     + M2_END + ["arena freed."],
+     M2_FINAL + [gold(3), "M2 PASS (channels, semaphores, SM120 hello 256/256, copy 256/256)."] + B10_OK + B12
+     + [S9_EXIT] + X2,
+     M1_NEVER + M2_SIM_BAD + ["M2 FAIL", "M1 FAIL", "NOT physical", "golden channel shape 1", "golden channel shape 2"]),
+    ("s9-fault-26", "-DBMB_FAULT=26", M2_FAIL_OUT, 180,
+     M2_START + [" status 00000056", "M2 FAIL at step 01"] + M2_END,
+     M2_FINAL + [gold(0), "M2 FAIL step 01 status 00000056"] + B10_OK + B12 + [S9_EXIT] + X2,
+     M1_NEVER + M2_SIM_BAD + ["M2 ok", "ctx buf", "alloc class 90F1 handle C1000005"]),
+    ("s9-fault-27", "-DBMB_FAULT=27", M2_FAIL_OUT, 180,
+     M2_RM + ["semaphore at 0011A000 holds 0000000000000000 want 0000000000000001", "status queue for 1 s:",
+              "M2 FAIL at step 22"] + M2_END + ["arena freed."],
+     M2_FINAL + [gold(3), "M2 FAIL step 22 status 00000000"] + B10_OK + B12 + [S9_EXIT] + X2,
+     M1_NEVER + M2_SIM_BAD + ["M2 ok", "copy SET_OBJECT"]),
+    ("s9-fault-28", "-DBMB_FAULT=28", M2_FAIL_OUT, 180,
+     M2_RM + ["launch hello kernel (QMD v05, 256 threads)", "mismatch tid 004D got 000010E8 want 000010E7",
+              "M2 FAIL at step 25"] + M2_END + ["arena freed."],
+     M2_FINAL + [gold(3), "M2 FAIL step 25 status 00000000"] + B10_OK + B12 + [S9_EXIT] + X2,
+     M1_NEVER + M2_SIM_BAD + ["M2 ok", "copy engine out"]),
+    ("s9-fault-29", "-DBMB_FAULT=29", "unload ok, GSP halted, bus master off", 100,
+     M1_PASS9[:-2] + m2_rm(M2_GOLD_SYS, M2_USER_SYS) + ["out[0] 00001000 out[255] 000012FD 256/256 ok",
+     "M2 ok: compute and copy channels, semaphores seen, hello kernel 256/256, copy 256/256."] + M2_END
+     + ["arena freed."],
+     M2_FINAL + [gold(4), "M2 PASS (channels, semaphores, SM120 hello 256/256, copy 256/256)."] + B10_OK + B12
+     + [S9_EXIT] + X2,
+     M1_NEVER + M2_SIM_BAD + ["M2 FAIL", "M1 FAIL", "result 0000001F", "shape 2"]),
+    ("s9-fault-30", "-DBMB_FAULT=30", M2_FAIL_OUT, 180,
+     M2_START + M2_PRE + [x for n in "43" for x in (f"golden channel shape {n}", "alloc class C96F handle C1000006",
+                                                   M2_REFUSED)] + ["M2 FAIL at step 05"] + M2_END
+     + ["arena freed."],
+     M2_FINAL + [gold(0), "M2 FAIL step 05 status 0000001F"] + B10_OK + B12 + [S9_EXIT] + X2,
+     M1_NEVER + M2_SIM_BAD + ["M2 ok", "golden channel accepted", "control 2080012B", "shape 5",
+                              "GR state after the golden channel"]),
+    ("s9-fault-31", "-DBMB_FAULT=31", M2_FAIL_OUT, 180,
+     ["BAR1 block 7FFE0200 -> 7FFE0200 NOT physical: console stays dark."] + M2_STEP02(VRAM_REFUSED),
+     M2_FINAL + [gold(0), "M2 FAIL step 02 status 00000000", "BAR1 block 7FFE0000 -> 7FFE0000 physical at exit."]
+     + B10_OK + B12 + X2,
+     M1_NEVER + M2_SIM_BAD + ["M2 ok", "page tables in FB", "console live"]),
+    ("s9-fault-34", "-DBMB_FAULT=34", M2_FAIL_OUT, 180, M2_STEP02(VRAM_REFUSED),
+     M2_FINAL + [gold(0), "M2 FAIL step 02 status 00000000"] + B10_OK + B12 + [S9_EXIT] + X2,
+     M1_NEVER + M2_SIM_BAD + ["M2 ok", "page tables in FB"]),
+    ("s9-fault-35", "-DBMB_FAULT=35", M2_FAIL_OUT, 180,
+     M2_STEP02("M2: FB page table differs at 00000000 FB 0000000000000000 host 0000000010101012"),
+     M2_FINAL + [gold(0), "M2 FAIL step 02 status 00000000"] + B10_OK + B12 + [S9_EXIT] + X2,
+     M1_NEVER + M2_SIM_BAD + ["M2 ok", "page tables in FB"]),
+    ("s9-fault-36", "-DBMB_FAULT=36", M2_FAIL_OUT, 180,
+     ["alloc class CE97 handle C1000007", "alloc class 90F1 handle C1000009", "alloc class CAB5 handle C100000F",
+      "event 1005 len 00000020 result 00000000  shadow fault queue get 00000000 put 00000001",
+      "  MMU fault packet: 00101000 00000000 00200000 00000010 11223344 00000055 00000040 80002002",
+      "event 1006 len 0000005B result 00000000 Xid 00000045 prev 00000000 runlist 00000001 chid 00000003",
+      " errString: Graphics FECS Exception: UCODE Fatal Error",
+      "GSP error event during M2: reads only from here (RISC-V state, MMU fault, queues, LIBOS logs).",
+      ST_MMU, ST_MMU_ZERO] + GR_GOLD + GR_DUMP + ["GSP stuck: end of state dump.", "M2 FAIL at step 18",
+      "control 20800A9E handle C1000003", "event 1022 len 00000028 result 00000000 type 00000001 value 00",
+      "event 1004 len 00000050 result 00000000 eng 00000001 chid 00000003 gfid 00000000 level 00000001"
+      " Xid 00000045 scope 00000000",
+      "  RC MMU fault address 00000010_00200000 type 00000002 journal bytes 00000000"] + M2_END + ["arena freed."],
+     M2_FINAL + [gold(3), "M2 FAIL step 18 status 00000000"] + B10_OK + B12 + [S9_EXIT] + X2,
+     M1_NEVER + M2_SIM_BAD + ["M2 ok", "GSP slow", "handle C1000008"]),
+    ("s9-fault-32", "-DBMB_FAULT=32", "no unload reply in 10 s", 140,
+     ["alloc class CE97 handle C1000007",
+      "GSP slow (no reply in 3 s): reads only from here (RISC-V state, MMU fault, queues, LIBOS logs).",
+      "RISC-V PC x4 (250 ms): 0135A7C4 0135A7C4 0135A7C4 0135A7C4",
+      "RISC-V PRIV_ERR stat 00000000 info 00000000 addr 00000000 00000000 HUB_ERR stat 00000000",
+      ST_MMU, ST_MMU_ZERO, ST_FL, ST_FL_ZERO % "FECS  409000", ST_FL_ZERO % "GPCCS 41A000",
+      ST_FL_ZERO % "SEC2  840000"] + GR_DUMP + ["GSP stuck: end of state dump.", "M1: no reply in 10 s, function 0067",
+      "GSP stuck: reads only from here (RISC-V state, queues, LIBOS logs).", ST_MMU, ST_MMU_ZERO,
+      "GSP stuck: end of state dump.", "M2 FAIL at step 07", "M1: no reply in 10 s, function 000A"],
+     ["M2 FAIL step 07 status 00000000", "RISC-V CPUCTL 00000080 not halted after 4 s", "X1: unload did not complete."],
+     M1_NEVER + ["M2 ok", "alloc class 90F1 handle C1000009"]),
+    ("s9-fault-33", "-DBMB_FAULT=33", "unload ok, GSP halted, bus master off", 100,
+     M2_START + M2_PRE + M2_GOLD_FB + ["control 2080012B handle C1000003",
+     "GSP refused the FB context buffers; promote again with them in sysmem.", "control 2080012B handle C1000003",
+     WALK_OK, "GR state after the promote, before CE97:"] + GR_ZERO + [
+     "alloc class CE97 handle C1000007", "alloc class 90F1 handle C1000009",
+     "M2 ok: compute and copy channels, semaphores seen, hello kernel 256/256, copy 256/256."] + M2_END,
+     M2_FINAL + [gold(3), "M2 PASS (channels, semaphores, SM120 hello 256/256, copy 256/256)."] + B10_OK + B12 + X2,
+     M1_NEVER + M2_SIM_BAD + ["M2 FAIL", "M1 FAIL"]),
+]
 log_cases += [
     ("s8", "", "unload ok, GSP halted, bus master off", 100, M1_PASS,
      ["M1 PASS (RM objects, readback, free). runlist GR0 00000001 COPY0 00000002"] + B10_OK + B12 +
@@ -221,8 +423,9 @@ log_cases += [
 LOG_NEVER = ["Exit X1", "Exit X2", "ResetSystem(EfiResetCold)", "Holding for capture", "Returning EFI_SUCCESS",
              "hold 2 s each"]
 for name, defs, _, reset_s, *_ in log_cases:
-    tag = "-sim" if name in ("s7", "s8") else f"-sim-log-{name}"
-    cases.append((name, 8 if name.startswith("s8") else 7, tag, f"{SIM7} {defs}".strip(), "bmb.iso",
+    tag = "-sim" if name in ("s7", "s8", "s9") else f"-sim-log-{name}"
+    cases.append((name, 9 if name.startswith("s9") else 8 if name.startswith("s8") else 7, tag,
+                  f"{SIM7} {defs}".strip(), "bmb.iso",
                   ["--edu", "--leds", "--mark", LOG_MARK, "--timeout", str(reset_s + 60)], "log", ""))
 # BMB_PROBE=1 cases: (name, BMB_FAULT, exit screen outcome or None, reset s after the marker, buffer lines).
 PROBE_MARK = "B8 PROBE: console silent from here to the cold reset."
@@ -369,7 +572,8 @@ def log_check(name, raw, qout):
     _, defs, outcome, reset_s, replay, final, never = next(c for c in log_cases if c[0] == name)
     bad = []
     text = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "\n", raw).replace("\r", "")
-    bad += [f"key line missing: {k!r}" for k in (LOG_KEY8 if name.startswith("s8") else LOG_KEY) if text.count(k) != 2]
+    key = LOG_KEY9 if name.startswith("s9") else LOG_KEY8 if name.startswith("s8") else LOG_KEY
+    bad += [f"key line missing: {k!r}" for k in key if text.count(k) != 2]
     i = raw.find(LOG_MARK)
     if i < 0:
         return bad + ["no B8 LOG marker"]
@@ -379,6 +583,21 @@ def log_check(name, raw, qout):
     silent = after if outcome is None else after[:cls]
     if outcome is not None and cls < 0:
         bad.append("no replay")
+    live = ""
+    if name.startswith("s9"):
+        # S9c: once W13 reads back physical, the console runs live next to the RAM log, starting with
+        # the BAR1 block line (nothing before it). REPLAY START is the last line before the first page.
+        sl = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "\n", silent).replace("\r", "")
+        r = re.search(r"REPLAY START: RAM log from B8, (\d+) pages; reset at B8\+(\d+) s\n\s*$", sl)
+        if not r or int(r[2]) != reset_s:
+            bad.append(f"REPLAY START line {r[0] if r else None!r}, want reset at B8+{reset_s}")
+        live = sl[:r.start()] if r else sl
+        silent = ""
+        if name in S9_DARK:
+            if live.strip():
+                bad.append(f"console output with BAR1 still virtual: {live[:120]!r}")
+        elif not live.lstrip().startswith(S9_LIVE):
+            bad.append(f"live console does not start with the BAR1 block line: {live.lstrip()[:120]!r}")
     if silent.strip():
         bad.append(f"console output between the marker and the replay: {silent[:120]!r}")
     m = re.search(r"mark->end ([0-9.]+) s", qout)
@@ -413,9 +632,30 @@ def log_check(name, raw, qout):
     if not trace_line(fin):
         bad.append("no BAR0 trace line on the final screen")
     bad += [f"replay missing {l!r}" for l in replay if l not in play and l not in before]
+    if name.startswith("s9") and name not in S9_DARK:
+        bad += [f"live console missing {l!r}" for l in replay + final if l not in live]
     bad += [f"final screen missing {l!r}" for l in final if l not in fin]
     bad += [f"replay missing final line {l!r}" for l in final if l not in play]
     bad += [f"after the marker: {l!r}" for l in never if l in shown]
+    if name == "s9-fault-32":
+        # S9g: the 3 s snapshot prints LOGRM from the put saved at the CEC0 send (sim: three records per
+        # RPC, then at CEC0 3 records and 250 dump records), 10 pages; the 10 s dump the newest page.
+        g = play.find("GSP slow (no reply in 3 s)")
+        e = play.find("GSP stuck: end of state dump.", g)
+        snap, late = play[g:e], play[e + 1:]
+        rm = snap[snap.find("LOGRM"):]
+        # S9h: printed from one page (20 lines) before the mark: 20 older records, the CEC0 RPC's own 3,
+        # then its 3 + 250; the oldest of the 3 records per earlier RPC are cut.
+        if "0302000000A11CE0" not in rm or "0302000000D0D0D0" not in rm or rm.count("03020000000BEF00") != 23 \
+                or "03020000000BEF00" not in rm.split("\n")[1] \
+                or not re.search(r"LOGRM put [0-9A-F_]+, .*, oldest \d+ lines cut", rm):
+            bad.append("3 s LOGRM not printed from the saved put")
+        if rm.count("0302000000D0D0D0") >= 250:
+            bad.append("3 s LOGRM not cut at its page budget")
+        late = late[:late.find("GSP stuck: end of state dump.")]
+        lrm = late[late.find("LOGRM put"):]
+        if "0302000000D0D0D0" not in lrm or "0302000000A11CE0" in lrm:
+            bad.append("10 s LOGRM not the newest page")
     if name == "log-overflow" and f:
         # Head kept (first replay page as in fault-17), drop counted, kept + dropped = fault-17's bytes.
         full = Path(f"build/qemu/{fw}-fault-17.log")

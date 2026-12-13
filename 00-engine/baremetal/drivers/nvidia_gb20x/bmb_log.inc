@@ -273,6 +273,18 @@ log_exit:
     jmp .count
 .paged:
     mov [lg_pages],r12d
+%if BMB_STEP >= 9
+    ; S9c: a marker 3 s before the first page (counted into lg_rem).
+    say k_lg_rstart
+    mov eax,[lg_pages]
+    call print_dec
+    say k_lg_rstart_b
+    mov eax,[lg_code_s]
+    call print_dec
+    say k_lg_s_nl
+    mov edi,3000
+    call log_wait
+%endif
     ; Replay: page r14 of lg_pages from offset r13.
     xor r13d,r13d
     xor r14d,r14d
@@ -444,7 +456,9 @@ k_lg_key:
     db '  ',LS_OT,' other failure in B8            ',LS_OK,' unload ok, GSP halted, BM off',10
     db '  ',LS_UNZ,' unload reply result nonzero    ',LS_UTO,' no unload reply in 10 s',10
     db '  ',LS_PO,' other failure after INIT_DONE  ',LS_WD,' watchdog: stuck before replay',10
-%if BMB_STEP >= 8
+%if BMB_STEP >= 9
+    db '  ',LS_MF,' M1 or M2 failed (unload ok; M2 PASS shows as ',LS_OK,')',10
+%elif BMB_STEP >= 8
     db '  ',LS_MF,' M1 RM objects failed (unload ok; M1 PASS shows as ',LS_OK,')',10
 %endif
     db '  ',LS_HLO,'-',LS_HHI,' watchdog: stuck in the replay (T + 160). Codes 20 s apart:',10
@@ -454,6 +468,10 @@ k_lg_ff: db 12,0
 k_lg_cut: db 10,'RAM log full before B10: ',0
 k_lg_cut_b: db ' B dropped.',10,0
 k_lg_page: db 'RAM log from B8, page ',0
+%if BMB_STEP >= 9
+k_lg_rstart: db 'REPLAY START: RAM log from B8, ',0
+k_lg_rstart_b: db ' pages; reset at B8+',0
+%endif
 k_lg_reset_at: db '; reset at B8+',0
 k_lg_s_nl: db ' s',10,0
 k_lg_next: db 'Any key: next page; else in ',0
@@ -466,7 +484,9 @@ k_lg_unload_ok: db 'unload ok, GSP halted, bus master off',0
 k_lg_unload_nz: db 'unload reply result nonzero',0
 k_lg_unload_to: db 'no unload reply in 10 s',0
 k_lg_post_other: db 'other failure after GSP_INIT_DONE 0',0
-%if BMB_STEP >= 8
+%if BMB_STEP >= 9
+k_lg_m_fail: db 'M1 or M2 failed; unload ok, GSP halted, bus master off',0
+%elif BMB_STEP >= 8
 k_lg_m_fail: db 'M1 failed; unload ok, GSP halted, bus master off',0
 %endif
 k_lg_wait: db '; wait ',0

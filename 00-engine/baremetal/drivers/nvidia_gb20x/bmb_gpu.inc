@@ -46,6 +46,10 @@ gpu_wr32:
     jnz .hit
     test byte [rbx+8],ALLOW_FLUSH_HI|ALLOW_FLUSH_LO
     jnz .flush
+%if BMB_STEP >= 9
+    test byte [rbx+8],ALLOW_TOKEN
+    jnz .token
+%endif
     cmp [rbx+4],esi
     je .hit
     jmp .next
@@ -66,6 +70,17 @@ gpu_wr32:
 .flush_cmp:
     cmp eax,esi
     je .hit
+%if BMB_STEP >= 9
+    jmp .next
+.token:
+    ; Only a token GSP returned for one of the two M2 channels (bmb_m2.inc).
+    test esi,esi
+    jz .next
+    cmp esi,[m2_tok_c]
+    je .hit
+    cmp esi,[m2_tok_e]
+    je .hit
+%endif
 .next:
     add rbx,ALLOW_ENTRY
     jmp .scan

@@ -20,7 +20,7 @@ ISO_OUT ?= build/llm-asm-$(TARGET).iso
 NVIDIA ?= build/open-gpu-kernel-modules-610.43.02
 NVPROBE := build/nvprobe
 
-.PHONY: all qwen35-efi iso media boot verify test-net clean fuzz fuzz-replay nvprobe nvprobe-audit bmnet bmnet-test netprobe netprobe-test bmload test-bmload bmload-test bmb-media bmb-blobs-test bmb bmb-audit bmb-audit-all bmb-sim-m1
+.PHONY: all qwen35-efi iso media boot verify test-net clean fuzz fuzz-replay nvprobe nvprobe-audit bmnet bmnet-test netprobe netprobe-test bmload test-bmload bmload-test bmb-media bmb-blobs-test bmb bmb-audit bmb-audit-all bmb-sim-m1 bmb-sim-m2
 
 all: build/BOOTX64.EFI build/libgpu.so
 
@@ -265,7 +265,7 @@ BMB_AUDIT_FLAGS := --probe
 endif
 BMB_OUT := build/bmb-$(BMB_FW)-s$(BMB_STEP)$(BMB_PROBE_TAG)$(BMB_TAG)
 BMB_SRC := drivers/nvidia_gb20x/bmb.asm $(wildcard drivers/nvidia_gb20x/*.inc) efi_header.inc \
-	drivers/nvidia_ga10x/r610_rpc.asm drivers/nvidia_ga10x/radix3.asm drivers/nvidia_ga10x/r610_structs.inc
+	drivers/nvidia_ga10x/r610_rpc.asm drivers/nvidia_ga10x/radix3.asm drivers/nvidia_ga10x/r610_structs.inc ../kernels/sm86/dense/hello_kernel.inc ../kernels/sm86/dense/nvrm_consts.inc ../kernels/sm86/dense/sass_sm86.inc ../kernels/sm86/dense/qmd_v5_table.inc
 
 bmb: $(BMB_OUT)/bmb.iso $(BMB_OUT)/bmb.img
 
@@ -277,7 +277,7 @@ $(BMB_OUT)/nasm.flags: $(BMB_OUT)/nasm.flags.force
 
 $(BMB_OUT)/BOOTX64.EFI: $(BMB_SRC) $(BMB_PINS_DIR)/bmb-pins.inc $(BMB_OUT)/nasm.flags
 	mkdir -p $(@D)
-	nasm -Werror -I$(BMB_PINS_DIR)/ -DBMB_STEP=$(BMB_STEP) -DBMB_FW=$(BMB_FW) $(BMB_PROBE_DEF) $(BMB_DEFS) -f bin $< -o $@
+	nasm -Werror -I$(BMB_PINS_DIR)/ -I../kernels/sm86/dense/ -DBMB_STEP=$(BMB_STEP) -DBMB_FW=$(BMB_FW) $(BMB_PROBE_DEF) $(BMB_DEFS) -f bin $< -o $@
 
 $(BMB_OUT)/optical/esp.img: $(BMB_OUT)/BOOTX64.EFI $(BMB_MEDIA)/stamp
 	mkdir -p $(@D)
@@ -302,7 +302,7 @@ bmb-audit: $(BMB_OUT)/BOOTX64.EFI
 
 # Build and binary-audit every BM-B M1 hardware step (no firmware blobs needed)
 bmb-audit-all:
-	@set -e; for s in 2 3 4 6 7 8; do \
+	@set -e; for s in 2 3 4 6 7 8 9; do \
 		$(MAKE) build/bmb-$(BMB_FW)-s$$s/BOOTX64.EFI BMB_STEP=$$s BMB_FW=$(BMB_FW); \
 		python3 tests/bmb_audit.py $$s build/bmb-$(BMB_FW)-s$$s/BOOTX64.EFI --fw $(BMB_FW); \
 	done
@@ -313,6 +313,10 @@ bmb-audit-all:
 BMB_SIM_JOBS ?= 4
 bmb-sim-m1: build/bmb-media-sim/stamp build/bmb-fw-sim/bmb-pins.inc
 	python3 tests/bmb_sim_suite.py --fw 610 --synth --jobs $(BMB_SIM_JOBS) --only nogpu-iso s2 s3 iommu-s3 s4 s6 s7 fault-8 fault-10 s8 s8-fault-24 s8-fault-25 s8-fault-26
+
+# Run M2 QEMU/OVMF simulation suite (S9 channels/hello/DMA + fault/unload paths; zero proprietary blobs)
+bmb-sim-m2: build/bmb-media-sim/stamp build/bmb-fw-sim/bmb-pins.inc
+	python3 tests/bmb_sim_suite.py --fw 610 --synth --jobs $(BMB_SIM_JOBS) --only s9 s9-fault-26 s9-fault-27 s9-fault-28 s9-fault-30
 
 bmb-blobs-test:
 	python3 tests/test_bmb_blobs.py "$(BMB_OGKM)" $(BMB_OGKM620) $(BMB_OGKM570)

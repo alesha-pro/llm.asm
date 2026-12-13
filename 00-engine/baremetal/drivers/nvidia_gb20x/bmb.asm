@@ -15,6 +15,10 @@
 ;   S7  + B10-B12: unload, halt, bus master off, free, return (X2).
 ;   S8  + M1 between B9 and B10: RM client, device, subdevice, VAS over GSP
 ;       RPC, RM_CONTROL readback, free (bmb_rm.inc). No new write.
+;   S9  + M2 inside M1 before the free: sysmem arena + page tables, golden and
+;       user GR channels, compute + copy objects, semaphores, SM120 hello
+;       kernel 256/256 (bmb_m2.inc). + W12 usermode doorbell (tokens only).
+;       S9c: + W13 BAR1 block = 0 (physical) after B9 and at x1: console live.
 ; Exits: X0 = print, return EFI_SUCCESS, no GPU state changed; X1 = hold 60 s
 ; for capture, then ResetSystem(EfiResetCold); X2 = clean return after unload.
 ;
@@ -62,8 +66,8 @@
 %ifndef BMB_STEP
 %define BMB_STEP 2
 %endif
-%if BMB_STEP != 2 && BMB_STEP != 3 && BMB_STEP != 4 && BMB_STEP != 6 && BMB_STEP != 7 && BMB_STEP != 8
-%error "BMB_STEP must be 2, 3, 4, 6, 7 or 8"
+%if BMB_STEP != 2 && BMB_STEP != 3 && BMB_STEP != 4 && BMB_STEP != 6 && BMB_STEP != 7 && BMB_STEP != 8 && BMB_STEP != 9
+%error "BMB_STEP must be 2, 3, 4, 6, 7, 8 or 9"
 %endif
 %ifdef BMB_PROBE
 %if BMB_STEP != 6 && BMB_STEP != 7
@@ -73,6 +77,9 @@
 %elif BMB_STEP >= 7
 %define BMB_LOG                         ; RAM log from the B8 marker (bmb_log.inc)
 %define BMB_QUIET
+%if BMB_STEP >= 9
+%define PUTS_TEE                        ; S9c: console live next to the RAM log once BAR1 is physical
+%endif
 %endif
 %ifdef BMB_QUIET
 ; Outcome codes: the cold reset lands PROBE_STEP_S * code seconds after the B8
@@ -220,6 +227,9 @@
 %define EV_OS_ERROR_LOG 0x1006
 %define EV_LIBOS_PRINT 0x100c
 %define EV_LOCKDOWN_NOTICE 0x101c
+%define EV_MMU_FAULT_QUEUED 0x1005       ; rpc_global_enums.h:258
+%define EV_RC_TRIGGERED 0x1004           ; rpc_global_enums.h:257 (S9m: payload decoded)
+%define EV_RECOVERY_ACTION 0x1022        ; rpc_global_enums.h:287
 %define EV_PRINT_MAX 32                 ; UCODE_LIBOS_PRINT bytes shown per event
 %define EV_ERRSTR_MAX 0x100             ; OS_ERROR_LOG errString[0x100]
 %ifndef DUMP_MAX_PAGES
@@ -248,6 +258,7 @@
 %define ALLOW_ANY 1
 %define ALLOW_FLUSH_HI 2                ; value must be bits 63:32 of the D11 device address
 %define ALLOW_FLUSH_LO 4                ; value must be bits 31:0 of the D11 device address
+%define ALLOW_TOKEN 8                   ; S9: value must be m2_tok_c or m2_tok_e (nonzero)
 
 ; LED phase codes (section 5).
 %define LED_B0 1
@@ -465,6 +476,10 @@ run:
     call led_show
     mov byte [phase],9
     call b9_report
+%if BMB_STEP >= 9
+    mov edi,1
+    call bar1_phys                      ; W13: BAR1 physical, console live next to the RAM log
+%endif
 %if BMB_STEP >= 8
     call m1_rm
 %endif
@@ -480,6 +495,9 @@ run:
     call log_b10_start
 %if BMB_STEP >= 8
     call m1_summary
+%endif
+%if BMB_STEP >= 9
+    call m2_summary
 %endif
 %endif
     mov byte [phase],10
@@ -517,6 +535,12 @@ run:
     jne .m_ok
     mov byte [probe_code],PC_M_FAIL
 .m_ok:
+%endif
+%if BMB_STEP >= 9
+    cmp byte [m2_ok],0
+    jne .m2_ok
+    mov byte [probe_code],PC_M_FAIL     ; S9: M1 or M2 failed, unload ok
+.m2_ok:
 %endif
 %endif
     say k_x2
@@ -2076,10 +2100,23 @@ chk_statq:
 ;   GSP_LOCKDOWN_NOTICE  bLockdownEngaging (:1734-1737)
 ;   UCODE_LIBOS_PRINT    ucodeEngDesc, libosPrintBufSize, then up to
 ;                        EV_PRINT_MAX bytes as hex + ASCII (:1580-1585)
-;   OS_ERROR_LOG         errString at +16, up to 0x100 characters (:1500-1506)
+;   OS_ERROR_LOG         errString at +16, up to 0x100 characters (:1500-1506);
+;                        S9m: exceptType (the Xid), previous Xid, runlistId, chid
+;   RC_TRIGGERED         S9m: engine type, chid, gfid, exceptLevel, exceptType,
+;                        scope, MMU fault address hi_lo and type, journal size
+;                        (:1481-1496, natural alignment: +0..+20, +24 u16, +28..+44)
+;   RECOVERY_ACTION      S9m: type, value (:1818-1822)
 ; Byte counts are also clipped to the RPC length.
 event_detail:
     mov eax,[last_event]
+%if BMB_STEP >= 9
+    cmp eax,EV_MMU_FAULT_QUEUED
+    je m2_sfb_show                      ; S9q: the shadow fault buffer packets
+    cmp eax,EV_RC_TRIGGERED
+    je .rc
+    cmp eax,EV_RECOVERY_ACTION
+    je .recovery
+%endif
     cmp eax,EV_LOCKDOWN_NOTICE
     je .lockdown
     cmp eax,EV_LIBOS_PRINT
@@ -2112,6 +2149,12 @@ event_detail:
     lea rsi,[rx_wire+48+8]
     jmp print_bytes
 .errlog:
+%if BMB_STEP >= 9
+    show k_xid,[rx_wire+48],8
+    show k_xid_prev,[rx_wire+52],8
+    show k_rl_id,[rx_wire+56],8
+    show k_chid,[rx_wire+60],8
+%endif
     say k_nl
     say k_errstr
     mov ecx,EV_ERRSTR_MAX
@@ -2128,6 +2171,35 @@ event_detail:
     say k_nl
 .none:
     ret
+%if BMB_STEP >= 9
+.rc:
+    cmp dword [rx_wire+16+8],32+48
+    jb .short
+    show k_eng,[rx_wire+48],8
+    show k_chid,[rx_wire+52],8
+    show k_gfid,[rx_wire+56],8
+    show k_level,[rx_wire+60],8
+    show k_xid,[rx_wire+64],8
+    show k_scope,[rx_wire+68],8
+    say k_nl
+    show k_fault,[rx_wire+48+32],8
+    show k_under,[rx_wire+48+28],8
+    show k_ftype,[rx_wire+48+36],8
+    show k_journal,[rx_wire+48+44],8
+    say k_nl
+    ret
+.recovery:
+    cmp dword [rx_wire+16+8],32+5
+    jb .short
+    show k_rtype,[rx_wire+48],8
+    movzx eax,byte [rx_wire+52]
+    show k_rvalue,eax,2
+    say k_nl
+    ret
+.short:
+    say k_ev_short
+    ret
+%endif
 
 ; print_bytes(rsi = bytes, ecx = count): 16 per line, hex then |ASCII| with
 ; '.' for anything outside 0x20-0x7E.
@@ -2394,6 +2466,9 @@ dump_log:
     mov [dl_raw],r12d
     mov [dl_recs],r13d
     mov dword [dl_lines],0
+%if BMB_STEP >= 9
+    mov dword [dl_mark_line],-1
+%endif
     mov dword [lb_len],0
     cmp byte [dl_print],0
     je .raw_start
@@ -2404,6 +2479,12 @@ dump_log:
     lea rdx,[dl_skip]
     mov ecx,[rdx+rax*4]
     mov [dl_skip_left],ecx
+%if BMB_STEP >= 9
+    lea rdx,[dl_pages]
+    mov ecx,[rdx+rax*4]
+    imul ecx,ecx,DUMP_LPP
+    mov [dl_show_left],ecx              ; print at most the pages counted
+%endif
     mov dword [dl_logpage],0
     call new_page
     cmp dword [dl_count],0
@@ -2446,6 +2527,24 @@ dump_log:
     jz .rec_end
     mov r15d,[rdx+r14*4-4]
 .rec_end:
+%if BMB_STEP >= 9
+    ; gsp_stuck's 3 s snapshot: note the first line at or after the put this
+    ; log had when the stalled RPC was sent (gsp_log_mark).
+    cmp byte [dl_mark_on],0
+    je .no_mark
+    cmp dword [dl_mark_line],-1
+    jne .no_mark
+    mov eax,[dl_slot]
+    lea rdx,[dl_mark]
+    mov rdx,[rdx+rax*8]
+    mov eax,r12d
+    add rax,[dl_base]
+    cmp rax,rdx
+    jb .no_mark
+    mov eax,[dl_lines]
+    mov [dl_mark_line],eax
+.no_mark:
+%endif
     mov eax,r12d
     call lb_index
 .arg:
@@ -2575,6 +2674,11 @@ dump_line_out:
     dec dword [dl_skip_left]
     ret
 .show:
+%if BMB_STEP >= 9
+    cmp dword [dl_show_left],0
+    je .out
+    dec dword [dl_show_left]
+%endif
     cmp dword [dl_pg_line],DUMP_LPP
     jb .put
     push rdi
@@ -2886,6 +2990,10 @@ x1:
 %ifdef BMB_PROBE
     call probe_exit                     ; exit screen, then wait for B8 + outcome s
 %else
+%if BMB_STEP >= 9
+    xor edi,edi
+    call bar1_phys                      ; W13 again: the replay shows whatever unload left
+%endif
     call log_exit                       ; replay, final screen, wait for B8 + code s
 %endif
     jmp .reset
@@ -3195,8 +3303,13 @@ print_version:
 puts:
 %ifdef BMB_QUIET
     cmp byte [quiet],0
+%ifdef PUTS_TEE
+    jne .tee                            ; silent: the host buffer, and the console once live
+%else
     jne probe_append                    ; silent: into the host buffer
 %endif
+%endif
+.con:
     push rbx
     push rsi
     push rdi
@@ -3224,6 +3337,13 @@ puts:
     pop rsi
     pop rbx
     ret
+%ifdef PUTS_TEE
+.tee:
+    call probe_append                   ; keeps rdi: the RAM log has every line
+    cmp byte [lg_live],0                ; set only by bar1_phys, BAR1 read back physical
+    jne .con
+    ret
+%endif
 .flush:
     mov word [rbx],0
     push rdi
@@ -3382,6 +3502,9 @@ print_flush:
 %if BMB_STEP >= 8
 %include "drivers/nvidia_gb20x/bmb_rm.inc"
 %endif
+%if BMB_STEP >= 9
+%include "drivers/nvidia_gb20x/bmb_m2.inc"
+%endif
 %ifdef BMB_SIM
 %include "drivers/nvidia_gb20x/bmb_sim.inc"
 %endif
@@ -3414,6 +3537,10 @@ allow_list:
     dd NV_PFSP_QUEUE_TAIL0,COT_TAIL,0   ; W4
     dd NV_PFSP_MSGQ_HEAD0,0,0           ; W6
     dd NV_PFSP_MSGQ_TAIL0,0,0           ; W6
+%endif
+%if BMB_STEP >= 9
+    dd M2_BAR1_BLOCK,0,0                ; W13 BAR1 block LOW = 0: physical mode, VID_MEM (bar1_phys)
+    dd M2_DOORBELL,0,ALLOW_TOKEN        ; W12 usermode doorbell = a work-submit token GSP returned
 %endif
 allow_end:
 
@@ -3692,6 +3819,22 @@ k_eng: db ' eng ',0
 k_psize: db ' size ',0
 k_bar: db '  |',0
 k_errstr: db ' errString: ',0
+%if BMB_STEP >= 9
+k_xid: db ' Xid ',0
+k_xid_prev: db ' prev ',0
+k_rl_id: db ' runlist ',0
+k_chid: db ' chid ',0
+k_gfid: db ' gfid ',0
+k_level: db ' level ',0
+k_scope: db ' scope ',0
+k_fault: db '  RC MMU fault address ',0
+k_under: db '_',0
+k_ftype: db ' type ',0
+k_journal: db ' journal bytes ',0
+k_rtype: db ' type ',0
+k_rvalue: db ' value ',0
+k_ev_short: db ' (payload short)',10,0
+%endif
 k_init_done: db 'GSP_INIT_DONE result ',0
 k_e_init_to: db 'X1: no GSP_INIT_DONE in 10 s.',10,0
 k_e_init_fail: db 'B8: GSP-RM init failed, NV_STATUS ',0
@@ -3761,6 +3904,9 @@ BMB_LOG_DATA
 %endif
 %if BMB_STEP >= 8
 BMB_RM_DATA
+%endif
+%if BMB_STEP >= 9
+BMB_M2_DATA
 %endif
 align 512, db 0
 data_end:
@@ -3887,6 +4033,9 @@ BMB_LOG_BSS
 %endif
 %if BMB_STEP >= 8
 BMB_RM_BSS
+%endif
+%if BMB_STEP >= 9
+BMB_M2_BSS
 %endif
 %imacro reserve_align 1
     resb (-($-image)) & (%1-1)

@@ -43,14 +43,28 @@
 %define M_ARCH_BYTES 16
 %define M_DI_BYTES 3212
 %define M_STATIC_NAME 1352              ; gpuNameString[64]
+%if BMB_STEP >= 9
+; S9e: an internal client (RS_CLIENT_INTERNAL_HANDLE_BASE 0xC1E00000 | 4,
+; g_resserv_nvoc.h:176; serverIsClientInternal rs_server.c:2696-2702), as
+; tinygrad's golden client (ip.py:547) and CPU-RM's own golden channel client
+; (kernel_graphics.c:689-696). S9d on HW: on client 0xC1000001 the golden
+; channel took only privilege ADMIN, and its first object alloc ended in an
+; MMU fault and NV_ERR_TIMEOUT.
+%define M_H_CLIENT 0xc1e00004
+%else
 %define M_H_CLIENT 0xc1000001
+%endif
 %define M_H_DEVICE 0xc1000002
 %define M_H_SUBDEV 0xc1000003
 %define M_H_VAS 0xc1000004
 %define M_ALLOC_HDR 32                  ; rpc_gsp_rm_alloc_v: status at +16
 %define M_CTL_HDR 40                    ; rpc_gsp_rm_control_v: status at +12
 %define M_STEPS 9
+%if BMB_STEP >= 9
+%define M_TX_BYTES 0x6000               ; S9q: 40 + 0x5DE0 shadow fault buffer params (multi-slot record)
+%else
 %define M_TX_BYTES 4096                 ; RPC body: 40 + 3212 device-info params fit
+%endif
 
 ; m1_rm: the steps above. Sets m_ok = 1 when all passed.
 m1_rm:
@@ -163,6 +177,9 @@ m1_rm:
     call m_alloc
     test eax,eax
     jz .fail
+%if BMB_STEP >= 9
+    call m2_run                                 ; its result is m2_ok; the free below follows either way
+%endif
 
     mov byte [m_step],9
     call m_free_client
@@ -182,6 +199,9 @@ m1_rm:
     je .out
     call m_free_client                          ; no-op before step 2 passed
 .out:
+%if BMB_STEP >= 9
+    call m2_release                             ; arena back once the client is gone
+%endif
     pop r13
     pop r12
     pop rbx
@@ -412,6 +432,9 @@ m_rpc:
     rep stosb
     mov edx,r12d
     mov ecx,ebx
+%if BMB_STEP >= 9
+    call gsp_log_mark                   ; host memory only
+%endif
     lea rsi,[m_tx]
     call queue_rpc
     test eax,eax
@@ -421,12 +444,32 @@ m_rpc:
     jz .not_sent
     mov [want_event],ebx
     push r12
+%if BMB_STEP >= 9
+    poll_until probe_chk,3000
+    test eax,eax
+    jnz .reply
+    xor edi,edi
+    call gsp_stuck                      ; 3 s snapshot, reads only, once per boot
+    poll_until probe_chk,7000
+%else
     poll_until probe_chk,10000
+%endif
+.reply:
     pop r12
     test eax,eax
     jz .timeout
     cmp byte [event_bad],0
+%if BMB_STEP >= 9
+    je .good
+    cmp byte [phase],0x0e
     jne .bad
+    mov edi,2
+    call gsp_stuck                      ; S9m: fatal event in M2, reads only, once per boot
+    jmp .bad
+.good:
+%else
+    jne .bad
+%endif
     mov eax,[rx_wire+16+16]
     test eax,eax
     jnz .rpc_err
@@ -444,6 +487,10 @@ m_rpc:
 .timeout:
     show k_m_timeout,ebx,4
     say k_nl
+%if BMB_STEP >= 9
+    mov edi,1
+    call gsp_stuck                      ; reads only, first time only
+%endif
     jmp .bad
 .rpc_err:
     mov [m_nv_status],eax

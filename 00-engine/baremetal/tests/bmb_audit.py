@@ -214,8 +214,9 @@ check(not unknown, f"every efi_call resolves to a known object {unknown}")
 bad = [(hex(a), f, t) for a, f, t, _ in sites if "+" in t and int(t.split("+")[1]) not in allowed.get(t.split("+")[0], set())]
 check(not bad, f"no efi_call outside the slot allow-list {bad}")
 memw = [(hex(a), f) for a, f, t, _ in sites if t == "PciIo+24"]
-check(memw == ([] if step < 4 else memw) and all(f == "gpu_wr32" for _, f in memw) and len(memw) == (0 if step < 4 else 1),
-      f"PciIo Mem.Write sites: {memw} (S2/S3: none; S4+: one, in gpu_wr32)")
+want_memw = [] if step < 4 else ["gpu_wr32"] + (["fb_page"] if step >= 9 else [])
+check(sorted(f for _, f in memw) == sorted(want_memw),
+      f"PciIo Mem.Write sites: {memw} (S2/S3: none; S4+: one, in gpu_wr32; S9: and one in fb_page, BAR1)")
 attr = [(f, w) for a, f, t, w in sites if t == "PciIo+120"]
 want_attr = {"bm_save": "mov esi, 0x0", "bm_enable": "mov esi, 0x2", "bm_restore": "mov esi, 0x3"}
 attr_ok = all(f in want_attr and any(x.replace("xor esi, esi", "mov esi, 0x0") == want_attr[f] for x in w) for f, w in attr)
@@ -245,6 +246,10 @@ INV = {
 INV[6] = [(0x110080, 0, 0), (0x110C00, 0, 0)] + INV[4]
 INV[7] = INV[6]
 INV[8] = INV[7]   # M1: RM objects ride the W8 doorbell, no new BAR0 write
+DOORBELL = 0xBB0090   # W12 usermode work-submit doorbell (OG610 gb100/dev_vm.h:39 + gb202/dev_vm.h:27)
+BAR1_BLOCK = 0xB80F60   # W13 PRIV_FUNC_BAR1_BLOCK_LOW_ADDR (OG610 gb100/dev_vm.h:39 + gh100/dev_vm.h:68)
+# M2: W13 = 0 (BAR1 physical, VID_MEM: kern_bus_gh100.c:81-105), W12 = a work-submit token GSP returned
+INV[9] = INV[8] + [(BAR1_BLOCK, 0, 0), (DOORBELL, 0, 8)]
 tab = img[addr["allow_list"] - BASE:addr["allow_end"] - BASE]
 entries = [struct.unpack_from("<III", tab, i) for i in range(0, len(tab), 12)]
 print("allow-list table (.text, read-only):", [(hex(o), hex(v), f) for o, v, f in entries] or "empty")
@@ -262,10 +267,15 @@ for o, f in FLUSH.items():
         check(not hits, f"flush register {o:#x} outside every design 2.2 deny range {hits}")
 check(all(FLUSH.get(o) == f for o, _, f in entries if f & 6) and all(f == FLUSH[o] for o, _, f in entries if o in FLUSH),
       "flush flags (2 HI, 4 LO) only on 0x8A1D5C / 0x8A1D58, and those offsets only with them")
+check(all(o == DOORBELL and f == 8 for o, _, f in entries if f & 8) and all(f == 8 for o, _, f in entries if o == DOORBELL),
+      "token flag (8) only on the W12 doorbell 0xBB0090, and that offset only with it")
 gw = [t for a, t in reach if func_of(a) == "gpu_wr32"]
 d11 = addr["buf_dev"] + 8 * 10
 check(step < 4 or any(re.search(rf"# 0x{d11:x}$", t) for t in gw),
       f"gpu_wr32 reads the D11 device address (buf_dev+8*D11 = {d11:#x}) for the flush entries")
+if step >= 9:
+    tok = [k for k in ("m2_tok_c", "m2_tok_e") if not any(re.search(rf"^cmp esi, dword ptr .*# 0x{addr[k]:x}$", t) for t in gw)]
+    check(not tok, f"gpu_wr32 compares the W12 value with both GSP work-submit tokens (m2_tok_c, m2_tok_e) {tok}")
 def gpu_sites(reach, addr, func_of, target):
     """Call sites of gpu_rd32/gpu_wr32: (address, function, offset, value)."""
     out = []
@@ -300,11 +310,18 @@ def allowed_write(o, v):
 def allowed_site(f, o, v):
     if o in FLUSH:   # value computed from buf_dev at run time; gpu_wr32 refuses anything else
         return f in ("flush_program", "sim_flush_hook") and not isinstance(v, int) and any(o == eo for eo, _, _ in entries)
+    if o == DOORBELL:   # value = a token GSP returned at run time; gpu_wr32 refuses anything else
+        return f == "m2_submit" and not isinstance(v, int) and any(o == eo and ef & 8 for eo, _, ef in entries)
     return allowed_write(o, v) if isinstance(v, int) else any(o == eo and ef & 1 for eo, _, ef in entries)
 
 
 site_ok = all(o is not None and allowed_site(f, o, v) for _, f, o, v in wr_sites)
 check(site_ok, f"every gpu_wr32 call site is on the S{step} allow-list ({len(wr_sites)} sites)")
+w13 = [(f, v) for _, f, o, v in wr_sites if o == BAR1_BLOCK]
+check(w13 == ([("bar1_phys", 0)] if step >= 9 else []), f"W13 BAR1 block written once, value 0, in bar1_phys (S9) {w13}")
+b1ref = sorted({func_of(a) for a, t in reach if re.search(rf"\b0x{BAR1_BLOCK:x}\b", t)})
+check(b1ref == (["bar1_phys", "fb_page"] if step >= 9 else []),
+      f"BAR1 block offset used only in bar1_phys (write) and fb_page (read) {b1ref}")
 check(step >= 4 or not wr_sites, "S2/S3: no gpu_wr32 call sites")
 
 # Test seams and GUIDs.
@@ -347,7 +364,7 @@ def before_call(fname, callee, n=6):
 
 GPU_PATHS = {"gpu_rd32", "gpu_wr32", "dump_gsp_state", "b9_report", "bm_off", "bm_enable", "bm_restore",
              "print_wpr2", "dump_fsp_scratch", "print_flush", "doorbell", "chk_unloaded", "chk_halted",
-             "b10_unload", "b11_reads", "queue_unload"}
+             "b10_unload", "b11_reads", "queue_unload", "fb_page"}
 # Everything that can run between the marker and the exit screen or replay.
 AFTER = ["b8_init_done", "chk_statq", "event_detail", "print_bytes", "print_text", "sequencer_log",
          "init_fail_report", "dump_queues", "dump_logs", "dump_full_logs", "dump_gsp_state", "b9_report",
@@ -423,7 +440,9 @@ if log:
     hang = b"  460-600 watchdog" if step >= 8 else b"  460-580 watchdog"
     check(b"  360 unload ok, GSP halted, BM off" in img and hang + b": stuck in the replay" in img,
           "RAM log code key in the image (LOG_BASE_S 260)")
-    if step >= 8:
+    if step >= 9:
+        check(b"  440 M1 or M2 failed" in img, "S9 code key names 440 = M1 or M2 failed, unload ok")
+    elif step >= 8:
         check(b"  440 M1 RM objects failed" in img, "S8 code key names 440 = M1 failed, unload ok")
     absent = [f for f in ("probe_exit", "probe_b8_start", "probe_key") if f in addr]
     check(not absent, f"no probe-only function in the log image {absent}")
@@ -434,7 +453,7 @@ if log:
     run_ins = [(a, t) for a, t in reach if func_of(a) == "run"]
     idx = {k: next((i for i, (a, t) in enumerate(run_ins) if re.match(rf"call 0x{addr[k]:x}\b", t)), None)
            for k in ("b8_init_done", "log_b10_start", "b10_unload", "b11_reads", "bm_off")
-           + (("b9_report", "m1_rm", "m1_summary") if step >= 8 else ())}
+           + (("b9_report", "m1_rm", "m1_summary") if step >= 8 else ()) + (("m2_summary",) if step >= 9 else ())}
     exits = {addr[k]: k for k in ("x0", "x1", "x0_free", "x0_flush") if k in addr}
     leave = [(hex(a), t) for a, t in run_ins[idx["b8_init_done"]:idx["bm_off"]]
              if (m := re.match(r"j\w+ 0x([0-9a-f]+)\b", t)) and int(m[1], 16) in exits] \
@@ -456,6 +475,106 @@ if log:
         mfw = sorted({(f, t) for _, f, t, _ in sites if f in mfuncs})
         check(all(t == "BootServices+248" for _, t in mfw), f"M1 functions call firmware only for Stall {mfw}")
         AFTER = AFTER + mfuncs
+    if step >= 9:
+        check(None not in idx.values() and idx["m1_summary"] < idx["m2_summary"] < idx["b10_unload"],
+              f"run: m2_summary after m1_summary, before b10_unload {idx}")
+        # S9c: bar1_phys after B9 (edi 1: may go live) and in x1 before log_exit (edi 0); nowhere else.
+        callers = sorted(func_of(a) for a, t in reach if re.match(rf"call 0x{addr['bar1_phys']:x}\b", t))
+        check(callers == ["run", "x1"], f"bar1_phys called once from run and once from x1 {callers}")
+        b1 = [i for i, (a, t) in enumerate(run_ins) if re.match(rf"call 0x{addr['bar1_phys']:x}\b", t)]
+        check(b1 and idx["b9_report"] < b1[0] < idx["m1_rm"] and run_ins[b1[0] - 1][1] == "mov edi, 0x1",
+              f"run: bar1_phys(1) after b9_report, before m1_rm {b1}")
+        x1_ins = [t for a, t in reach if func_of(a) == "x1"]
+        xb = [i for i, t in enumerate(x1_ins) if re.match(rf"call 0x{addr['bar1_phys']:x}\b", t)]
+        xl = [i for i, t in enumerate(x1_ins) if re.match(rf"call 0x{addr['log_exit']:x}\b", t)]
+        check(xb and xl and xb[0] + 1 == xl[0] and x1_ins[xb[0] - 1] == "xor edi, edi",
+              f"x1: bar1_phys(0) right before log_exit {xb} {xl}")
+        bp = [t for a, t in reach if func_of(a) == "bar1_phys"]
+        gp = sorted(calls_in("bar1_phys") & GPU_PATHS)
+        check(gp == ["gpu_rd32", "gpu_wr32"], f"bar1_phys reaches the GPU only through gpu_rd32/gpu_wr32 {gp}")
+        live = addr["lg_live"]
+        sets = [(func_of(a), t.split(", ")[-1].split(" #")[0]) for a, t in reach
+                if re.search(rf"# 0x{live:x}$", t) and t.startswith("mov byte ptr")]
+        gate = next((i for i, t in enumerate(bp) if t == "test eax, 0xe00"), None)
+        lset = next((i for i, t in enumerate(bp) if re.search(rf"# 0x{live:x}$", t)), None)
+        check(sets == [("bar1_phys", "0x1")], f"lg_live set (to 1) only in bar1_phys {sets}")
+        check(gate is not None and lset is not None and gate < lset and bp[gate + 1].startswith("jne"),
+              "bar1_phys sets lg_live only past the read-back test (MODE and TARGET bits 0xE00 clear)")
+        pt = [t for a, t in reach if func_of(a) == "puts"]
+        tee = [i for i, t in enumerate(pt) if re.search(rf"# 0x{live:x}$", t)]
+        check(len(tee) == 1 and pt[tee[0] - 1].startswith(f"call 0x{addr['probe_append']:x}")
+              and pt[tee[0] + 1].startswith("jne") and pt[tee[0] + 2] == "ret",
+              f"puts while quiet: probe_append always, ConOut only when lg_live {tee}")
+        check({"m2_run", "m2_release"} <= calls_in("m1_rm"), "m1_rm calls m2_run (client up) and m2_release")
+        m2funcs = sorted(k for k, v in addr.items() if k.startswith("m2_") and "." not in k
+                         and addr["efi_call"] <= v < addr["allow_list"])
+        gpu = {f: sorted(calls_in(f) & GPU_PATHS) for f in m2funcs if calls_in(f) & GPU_PATHS}
+        check(m2funcs and gpu == {"m2_submit": ["gpu_wr32"], "m2_vram": ["fb_page"]},
+              f"M2 functions {len(m2funcs)} reach BAR0 only through m2_submit's W12 write, BAR1 only through "
+              f"m2_vram's fb_page {gpu}")
+        # S9l: fb_page, the one BAR1 access (ledger 08:12Z: VRAM RM gave our client only). Every bound and
+        # guard sits before its first firmware call; both PciIo calls take BarIndex 1 and the checked address.
+        fbp = [t for a, t in reach if func_of(a) == "fb_page"]
+        fcall = next((i for i, t in enumerate(fbp) if re.match(rf"call 0x{addr['efi_call']:x}\b", t)), len(fbp))
+        pre = fbp[:fcall]
+        def ref(sym, off=0):
+            return any(re.search(rf"# 0x{addr[sym] + off:x}$", t) for t in pre)
+        rd = [o for _, f, o, _ in gpu_sites(reach, addr, func_of, "gpu_rd32") if f == "fb_page"]
+        gate = next((i for i, t in enumerate(pre) if t == "test eax, 0xe00"), None)
+        guards = {"4 KB aligned": "test ebx, 0xfff" in pre, "m2_fb": ref("m2_fb"), "m2_tbase": ref("m2_tbase"),
+                  "m2_tbytes": ref("m2_tbytes"), "F_PT 0x100000": "add rax, 0x100000" in pre,
+                  "M2_TWIN 0x85000": "cmp rcx, 0x85000" in pre, "FB BAR length (bar_len+8)": ref("bar_len", 8),
+                  "WPR2 LO/HI then BAR1 block read": rd == [0x1fa824, 0x1fa828, BAR1_BLOCK],
+                  "BAR1 physical gate": gate is not None and pre[gate + 1].startswith("jne")}
+        check(all(guards.values()), f"fb_page checks bounds, WPR2 and BAR1 physical before any BAR1 access "
+              f"{[k for k, v in guards.items() if not v]}")
+        check(0x100000 + 0x85000 <= 0x200000, "fb_page table window [F_PT, F_PT + M2_TWIN) below A_CTX")
+        fsites = [(t, w) for _, f, t, w in sites if f == "fb_page"]
+        check(sorted(t for t, _ in fsites) == ["PciIo+16", "PciIo+24"]
+              and all("mov edx, 0x1" in w and "mov rcx, rbx" in w for _, w in fsites),
+              f"fb_page: one Mem.Write and one Mem.Read, BarIndex 1, offset the checked FB address {fsites}")
+        check(calls_in("fb_page") == {"gpu_rd32", "efi_call"}, f"fb_page calls only gpu_rd32 and efi_call "
+              f"{sorted(calls_in('fb_page'))}")
+        fcallers = sorted({func_of(a) for a, t in reach if re.match(rf"call 0x{addr['fb_page']:x}\b", t)})
+        vcallers = sorted({func_of(a) for a, t in reach if re.match(rf"(call|jmp) 0x{addr['m2_vram']:x}\b", t)})
+        check(fcallers == ["m2_vram"] and vcallers == ["m2_check", "m2_tables"],
+              f"fb_page called only from m2_vram, m2_vram only from m2_tables and m2_check {fcallers} {vcallers}")
+        rpc = sorted(f for f in m2funcs if calls_in(f) & {"m_rpc", "m_alloc", "m_ctl"})
+        check(rpc, f"M2 RPCs ride M1's m_rpc/m_alloc/m_ctl (W8 doorbell, probe_chk polls) {rpc}")
+        m2fw = sorted({(f, t) for _, f, t, _ in sites if f in m2funcs})
+        okfw = {"BootServices+248", "PciIo+72", "PciIo+80", "PciIo+88", "PciIo+96"}
+        check(m2fw and all(t in okfw for _, t in m2fw),
+              f"M2 functions call firmware only for Stall and PciIo Map/Unmap/AllocateBuffer/FreeBuffer {m2fw}")
+        AFTER = AFTER + m2funcs
+        # S9d: gsp_stuck (m_rpc timeout path, once per boot) only reads.
+        seen, todo = set(), ["gsp_stuck"]
+        while todo:
+            f = todo.pop()
+            if f not in seen:
+                seen.add(f)
+                todo += sorted(calls_in(f) - {"gpu_rd32", "gpu_wr32"})
+        wr = sorted(f for f in seen if "gpu_wr32" in calls_in(f))
+        check("gsp_stuck" in addr and "gsp_stuck" in calls_in("m_rpc") and not wr,
+              f"gsp_stuck: called from m_rpc, no gpu_wr32 anywhere below it ({len(seen)} functions) {wr}")
+        AFTER = AFTER + ["gsp_stuck"]
+        # S9g: gsp_log_mark (every m_rpc send) reads host memory only: no calls, so no GPU access.
+        check("gsp_log_mark" in addr and "gsp_log_mark" in calls_in("m_rpc") and not calls_in("gsp_log_mark"),
+              f"gsp_log_mark: called from m_rpc, calls nothing {sorted(calls_in('gsp_log_mark'))}")
+        AFTER = AFTER + ["gsp_log_mark"]
+        # S9t: gr_regs (after the golden object in m2_run, and in gsp_stuck) only reads.
+        seen, todo = set(), ["gr_regs"]
+        while todo:
+            f = todo.pop()
+            if f not in seen:
+                seen.add(f)
+                todo += sorted(calls_in(f) - {"gpu_rd32", "gpu_wr32"})
+        wr = sorted(f for f in seen if "gpu_wr32" in calls_in(f))
+        gcallers = sorted({func_of(a) for a, t in reach
+                           if "gr_regs" in addr and re.match(rf"(call|jmp) 0x{addr['gr_regs']:x}\b", t)})
+        check("gr_regs" in addr and "gpu_rd32" in calls_in("gr_regs") and not wr
+              and gcallers == ["gsp_stuck", "m2_run"],
+              f"gr_regs: called from gsp_stuck and m2_run only, no gpu_wr32 anywhere below it {gcallers} {wr}")
+        AFTER = AFTER + ["gr_regs"]
     check("probe_chk" in calls_in("b8_init_done") and "chk_statq" not in calls_in("b8_init_done"),
           "B8 polls through probe_chk (turn count, heartbeat)")
     polls = {"b10_unload": "probe_chk", "chk_unloaded": "probe_tick", "chk_halted": "probe_tick"}

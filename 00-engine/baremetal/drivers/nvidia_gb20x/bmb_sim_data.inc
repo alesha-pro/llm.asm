@@ -29,6 +29,25 @@ sim_errlog_body:
     dd 0,0,0,0
     db 'sim os error log',0
 SIM_ERRLOG_BYTES equ $-sim_errlog_body
+%if BMB_FAULT == 36
+sim_fecs_errlog:
+    dd 0x45,0,1,3                       ; Xid 69, prev 0, runlist 1 (GR), chid 3
+    db 'Graphics FECS Exception: UCODE Fatal Error',0
+SIM_FECS_ERRLOG_BYTES equ $-sim_fecs_errlog
+sim_recovery: dd 1,0
+; RC_TRIGGERED (g_rpc-structures.h:1481-1496): GR, chid 3, gfid 0, level 1,
+; Xid 0x45, scope 0, partition 0, fault 0x10_00200000 type 2, callback 1, journal 0.
+align 4, db 0
+sim_rc_body:
+    dd 1,3,0,1,0x45,0
+    dw 0,0
+    dd 0x00200000,0x10,2,1,0
+SIM_RC_BYTES equ $-sim_rc_body
+; S9q: the fault packet (clc369.h:34-63): inst 0x101000 VID, addr 0x10_00200000,
+; timestamp, engine 0x40, type 2 (PTE), client 0x20, access 0, valid bit 31.
+sim_fault_pkt:
+    dd 0x00101000,0,0x00200000,0x10,0x11223344,0x55,0x40,0x80002002
+%endif
 %if BMB_FAULT == 17
 ; Fault 17 LIBOS logs. LOGKRNL: a breakpoint record at 0x134909A (the
 ; kmemsysStatePreLoad assert site, 13 section 4), then the six S6r2 screen-3
@@ -52,6 +71,9 @@ sim_log_rm:
     dq 0x1a43,0xc97758,0xc7d328,0x1a430,0x0306000000388308,0x0000c0c4f7827960
     dq 0x0302000000388200,0x0000c0c4f7827a20
 SIM_LOG_RM_Q equ ($-sim_log_rm)/8
+%endif
+%if BMB_FAULT == 32
+k_sim_dead: db 'SIM: GSP reads no more of the CMDQ.',10,0
 %endif
 k_sim_setup: db 'SIM: edu Attributes(Disable BUS_MASTER) status ',0
 k_sim_cot: db 'SIM: FSP took a well-formed COT (217 dwords, tail 864).',10,0
@@ -124,6 +146,15 @@ dump_vals:
 %if BMB_STEP >= 8
 k_sim_live: db 'SIM: unload with RM objects still allocated.',10,0
 k_sim_rm_unknown: db 'SIM: RPC function not modelled; no reply.',10,0
+%if BMB_STEP >= 9
+k_sim_m2_root: db 'SIM: page directory root differs between the VASes.',10,0
+k_sim_m2_tok: db 'SIM: W12 doorbell value is not a work-submit token.',10,0
+k_sim_m2_dma: db 'SIM: GPU access outside the mapped arena or the page tables.',10,0
+k_sim_m2_hdr: db 'SIM: pushbuffer header not modelled.',10,0
+k_sim_m2_mthd: db 'SIM: method not modelled.',10,0
+k_sim_m2_qmd: db 'SIM: QMD refused (v05 version, SASS, type, cbuf0 or size).',10,0
+sim_m2_shifts: db 56,47,38,29
+%endif
 ; GspStaticConfigInfo (1600 B, offsets from oracle-m.json): one 32 GiB FB
 ; region less a reserved tail, the 5090 name, internal handles.
 align 8, db 0
