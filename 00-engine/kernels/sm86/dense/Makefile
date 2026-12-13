@@ -93,6 +93,7 @@ test-sampling: $(BUILD)/sampling.o $(BUILD)/math.o $(BUILD)/syscalls.o
 
 test-audit:
 	python3 test_audit_sass.py
+	python3 test_check_sm120.py
 
 # binary16 conversions of the SSE2 build against F16C (all inputs when the CPU
 # has F16C; F16_SSE2_FULL=1 adds every one of the 2^32 binary32 inputs).
