@@ -14,7 +14,8 @@
 ;   kfd_dispatch(rdi = kernel descriptor VA, rsi = kernarg VA,
 ;                edx = grid_x, ecx = workgroup_x, r8d = dynamic LDS bytes)
 ;   kfd_wait(rdi = timeout ms)                   -> rax = 0 | -1 on timeout
-;   kfd_puts(rdi = cstr), kfd_putu(rdi), kfd_puthex(rdi)
+;   kfd_puts(rdi = cstr), kfd_putu(rdi), kfd_puthex(rdi)   -> stdout
+;   kfd_eputs(rdi = cstr), kfd_eputu(rdi)                  -> stderr
 ; ============================================================================
 
 bits 64
@@ -32,6 +33,8 @@ global kfd_submit
 global kfd_wait
 global kfd_puts
 global kfd_putu
+global kfd_eputs
+global kfd_eputu
 global kfd_puthex
 global kfd_now_ns
 
@@ -271,10 +274,15 @@ kfd_init:
     xor     edx, edx
     div     rcx
     mov     [g_kfd + KFD_CU_NUM], eax
-    ; this driver speaks gfx10.1+ (RDNA) CWSR geometry only
+    ; gfx10.3 (RDNA2: gfx1030..gfx1036, version 100300..100399) only. Every
+    ; caller uploads gfx10.3 encodings with RSRC1_GFX10 descriptors; RDNA1
+    ; and RDNA3+ (gfx1100 = 110000) would fault or hang on them, so refuse
+    ; the node here, before any queue exists.
     mov     r13d, 3
-    cmp     dword [g_kfd + KFD_GFXV], 100100
-    jb      .fail
+    mov     eax, [g_kfd + KFD_GFXV]
+    sub     eax, 100300
+    cmp     eax, 100
+    jae     .fail
 
     mov     eax, ebx
     lea     rsi, [sfx_mem]
@@ -717,14 +725,19 @@ kfd_enqueue:
     sub     rax, [r11 + AQLQ_RPTR]
     cmp     rax, (KFD_RING_BYTES / AQL_PKT_SIZE) - 1
     jb      .room
-    ; ring full: the CP is behind. Wait with a deadline so a dead queue
-    ; returns an error instead of hanging the process.
+    ; ring full: the CP is behind. Publish what is queued first: a caller
+    ; batching more packets than the ring holds has not called kfd_submit
+    ; yet, and the CP cannot drain packets it has not been told about.
+    ; Packets stay in order and only the caller's final kfd_submit sees the
+    ; last packet (the one carrying the completion signal). Then wait with a
+    ; deadline so a dead queue returns an error instead of hanging.
     push    rdi
     push    rsi
     push    rdx
     push    rcx
     push    r8
     push    r9
+    call    kfd_submit
     mov     edi, 2000
     call    kfd_wait_rptr
     pop     r9
@@ -884,7 +897,15 @@ now_ns:
     ret
 
 ; ----------------------------------------------------------------- print ---
+; kfd_puts/kfd_putu write to stdout (probe programs); kfd_eputs/kfd_eputu
+; write to stderr, for anything linked into the engine: under --serve-abi
+; stdout carries binary Engine ABI frames only.
+kfd_eputs:
+    mov     r8d, 2
+    jmp     put_fd
 kfd_puts:
+    mov     r8d, 1
+put_fd:                                     ; rdi = cstr, r8d = fd
     mov     rsi, rdi
     xor     edx, edx
 .len:
@@ -893,11 +914,16 @@ kfd_puts:
     inc     edx
     jmp     .len
 .w: mov     eax, SYS_write
-    mov     edi, 1
+    mov     edi, r8d
     syscall
     ret
 
+kfd_eputu:
+    mov     r8d, 2
+    jmp     putu_fd
 kfd_putu:
+    mov     r8d, 1
+putu_fd:                                    ; rdi = value, r8d = fd
     mov     rax, rdi
     lea     rsi, [numbuf + 31]
     mov     byte [rsi], 0
@@ -910,7 +936,7 @@ kfd_putu:
     test    rax, rax
     jnz     .l
     mov     rdi, rsi
-    jmp     kfd_puts
+    jmp     put_fd
 
 kfd_puthex:
     lea     rsi, [numbuf + 31]

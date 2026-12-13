@@ -27,7 +27,7 @@ default rel
 %include "rdna2.inc"
 
 extern g_kfd, kfd_init, kfd_alloc, kfd_enqueue, kfd_submit, kfd_wait
-extern kfd_dispatch, kfd_puts, kfd_putu, kfd_avail_vram
+extern kfd_dispatch, kfd_eputs, kfd_eputu, kfd_avail_vram
 extern parse_u64
 extern kq_mat_bytes, kq_repack_q4k, kq_repack_q5k, kq_repack_q6k, kq_repack_iq4xs, kq_dequant_row
 %define GGML_Q5_K 13
@@ -1047,12 +1047,12 @@ gpu_model_init:
 .fit_have:
     push    rax
     lea     rdi, [msg_free]
-    call    kfd_puts
+    call    kfd_eputs
     mov     rdi, [rsp + 176 + 8]
     shr     rdi, 20
-    call    kfd_putu
+    call    kfd_eputu
     lea     rdi, [msg_nl]
-    call    kfd_puts
+    call    kfd_eputs
     pop     rax
     mov     rcx, [rbx + CTX_N_LAYERS]
     cmp     rax, rcx
@@ -1063,7 +1063,7 @@ gpu_model_init:
     jz      .cpu_setup_done
 .no_fit:
     lea     rdi, [msg_nofit]
-    call    kfd_puts
+    call    kfd_eputs
     mov     ecx, -41
     jmp     .fail_ecx
 .cpu_setup_done:
@@ -1435,35 +1435,35 @@ gpu_model_init:
 
     ; ---- report
     lea     rdi, [msg_rdna2]
-    call    kfd_puts
+    call    kfd_eputs
     lea     rdi, [msg_seq]
-    call    kfd_puts
+    call    kfd_eputs
     mov     rdi, [rbx + CTX_MAX_SEQ]
-    call    kfd_putu
+    call    kfd_eputu
     lea     rdi, [msg_wmb]
-    call    kfd_puts
+    call    kfd_eputs
     mov     rdi, [m_wbytes]
     shr     rdi, 20
-    call    kfd_putu
+    call    kfd_eputu
     lea     rdi, [msg_kvmb]
-    call    kfd_puts
+    call    kfd_eputs
     mov     rdi, [m_kv_head]
     mov     rax, [rbx + CTX_N_LAYERS]
     sub     rax, [m_ncpu]
     imul    rdi, rax
     shr     rdi, 19
-    call    kfd_putu
+    call    kfd_eputu
     lea     rdi, [msg_layers]
-    call    kfd_puts
+    call    kfd_eputs
     mov     rdi, [rbx + CTX_N_LAYERS]
     sub     rdi, [m_ncpu]
-    call    kfd_putu
+    call    kfd_eputu
     lea     rdi, [msg_cpu]
-    call    kfd_puts
+    call    kfd_eputs
     mov     rdi, [m_ncpu]
-    call    kfd_putu
+    call    kfd_eputu
     lea     rdi, [msg_nl]
-    call    kfd_puts
+    call    kfd_eputs
     xor     eax, eax
     jmp     .ret
 
@@ -1567,7 +1567,7 @@ gpu_forward:
     ret
 .timeout:
     lea     rdi, [msg_timeout]
-    call    kfd_puts
+    call    kfd_eputs
     mov     eax, SYS_exit_group
     mov     edi, 3
     syscall
