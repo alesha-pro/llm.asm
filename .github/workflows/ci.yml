@@ -49,6 +49,19 @@ jobs:
       - name: Compare token IDs and check input bounds
         run: make -C 01-qwen3-inference/arm64 test
 
+  arm64-baremetal:
+    name: Phase 2 ARMv8-A bare-metal token parity (Cortex-A72, QEMU)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install AArch64 binutils and system and user emulators
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends binutils-aarch64-linux-gnu qemu-system-arm qemu-user python3-numpy
+      - name: Compare one and two vCPUs with Phase 1 and check boot bounds
+        run: make -C 02-baremetal-os/arm64 test
+
   engine:
     name: 00-engine (Linux x86-64)
     runs-on: ubuntu-latest

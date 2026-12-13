@@ -2,6 +2,8 @@
 
 A standalone bootable x86-64 operating system that runs **Qwen/Qwen3-0.6B** directly on hardware or KVM with **no Linux, no Windows, no C, no Rust, and no libc**.
 
+For the ARMv8-A baseline on QEMU `virt`, see [ARM64 bare-metal inference](arm64/README.md).
+
 - **51,480 bytes** stripped static Multiboot 1 kernel (`FAST_Q8=1`, default: `.text` = 40,307 B, `.rodata` = 6,832 B, `.bss` = 3.1 MiB `NOBITS`, zero dynamic dependencies), or **44,232 bytes** (`FAST_Q8=0`, legacy Q8_0xFP32). This includes the xHCI USB keyboard driver (`shared/usb/`: the controller core `xhci.asm` plus the HID class driver `usb2ps2.asm`, about 6 KB; its DMA buffers are most of the extra `.bss`).
 - **74-94 ms cold boot** to interactive `asm-llm>` multi-turn chat with persistent KV-cache across turns, all SMP cores online, and the `.asmbin` v2 (`614 MiB` FP16 scales), v1 (`649 MiB` FP32 scales), or v4 Q4_0 / Q4_K model bound zero-copy from physical RAM on 2 MiB huge pages. The banner prints `Q8_0`, `Q4_0`, or `Q4_K` (and `-mix` / `-all` when some tensors stay Q8 or the embedding is Q4).
 - **100% token-exact and byte-for-byte parity** with [Phase 1](../01-qwen3-inference/) across `1..32` vCPUs.

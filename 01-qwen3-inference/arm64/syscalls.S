@@ -1,7 +1,9 @@
     .include "constants.inc"
     .text
+    .globl write_cstr, write_u64
+    .ifndef BAREMETAL
     .globl sys_openat_ro, sys_close, sys_fstat, sys_mmap_file
-    .globl sys_mmap_anon, sys_munmap, sys_write_all, write_cstr, write_u64
+    .globl sys_mmap_anon, sys_munmap, sys_write_all
 
 /* int64 sys_openat_ro(const char *path) */
 sys_openat_ro:
@@ -82,6 +84,8 @@ sys_write_all:
     ldp     x29, x30, [sp, #16]
     ldp     x19, x20, [sp], #32
     ret
+
+    .endif
 
 str_len:
     mov     x1, xzr

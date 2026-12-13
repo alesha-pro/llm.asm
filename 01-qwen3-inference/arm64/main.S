@@ -1,9 +1,8 @@
-/* Freestanding greedy decode with explicit token IDs. Linux AArch64.
- * The model context and prompt live for the lifetime of the process.
+/* Freestanding greedy decode with explicit token IDs. The Linux process
+ * and the Phase 2 guest each handle one request.
  */
     .include "constants.inc"
     .text
-    .globl _start
 
 .macro address reg, sym
     adrp    \reg, \sym
@@ -22,6 +21,8 @@
 2:
 .endm
 
+    .ifndef BAREMETAL
+    .globl _start
 _start:
     add     x19, sp, #16                /* argv + 1 */
     mov     x20, xzr                    /* model path */
@@ -69,6 +70,17 @@ _start:
     cbz     x21, .Lusage
     cbz     x22, .Lusage
     cbz     x23, .Lusage
+    .else
+    /* Phase 2 supplies a bounded boot request in place of Linux argv. */
+    .globl decode
+decode:
+    mov     x20, x0                     /* mapped model length */
+    mov     x21, x1                     /* NUL-terminated token CSV */
+    mov     x22, x2
+    cbz     x22, .Lusage
+    cmp     x22, #MAX_GEN_TOKENS
+    b.hi    .Lusage
+    .endif
     address x19, prompt
     mov     x23, xzr                    /* prompt length */
     mov     x0, x21
@@ -192,18 +204,28 @@ decimal:
 .Lio:
     mov     x0, #2
 .Lexit:
+    .ifdef BAREMETAL
+    b       poweroff
+    .else
     mov     x8, #SYS_exit
     svc     #0
+    .endif
 
     .section .rodata
+    .ifndef BAREMETAL
 model_opt:  .asciz "-m"
 token_opt:  .asciz "--tokens"
 count_opt:  .asciz "-n"
 print_opt:  .asciz "--print-tokens"
+    .endif
 prefix:     .asciz "GEN_TOKENS:"
 comma:      .asciz ","
 newline:    .asciz "\n"
+    .ifdef BAREMETAL
+usage:      .asciz "error: invalid token CSV or generation count\n"
+    .else
 usage:      .asciz "usage: asm-llm -m MODEL --tokens ID[,ID...] -n COUNT --print-tokens\n"
+    .endif
 bounds:     .asciz "error: token or context outside model bounds\n"
 load_error: .asciz "error: failed to load .asmbin model\n"
 

@@ -1,5 +1,5 @@
-/* Qwen3 v1/v2 Q8_0 loader and single-token forward pass for Linux AArch64.
- * The CLI validates token IDs and limits the context to prompt + decode.
+/* Qwen3 v1/v2 Q8_0 loader and single-token forward pass for AArch64.
+ * The caller validates token IDs and limits the context to prompt + decode.
  */
     .include "constants.inc"
 
@@ -55,7 +55,7 @@
     .globl transformer_forward
 
 /* ======================================================================
- * int64 model_init(const char *path x0, uint64 max_seq_override x1)
+ * model_init(x0 = Linux path or bare-metal byte count, x1 = max_seq_override)
  * 0 on success, negative error code on failure.
  * ====================================================================== */
 model_init:
@@ -68,6 +68,11 @@ model_init:
     adrl    x19, g_ctx
     mov     x22, x1                         /* max_seq_override */
 
+    .ifdef BAREMETAL
+    /* Phase 2 bounds the externally supplied byte count before entry. */
+    ldr     x20, =model_base
+    mov     x21, x0
+    .else
     bl      sys_openat_ro
     cmp     x0, #0
     b.lt    .mi_err
@@ -87,6 +92,7 @@ model_init:
     bl      sys_close
     cmp     x20, #0
     b.lt    .mi_err_mmap
+    .endif
 
     cmp     x21, #128
     b.lo    .mi_check
@@ -293,6 +299,7 @@ model_init:
     bl      sys_munmap
     ldr     x0, =-3
     b       .mi_ret
+    .ifndef BAREMETAL
 .mi_err_mmap:
     ldr     x0, =-2
     b       .mi_ret
@@ -301,6 +308,7 @@ model_init:
     bl      sys_close
 .mi_err:
     ldr     x0, =-1
+    .endif
 .mi_ret:
     ldp     x29, x30, [sp, #80]
     ldp     x27, x28, [sp, #64]
