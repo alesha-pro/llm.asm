@@ -24,6 +24,16 @@
 %define NO_P21_ROUTER_F16X
 %define NO_P21_IMMA_MULTI
 %endif
+; P21_IMMA_MULTI is off unless built with -DP21_IMMA_MULTI. On the RTX 5090 Laptop, after
+; its launch the shared Q8_0 input (imma_q / imma_sc) no longer matches sx_norm, so the
+; GEMMs that read it are wrong once a prefill chunk exceeds 192 tokens. Logits against
+; 64-token chunks with a ~1K-token prompt: Qwen4 cosine 0.72 (0.78 with PLE), Qwen3.5-0.8B
+; 0.32, Qwen3.5-35B 0.998. sass_emu shows the kernel bit-exact and writing only Y, so the
+; cause is still open. tests/test_long_prefill.py checks it.
+; ponytail: off costs 4-9% of Qwen3.5 pp512; turn it back on once the cause is fixed.
+%ifndef P21_IMMA_MULTI
+%define NO_P21_IMMA_MULTI
+%endif
 ; The FP16 activation copy comes from the fused norm; the FP16X MoE kernels are built
 ; on the two-chunk k-loop and the router reads its FP16 weight copy.
 %ifdef NO_P20_RMS_QUANT
