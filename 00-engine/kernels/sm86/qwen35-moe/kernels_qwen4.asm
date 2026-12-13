@@ -886,6 +886,7 @@ KERNEL k_moe_gate_up_swiglu_iq4xs
     S_STG_E             R40, 0, R28, CTRL_ALU(6)
     FINISH
 
+%ifdef SASS_SM120 ; launched only by the SM120 host path
 ; ============================================================================
 ; 8b. k_moe_gate_up_swiglu_iq4xs_pairs
 ;    Same ABI, grid and block as k_moe_gate_up_swiglu_iq4xs, shmem = 0x900.
@@ -1068,6 +1069,8 @@ KERNEL k_moe_gate_up_swiglu_iq4xs_pairs
     S_FMUL_R            R0, R0, R1, CTRL_ALU(6)
     S_STG_E             R4, 0, R0, CTRL_ALU(6)
     FINISH
+
+%endif
 
 ; ============================================================================
 ; 9. k_mtp_eh_combine

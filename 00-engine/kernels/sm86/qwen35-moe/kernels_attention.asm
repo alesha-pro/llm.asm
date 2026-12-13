@@ -413,6 +413,7 @@ KERNEL %1
 %endmacro
 FLASH256 k_flash256_half
 
+%ifdef SASS_SM120 ; launched only by the SM120 host path
 ; Decode with a 256 head dimension, eight heads per KV head and an FP16 cache.
 ; One CTA takes one KV head and one of 32 key stripes. The eight heads that
 ; share the cache are the query rows, for two batch rows, so each key is read
@@ -576,6 +577,8 @@ KERNEL k_flash256_decode
         %assign _i _i+1
     %endrep
     FINISH
+
+%endif
 
 ; A lane owns one score stripe. All eight warps in a head CTA compute identical
 ; coefficients, then each thread reduces one of the 256 output channels.
