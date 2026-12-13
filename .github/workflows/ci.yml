@@ -25,12 +25,19 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v7
-      - name: Install AArch64 binutils and user-mode emulator
+      - name: Install AArch64 binutils, Clang, LLD and user-mode emulator
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends binutils-aarch64-linux-gnu qemu-user python3-numpy
+          sudo apt-get install -y --no-install-recommends binutils-aarch64-linux-gnu clang lld qemu-user python3-numpy
       - name: Check the baseline kernels against NumPy
         run: make -C shared/arm64 test
+      - name: Check the same kernels with Clang's integrated assembler and LLD
+        working-directory: shared/arm64
+        run: |
+          clang --target=aarch64-linux-gnu -march=armv8-a -nostdlib -static -fuse-ld=lld -Wl,-z,noexecstack \
+            -x assembler test_math.S math.S matmul.S -o build/test_math_clang
+          python3 ../../scripts/test_math.py qemu-aarch64 -cpu cortex-a72 build/test_math_clang
+          python3 test_edges.py qemu-aarch64 -cpu cortex-a72 build/test_math_clang
 
   arm64-inference:
     name: Phase 1 ARMv8-A token parity (Cortex-A72, QEMU)

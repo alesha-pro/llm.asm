@@ -5,9 +5,13 @@
     .text
     .globl fast_expf, fast_sincosf, fast_sincos_f64, init_rope_freqs, rmsnorm, silu_mul
 
+/* LLVM's integrated assembler needs a relocation modifier for forward
+ * .equ operands in loads. Each :lo12: operand is an absolute byte offset
+ * from the table base in x9. Both tables are size-checked below. */
+
 /* Broadcast one word from the float constant table. */
 .macro BC vd, off
-    ldr     s6, [x9, #\off]
+    ldr     s6, [x9, :lo12:\off]
     dup     v\vd\().4s, v6.s[0]
 .endm
 
@@ -54,44 +58,44 @@ fast_expf:
     ret
 
 /* ===================================================================
- * (d0=sin, d1=cos) = fast_sincos_f64(d0) — clobbers x0, d0-d5, x9
+ * (d0=sin, d1=cos) = fast_sincos_f64(d0) ? clobbers x0, d0-d5, x9
  * =================================================================== */
 fast_sincos_f64:
     adrp    x9, mc_d
     add     x9, x9, :lo12:mc_d
-    ldr     d1, [x9, #D_INV_PIO2]
+    ldr     d1, [x9, :lo12:D_INV_PIO2]
     fmul    d1, d0, d1
     frintn  d1, d1
     fcvtzs  x0, d1
     /* FMSUB computes the addend minus the product. Subtract both
      * halves of q * pi/2 before evaluating the polynomials. */
-    ldr     d2, [x9, #D_PIO2_HI]
+    ldr     d2, [x9, :lo12:D_PIO2_HI]
     fmsub   d0, d1, d2, d0
-    ldr     d2, [x9, #D_PIO2_LO]
+    ldr     d2, [x9, :lo12:D_PIO2_LO]
     fmsub   d0, d1, d2, d0
     fmul    d2, d0, d0                      /* r^2 */
-    ldr     d3, [x9, #D_SIN_S5]             /* Horner evaluation in r^2 */
-    ldr     d4, [x9, #D_SIN_S4]
+    ldr     d3, [x9, :lo12:D_SIN_S5]             /* Horner evaluation in r^2 */
+    ldr     d4, [x9, :lo12:D_SIN_S4]
     fmadd   d3, d3, d2, d4
-    ldr     d4, [x9, #D_SIN_S3]
+    ldr     d4, [x9, :lo12:D_SIN_S3]
     fmadd   d3, d3, d2, d4
-    ldr     d4, [x9, #D_SIN_S2]
+    ldr     d4, [x9, :lo12:D_SIN_S2]
     fmadd   d3, d3, d2, d4
-    ldr     d4, [x9, #D_SIN_S1]
+    ldr     d4, [x9, :lo12:D_SIN_S1]
     fmadd   d3, d3, d2, d4
-    ldr     d4, [x9, #D_ONE]
+    ldr     d4, [x9, :lo12:D_ONE]
     fmadd   d3, d3, d2, d4
     fmul    d3, d3, d0                      /* sin(r) = r*poly */
-    ldr     d4, [x9, #D_COS_C5]
-    ldr     d5, [x9, #D_COS_C4]
+    ldr     d4, [x9, :lo12:D_COS_C5]
+    ldr     d5, [x9, :lo12:D_COS_C4]
     fmadd   d4, d4, d2, d5
-    ldr     d5, [x9, #D_COS_C3]
+    ldr     d5, [x9, :lo12:D_COS_C3]
     fmadd   d4, d4, d2, d5
-    ldr     d5, [x9, #D_COS_C2]
+    ldr     d5, [x9, :lo12:D_COS_C2]
     fmadd   d4, d4, d2, d5
-    ldr     d5, [x9, #D_COS_C1]
+    ldr     d5, [x9, :lo12:D_COS_C1]
     fmadd   d4, d4, d2, d5
-    ldr     d5, [x9, #D_ONE]
+    ldr     d5, [x9, :lo12:D_ONE]
     fmadd   d4, d4, d2, d5                  /* cos(r) */
     ands    x0, x0, #3
     b.eq    .Lsc_q0
@@ -133,40 +137,40 @@ log_f64:
     fmov    x1, d0
     lsr     x2, x1, #52
     sub     x2, x2, #1023
-    ldr     x3, [x9, #D_LOWMASK]
+    ldr     x3, [x9, :lo12:D_LOWMASK]
     and     x1, x1, x3
-    ldr     x3, [x9, #D_EXP1023]
+    ldr     x3, [x9, :lo12:D_EXP1023]
     orr     x1, x1, x3
     fmov    d0, x1
-    ldr     d1, [x9, #D_SQRT2]
+    ldr     d1, [x9, :lo12:D_SQRT2]
     fcmp    d0, d1
     b.lo    .Llg_red
-    ldr     d1, [x9, #D_HALF]
+    ldr     d1, [x9, :lo12:D_HALF]
     fmul    d0, d0, d1
     add     x2, x2, #1
 .Llg_red:
-    ldr     d1, [x9, #D_ONE]
+    ldr     d1, [x9, :lo12:D_ONE]
     fsub    d2, d0, d1
     fadd    d3, d0, d1
     fdiv    d0, d2, d3
     fmul    d2, d0, d0
-    ldr     d3, [x9, #D_INV13]
-    ldr     d4, [x9, #D_INV11]
+    ldr     d3, [x9, :lo12:D_INV13]
+    ldr     d4, [x9, :lo12:D_INV11]
     fmadd   d3, d3, d2, d4
-    ldr     d4, [x9, #D_INV9]
+    ldr     d4, [x9, :lo12:D_INV9]
     fmadd   d3, d3, d2, d4
-    ldr     d4, [x9, #D_INV7]
+    ldr     d4, [x9, :lo12:D_INV7]
     fmadd   d3, d3, d2, d4
-    ldr     d4, [x9, #D_INV5]
+    ldr     d4, [x9, :lo12:D_INV5]
     fmadd   d3, d3, d2, d4
-    ldr     d4, [x9, #D_INV3]
+    ldr     d4, [x9, :lo12:D_INV3]
     fmadd   d3, d3, d2, d4
-    ldr     d4, [x9, #D_ONE]
+    ldr     d4, [x9, :lo12:D_ONE]
     fmadd   d3, d3, d2, d4
     fmul    d3, d3, d0
     fadd    d3, d3, d3
     scvtf   d4, x2
-    ldr     d5, [x9, #D_LN2]
+    ldr     d5, [x9, :lo12:D_LN2]
     fmadd   d3, d4, d5, d3                      /* acc + e*ln2 */
     fmov    d0, d3
     ret
@@ -177,30 +181,30 @@ log_f64:
 exp_f64:
     adrp    x9, mc_d
     add     x9, x9, :lo12:mc_d
-    ldr     d1, [x9, #D_LOG2E]
+    ldr     d1, [x9, :lo12:D_LOG2E]
     fmul    d1, d0, d1
     frintn  d1, d1
     fcvtzs  x0, d1
-    ldr     d2, [x9, #D_LN2]
+    ldr     d2, [x9, :lo12:D_LN2]
     fmsub   d0, d1, d2, d0
-    ldr     d3, [x9, #D_E10]
-    ldr     d4, [x9, #D_E9]
+    ldr     d3, [x9, :lo12:D_E10]
+    ldr     d4, [x9, :lo12:D_E9]
     fmadd   d3, d3, d0, d4
-    ldr     d4, [x9, #D_E8]
+    ldr     d4, [x9, :lo12:D_E8]
     fmadd   d3, d3, d0, d4
-    ldr     d4, [x9, #D_E7]
+    ldr     d4, [x9, :lo12:D_E7]
     fmadd   d3, d3, d0, d4
-    ldr     d4, [x9, #D_E6]
+    ldr     d4, [x9, :lo12:D_E6]
     fmadd   d3, d3, d0, d4
-    ldr     d4, [x9, #D_E5]
+    ldr     d4, [x9, :lo12:D_E5]
     fmadd   d3, d3, d0, d4
-    ldr     d4, [x9, #D_E4]
+    ldr     d4, [x9, :lo12:D_E4]
     fmadd   d3, d3, d0, d4
-    ldr     d4, [x9, #D_E3]
+    ldr     d4, [x9, :lo12:D_E3]
     fmadd   d3, d3, d0, d4
-    ldr     d4, [x9, #D_HALF]
+    ldr     d4, [x9, :lo12:D_HALF]
     fmadd   d3, d3, d0, d4
-    ldr     d4, [x9, #D_ONE]
+    ldr     d4, [x9, :lo12:D_ONE]
     fmadd   d3, d3, d0, d4
     fmadd   d3, d3, d0, d4
     add     x0, x0, #1023
@@ -395,6 +399,9 @@ mc_f:
     constant F_C5,         mc_f, float,   0.008333333767950535
     constant F_C6,         mc_f, float,   0.0013888889225199819
     constant I_127,        mc_f, word,    127
+    .if (. - mc_f) > 4096
+    .error "mc_f exceeds the 12-bit offset range"
+    .endif
     .align 4
 mc_d:
     constant D_ONE,        mc_d, double,  1.0
@@ -431,3 +438,6 @@ mc_d:
     constant D_E10,        mc_d, double,  0.00000027557319223986
     constant D_LOWMASK,    mc_d, quad,    0x000FFFFFFFFFFFFF
     constant D_EXP1023,    mc_d, quad,    0x3FF0000000000000
+    .if (. - mc_d) > 4096
+    .error "mc_d exceeds the 12-bit offset range"
+    .endif
