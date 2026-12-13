@@ -177,6 +177,23 @@ amd_q4ew_code:
 .moecomb:
     S_LOAD      SMEM_LOAD_DWORDX8, 24, 8, 0x0                  ; s_load_dwordx8 s[24:31], s[8:9], 0x0
     S_LOAD      SMEM_LOAD_DWORD, 32, 8, 0x20                   ; s_load_dword s32, s[8:9], 0x20
+    V_VOP1      VOP1_MOV_B32, 15, IK(0)                        ; v_mov_b32_e32 v15, 0
+    S_SOPC      SOPC_CMP_EQ_U64, 16, IK(0)                     ; s_cmp_eq_u64 s[16:17], 0
+    S_CBRANCH   SOPP_CBRANCH_SCC1, .mc_load8                   ; s_cbranch_scc1 .Lmc_load8
+    S_SOP2      SOP2_ADD_U32, 34, 16, LIT                      ; s_add_u32 s34, s16, 0x2000
+    dd          0x00002000
+    S_SOP2      SOP2_ADDC_U32, 35, 17, IK(0)                   ; s_addc_u32 s35, s17, 0
+    V_VOP1      VOP1_MOV_B32, 16, IK(0)                        ; v_mov_b32_e32 v16, 0
+    G_LOADX_GLC GLOBAL_LOAD_DWORD, 15, 16, 34, 0               ; global_load_dword v15, v16, s[34:35] glc
+    S_WAITCNT   0, 7, 63                                       ; s_waitcnt vmcnt(0)
+    V_VOP1      VOP1_READFIRSTLANE_B32, 33, V(15)              ; v_readfirstlane_b32 s33, v15
+    S_SOPC      SOPC_CMP_EQ_U32, 33, IK(0)                     ; s_cmp_eq_u32 s33, 0
+    S_CBRANCH   SOPP_CBRANCH_SCC1, .mc_zero_d                  ; s_cbranch_scc1 .Lmc_zero_d
+    G_LOADX_GLC GLOBAL_LOAD_DWORD, 15, 2, 16, 0                ; global_load_dword v15, v2, s[16:17] glc
+    S_CBRANCH   SOPP_BRANCH, .mc_load8                         ; s_branch .Lmc_load8
+.mc_zero_d:
+    V_VOP1      VOP1_MOV_B32, 15, IK(0)                        ; v_mov_b32_e32 v15, 0
+.mc_load8:
     G_LOADX     GLOBAL_LOAD_DWORD, 3, 2, 6, 0                  ; global_load_dword v3, v2, s[6:7]
     V_VOP1      VOP1_MOV_B32, 6, V(2)                          ; v_mov_b32_e32 v6, v2
     G_LOADX     GLOBAL_LOAD_DWORD, 7, 6, 4, 0                  ; global_load_dword v7, v6, s[4:5]
@@ -194,11 +211,6 @@ amd_q4ew_code:
     G_LOADX     GLOBAL_LOAD_DWORD, 13, 6, 4, 0                 ; global_load_dword v13, v6, s[4:5]
     V_VOP2      VOP2_ADD_NC_U32, 6, 22, 6                      ; v_add_nc_u32_e32 v6, s22, v6
     G_LOADX     GLOBAL_LOAD_DWORD, 14, 6, 4, 0                 ; global_load_dword v14, v6, s[4:5]
-    V_VOP1      VOP1_MOV_B32, 15, IK(0)                        ; v_mov_b32_e32 v15, 0
-    S_SOPC      SOPC_CMP_EQ_U64, 16, IK(0)                     ; s_cmp_eq_u64 s[16:17], 0
-    S_CBRANCH   SOPP_CBRANCH_SCC1, .mcgo                       ; s_cbranch_scc1 .Lmcgo
-    G_LOADX     GLOBAL_LOAD_DWORD, 15, 2, 16, 0                ; global_load_dword v15, v2, s[16:17]
-.mcgo:
     S_WAITCNT   0, 7, 0                                        ; s_waitcnt vmcnt(0) lgkmcnt(0)
     V_VOP2      VOP2_MUL_F32, 5, 32, 3                         ; v_mul_f32_e32 v5, s32, v3
     V_VOP2      VOP2_FMAC_F32, 5, 24, 7                        ; v_fmac_f32_e32 v5, s24, v7

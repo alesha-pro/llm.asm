@@ -436,6 +436,14 @@ m_nt2:      resq 1
 m_pltab:    resq 1                      ; PLE table entry
 m_tok:      resq 1                      ; token_embd entry
 m_hist:     resq 1                      ; token ids by position (PLE hash)
+ple_ptrs:   resq 16                     ; 16 PLE table row pointers for MADV_WILLNEED + parallel dequant
+ple_dst:    resq 1                      ; PLE destination (m_xfer + Q_D * 4)
+ple_pend:   resq 1                      ; 1 when decode PLE dequant is overlapped with layer 0
+ple_async:  resq 1                      ; 1 during decode q4_prep when layer 0 has a CPU barrier
+alignb 64
+ple_nx:     resd 16                     ; atomic head counter for ple_worker
+alignb 32
+ple_buf:    resd Q_D                    ; cached f32[2048] staging buffer before sequential WC store
 m_hx:       resq 1                      ; host: x | ids | wts for the CPU experts
 m_hy:       resq 1                      ; host: routed expert sum from the CPU
 m_sigs:     resq 1                      ; host: per layer GPU->CPU and CPU->GPU signals
@@ -2234,16 +2242,15 @@ pk_hccomb_now:
     jmp     pk_ew
 
 ; ------------------------------------------------------------- PLE (CPU) ---
-; ple_emb(edi = token, esi = pos, rdx = out f32[2048]): n-gram hash rows of the table
-ple_emb:
+; ple_addrs(edi = token, esi = pos): compute the 16 n-gram PLE row pointers into
+; ple_ptrs[] and submit async MADV_WILLNEED readahead for all 16 pages in parallel.
+ple_addrs:
     push    rbx
     push    rbp
     push    r12
     push    r13
     push    r14
-    push    r15
     sub     rsp, 40
-    mov     r12, rdx
     mov     rax, [m_hist]
     mov     [rax + rsi * 4], edi
     ; ctx[0] = token, ctx[1], ctx[2] = predecessors (EOS once cut)
@@ -2283,6 +2290,9 @@ ple_emb:
     imul    rdx, [q4_mult + 16]
     xor     rax, rdx
     mov     [rsp + 32], rax
+    mov     rax, [m_pltab]
+    mov     r14, [rax + te.data]
+    lea     r12, [ple_ptrs]
     xor     r13d, r13d                      ; head
 .head:
     cmp     r13d, 16
@@ -2298,10 +2308,46 @@ ple_emb:
     lea     rcx, [q4_off]
     add     rdx, [rcx + r13 * 8]            ; table row
     imul    rdx, rdx, 72                    ; 4 IQ4_NL blocks of 18 bytes
-    mov     rax, [m_pltab]
-    add     rdx, [rax + te.data]
-    ; dequantize 4 blocks -> 128 floats
-    mov     r14, rdx
+    add     rdx, r14
+    mov     [r12 + r13 * 8], rdx
+    ; non-blocking async readahead (SYS_madvise = 28, MADV_WILLNEED = 3)
+    mov     rdi, rdx
+    and     rdi, -4096
+    lea     rsi, [rdx + 71]
+    and     rsi, -4096
+    sub     rsi, rdi
+    add     rsi, 4096
+    mov     edx, 3
+    mov     eax, 28
+    syscall
+    inc     r13d
+    jmp     .head
+.done:
+    add     rsp, 40
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+; ple_worker(edi = tid): steal heads from ple_nx, dequantize 4 IQ4_NL blocks -> cached ple_buf
+ple_worker:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    lea     r13, [ple_ptrs]
+    lea     rbx, [ple_buf]
+.next:
+    mov     eax, 1
+    lock xadd [ple_nx], eax
+    cmp     eax, 16
+    jae     .done
+    mov     r14, [r13 + rax * 8]
+    shl     rax, 9                          ; head * 128 * 4
+    lea     r12, [rbx + rax]
     mov     r15d, 4
 .blk:
     movzx   eax, word [r14]
@@ -2329,16 +2375,34 @@ ple_emb:
     add     r12, 128
     dec     r15d
     jnz     .blk
-    inc     r13d
-    jmp     .head
+    jmp     .next
 .done:
-    add     rsp, 40
     pop     r15
     pop     r14
     pop     r13
     pop     r12
-    pop     rbp
     pop     rbx
+    ret
+
+; ple_finish(): parallel dequant of all 16 PLE heads into ple_buf, then sequential WC store to ple_dst
+ple_finish:
+    mov     dword [ple_nx], 0
+    lea     rdi, [ple_worker]
+    call    cm_run_parallel
+    lea     rsi, [ple_buf]
+    mov     rdi, [ple_dst]
+    xor     ecx, ecx
+.cp:
+    vmovaps ymm0, [rsi + rcx]
+    vmovaps ymm1, [rsi + rcx + 32]
+    vmovups [rdi + rcx], ymm0
+    vmovups [rdi + rcx + 32], ymm1
+    add     ecx, 64
+    cmp     ecx, Q_D * 4
+    jb      .cp
+    vzeroupper
+    sfence
+    mov     qword [ple_pend], 0
     ret
 
 ; q4_arr(ecx = key, rdi = dst qwords, edx = max count) -> eax = count | -1
@@ -2574,6 +2638,13 @@ gpu_model_init:
     test    r14, r14
     js      .fail
     mov     [m_base2], r14
+    ; PLE table is an 11 GiB random-access hash table: disable 128 KiB kernel
+    ; readahead so random lookups do not evict 00001's collapsed 2 MiB expert folios
+    mov     rdi, r14
+    mov     rsi, r13
+    mov     edx, 1                          ; MADV_RANDOM
+    mov     eax, SYS_madvise
+    syscall
     mov     rdi, r14
     lea     rsi, [m_tab2]
     xor     edx, edx
@@ -2717,7 +2788,7 @@ gpu_model_init:
     mov     ecx, -40
     js      .fail_ecx
     mov     [m_hx], rax
-    mov     edi, 8192
+    mov     edi, 12288
     mov     esi, KA_HOST
     call    valloc
     mov     ecx, -40
@@ -4042,7 +4113,41 @@ bake_moe_cpu:
     ; while the CPU runs the experts: the next layer's mixer weights into the
     ; Infinity Cache (32 MB), so its first GEMV reads them from there
     cmp     r13d, Q_NL - 1
-    jae     .nopf
+    jb      .pf_next
+    ; last layer: prefetch tail HC + first 24 MiB of lm_head into Infinity Cache while CPU finishes layer 39
+    KD      rdi, prefetch
+    mov     esi, 112 * 256
+    mov     edx, 256
+    mov     ecx, 4
+    call    pk_add
+    mov     rcx, [w_ohd]
+    mov     [rax + 0], rcx
+    mov     rcx, [w_ohu]
+    mov     [rax + 8], rcx
+    mov     rcx, [w_out]
+    mov     [rax + 16], rcx
+    mov     qword [rax + 24], 0
+    mov     ecx, (256 * Q_HCD * 17 / 16 + 16383) >> 14
+    mov     edx, ecx
+    add     edx, (Q_HCD * 224 + 16383) >> 14
+    mov     esi, edx
+    add     esi, (24 << 20) >> 14
+    shl     edx, 16
+    or      ecx, edx
+    mov     [rax + 32], ecx                 ; g0 | (g1 << 16)
+    mov     edx, esi
+    shl     esi, 16
+    or      edx, esi
+    mov     [rax + 36], edx                 ; g2 | (g_tot << 16)
+    lea     rcx, [r12 + 64 + 8]
+    mov     [rax + 40], rcx
+    mov     dword [rax + 48], 256 * Q_HCD * 17 / 16
+    mov     dword [rax + 52], Q_HCD * 224
+    mov     dword [rax + 56], 24 << 20
+    mov     dword [rax + 60], 0
+    NOBAR
+    jmp     .nopf
+.pf_next:
     lea     rdx, [rbx + L_SIZE]
     mov     r8d, 9216 * Q_D
     cmp     qword [rdx + L_RECR], 0
@@ -4785,6 +4890,14 @@ q4_service:
     call    kfd_now_ns
     mov     [prof_t0], rax
 %endif
+    cmp     qword [ple_pend], 0
+    je      .nople
+    push    rsi
+    push    rsi
+    call    ple_finish
+    pop     rsi
+    pop     rsi
+.nople:
     test    esi, esi
     jz      .run
     cmp     qword [rbx + 8], 0
@@ -4962,7 +5075,15 @@ gpu_forward:
     mov     ecx, esi
     mov     rdi, [m_P]
     mov     rsi, [m_xfer]
+    mov     qword [ple_async], 0
+%ifndef Q4DBG
+    cmp     qword [m_expv], 0
+    jne     .no_aple
+    mov     qword [ple_async], 1
+.no_aple:
+%endif
     call    q4_prep
+    mov     qword [ple_async], 0
     mov     rbx, [m_P]
     mov     r13, [m_npk_body]
     test    r12d, r12d
@@ -5099,11 +5220,19 @@ q4_prep:
     mov     edi, [rcx + te.type]
     mov     rcx, [rcx + te.dims]
     call    kq_dequant_row
+    lea     rax, [r12 + Q_D * 4]
+    mov     [ple_dst], rax
     mov     edi, [rbx + P_TOK]
     mov     esi, [rbx + P_POS]
-    lea     rdx, [r12 + Q_D * 4]
-    call    ple_emb
-    sfence
+    call    ple_addrs
+    cmp     qword [ple_async], 0
+    je      .sync_ple
+    mov     qword [ple_pend], 1
+    sfence                                  ; flush tok_emb before GPU launch
+    jmp     .prep_done
+.sync_ple:
+    call    ple_finish
+.prep_done:
     pop     r12
     pop     rbx
     ret
