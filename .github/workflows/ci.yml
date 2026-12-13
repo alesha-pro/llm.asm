@@ -79,6 +79,11 @@ jobs:
       - name: Build and binary-audit GB202 BM-B M1 UEFI images (S2-S8)
         working-directory: 00-engine/baremetal
         run: make bmb-audit-all
+      - name: Build M3 dense SM120 blob and run GB202 engine HAL QEMU/OVMF test (ehsim)
+        working-directory: 00-engine/baremetal
+        run: |
+          make m3blob
+          make ehsim-test
 
   bmb-sim:
     name: GB202 BM-B M1 QEMU/OVMF sim suite

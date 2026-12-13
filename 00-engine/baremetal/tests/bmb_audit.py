@@ -1,6 +1,6 @@
 """Binary audit of a BM-B image (09-bmb-design 2.3), extending the BM-A nvprobe audit.
 
-usage: bmb_audit.py STEP EFI [--fw 610|570] [--probe]
+usage: bmb_audit.py STEP EFI [--fw 610|570] [--probe] [--engine MANIFEST_DIR]
 
 Re-assembles the image with a NASM symbol map (same bytes, checked), then
 disassembles .text with two disassemblers and checks:
@@ -32,6 +32,19 @@ disassembles .text with two disassemblers and checks:
     and outcome + 160 s); S7: the B10 polls count turns (probe_chk,
     probe_tick); the code key in the image. Without --probe: no probe code in
     the image.
+  - --engine (S9 + M3, bmb.asm -DBMB_ENGINE, drivers/nvidia_gb20x/gb20x_m3_bmb.inc):
+    re-assembled with the M3 manifest; the plain S9 image of the same source is
+    the reference. Each exception the engine needs is pinned to one function:
+    CR4 |= OSFXSR|OSXMMEXCPT|OSXSAVE and XCR0 |= 7 in eh_cpu_avx; indirect calls
+    in net_snp_efi (the SNP driver gateway), eh_guard, the TCP client's
+    consumer pointers and http_handle_chat's engine pointer; indirect jumps in
+    m3_enter (blob entry) and m3_gen (blob generate); AllocatePages/FreePages in
+    load_one and the M3 blob loader; firmware through net_snp_efi only from
+    net_snp_* (LoadImage/StartImage only in net_snp_load_ipxe). Beyond the
+    plain image: gpu_rd32/gpu_wr32 sites and PciIo Mem.Read/Write sites
+    unchanged; m2_submit gains only eh_submit; fb_page gains only eh_fb_page;
+    the embedded blob equals build/m3blob/m3_blob.bin and its code has no
+    syscall, int, port I/O or privileged instruction.
   - plain S7 (the RAM log image, BMB_LOG): the marker and code key in the
     image; status, cls, puts, puts16, hold and x0 start with the quiet test,
     x0 sends a silent X2 to x1 and x1 calls log_exit; in run every way out of
@@ -58,6 +71,10 @@ step = int(sys.argv[1])
 efi = Path(sys.argv[2])
 fw = sys.argv[sys.argv.index("--fw") + 1] if "--fw" in sys.argv else re.search(r"bmb-(\d+)-", str(efi))[1]
 probe = "--probe" in sys.argv
+# --engine DIR: an M3 image (bmb.asm -DBMB_ENGINE, gb20x_m3_bmb.inc); DIR holds
+# its manifest (make m3hw: build/bmload-m3hw).
+serve_s = [f"-DM3_SERVE_S={sys.argv[sys.argv.index('--serve-s') + 1]}"] if "--serve-s" in sys.argv else []
+engine = ["-DBMB_ENGINE", f"-I{Path(sys.argv[sys.argv.index('--engine') + 1]).resolve()}/", *serve_s] if "--engine" in sys.argv else []
 root = Path(__file__).resolve().parent.parent
 fails = []
 
@@ -81,7 +98,7 @@ def assemble(tmp, defs):
     """Assemble bmb.asm with a symbol map: (image bytes or None, {symbol: address})."""
     out, mapf = Path(tmp) / "m.efi", Path(tmp) / "m.map"
     r = subprocess.run(["nasm", "-Werror", f"-Ibuild/bmb-fw-{fw}/", f"-DBMB_STEP={step}",
-                        f"-DBMB_FW={fw}", *defs, f"-DBMB_MAP={mapf}", "-f", "bin",
+                        f"-DBMB_FW={fw}", *engine, *defs, f"-DBMB_MAP={mapf}", "-f", "bin",
                         "drivers/nvidia_gb20x/bmb.asm", "-o", str(out)], cwd=root, capture_output=True, text=True)
     if r.returncode:
         return None, {}
@@ -113,6 +130,11 @@ with tempfile.TemporaryDirectory() as tmp:
           + (" BMB_PROBE=1" if probe else "") + " (no test seams)")
     if probe:
         plain_img, plain_addr = assemble(tmp, [])
+    if engine:
+        eng_flags, engine[:] = engine[:], []
+        plain_img, plain_addr = assemble(tmp, [])   # the plain S9 image, same source
+        engine[:] = eng_flags
+        check(plain_img is not None, "plain S9 image re-assembles from the same source (engine reference)")
 func_of = make_func_of(addr)
 
 
@@ -164,12 +186,36 @@ for lo, hi in [(BASE + 0x1000, data_in_text[0][0]), (data_in_text[0][1], code_en
     nd_ins += [re.sub(r"\s+", " ", l.split(None, 2)[2]) for l in nd.splitlines() if len(l.split(None, 2)) == 3]
 check(not [t for t in nd_ins if pio.match(t)], f"no IN/OUT/INS/OUTS in code (ndisasm, {len(nd_ins)} instructions)")
 bad_priv = [(hex(a), t) for a, t in reach if priv.match(t)]
+if engine:
+    avx = [(func_of(int(a, 16)), t) for a, t in bad_priv]
+    bad_priv = [(a, t) for a, t in bad_priv if (func_of(int(a, 16)), t) not in (("eh_cpu_avx", "mov cr4, rax"),
+                                                                              ("eh_cpu_avx", "xsetbv"))]
+    av = [t for a, t in reach if func_of(a) == "eh_cpu_avx"]
+    check(avx == [("eh_cpu_avx", "mov cr4, rax"), ("eh_cpu_avx", "xsetbv")]
+          and "or eax, 0x40600" in av and "or eax, 0x7" in av,
+          f"engine: CR4 |= 0x40600 (OSFXSR, OSXMMEXCPT, OSXSAVE) and XCR0 |= 7 (x87, SSE, AVX), in eh_cpu_avx only {avx}")
 check(not bad_priv, f"no privileged instructions in code {bad_priv[:4]}")
 ind = [(hex(a), t) for a, t in reach if re.match(r"^call (r\w+|qword ptr)", t)]
-check(ind == [(hex(addr["efi_call"] + 0x1e), "call rax")] or (len(ind) == 1 and func_of(int(ind[0][0], 16)) == "efi_call"),
-      f"single indirect call, inside efi_call: {ind}")
 ijmp = [(hex(a), t) for a, t in reach if re.match(r"^jmp (r\w+|qword ptr)", t)]
-check(not ijmp, f"no indirect jumps {ijmp}")
+if engine:
+    def ptr(t):
+        m = re.search(r"# 0x([0-9a-f]+)$", t)
+        return int(m[1], 16) if m else None
+    gen = addr["m3_env"] + 96                       # m3/m3_env.inc M3E_GENERATE
+    ok_call = lambda f, t: ((f in ("efi_call", "net_snp_efi", "eh_guard") and t == "call rax")
+                            or ptr(t) in (addr["tcpc_place"], addr["tcpc_consumer"], addr["tcpc_skip"])
+                            or (f == "http_handle_chat" and ptr(t) == addr["http_gen_fn"]))
+    ok_jmp = lambda f, t: (f == "m3_enter" and t == "jmp rax") or (f == "m3_gen" and ptr(t) == gen)
+    eind = sorted({(func_of(int(a, 16)), t.split(" #")[0]) for a, t in ind})
+    check(all(ok_call(func_of(int(a, 16)), t) for a, t in ind),
+          f"engine: indirect calls only in efi_call, net_snp_efi, eh_guard, the TCP consumer and engine pointers {eind}")
+    ejmp = [(func_of(int(a, 16)), t) for a, t in ijmp]
+    check(all(ok_jmp(func_of(int(a, 16)), t) for a, t in ijmp) and len(ijmp) == 2,
+          f"engine: indirect jumps only into the blob (m3_enter, m3_gen) {ejmp}")
+else:
+    check(ind == [(hex(addr["efi_call"] + 0x1e), "call rax")] or (len(ind) == 1 and func_of(int(ind[0][0], 16)) == "efi_call"),
+          f"single indirect call, inside efi_call: {ind}")
+    check(not ijmp, f"no indirect jumps {ijmp}")
 
 # efi_call slot map.
 def efi_sites(reach, addr, func_of):
@@ -209,6 +255,11 @@ allowed = {
     "ConOut": {8, 48, 56}, "ConIn": {8}, "TextInputEx": {24}, "SFS": {8}, "File": {8, 16, 32, 64},
     "RuntimeServices": {104} if step >= 4 else set(),
 }
+if engine:
+    pages = sorted({(f, t) for _, f, t, _ in sites if t in ("BootServices+40", "BootServices+48")})
+    check(pages and {f for f, _ in pages} <= {"load_one", "m3_blob_load", "m3_env_pages", "m3_env_free"},
+          f"engine: AllocatePages/FreePages only in load_one and the M3 blob loader {pages}")
+    sites = [x for x in sites if x[2] not in ("BootServices+40", "BootServices+48")]
 unknown = [(hex(a), f, t) for a, f, t, _ in sites if "+" not in t or t.split("+")[0] not in allowed]
 check(not unknown, f"every efi_call resolves to a known object {unknown}")
 bad = [(hex(a), f, t) for a, f, t, _ in sites if "+" in t and int(t.split("+")[1]) not in allowed.get(t.split("+")[0], set())]
@@ -535,10 +586,11 @@ if log:
               f"fb_page: one Mem.Write and one Mem.Read, BarIndex 1, offset the checked FB address {fsites}")
         check(calls_in("fb_page") == {"gpu_rd32", "efi_call"}, f"fb_page calls only gpu_rd32 and efi_call "
               f"{sorted(calls_in('fb_page'))}")
-        fcallers = sorted({func_of(a) for a, t in reach if re.match(rf"call 0x{addr['fb_page']:x}\b", t)})
+        fcallers = sorted({func_of(a) for a, t in reach if re.match(rf"(call|jmp) 0x{addr['fb_page']:x}\b", t)})
         vcallers = sorted({func_of(a) for a, t in reach if re.match(rf"(call|jmp) 0x{addr['m2_vram']:x}\b", t)})
-        check(fcallers == ["m2_vram"] and vcallers == ["m2_check", "m2_tables"],
-              f"fb_page called only from m2_vram, m2_vram only from m2_tables and m2_check {fcallers} {vcallers}")
+        want_fb = ["eh_fb_page", "m2_vram"] if engine else ["m2_vram"]
+        check(fcallers == want_fb and vcallers == ["m2_check", "m2_tables"],
+              f"fb_page called only from {want_fb}, m2_vram only from m2_tables and m2_check {fcallers} {vcallers}")
         rpc = sorted(f for f in m2funcs if calls_in(f) & {"m_rpc", "m_alloc", "m_ctl"})
         check(rpc, f"M2 RPCs ride M1's m_rpc/m_alloc/m_ctl (W8 doorbell, probe_chk polls) {rpc}")
         m2fw = sorted({(f, t) for _, f, t, _ in sites if f in m2funcs})
@@ -596,5 +648,76 @@ if log:
           "replay watchdog = outcome + 160 s, less the counted wait")
     check("add eax, 0x104" in [t for a, t in reach if func_of(a) == "log_exit"][:8],
           "reset at LOG_BASE_S 260 + 20 s * code")
+if engine:
+    # Firmware through the SNP driver gateway (drivers/net_snp/snp.inc ns_boot/ns_snp -> net_snp_efi).
+    nglob = {addr["net_snp_bs"]: "BootServices", addr["net_snp"]: "SNP"}
+    regsrc, ns = {}, []
+    for a, t in reach:
+        m = re.match(r"mov (rdi|rax), qword ptr \[rip \+ 0x[0-9a-f]+\] # 0x([0-9a-f]+)", t)
+        if m:
+            regsrc[m[1]] = nglob.get(int(m[2], 16), "?")
+            continue
+        m = re.match(r"mov rax, qword ptr \[(rdi|rax) \+ 0x([0-9a-f]+)\]", t)
+        if m:
+            regsrc["rax"] = f"{regsrc.get(m[1], '?')}+{int(m[2], 16)}"
+            continue
+        if re.match(rf"(call|jmp) 0x{addr['net_snp_efi']:x}\b", t):
+            ns.append((hex(a), func_of(a), regsrc.get("rax", "?")))
+    print("engine: net_snp_efi sites by object+slot (count):")
+    for k, v in sorted(Counter(x[2] for x in ns).items()):
+        print(f"  {v:3d} {k}")
+    # FreePool, HandleProtocol, LocateDevicePath, LoadImage, StartImage, Stall, Connect/DisconnectController,
+    # LocateHandleBuffer; SNP Start, Stop, Initialize, Shutdown, ReceiveFilters, GetStatus, Transmit, Receive.
+    ok_ns = {"BootServices": {72, 152, 184, 200, 208, 248, 264, 272, 312}, "SNP": {8, 16, 24, 40, 48, 88, 96, 104}}
+    # The NIC's own PciIo (a HandleProtocol result, not [pci_io]): Pci.Read and GetLocation in net_snp_pci_id.
+    nic_pci = {("net_snp_pci_id", "?+48"), ("net_snp_pci_id", "?+112")}
+    snp_funcs = set(re.findall(r"^([A-Za-z_]\w*):", (root / "drivers/net_snp/snp.inc").read_text(), re.M))
+    bad_ns = [x for x in ns if x[1] not in snp_funcs or not ((x[1], x[2]) in nic_pci or ("+" in x[2]
+              and int(x[2].split("+")[1]) in ok_ns.get(x[2].split("+")[0], set())))]
+    check(ns and not bad_ns, f"engine: net_snp_efi only from drivers/net_snp/snp.inc, BootServices/SNP slots in its "
+          f"allow-list, NIC PciIo Pci.Read/GetLocation only in net_snp_pci_id {bad_ns}")
+    li = sorted({x[1] for x in ns if x[2] in ("BootServices+200", "BootServices+208")})
+    check(li == ["net_snp_load_ipxe"], f"engine: LoadImage/StartImage only in net_snp_load_ipxe (iPXE NIC driver) {li}")
+    # GPU access against the plain S9 image of the same source.
+    with tempfile.NamedTemporaryFile(suffix=".efi") as f:
+        f.write(plain_img)
+        f.flush()
+        pins = disasm(f.name)
+    pfunc = make_func_of(plain_addr)
+    preach = [(a, t) for a, t in pins if a < plain_addr["allow_list"]
+              and not plain_addr["fw_names"] <= a < plain_addr["radix3_build"]]
+    for tgt in ("gpu_wr32", "gpu_rd32"):
+        e = Counter(x[1:] for x in gpu_sites(reach, addr, func_of, tgt))
+        p = Counter(x[1:] for x in gpu_sites(preach, plain_addr, pfunc, tgt))
+        check(e == p, f"engine: {tgt} call sites equal the plain S9 image's ({sum(p.values())}) {sorted((e - p).items())}")
+    callers = lambda rch, ad, fo: Counter(fo(a) for a, t in rch if re.match(rf"(call|jmp) 0x{ad['m2_submit']:x}\b", t))
+    extra = callers(reach, addr, func_of) - callers(preach, plain_addr, pfunc)
+    check(set(extra) == {"eh_submit"}, f"engine: m2_submit (the only W12 writer) gains callers only in eh_submit {dict(extra)}")
+    mem = lambda ss: Counter((f, t) for _, f, t, _ in ss if t in ("PciIo+16", "PciIo+24"))
+    psites = efi_sites(preach, plain_addr, pfunc)
+    check(mem(sites) == mem(psites), f"engine: PciIo Mem.Read/Mem.Write sites equal the plain S9 image's {sorted(mem(sites))}")
+    # The engine blob (m3/, the dense engine linked for bare metal).
+    blob = (root / "build/m3blob/m3_blob.bin").read_bytes()
+    check(img.count(blob) == 1, f"engine: the image embeds build/m3blob/m3_blob.bin once ({len(blob)} bytes)")
+    _bi = ["--x86-asm-syntax=intel"] if ("LLVM" in subprocess.run(["objdump", "--version"], capture_output=True, text=True).stdout or "Apple" in subprocess.run(["objdump", "--version"], capture_output=True, text=True).stdout) else ["-M", "intel"]
+    bdis = subprocess.run(["objdump", "-d", "-j", ".text", *_bi, str(root / "build/m3blob/m3_blob.elf")],
+                          capture_output=True, text=True).stdout
+    btxt, bfn, prev = [], None, ""
+    for line in bdis.splitlines():
+        m = re.match(r"^[0-9a-f]+ <([^>]+)>:", line)
+        if m:
+            bfn = m[1].split(".")[0]
+            continue
+        m = re.match(r"^\s*[0-9a-f]+:\s+(?:[0-9a-f]{2} )+\s*\t?(.*)$", line)
+        if m:
+            t = re.sub(r"\s+", " ", m[1].strip())
+            btxt.append((bfn, prev, t))
+            prev = t
+    # shared/syscalls.asm sys_exit_group: hlt after the exit call, which bm_linux_syscall never returns from.
+    dead_hlt = lambda f, pv, t: t == "hlt" and f == "sys_exit_group" and pv.startswith("call") and "bm_linux_syscall" in pv
+    bbad = [(f, t) for f, pv, t in btxt if (re.match(r"^(syscall|sysenter|int\b|int3|into)", t) or pio.match(t)
+                                            or priv.match(t)) and not dead_hlt(f, pv, t)]
+    check(any(f == "bm_dense_entry" for f, _, _ in btxt) and not bbad, f"engine: blob code ({len(btxt)} instructions) has no syscall, int, port I/O "
+          f"or privileged instruction {bbad[:4]}")
 print(f"{'PASS' if not fails else 'FAIL'}: S{step} fw {fw}{' probe' if probe else ''}, {len(fails)} failures")
 sys.exit(1 if fails else 0)
