@@ -44,6 +44,10 @@ jobs:
           sudo apt-get install -y --no-install-recommends nasm binutils qemu-system-x86 ipxe-qemu ovmf xorriso mtools dosfstools gdisk python3-numpy
       - name: Build static Linux targets and verify SM86 kernels
         run: make -C 00-engine verify-static verify-sass
+      - name: Build static Linux targets and verify Volta SM70 kernels and CPU tests
+        run: |
+          make -C 00-engine TARGET=nvidia-gv100 TARGET_BIN=bin/nvidia-gv100 verify-static verify-sass
+          make -C 00-engine/kernels/sm70/dense test-gguf-cpu test-sampling
       - name: Test SASS codec and instruction hazards
         run: python3 -B -m unittest discover -s 00-engine/tools/sass-toolchain
       - name: Test functional SASS emulator against in-tree dense kernels

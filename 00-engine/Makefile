@@ -32,8 +32,8 @@ ifdef KERNEL_PACK
 SASS_OBJECTS := $(KERNELS)/build/$(KERNEL_PACK)
 SASS_DEPS    := kernel-pack
 else
-SASS_OBJECTS := $(KERNELS)/dense/build/kernels_sm86.o $(KERNELS)/qwen35-moe/build/kernels.o
-SASS_DEPS    := $(BIN)/asm-llm-gpu $(BIN)/qwen35
+SASS_OBJECTS ?= $(KERNELS)/dense/build/kernels_sm86.o $(KERNELS)/qwen35-moe/build/kernels.o
+SASS_DEPS    ?= $(BIN)/asm-llm-gpu $(BIN)/qwen35
 endif
 
 .PHONY: all engine linux extra iso kernel-pack verify-static verify-sass verify-sse2 test-cpu clean help FORCE
