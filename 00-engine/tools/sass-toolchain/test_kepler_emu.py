@@ -537,6 +537,43 @@ class PtxasOracleTests(unittest.TestCase):
             f"result {j} for a={a[i]:#x} b={b[i]:#x} c={c[i]:#x}: {got[i, j]:#x} != {want[i, j]:#x}"
             for i, j in bad[:10]))
 
+    def test_half_bits(self):
+        k = self.kernel("half_bits", "F2F.F32.F16", "BFI")
+        texts = [inst.text() for g in range(0, len(k.code), 64)
+                 if int.from_bytes(k.code[g:g + 8], "little") >> 58 == 0b10
+                 for inst in kepler.instructions(k.code[g:g + 64], g)]
+        self.assertTrue(any(t.startswith("F2F") and ".H1" in t for t in texts),
+                        "ptxas did not convert a high half")
+        rng = np.random.default_rng(14)
+        halves = np.array([0, 0x8000, 1, 0x83ff, 0x0400, 0x3c00, 0xbc00, 0x7bff, 0xfbff,
+                           0x7c00, 0xfc00, 0x7e00, 0x7c01, 0xfe00, 0x3555, 0x0200], np.uint32)
+        n = 512
+        a = np.concatenate([(np.repeat(halves, len(halves)) << 16) | np.tile(halves, len(halves)),
+                            rng.integers(0, 2 ** 32, n, dtype=np.uint32)])[:n].astype(np.uint32)
+        b = rng.integers(0, 2 ** 32, n, dtype=np.uint32)
+        mem = ke.Memory()
+        pa, pb = mem.put(a), mem.put(b)
+        out = mem.alloc(32 * n)
+        launch(k, (n // 128,), (128,), struct.pack("<QQQ", out, pa, pb), mem)
+        got = mem.get(out, np.uint32, 8 * n).reshape(n, 8)
+
+        def half(h):
+            return h.astype(np.uint16).view(np.float16).astype(F32)
+
+        for j, h in ((0, a & 0xffff), (1, a >> 16)):
+            ok = same_floats(got[:, j].view(F32), half(h))
+            bad = np.nonzero(~ok)[0]
+            self.assertFalse(len(bad), f"half {j}: {a[bad[:3]]} -> {got[bad[:3], j]}")
+
+        def bfi(pos, width):
+            mask = ((1 << width) - 1) << pos & M32
+            return (b & ~np.uint32(mask)) | ((a << np.uint32(pos)) & np.uint32(mask))
+
+        want = [bfi(2, 3), a, bfi(31, 1), bfi(12, 13), bfi(0, 7)]
+        for j, w in enumerate(want, start=2):
+            bad = np.nonzero(got[:, j] != w)[0]
+            self.assertFalse(len(bad), f"bfi {j}: a={a[bad[:3]]} b={b[bad[:3]]}")
+
     def test_fp_ops(self):
         k = self.kernel("fp_ops", "FADD", "FADD.FTZ", "FMUL", "FMUL.FTZ", "FFMA", "FFMA.FTZ",
                         "FMUL32I", "FMNMX", "FMNMX.FTZ", "FSET.NAN.AND", "FSET.GEU.AND", "FSETP.GT.AND",

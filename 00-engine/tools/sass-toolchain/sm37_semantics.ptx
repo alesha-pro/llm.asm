@@ -229,6 +229,45 @@
     ret;
 }
 
+// Half to float, both halves, and bit-field inserts with constant fields.
+.visible .entry half_bits(.param .u64 out, .param .u64 pa, .param .u64 pb)
+{
+    .reg .b32 %r<16>;
+    .reg .b16 %h<4>;
+    .reg .f32 %f<4>;
+    .reg .b64 %rd<8>;
+    ld.param.u64 %rd1, [out];
+    ld.param.u64 %rd2, [pa];
+    ld.param.u64 %rd3, [pb];
+    mov.u32 %r1, %ctaid.x;
+    mov.u32 %r2, %ntid.x;
+    mov.u32 %r3, %tid.x;
+    mad.lo.s32 %r4, %r1, %r2, %r3;
+    mul.wide.u32 %rd4, %r4, 4;
+    add.s64 %rd5, %rd2, %rd4;
+    add.s64 %rd6, %rd3, %rd4;
+    ld.global.u32 %r10, [%rd5];
+    ld.global.u32 %r11, [%rd6];
+    mul.wide.u32 %rd4, %r4, 32;
+    add.s64 %rd7, %rd1, %rd4;
+    mov.b32 {%h1, %h2}, %r10;
+    cvt.f32.f16 %f1, %h1;
+    st.global.f32 [%rd7], %f1;
+    cvt.f32.f16 %f2, %h2;
+    st.global.f32 [%rd7+4], %f2;
+    bfi.b32 %r12, %r10, %r11, 2, 3;
+    st.global.u32 [%rd7+8], %r12;
+    bfi.b32 %r12, %r10, %r11, 0, 32;
+    st.global.u32 [%rd7+12], %r12;
+    bfi.b32 %r12, %r10, %r11, 31, 1;
+    st.global.u32 [%rd7+16], %r12;
+    bfi.b32 %r12, %r10, %r11, 12, 13;
+    st.global.u32 [%rd7+20], %r12;
+    bfi.b32 %r12, %r10, %r11, 0, 7;
+    st.global.u32 [%rd7+24], %r12;
+    ret;
+}
+
 // FP32 arithmetic, comparisons and the MUFU functions.
 // out[i * 64 + k] = result k for a = a[i], b = b[i], c = c[i].
 .visible .entry fp_ops(.param .u64 out, .param .u64 pa, .param .u64 pb, .param .u64 pc, .param .f32 k)

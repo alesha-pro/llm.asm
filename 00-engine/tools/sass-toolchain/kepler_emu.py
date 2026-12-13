@@ -127,9 +127,10 @@ class Operand:
     inv: bool = False         # ~ (LOP)
     cc: bool = False          # destination .CC
     byte: int = 0             # .B1 to .B3 (I2F)
+    half: int = 0             # .H1 (F2F): the high 16 bits
 
 
-REG = re.compile(r"(RZ|R\d+)(\.CC|\.B[0-3])?$")
+REG = re.compile(r"(RZ|R\d+)(\.CC|\.B[0-3]|\.H1)?$")
 PRED = re.compile(r"(!?)(PT|P[0-6])$")
 CONST = re.compile(r"c\[(0x[0-9a-f]+)\]\[(-?0x[0-9a-f]+)\]$")
 MEM = re.compile(r"\[(RZ|R\d+)?([+-]?0x[0-9a-f]+)?\]$")
@@ -166,6 +167,7 @@ def parse_operand(text):
     op.n = RZ if m[1] == "RZ" else int(m[1][1:])
     op.cc = m[2] == ".CC"
     op.byte = int(m[2][2]) if m[2] and m[2].startswith(".B") else 0
+    op.half = 1 if m[2] == ".H1" else 0
     return op
 
 
@@ -714,6 +716,23 @@ def _prmt(emu, op, ix, at):
     emu.dest(op, ix, out)
 
 
+@handler("BFI")
+def _bfi(emu, op, ix, at):
+    # BFI D, A, B, C: C with A's low bits inserted; B holds the position in
+    # bits 0-7 and the width in bits 8-15. Fields that reach past bit 31, and
+    # other bits set in B, are not modelled.
+    d, a, b, c = op.operands
+    ctl = emu.value(b, ix, op)
+    pos, width = ctl & np.uint32(0xff), (ctl >> np.uint32(8)) & np.uint32(0xff)
+    if (ctl >> np.uint32(16)).any() or (pos + width > 32).any():
+        emu.fail(op, "a field past bit 31 is not modelled")
+    pos, width = pos.astype(np.uint64), width.astype(np.uint64)
+    mask = ((np.uint64(1) << width) - np.uint64(1)) << pos
+    v = (emu.value(c, ix, op).astype(np.uint64) & ~mask) | \
+        ((emu.value(a, ix, op).astype(np.uint64) << pos) & mask)
+    emu.dest(op, ix, v.astype(np.uint32))
+
+
 @handler("IMNMX")
 def _imnmx(emu, op, ix, at):
     d, a, b, p = op.operands
@@ -754,6 +773,22 @@ def _f2i(emu, op, ix, at):
     else:
         emu.fail(op, "conversion not modelled")
     emu.dest(op, ix, v)
+
+
+@handler("F2F")
+def _f2f(emu, op, ix, at):
+    # Only half to float, which is exact. Rounding, .FTZ and .SAT are not
+    # modelled: which half denormals .FTZ flushes is unchecked.
+    d, b = op.operands
+    if op.parts != ["F2F", "F32", "F16"] or d.cc:
+        emu.fail(op, "conversion not modelled")
+    h = (emu.value(b, ix, op) >> np.uint32(16 * b.half)) & np.uint32(0xffff)
+    u = canonical(as_u32(h.astype(np.uint16).view(np.float16).astype(np.float32)))
+    if b.abs:
+        u = u & np.uint32(0x7fffffff)
+    if b.neg:
+        u = u ^ np.uint32(0x80000000)
+    emu.dest(op, ix, u)
 
 
 def _fresult(op, u):

@@ -332,6 +332,9 @@ form("SHF.L", 0xb7c02000011ffc21, "{D}, {A}, {Y}, {C}")
 form("SHF.R", 0xc7c3fc00029c0021, "{D}, {A}, {Y}, {C}")
 form("POPC", 0xc84003ffff9c0c0d, "{D}, {A}, {I}")
 form("PRMT", 0xb600087ffb9ffc0d, "{D}, {A}, {I}, {C}")
+# BFI D, A, B, C inserts A's low bits into C: B holds the position in bits
+# 0-7 and the width in bits 8-15.
+form("BFI", 0xb783fc01811c0001, "{D}[.CC:50], {A}, {I}, {C}")
 for name, sign in [("IMNMX", 1 << 51), ("IMNMX.U32", 0)]:
     form(name, 0xe100000000000002 | sign, "{D}, {A}, {B}, {R}")
     form(name, 0x6100000000000002 | sign, "{D}, {A}, c[{X}][{K}], {R}")
@@ -344,6 +347,10 @@ for sign, code in [("S8", 0x882e), ("U8", 0x080a)]:
     for byte in range(4):
         sel = f".B{byte}" if byte else ""
         form(f"I2F.F32.{sign}", 0xe5c00000011c0000 | code | byte << 44, "{D}, {B}" + sel)
+# F2F.F32.F16 widens the low half (.H1: the high half). Bits 10-11 and 12-13
+# hold the destination and source types, 42-43 the rounding.
+form("F2F[.FTZ:47].F32.F16[.SAT:53]", 0xe5400000061c180e,
+     "{D}[.CC:50], [-:48][|:52]{B}[.H1:44][|:52]")
 form("F2I.S32.F32.TRUNC", 0xe5800c00039c680a, "{D}, {B}")
 form("F2I.U32.F32.TRUNC", 0xe5800c0000002802, "{D}, {B}")
 
