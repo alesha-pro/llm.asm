@@ -133,6 +133,7 @@ struc te
  .nd:    resd 1
  .dims:  resq 4
  .data:  resq 1
+ .bytes: resq 1                         ; data size, checked to lie inside the file
 endstruc
 
 ; per-layer device pointers
@@ -227,6 +228,8 @@ msg_timeout: db "[qwen4] GPU step timed out", 10, 0
 msg_pfover:  db "[qwen4] prefill staging: too many GEMV markers or segments", 10, 0
 msg_pfmis:   db "[qwen4] prefill staging: tokens baked different layer graphs", 10, 0
 msg_miss:    db "[qwen4] missing or unexpected tensor: ", 0
+msg_novram:  db "[qwen4] out of VRAM for the dense weights (the model needs about 2.5 GiB free)", 10, 0
+msg_badgguf: db "[qwen4] not a GGUF v3 file this loader can read (truncated, or a type or size out of range)", 10, 0
 msg_ple:     db "[qwen4] PLE table file: ", 0
 msg_load:    db "[qwen4] uploading experts, layer ", 0
 msg_cr:      db 13, 0
@@ -238,6 +241,51 @@ path_used_a: db "/sys/class/drm/renderD", 0
 path_used_b: db "/device/mem_info_vram_used", 0
 s_split1:    db "00001-of-", 0
 
+; q4_shapes: tensor suffix -> dims [0..2] (dims[3] is 1); q4_t refuses any other shape
+q4_shapes:
+            dq n_tok, 2048, 248320, 1
+            dq n_out, 2048, 248320, 1
+            dq n_ohn, 8192, 1, 1
+            dq n_ohd, 8192, 256, 1
+            dq n_ohu, 256, 8192, 1
+            dq n_hcan, 8192, 1, 1
+            dq n_hcadi, 8192, 260, 1
+            dq n_hcau, 256, 8192, 1
+            dq n_hcfn, 8192, 1, 1
+            dq n_hcfdi, 8192, 260, 1
+            dq n_hcfu, 256, 8192, 1
+            dq n_qkvz, 2048, 12288, 1
+            dq n_ba, 2048, 64, 1
+            dq n_conv, 4, 8192, 1
+            dq n_dt, 32, 1, 1
+            dq n_a, 32, 1, 1
+            dq n_ssmn, 128, 1, 1
+            dq n_ssmo, 4096, 2048, 1
+            dq n_q, 2048, 8192, 1
+            dq n_k, 2048, 512, 1
+            dq n_v, 2048, 512, 1
+            dq n_qn, 256, 1, 1
+            dq n_kn, 256, 1, 1
+            dq n_o, 4096, 2048, 1
+            dq n_iq, 2048, 512, 1
+            dq n_ik, 2048, 128, 1
+            dq n_iqn, 128, 1, 1
+            dq n_ikn, 128, 1, 1
+            dq n_rout, 2048, 256, 1
+            dq n_rsh, 2048, 1, 1
+            dq n_sg, 2048, 512, 1
+            dq n_su, 2048, 512, 1
+            dq n_sd, 512, 2048, 1
+            dq n_eg, 2048, 512, 256
+            dq n_eu, 2048, 512, 256
+            dq n_ed, 512, 2048, 256
+            dq n_pk, 2048, 8192, 1
+            dq n_pv, 2048, 2048, 1
+            dq n_pnk, 8192, 1, 1
+            dq n_pnq, 8192, 1, 1
+            dq n_pnc, 8192, 1, 1
+            dq n_pcv, 4, 8192, 1
+            dq 0
 key_names:
     db "qwen4exp.attention.layer_norm_rms_epsilon", 0
     db "qwen4exp.rope.freq_base", 0
@@ -422,6 +470,8 @@ q4_voc:     resq 16
 q4_recr:    resb 64
 q4_kv:      resq N_KEYS
 q4_align:   resq 1
+q4_end:     resq 1                      ; end of the file q4_index reads
+q4_depth:   resd 1
 ; packet helper arguments
 ew_d:       resq 1
 hcc_fold:   resq 1
@@ -537,35 +587,68 @@ gpu_dma_copy:
 
 ; ------------------------------------------------------------- GGUF index ---
 ; q4_skip(rbx = cursor at a value payload, edi = type) -> rbx past it
+; q4_skip(edi = value type, rbx = cursor) -> rbx past the value; eax = 0, or -1
+; if the value does not fit before q4_end or its type is unknown. Arrays nest
+; at most two deep.
 q4_skip:
+    cmp     edi, 12
+    ja      .bad
     cmp     edi, 8
     je      .str
     cmp     edi, 9
     je      .arr
     lea     rax, [q4_widths]
     movzx   eax, byte [rax + rdi]
+    mov     rcx, [q4_end]
+    sub     rcx, rbx
+    cmp     rax, rcx
+    ja      .bad
     add     rbx, rax
+    xor     eax, eax
     ret
 .str:
+    mov     rcx, [q4_end]
+    sub     rcx, rbx
+    cmp     rcx, 8
+    jb      .bad
+    sub     rcx, 8
     mov     rax, [rbx]
+    cmp     rax, rcx
+    ja      .bad
     lea     rbx, [rbx + rax + 8]
+    xor     eax, eax
     ret
 .arr:
+    cmp     dword [q4_depth], 2
+    jae     .bad
+    mov     rcx, [q4_end]
+    sub     rcx, rbx
+    cmp     rcx, 12
+    jb      .bad
     push    r12
     push    r13
+    inc     dword [q4_depth]
     mov     r12d, [rbx]                     ; element type
     mov     r13, [rbx + 4]                  ; count
     add     rbx, 12
 .el:
     test    r13, r13
-    jz      .arr_done
+    jz      .arr_ok
     mov     edi, r12d
     call    q4_skip
+    test    eax, eax
+    jnz     .arr_out
     dec     r13
     jmp     .el
-.arr_done:
+.arr_ok:
+    xor     eax, eax
+.arr_out:
+    dec     dword [q4_depth]
     pop     r13
     pop     r12
+    ret
+.bad:
+    mov     eax, -1
     ret
 
 section .rodata
@@ -612,7 +695,38 @@ q4_keymatch:
     pop     rbx
     ret
 
-; q4_index(rdi = GGUF base, rsi = table, edx = record keys) -> rax = tensor count
+; q4_typesz(r11d = GGML type) -> ecx = elements per block, r8d = bytes per
+; block; ecx = 0 for a type this loader does not read
+q4_typesz:
+    lea     rax, [q4_types]
+.l:
+    mov     ecx, [rax]
+    cmp     ecx, -1
+    je      .none
+    cmp     ecx, r11d
+    je      .hit
+    add     rax, 12
+    jmp     .l
+.hit:
+    mov     ecx, [rax + 4]
+    mov     r8d, [rax + 8]
+    ret
+.none:
+    xor     ecx, ecx
+    ret
+
+section .rodata
+;              type, block, bytes
+q4_types:   dd GGML_F32, 1, 4,  GGML_F16, 1, 2,  GGML_BF16, 1, 2,  GGML_Q8_0, 32, 34
+            dd GGML_IQ4_NL, 32, 18,  GGML_Q4_K, 256, 144,  GGML_Q5_K, 256, 176
+            dd GGML_Q6_K, 256, 210,  GGML_IQ4_XS, 256, 136,  -1
+section .text
+
+; q4_index(rdi = GGUF base, rsi = table, edx = record keys, rcx = file bytes,
+;          r8 = table capacity) -> rax = tensor count, or -1 when the file is not
+; GGUF v3, its metadata or tensor infos run past the end, a tensor has a type
+; this loader does not read, more than 4 dims or a name over 127 bytes, or its
+; data does not lie inside the file. Fills te.bytes.
 q4_index:
     push    rbx
     push    rbp
@@ -623,14 +737,33 @@ q4_index:
     mov     r12, rdi
     mov     r15, rsi
     mov     ebp, edx
+    lea     rax, [r12 + rcx]
+    mov     [q4_end], rax
+    mov     dword [q4_depth], 0
+    cmp     rcx, 24
+    jb      .bad
+    cmp     dword [r12], GGUF_MAGIC
+    jne     .bad
+    cmp     dword [r12 + 4], 3
+    jne     .bad
     mov     r13, [r12 + 8]                  ; tensors
+    cmp     r13, r8
+    ja      .bad
     mov     r14, [r12 + 16]                 ; key/values
     lea     rbx, [r12 + 24]
     mov     qword [q4_align], 32
 .kv:
     test    r14, r14
     jz      .tens
-    mov     rcx, [rbx]
+    mov     rcx, [q4_end]                   ; key length, key, value type
+    sub     rcx, rbx
+    cmp     rcx, 12
+    jb      .bad
+    sub     rcx, 12
+    mov     rax, [rbx]
+    cmp     rax, rcx
+    ja      .bad
+    mov     rcx, rax
     lea     rsi, [rbx + 8]
     lea     rbx, [rbx + rcx + 8]
     mov     eax, -1
@@ -647,6 +780,8 @@ q4_index:
     mov     [rdx + rax * 8], rcx
 .skipv:
     call    q4_skip
+    test    eax, eax
+    jnz     .bad
     dec     r14
     jmp     .kv
 .tens:
@@ -655,24 +790,47 @@ q4_index:
 .t:
     test    rdx, rdx
     jz      .layout
-    mov     rcx, [rbx]
-    lea     rax, [rbx + 8]
-    mov     [rdi + te.name], rax
-    mov     [rdi + te.nlen], rcx
-    lea     rbx, [rbx + rcx + 8]
+    mov     rcx, [q4_end]                   ; name length, name, n_dims
+    sub     rcx, rbx
+    cmp     rcx, 12
+    jb      .bad
+    sub     rcx, 12
+    mov     rax, [rbx]
+    cmp     rax, 127
+    ja      .bad
+    cmp     rax, rcx
+    ja      .bad
+    lea     rcx, [rbx + 8]
+    mov     [rdi + te.name], rcx
+    mov     [rdi + te.nlen], rax
+    lea     rbx, [rbx + rax + 8]
     mov     ecx, [rbx]
+    test    ecx, ecx
+    jz      .bad
+    cmp     ecx, 4
+    ja      .bad
     mov     [rdi + te.nd], ecx
     add     rbx, 4
+    mov     rax, [q4_end]                   ; dims, type, offset
+    sub     rax, rbx
+    lea     r8, [rcx * 8 + 12]
+    cmp     r8, rax
+    ja      .bad
     mov     qword [rdi + te.dims], 1
     mov     qword [rdi + te.dims + 8], 1
     mov     qword [rdi + te.dims + 16], 1
     mov     qword [rdi + te.dims + 24], 1
+    mov     r9d, 1                          ; elements
     xor     eax, eax
 .dim:
     cmp     eax, ecx
     jae     .dims_done
     mov     r8, [rbx + rax * 8]
+    test    r8, r8
+    jle     .bad
     mov     [rdi + te.dims + rax * 8], r8
+    imul    r9, r8
+    jo      .bad
     inc     eax
     jmp     .dim
 .dims_done:
@@ -680,8 +838,25 @@ q4_index:
     mov     eax, [rbx]
     mov     [rdi + te.type], eax
     mov     rax, [rbx + 4]
-    mov     [rdi + te.data], rax
+    mov     [rdi + te.data], rax            ; offset into the data section for now
     add     rbx, 12
+    mov     r11d, [rdi + te.type]
+    call    q4_typesz
+    test    ecx, ecx
+    jz      .bad
+    push    rdx
+    mov     rax, [rdi + te.dims]
+    xor     edx, edx
+    div     rcx
+    test    rdx, rdx                        ; rows are whole blocks
+    jnz     .bad_pop
+    mov     rax, r9
+    xor     edx, edx
+    div     rcx
+    pop     rdx
+    imul    rax, r8
+    jo      .bad
+    mov     [rdi + te.bytes], rax
     add     rdi, te_size
     dec     rdx
     jmp     .t
@@ -691,7 +866,16 @@ q4_index:
     mov     rax, [q4_kv + K_ALIGN * 8]
     test    rax, rax
     jz      .al
+    cmp     dword [rax], 4                  ; u32, a power of two up to 64 KiB
+    jne     .bad
     mov     eax, [rax + 4]
+    test    eax, eax
+    jz      .bad
+    lea     ecx, [rax - 1]
+    test    eax, ecx
+    jnz     .bad
+    cmp     eax, 1 << 16
+    ja      .bad
     mov     [q4_align], rax
 .al:
     mov     rax, rbx
@@ -699,19 +883,33 @@ q4_index:
     mov     rcx, [q4_align]
     lea     rax, [rax + rcx - 1]
     neg     rcx
-    and     rax, rcx
+    and     rax, rcx                        ; data section offset
+    mov     r9, [q4_end]
+    sub     r9, r12                         ; file bytes
+    cmp     rax, r9
+    ja      .bad
+    sub     r9, rax                         ; data section bytes
     add     rax, r12                        ; data start
     mov     rdx, r13
     mov     rdi, r15
 .fix:
     test    rdx, rdx
     jz      .done
-    add     [rdi + te.data], rax
+    mov     rcx, [rdi + te.data]
+    cmp     rcx, r9
+    ja      .bad
+    mov     r8, r9
+    sub     r8, rcx
+    cmp     [rdi + te.bytes], r8
+    ja      .bad
+    add     rcx, rax
+    mov     [rdi + te.data], rcx
     add     rdi, te_size
     dec     rdx
     jmp     .fix
 .done:
     mov     rax, r13
+.ret:
     pop     r15
     pop     r14
     pop     r13
@@ -719,6 +917,11 @@ q4_index:
     pop     rbp
     pop     rbx
     ret
+.bad_pop:
+    pop     rdx
+.bad:
+    mov     rax, -1
+    jmp     .ret
 
 ; q4_find(rdi = 0-terminated name, rsi = table, rdx = count) -> rax = entry | 0
 q4_find:
@@ -764,6 +967,7 @@ q4_find:
 ; q4_t(edi = layer or -1, rsi = suffix) -> rax = main-file entry; exits on a miss
 q4_t:
     push    rbx
+    push    rsi
     lea     rbx, [q4_namebuf]
     mov     rdx, rbx
     test    edi, edi
@@ -802,6 +1006,28 @@ q4_t:
     call    q4_find
     test    rax, rax
     jz      .miss
+    pop     rsi
+    lea     rcx, [q4_shapes]                ; the dims this model must have
+.sh:
+    mov     rdx, [rcx]
+    test    rdx, rdx
+    jz      .miss
+    cmp     rdx, rsi
+    je      .sh_hit
+    add     rcx, 32
+    jmp     .sh
+.sh_hit:
+    mov     rdx, [rcx + 8]
+    cmp     [rax + te.dims], rdx
+    jne     .miss
+    mov     rdx, [rcx + 16]
+    cmp     [rax + te.dims + 8], rdx
+    jne     .miss
+    mov     rdx, [rcx + 24]
+    cmp     [rax + te.dims + 16], rdx
+    jne     .miss
+    cmp     qword [rax + te.dims + 24], 1
+    jne     .miss
     pop     rbx
     ret
 .miss:
@@ -912,7 +1138,7 @@ vbytes:
     js      .fail
     ret
 .fail:
-    lea     rdi, [msg_miss]
+    lea     rdi, [msg_novram]
     call    kfd_eputs
     mov     eax, SYS_exit_group
     mov     edi, 5
@@ -2033,7 +2259,16 @@ q4_arr:
     jz      .bad
     cmp     dword [rax], 9
     jne     .bad
-    mov     r8d, [rax + 4]                  ; element type
+    mov     r8d, [rax + 4]                  ; element type: u32/i32 or u64/i64
+    cmp     r8d, 4
+    je      .ty
+    cmp     r8d, 5
+    je      .ty
+    cmp     r8d, 10
+    je      .ty
+    cmp     r8d, 11
+    jne     .bad
+.ty:
     mov     r9, [rax + 8]                   ; count
     cmp     r9, rdx
     ja      .bad
@@ -2044,10 +2279,6 @@ q4_arr:
     jae     .ok
     cmp     r8d, 10
     jae     .w8
-    cmp     r8d, 4
-    jae     .w4
-    movzx   eax, byte [r10 + rcx]
-    jmp     .st
 .w4:
     mov     eax, [r10 + rcx * 4]
     jmp     .st
@@ -2116,10 +2347,12 @@ gpu_model_init:
     mov     rdi, [m_base1]
     lea     rsi, [m_tab1]
     mov     edx, 1
-    cmp     qword [rdi + 8], MAX_TENSORS
-    mov     eax, -24
-    ja      .fail
+    mov     rcx, [rbx + CTX_MMAP_SIZE]
+    mov     r8d, MAX_TENSORS
     call    q4_index
+    test    rax, rax
+    mov     ecx, -24
+    js      .fail_badgguf
     mov     [m_nt1], rax
 
     ; ---- hyperparameters
@@ -2127,18 +2360,24 @@ gpu_model_init:
     mov     rcx, [q4_kv + K_EPS * 8]
     test    rcx, rcx
     jz      .fail
+    cmp     dword [rcx], 6                  ; f32
+    jne     .fail
     mov     ecx, [rcx + 4]
     mov     [q4_eps], ecx
     mov     [rbx + CTX_RMS_EPS], ecx
     mov     rcx, [q4_kv + K_THETA * 8]
     test    rcx, rcx
     jz      .fail
+    cmp     dword [rcx], 6                  ; f32
+    jne     .fail
     mov     ecx, [rcx + 4]
     mov     [q4_theta], ecx
     mov     [rbx + CTX_ROPE_THETA], ecx
     mov     rcx, [q4_kv + K_EOS * 8]
     test    rcx, rcx
     jz      .fail
+    cmp     dword [rcx], 4                  ; u32
+    jne     .fail
     mov     ecx, [rcx + 4]
     mov     [q4_pleeos], rcx
     mov     ecx, K_RECR
@@ -2146,8 +2385,12 @@ gpu_model_init:
     mov     rax, [q4_kv + K_RECR * 8]
     test    rax, rax
     jz      .fail
-    cmp     dword [rax + 4], 7              ; bool array
+    cmp     dword [rax], 9                  ; array of bool, one per layer
     jne     .fail
+    cmp     dword [rax + 4], 7
+    jne     .fail
+    cmp     qword [rax + 8], Q_NL
+    jb      .fail
     xor     ecx, ecx
 .recr:
     mov     dl, [rax + 16 + rcx]
@@ -2192,10 +2435,16 @@ gpu_model_init:
     lea     rdi, [q4_path2]
     xor     r8d, r8d                        ; position of "00001-of-"
 .cp:
+    mov     eax, -45
+    lea     rcx, [q4_path2 + 4096 - 1]
+    cmp     rdi, rcx
+    jae     .fail
     mov     al, [rsi]
     mov     [rdi], al
     test    al, al
     jz      .cp_done
+    cmp     byte [rsi], '0'                 ; byte first: no read past the 0
+    jne     .cp_n
     cmp     dword [rsi], '0000'
     jne     .cp_n
     cmp     dword [rsi + 4], '1-of'
@@ -2236,12 +2485,15 @@ gpu_model_init:
     test    r14, r14
     js      .fail
     mov     [m_base2], r14
-    cmp     qword [r14 + 8], 64
-    ja      .fail
     mov     rdi, r14
     lea     rsi, [m_tab2]
     xor     edx, edx
+    mov     rcx, r13
+    mov     r8d, 64
     call    q4_index
+    test    rax, rax
+    mov     ecx, -46
+    js      .fail_badgguf
     mov     [m_nt2], rax
     lea     rdi, [n_pltab]
     lea     rsi, [m_tab2]
@@ -2254,7 +2506,26 @@ gpu_model_init:
     jne     .fail_ecx
     cmp     qword [rax + te.dims], 128
     jne     .fail_ecx
+    cmp     dword [rax + te.nd], 2
+    jne     .fail_ecx
     mov     [m_pltab], rax
+    ; every head's rows lie in the table: 0 < vocab, offset + vocab <= rows
+    mov     r8, [rax + te.dims + 8]
+    xor     esi, esi
+.plchk:
+    mov     rax, [q4_voc + rsi * 8]
+    test    rax, rax
+    jz      .fail_ecx
+    mov     rdx, [q4_off + rsi * 8]
+    cmp     rdx, r8
+    ja      .fail_ecx
+    mov     r9, r8
+    sub     r9, rdx
+    cmp     rax, r9
+    ja      .fail_ecx
+    inc     esi
+    cmp     esi, 16
+    jb      .plchk
 
     ; ---- context
     mov     rax, [rsp + 144]
@@ -3101,6 +3372,11 @@ gpu_model_init:
     jmp     q4_badt
 .fail_up:
     mov     ecx, -35
+.fail_badgguf:
+    push    rcx
+    lea     rdi, [msg_badgguf]
+    call    kfd_eputs
+    pop     rcx
 .fail_ecx:
     mov     eax, ecx
     jmp     .fail
@@ -4430,6 +4706,10 @@ q4_service:
     mov     rax, [hc_tsc]
     xor     edx, edx
     mov     rcx, [hc_ups]
+    test    rcx, rcx
+    jnz     .ups
+    inc     ecx
+.ups:
     div     rcx
     mov     rdi, rax
     shr     rdi, 10
