@@ -59,6 +59,9 @@ default rel
 %define S_EVTIDX        (CB_STATE+0x50)
 %define S_EVTCYC        (CB_STATE+0x54)
 %define S_DEVS          (CB_STATE+0x100)        ; MAXDEV device states of DEVSZ bytes
+%define S_PHEAD         (CB_STATE+0x60)         ; transfer events set aside while a command or control
+%define S_PTAIL         (CB_STATE+0x64)         ;   transfer waits: ring of 32 at S_PEND, run by xhci_poll
+%define S_PEND          (CB_STATE+0x800)
 
 ; ring state
 %define R_IDX           0
@@ -242,10 +245,44 @@ evt_next:                               ; -> eax 1 if event copied to S_ETRB
     xor     eax, eax
     ret
 
-; wait_evt: edi = event type, esi = slot id (0 = any) -> eax 1 / 0 timeout
+; evt_keep: the event in S_ETRB is not the one a command or control transfer waits for. A
+; transfer event is queued for xhci_poll: another device's keyboard report must not be lost,
+; or its endpoint is never re-armed. A Stopped event (26-28) is the answer to our own Stop
+; Endpoint and is dropped: handled as an error it would stop the endpoint again, forever.
+; Anything else is dropped too, as is an event over 31 queued.
+evt_keep:
+    mov     eax, [rbx + S_ETRB + 12]
+    shr     eax, 10
+    and     eax, 0x3F
+    cmp     eax, 32                     ; Transfer
+    jne     .r
+    mov     eax, [rbx + S_ETRB + 8]
+    shr     eax, 24                     ; completion code
+    sub     eax, 26                     ; Stopped, - Length Invalid, - Short Packet
+    cmp     eax, 2
+    jbe     .r
+    mov     eax, [rbx + S_PHEAD]
+    lea     ecx, [rax + 1]
+    and     ecx, 31
+    cmp     ecx, [rbx + S_PTAIL]
+    je      .r
+    shl     eax, 4
+    lea     rdx, [rbx + S_PEND]
+    add     rdx, rax
+    mov     rax, [rbx + S_ETRB]
+    mov     [rdx], rax
+    mov     rax, [rbx + S_ETRB + 8]
+    mov     [rdx + 8], rax
+    mov     [rbx + S_PHEAD], ecx
+.r: ret
+
+; wait_evt: edi = event type, esi = slot id (0 = any), edx = endpoint id (0 = any)
+; -> eax 1 / 0 timeout. Other transfer events that arrive meanwhile are kept (evt_keep).
 wait_evt:
+    push    r11                         ; ep_recover keeps its slot/endpoint bits in r11
     mov     r8d, edi
     mov     r9d, esi
+    mov     r11d, edx
     mov     r10d, 2000000
 .lp:
     call    evt_next
@@ -256,21 +293,33 @@ wait_evt:
     shr     eax, 10
     and     eax, 0x3F
     cmp     eax, r8d
-    jne     .lp
+    jne     .other
     test    r9d, r9d
     jz      .ok
     shr     edx, 24
     cmp     edx, r9d
-    jne     .lp
+    jne     .other
+    test    r11d, r11d
+    jz      .ok
+    mov     eax, [rbx + S_ETRB + 12]
+    shr     eax, 16
+    and     eax, 0x1F
+    cmp     eax, r11d
+    jne     .other
 .ok:
     mov     eax, 1
+    pop     r11
     ret
+.other:
+    call    evt_keep
+    jmp     .lp
 .idle:
     mov     ecx, 1
     call    usb_udelay
     dec     r10d
     jnz     .lp
     xor     eax, eax
+    pop     r11
     ret
 
 ; cmd_submit: rsi=param edx=status ecx=control -> eax=completion code, edx=slot
@@ -281,6 +330,7 @@ cmd_submit:
     mov     dword [rax], 0
     mov     edi, 33
     xor     esi, esi
+    xor     edx, edx
     call    wait_evt
     test    eax, eax
     jz      .to
@@ -347,6 +397,7 @@ ctrl_xfer:
     mov     dword [rax + rdx*4], 1
     mov     edi, 32
     mov     esi, [r12 + D_SLOT]
+    mov     edx, 1                      ; endpoint 0
     call    wait_evt
     test    eax, eax
     jz      .to
@@ -1194,8 +1245,31 @@ xhci_poll:
     imul    rax, r12, CB_SIZE
     lea     rbx, [rel g_cb]
     add     rbx, rax
+    mov     r14d, 32                    ; first the transfer events a command wait set aside
+.pq:
+    mov     eax, [rbx + S_PTAIL]
+    cmp     eax, [rbx + S_PHEAD]
+    je      .pqd
+    shl     eax, 4
+    lea     rdx, [rbx + S_PEND]
+    add     rdx, rax
+    mov     rax, [rdx]
+    mov     [rbx + S_ETRB], rax
+    mov     rax, [rdx + 8]
+    mov     [rbx + S_ETRB + 8], rax
+    mov     eax, [rbx + S_PTAIL]
+    inc     eax
+    and     eax, 31
+    mov     [rbx + S_PTAIL], eax
+    call    handle_xfer
+    dec     r14d
+    jnz     .pq
+.pqd:
     mov     r13d, 16
 .ev:
+    mov     eax, [rbx + S_PTAIL]        ; events were set aside (by a recovery above, or more than
+    cmp     eax, [rbx + S_PHEAD]        ; the loop above takes): they are older than what is in the
+    jne     .nc                         ; ring, so they go first, in the next poll
     call    evt_next
     test    eax, eax
     jz      .nc
