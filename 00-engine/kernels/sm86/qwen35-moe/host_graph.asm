@@ -1725,6 +1725,55 @@ emit_fast_gemv:
     mov r15,r8                      ; scale_va
     mov eax,[rbx+tensor.type]
     mov ecx,[rbx+tensor.k]
+    ; MTP verify must pick the token that single-token decode picks, so it runs
+    ; the int8-activation kernels too. They read one shared quantized vector
+    ; (imma_q), so emit them once per token.
+    cmp byte [mtp_verify_snap],0
+    je .dispatch
+    cmp qword [batch],1
+    je .dispatch
+    cmp eax,14
+    jne .verify_q8
+    cmp byte [use_imma],0
+    je .dispatch
+    test ecx,255
+    jz .per_token
+    jmp .dispatch
+.verify_q8:
+    cmp eax,8
+    jne .dispatch
+    cmp qword [rbx+tensor.imma],0
+    je .dispatch
+    test ecx,1023
+    jnz .dispatch
+.per_token:
+    push qword [batch]
+    push rbp
+    xor ebp,ebp
+    mov qword [batch],1
+.per_token_next:
+    mov rdi,rbx
+    mov rsi,r12
+    mov rdx,r13
+    mov ecx,r14d
+    mov r8,r15
+    xor r9d,r9d
+    call emit_fast_gemv
+    mov eax,[rbx+tensor.k]
+    lea r12,[r12+rax*4]
+    mov eax,[rbx+tensor.n]
+    lea r13,[r13+rax*4]
+    test r15,r15
+    jz .per_token_unscaled
+    add r15,4
+.per_token_unscaled:
+    inc rbp
+    cmp rbp,[rsp+8]
+    jb .per_token_next
+    pop rbp
+    pop qword [batch]
+    jmp .done
+.dispatch:
     cmp eax,8
     je .try_q8
     cmp eax,12
@@ -2314,6 +2363,8 @@ emit_fast_gemv:
     mov dword [grid_z],1
     cmp dword [rbx+tensor.n],256
     jb .q5_1w
+    cmp byte [mtp_verify_snap],0    ; same kernel as single-token decode
+    jne .q5_1w
     mov edi,k_gemv_q5k_b4
     cmp qword [batch],4
     je .q5_bn_go
@@ -2432,6 +2483,8 @@ emit_fast_gemv:
     mov dword [grid_z],1
     cmp dword [rbx+tensor.n],256
     jb .q6_1w
+    cmp byte [mtp_verify_snap],0    ; same kernel as single-token decode
+    jne .q6_1w
     mov edi,k_gemv_q6k_b4
     cmp qword [batch],4
     je .q6_bn_go
@@ -2559,6 +2612,8 @@ emit_fast_gemv:
 .try_bf16:
     cmp qword [batch],2
     jb .fallback
+    cmp byte [mtp_verify_snap],0    ; same kernel as single-token decode
+    jne .fallback
     mov eax,[rbx+tensor.n]
     test eax,63
     jnz .fallback
@@ -3893,7 +3948,7 @@ emit_one_layer:
 .fa_attn_dec:
     cmp qword [batch],4
     ja .fa_vector
-    cmp qword [position],512
+    cmp qword [position],STRIPE_POSITION
     jb .fa_vector
     cmp qword [hdim],256
     jne .fa_vector
@@ -4219,7 +4274,11 @@ emit_one_layer:
     cmp qword [dim],2048
     jne .router_gemv
     cmp qword [batch],1
-    jne .router_gemv
+    je .router_b1
+    cmp byte [mtp_verify_snap],0
+    je .router_gemv
+    jmp .router_single              ; MTP verify: the per-token router below
+.router_b1:
 %ifdef SASS_SM120
 %ifndef NO_D4_ROUTER_NORM_BF16
     ; D4 Cut 1: BF16 router, two rows per CTA (129 CTAs), with the top-8 rank folded in
@@ -4354,7 +4413,24 @@ emit_one_layer:
 .router_d3_f32:
 %endif
 %endif
+.router_single:
+    ; MTP verify repeats the decode kernel, which handles one token.
+    mov rbx,[batch]
+.router_next:
+    mov dword [grid_y],1
+    mov dword [grid_z],1
+    mov rsi,[experts]
+    inc rsi
     OP_EX k_router_gemv2048,rsi,256,40,1024
+    mov eax,[dim]
+    shl rax,2
+    add [args+0x08],rax
+    mov eax,[experts]
+    shl rax,2
+    add [args+0x10],rax
+    add qword [args+0x30],4
+    dec rbx
+    jnz .router_next
     jmp .moe_topk
 .router_gemv:
     OP_EX k_gemv_f32_4w,rsi,128,48,1024
@@ -5494,7 +5570,7 @@ emit_argmax_from:
 
 ; Build a reusable single-submit graph for the current attention geometry.
 build_decode_graph:
-    cmp qword [position],1024
+    cmp qword [position],STRIPE_POSITION
     setae byte [dec_long]
     mov rax,[dec_pool]
     mov [target_pool],rax

@@ -47,6 +47,7 @@ q4_mtp_hcu:     db 'blk.40.nextn.hc_head_up.weight',0
 %define MTP_K 1
 %endif
 %define MTP_CHUNK 64
+%define MTP_VERIFY_QMDS 4096        ; launch_ex rejects more pending QMDs
 
 section .bss
 alignb 8
@@ -559,19 +560,19 @@ qwen4_alloc:
     add [s_conv_snap],rax
     add [s_ssm_snap],rax
 
-    ; Single 2624 KiB BAR-mapped WC VRAM block for all 7 pre-baked MTP QMD graphs!
-    mov edi,2624*1024
+    ; Single 4672 KiB BAR-mapped WC VRAM block for all 7 pre-baked MTP QMD graphs!
+    mov edi,(MTP_VERIFY_QMDS+576)*1024
     mov esi,2|8|16
     call alloc_checked
     mov [mtp_verify_pool],rax
 %ifdef SASS_SM120
     push rax
     mov rdi,rax
-    mov esi,2624*1024
+    mov esi,(MTP_VERIFY_QMDS+576)*1024
     call qmd5_shadow_alloc
     pop rax
 %endif
-    add rax,2048*1024
+    add rax,MTP_VERIFY_QMDS*1024     ; 1 KiB per QMD
     mov [mtp_draft_pool0],rax
     add rax,64*1024
     mov [mtp_draft_pool1],rax
@@ -1111,9 +1112,30 @@ qwen4_emit_gdn_snap:
     ARG32_AT 0x44,[epsilon]
     mov dword [grid_y],1
     mov dword [grid_z],1
+%ifdef SASS_SM120
+%ifndef NO_D2_CONV4
+    ; Same kernel as single-token decode (D2 Cut 6b in emit_one_layer), so MTP
+    ; verify keeps the token --no-mtp picks: its L2 sums run in another order.
+    mov rax,[hkey]
+    shl rax,7
+    cmp rax,[keywidth]
+    jne .gdn_conv_fused
+    test dword [valuewidth],31
+    jnz .gdn_conv_fused
+    mov rsi,[hkey]
+    add rsi,rsi
+    mov rax,[valuewidth]
+    shr rax,5
+    add rsi,rax                     ; 2*hkey + valuewidth/32
+    OP_EX k_conv4_l2_dec,rsi,32,54,1024
+    jmp .gdn_conv_done
+.gdn_conv_fused:
+%endif
+%endif
     mov rsi,[convwidth]
     shr rsi,7
     OP_EX k_conv4_l2_fused,rsi,128,48,1024
+.gdn_conv_done:
 
     ; 2. k_delta128_fast for single token b = r12
     mov rax,[sq]
@@ -1560,7 +1582,7 @@ build_mtp_draft_graphs:
     push r13
     push r14
     push qword [batch]
-    cmp qword [mtp_pos],512
+    cmp qword [mtp_pos],STRIPE_POSITION
     setae byte [mtp_draft_long]
 
     ; Helper inline: bake draft0 (R_in = s_mtp_R_last) then draft1 (R_in = sR)
@@ -1669,7 +1691,7 @@ build_mtp_draft_graphs:
 build_mtp_verify_graph:
     push rbx
     push qword [batch]
-    cmp qword [position],512
+    cmp qword [position],STRIPE_POSITION
     setae byte [mtp_verify_long]
     mov rax,[mtp_verify_pool]
     mov [target_pool],rax
@@ -1678,7 +1700,6 @@ build_mtp_verify_graph:
     mov byte [mtp_verify_snap],1
     mov rdi,[token_ids_va]
     call emit_forward_layers
-    mov byte [mtp_verify_snap],0
     mov rdi,[s_mtp_R_snap]
     mov rsi,[sR]
     mov edx,[hc_dim]
@@ -1699,6 +1720,7 @@ build_mtp_verify_graph:
     xor r8d,r8d
     xor r9d,r9d
     call emit_fast_gemv
+    mov byte [mtp_verify_snap],0
     xor ebx,ebx
 .bmg_am:
     mov rsi,[vocab]
@@ -1776,7 +1798,7 @@ mtp_run_static_draft:
     mov ebx,edx
     mov r12,rsi
     ; Rebake draft pools once if kv_pos crosses 512
-    cmp r12,512
+    cmp r12,STRIPE_POSITION
     setae al
     cmp al,[mtp_draft_long]
     je .msd_ready
@@ -1840,6 +1862,14 @@ mtp_decode_step_and_head:
     add rax,MTP_K+2
     cmp rax,[max_seq]
     ja .mtp_single_fb
+    ; One verify batch cannot mix the two attention kernels.
+    mov rax,[position]
+    cmp rax,STRIPE_POSITION
+    jae .mtp_round
+    add rax,MTP_K
+    cmp rax,STRIPE_POSITION
+    jae .mtp_single_fb
+.mtp_round:
 
     push rbx
     push rbp
@@ -1895,7 +1925,7 @@ mtp_decode_step_and_head:
 
     ; 4. Trunk verify batch = K + 1 (= 4) via pre-baked mtp_verify_pool (ONE doorbell ring!)
     ; Rebake verify pool once if position crosses 512 (activates 8-way split-K stripes!)
-    cmp qword [position],512
+    cmp qword [position],STRIPE_POSITION
     setae al
     cmp al,[mtp_verify_long]
     je .mtp_ver_ready
