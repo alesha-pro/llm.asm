@@ -93,7 +93,30 @@ def check_logits(arm, model, tmp):
     print("PASS", model.name, "151936 bit-exact prefill logits")
 
 
+def check_argmax(arm, tmp, base, *, live):
+    # The tiny model ties its FP16-scale embedding to the output head.
+    # Only change rows outside the prompt so prefill is unaffected.
+    model = tmp / "argmax.asmbin"
+    with base.open("rb") as source:
+        header = source.read(128)
+    dim = struct.unpack_from("<I", header, 8)[0]
+    vocab = struct.unpack_from("<I", header, 32)[0]
+    embed = struct.unpack_from("<Q", header, 72)[0]
+    stride = dim + dim // 16
+    # A trailing NaN cannot win. If the initial best is NaN, no
+    # comparison is ordered and the first index survives on x86-64.
+    for row, expected in ((vocab - 1, REFERENCE["1,2"][0]), (0, 0)):
+        shutil.copyfile(base, model)
+        edit(model, embed + row * stride + dim, 0x7e00, "H")  # FP16 quiet NaN
+        for command in (X86, arm) if live else (arm,):
+            got = tokens(command, model, "1,2", 1)
+            if got != [expected]:
+                raise AssertionError(("argmax NaN", command, row, expected, got))
+    print("PASS argmax with trailing and leading NaN logits")
+
+
 def check_references(arm, tmp, base, *, live):
+    check_argmax(arm, tmp, base, live=live)
     wide = make_model(tmp, "hd128")
     # Verify the exported Q/KV head counts and head width before decoding.
     with wide.open("rb") as source:

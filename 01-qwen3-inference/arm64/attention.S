@@ -185,7 +185,7 @@ argmax_f32:
     b.hs    .Lam_done
     ldr     s0, [x0, x3, lsl #2]
     fcmp    s0, s1
-    b.ls    .Lam_next
+    b.le    .Lam_next                       /* Skip less, equal or unordered (NaN). */
     fmov    s1, s0
     mov     x2, x3
 .Lam_next:
