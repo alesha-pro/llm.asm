@@ -2,10 +2,12 @@
 # Check every hand-assembled RDNA2 kernel against llvm-mc: the code bytes that
 # follow each kernel descriptor must equal llvm-mc's encoding of the .s source.
 #
-# One field is exempt: src2 (bits 18-26 of the second dword) of a VOPC opcode
-# in VOP3 form (v_cmp*_e64 / v_cmpx*_e64). VOPC has no third operand, so the
-# hardware ignores it, and llvm-mc has changed what it writes there: LLVM 23
-# writes 0x80 (inline 0, what rdna2.inc's V_CMP_E64 emits), LLVM 21 writes 0.
+# One field is exempt: src2 (bits 18-26 of the second dword) of a VOP3
+# encoding whose opcode has only two sources: VOPC and VOP2 opcodes in VOP3
+# form (v_cmp*_e64, v_mul_f32_e64, ...) and v_readlane_b32 / v_writelane_b32.
+# The hardware ignores that field there, and llvm-mc has changed what it
+# writes: LLVM 23 writes 0x80 (inline 0, what rdna2.inc emits), LLVM 18 and
+# 21 write 0. v_mac / v_fmac are not exempt (they read their destination).
 # Every other bit must match exactly, whatever the llvm-mc version.
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -13,16 +15,16 @@ MCPU=${MCPU:-gfx1032}
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 fail=0
 # stdin: llvm-objdump -d of the reference; argv: nasm hex, llvm-mc hex.
-# Exit 0 if they are equal once the src2 field of each VOPC e64 is cleared.
-vopc_src2_masked_equal='
+# Exit 0 if they are equal once the unused src2 field (see above) is cleared.
+src2_masked_equal='
 import re, sys
 got, ref = bytearray.fromhex(sys.argv[1]), bytearray.fromhex(sys.argv[2])
 if len(got) != len(ref):
     sys.exit(1)
 for line in sys.stdin:
-    m = re.match(r"\s*(v_cmpx?_\w+_e64)\b.*//\s*([0-9A-Fa-f]+):", line)
-    if m:
-        o = int(m.group(2), 16) + 4
+    m = re.match(r"\s*(v_\w+_e64|v_readlane_b32|v_writelane_b32)\s+([^/]*?)\s*//\s*([0-9A-Fa-f]+):", line)
+    if m and not re.match(r"v_f?mac_", m.group(1)) and m.group(2).count(",") == 2:
+        o = int(m.group(3), 16) + 4
         for b in (got, ref):
             w = int.from_bytes(b[o:o + 4], "little") & ~(0x1FF << 18)
             b[o:o + 4] = w.to_bytes(4, "little")
@@ -43,8 +45,8 @@ for inc in *_kernel.inc; do
     if [ "$got" = "$(cat "$tmp/ref.hex")" ]; then
         echo "[PASS] $inc: $n bytes match llvm-mc -mcpu=$MCPU"
     elif llvm-objdump -d --mcpu="$MCPU" "$tmp/ref.o" \
-            | python3 -c "$vopc_src2_masked_equal" "$got" "$(cat "$tmp/ref.hex")"; then
-        echo "[PASS] $inc: $n bytes match llvm-mc -mcpu=$MCPU (VOPC e64 src2 ignored)"
+            | python3 -c "$src2_masked_equal" "$got" "$(cat "$tmp/ref.hex")"; then
+        echo "[PASS] $inc: $n bytes match llvm-mc -mcpu=$MCPU (unused VOP3 src2 ignored)"
     else
         echo "[FAIL] $inc"; echo " nasm: $got"; echo " llvm: $(cat "$tmp/ref.hex")"; fail=1
     fi

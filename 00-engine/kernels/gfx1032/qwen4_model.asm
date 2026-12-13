@@ -25,7 +25,7 @@ default rel
 %include "rdna2.inc"
 
 extern g_kfd, kfd_init, kfd_alloc, kfd_enqueue, kfd_submit, kfd_wait
-extern kfd_dispatch, kfd_puts, kfd_putu, kfd_avail_vram, kfd_puthex
+extern kfd_dispatch, kfd_eputs, kfd_eputu, kfd_avail_vram, kfd_eputhex
 extern parse_u64
 extern kq_repack_q4k, kq_repack_q5k, kq_repack_q6k, kq_repack_iq4xs, kq_dequant_row
 extern gg_parse
@@ -532,9 +532,7 @@ gpu_dma_copy:
     mov     rax, -1
     ret
 
-%ifndef Q4NOFUSE
 %define PK_HCC_PEND
-%endif
 %include "rdna2_common.inc"
 
 ; ------------------------------------------------------------- GGUF index ---
@@ -808,11 +806,11 @@ q4_t:
     ret
 .miss:
     lea     rdi, [msg_miss]
-    call    kfd_puts
+    call    kfd_eputs
     lea     rdi, [q4_namebuf]
-    call    kfd_puts
+    call    kfd_eputs
     lea     rdi, [msg_nl]
-    call    kfd_puts
+    call    kfd_eputs
     mov     eax, SYS_exit_group
     mov     edi, 4
     syscall
@@ -899,13 +897,13 @@ vbytes:
     push    rdi
     push    rsi
     shr     rdi, 10
-    call    kfd_putu                        ; KiB
+    call    kfd_eputu                        ; KiB
     lea     rdi, [msg_sp]
-    call    kfd_puts
+    call    kfd_eputs
     mov     rdi, [rsp + 16]                 ; caller
-    call    kfd_putu
+    call    kfd_eputu
     lea     rdi, [msg_nl]
-    call    kfd_puts
+    call    kfd_eputs
     pop     rsi
     pop     rdi
 %endif
@@ -915,7 +913,7 @@ vbytes:
     ret
 .fail:
     lea     rdi, [msg_miss]
-    call    kfd_puts
+    call    kfd_eputs
     mov     eax, SYS_exit_group
     mov     edi, 5
     syscall
@@ -985,7 +983,7 @@ up_q:
 q4_badt:
     push    rdi
     lea     rdi, [msg_miss]
-    call    kfd_puts
+    call    kfd_eputs
     pop     rdi
     mov     rsi, [rdi + te.name]
     mov     rcx, [rdi + te.nlen]
@@ -993,9 +991,9 @@ q4_badt:
     rep     movsb
     mov     byte [rdi], 0
     lea     rdi, [q4_namebuf]
-    call    kfd_puts
+    call    kfd_eputs
     lea     rdi, [msg_nl]
-    call    kfd_puts
+    call    kfd_eputs
     mov     eax, SYS_exit_group
     mov     edi, 6
     syscall
@@ -1042,11 +1040,11 @@ cm_collapse:
     mov     rdi, rax
     push    rdi
     lea     rdi, [msg_caerr]
-    call    kfd_puts
+    call    kfd_eputs
     pop     rdi
-    call    kfd_putu
+    call    kfd_eputu
     lea     rdi, [msg_nl]
-    call    kfd_puts
+    call    kfd_eputs
 .next:
     inc     r12d
     cmp     r12d, 3
@@ -1463,7 +1461,6 @@ pk_rms:
     mov     r14d, ecx
     mov     r15d, r8d
     mov     ebp, r9d
-%ifndef Q4NOFUSE
     mov     qword [hcc_fold], 0
     cmp     qword [hcc_pend], 0
     je      .nofold
@@ -1477,7 +1474,6 @@ pk_rms:
     mov     qword [hcc_pend], 0             ; this RMSNorm folds the pending combine in
     mov     qword [hcc_fold], 1
 .nofold:
-%endif
     KD      rdi, rmsrows
     mov     esi, r14d
     shl     esi, 7
@@ -1500,7 +1496,6 @@ pk_rms:
     cmp     qword [rms_z], 0
     setne   cl
     mov     [rax + 56], ecx
-%ifndef Q4NOFUSE
     cmp     qword [hcc_fold], 0
     je      .r
     mov     dword [rax + 56], 2
@@ -1511,7 +1506,6 @@ pk_rms:
     mov     ecx, [f_quarter]
     mov     [rax + 60], ecx
 .r:
-%endif
     pop     rbp
     pop     r15
     pop     r14
@@ -1540,31 +1534,6 @@ pk_gemv:
     test    eax, eax
     jnz     .out
 .direct:
-%ifdef PF_MTDEC
-    cmp     ebx, GGML_Q8_0
-    jne     .nomt
-    test    r14d, 1023
-    jnz     .nomt
-    test    r13d, 3
-    jnz     .nomt
-    KD      rdi, gemv_q8_mt
-    mov     esi, r13d
-    shl     esi, 3
-    mov     edx, 256
-    xor     ecx, ecx
-    call    pk_add
-    mov     [rax + 0], r12
-    mov     r8, r13
-    imul    r8, r14
-    add     r8, r12
-    mov     [rax + 8], r8
-    mov     [rax + 16], r15
-    mov     [rax + 24], rbp
-    mov     [rax + 32], r14d
-    mov     dword [rax + 36], 1
-    jmp     .out
-.nomt:
-%endif
     cmp     ebx, GGML_F32
     je      .dense
     cmp     ebx, GGML_F16
@@ -1686,9 +1655,6 @@ pk_gemv:
 ; sub-batch by a multi-token kernel), 0 when it must be baked as it is.
 pf_marker:
     xor     eax, eax
-%ifdef PF_NOMK
-    ret
-%endif
     cmp     ebx, GGML_Q8_0
     je      .t
     cmp     ebx, GGML_Q5_K
@@ -1803,7 +1769,7 @@ pf_mkrec:
     ret
 .over:
     lea     rdi, [msg_pfover]
-    call    kfd_puts
+    call    kfd_eputs
     mov     eax, SYS_exit_group
     mov     edi, 6
     syscall
@@ -1938,12 +1904,10 @@ pk_hcmix6:
 
 ; pk_hccomb(): res += 2 sigmoid(inject / 4) * A_OUT
 pk_hccomb:
-%ifndef Q4NOFUSE
     cmp     qword [pf_mode], 0
     jne     pk_hccomb_now
     mov     qword [hcc_pend], 1             ; decode: the next RMSNorm of A_RES does it
     ret
-%endif
 pk_hccomb_now:
     mov     edi, EW_HCCOMB
     ACTP    rsi, A_OUT
@@ -2247,11 +2211,11 @@ gpu_model_init:
     jz      .fail
     mov     byte [r8 + 4], '2'
     lea     rdi, [msg_ple]
-    call    kfd_puts
+    call    kfd_eputs
     lea     rdi, [q4_path2]
-    call    kfd_puts
+    call    kfd_eputs
     lea     rdi, [msg_nl]
-    call    kfd_puts
+    call    kfd_eputs
     lea     rdi, [q4_path2]
     call    sys_openat_ro
     mov     r12, rax
@@ -2782,27 +2746,26 @@ gpu_model_init:
     call    free_vram
     mov     [rsp + 168], rax
     lea     rdi, [msg_free]
-    call    kfd_puts
+    call    kfd_eputs
     mov     rdi, [rsp + 168]
     shr     rdi, 20
-    call    kfd_putu
+    call    kfd_eputu
     lea     rdi, [msg_others]
-    call    kfd_puts
+    call    kfd_eputs
     mov     rdi, [m_others]
     shr     rdi, 20
-    call    kfd_putu
+    call    kfd_eputu
     lea     rdi, [msg_resv]
-    call    kfd_puts
+    call    kfd_eputs
     mov     rdi, [m_reserve]
     shr     rdi, 20
-    call    kfd_putu
+    call    kfd_eputu
     lea     rdi, [msg_nl]
-    call    kfd_puts
+    call    kfd_eputs
     mov     rax, [rsp + 168]
     xor     ecx, ecx
     sub     rax, [m_reserve]
     jbe     .expv
-%ifndef Q4NOHC
     ; whole layers (HC_FULL), then an expert cache over the others
     mov     r8, rax
     sub     r8, (64 << 20) + HC_SLOT        ; the zero expert
@@ -2858,7 +2821,6 @@ gpu_model_init:
     mov     rax, [rsp + 168]
     xor     ecx, ecx
     sub     rax, [m_reserve]
-%endif
     sub     rax, 64 << 20
     jbe     .expv
     xor     edx, edx
@@ -2875,11 +2837,11 @@ gpu_model_init:
     cmp     r12d, Q_NL
     jae     .experts_done
     lea     rdi, [msg_load]
-    call    kfd_puts
+    call    kfd_eputs
     mov     edi, r12d
-    call    kfd_putu
+    call    kfd_eputu
     lea     rdi, [msg_cr]
-    call    kfd_puts
+    call    kfd_eputs
     imul    r13, r12, L_SIZE
     lea     rax, [m_lw]
     add     r13, rax
@@ -2903,7 +2865,6 @@ gpu_model_init:
     jne     .badt
     lea     rdi, [r13 + L_CDESC]
     call    cm_collapse
-%ifndef Q4NOHC
     cmp     qword [hc_on], 0
     je      .exp_done
     mov     edi, r12d
@@ -2911,7 +2872,6 @@ gpu_model_init:
     mov     ecx, -36
     test    rax, rax
     js      .fail_ecx
-%endif
     jmp     .exp_done
 .ealloc:
     mov     rdi, EXP_LAYER
@@ -2987,7 +2947,7 @@ gpu_model_init:
     jmp     .elayer
 .experts_done:
     lea     rdi, [msg_nl]
-    call    kfd_puts
+    call    kfd_eputs
     call    cm_init
     mov     ecx, -38
     test    rax, rax
@@ -3086,9 +3046,9 @@ gpu_model_init:
 %ifdef Q4DBG
 %macro PHEX 1
     mov     rdi, %1
-    call    kfd_puthex
+    call    kfd_eputhex
     lea     rdi, [msg_sp]
-    call    kfd_puts
+    call    kfd_eputs
 %endmacro
     PHEX    [m_act]
     PHEX    [m_xfer]
@@ -3101,40 +3061,38 @@ gpu_model_init:
     PHEX    [m_ple_ring]
     PHEX    [m_lw + L_TAB]
     lea     rdi, [msg_nl]
-    call    kfd_puts
+    call    kfd_eputs
 %endif
     ; ---- report
     lea     rdi, [msg_q4]
-    call    kfd_puts
+    call    kfd_eputs
     lea     rdi, [msg_seq]
-    call    kfd_puts
+    call    kfd_eputs
     mov     rdi, [rbx + CTX_MAX_SEQ]
-    call    kfd_putu
+    call    kfd_eputu
     lea     rdi, [msg_wmb]
-    call    kfd_puts
+    call    kfd_eputs
     mov     rdi, [m_wbytes]
     shr     rdi, 20
-    call    kfd_putu
+    call    kfd_eputu
     lea     rdi, [msg_expv]
-    call    kfd_puts
+    call    kfd_eputs
     mov     rdi, [m_expv]
-    call    kfd_putu
+    call    kfd_eputu
     lea     rdi, [msg_exph]
-    call    kfd_puts
+    call    kfd_eputs
     mov     edi, Q_NL
     sub     rdi, [m_expv]
-    call    kfd_putu
-%ifndef Q4NOHC
+    call    kfd_eputu
     cmp     qword [hc_on], 0
     je      .nohcr
     lea     rdi, [msg_hcs]
-    call    kfd_puts
+    call    kfd_eputs
     mov     rdi, [hc_C]
-    call    kfd_putu
+    call    kfd_eputu
 .nohcr:
-%endif
     lea     rdi, [msg_nl]
-    call    kfd_puts
+    call    kfd_eputs
     xor     eax, eax
     jmp     .ret
 
@@ -3567,7 +3525,6 @@ bake_moe_cpu:
     jne     .nosig
     mov     dword [r9 + 32], KQ_SYSTEM | KQ_CSIG
     mov     [r9 + 40], r12
-%ifndef Q4NOHC
     cmp     qword [hc_on], 0
     je      .nosig
     mov     rdi, rbx
@@ -3582,7 +3539,6 @@ bake_moe_cpu:
     call    pk_gemv
     NOBAR                                   ; beside the routed down: A_SH is ready
     jmp     .shared_done
-%endif
 .nosig:
     KD      rdi, swiglu
     mov     esi, 512
@@ -3604,7 +3560,6 @@ bake_moe_cpu:
 .shared_done:
     cmp     qword [pf_mode], 0
     jne     .pre_only
-%ifndef Q4NOPF
     ; while the CPU runs the experts: the next layer's mixer weights into the
     ; Infinity Cache (32 MB), so its first GEMV reads them from there
     cmp     r13d, Q_NL - 1
@@ -3635,17 +3590,14 @@ bake_moe_cpu:
     pop     rsi
     mov     rdi, [r14 + L_MIX]
     call    pk_fetch
-%ifndef Q4PFNOOUT
     cmp     qword [r14 + L_RECR], 0
     je      .pfd                            ; QSA: 21 MB of mixer already
     mov     rdi, [r14 + L_OUT]
     mov     esi, Q_D * 4096 * 17 / 16
     call    pk_fetch
 .pfd:
-%endif
     pop     r14
 .nopf:
-%endif
     ; wait for the CPU (a packet record with no kernel)
     xor     edi, edi
     xor     esi, esi
@@ -3656,7 +3608,6 @@ bake_moe_cpu:
     mov     [r9 + 36], r13d
     lea     rcx, [r12 + 64]
     mov     [r9 + 40], rcx
-%ifndef Q4NOHC
     cmp     qword [hc_on], 0
     je      .plainadd
     mov     rax, [m_hy]
@@ -3672,7 +3623,6 @@ bake_moe_cpu:
     mov     qword [ew_d], 0
     jmp     .pre_only
 .plainadd:
-%endif
     call    bake_moe_add
 .pre_only:
     pop     r13
@@ -4037,9 +3987,6 @@ q4_run:
 %endif
 .send:
     or      r9d, [r14 + 32]                 ; KQ_SYSTEM | KQ_CSIG of this packet
-%ifdef Q4NOBAR
-    or      r9d, KQ_NOBAR                   ; timing experiment only: results are wrong
-%endif
     mov     rax, [r14 + 40]
     mov     [kfd_csig], rax
     mov     rdi, [r14 + 0]
@@ -4087,16 +4034,16 @@ q4_run:
     jns     .next
     push    rax
     lea     rdi, [msg_hang]
-    call    kfd_puts
+    call    kfd_eputs
     mov     rdi, r15
-    call    kfd_putu
+    call    kfd_eputu
     lea     rdi, [msg_kd]
-    call    kfd_puts
+    call    kfd_eputs
     mov     rdi, [r14 + 0]
     sub     rdi, [m_code]
-    call    kfd_putu
+    call    kfd_eputu
     lea     rdi, [msg_nl]
-    call    kfd_puts
+    call    kfd_eputs
     pop     rax
     jmp     .out
 %endif
@@ -4154,22 +4101,22 @@ q4_run:
     shr     rdi, 32
     push    rdi
     mov     rdi, rax
-    call    kfd_putu
+    call    kfd_eputu
     lea     rdi, [msg_sp]
-    call    kfd_puts
+    call    kfd_eputs
     pop     rdi
-    call    kfd_putu
+    call    kfd_eputu
     lea     rdi, [msg_sp]
-    call    kfd_puts
+    call    kfd_eputs
     mov     rdi, [kp_cnt + r12 * 8]
-    call    kfd_putu
+    call    kfd_eputu
     lea     rdi, [msg_sp]
-    call    kfd_puts
+    call    kfd_eputs
     mov     rdi, [kp_ns + r12 * 8]
     shr     rdi, 10
-    call    kfd_putu
+    call    kfd_eputu
     lea     rdi, [msg_nl]
-    call    kfd_puts
+    call    kfd_eputs
     mov     qword [kp_ns + r12 * 8], 0
     mov     qword [kp_cnt + r12 * 8], 0
     inc     r12d
@@ -4297,32 +4244,32 @@ q4_tsprint:
     shr     rdi, 32
     push    rdi
     mov     rdi, rax
-    call    kfd_putu
+    call    kfd_eputu
     lea     rdi, [msg_sp]
-    call    kfd_puts
+    call    kfd_eputs
     pop     rdi
-    call    kfd_putu
+    call    kfd_eputu
     lea     rdi, [msg_sp]
-    call    kfd_puts
+    call    kfd_eputs
     mov     rdi, [kp_cnt + r12 * 8]
-    call    kfd_putu
+    call    kfd_eputu
     lea     rdi, [msg_sp]
-    call    kfd_puts
+    call    kfd_eputs
     mov     rdi, [kp_ns + r12 * 8]
     shr     rdi, 10
-    call    kfd_putu
+    call    kfd_eputu
     lea     rdi, [msg_nl]
-    call    kfd_puts
+    call    kfd_eputs
     inc     r12d
     jmp     .p
 .done:
     lea     rdi, [msg_tscpu]
-    call    kfd_puts
+    call    kfd_eputs
     mov     rdi, rbx
     shr     rdi, 10
-    call    kfd_putu
+    call    kfd_eputu
     lea     rdi, [msg_nl]
-    call    kfd_puts
+    call    kfd_eputs
     pop     r13
     pop     r12
     pop     rbx
@@ -4355,7 +4302,6 @@ q4_service:
 .in:
     cmp     qword [rbx + 8], 0
     je      .run
-%ifndef Q4NOHC
     cmp     qword [hc_on], 0
     je      .nohw
     push    rcx
@@ -4367,7 +4313,6 @@ q4_service:
     test    eax, eax
     jnz     .in
 .nohw:
-%endif
     pause
     dec     ecx
     jnz     .in
@@ -4446,14 +4391,12 @@ q4_service:
 .nost:
 %endif
     xor     r13d, r13d                      ; picks served by the GPU cache
-%ifndef Q4NOHC
     cmp     qword [hc_on], 0
     je      .nopick
     mov     edi, r12d
     call    hc_pick
     mov     r13d, eax
 .nopick:
-%endif
     mov     rdi, [m_hx]
     mov     rsi, [m_hy]
     imul    edx, r12d, L_SIZE
@@ -4462,7 +4405,6 @@ q4_service:
     mov     ecx, r13d
     call    cm_layer
     mov     qword [rbx + 64 + 8], 0         ; CPU -> GPU
-%ifndef Q4NOHC
     cmp     qword [hc_on], 0
     je      .nolearn
     mov     edi, r12d
@@ -4472,31 +4414,30 @@ q4_service:
     cmp     r12d, Q_NL - 1
     jne     .nolearn
     lea     rdi, [msg_hcst]
-    call    kfd_puts
+    call    kfd_eputs
     mov     rdi, [hc_hits]
-    call    kfd_putu
+    call    kfd_eputu
     lea     rdi, [msg_sl]
-    call    kfd_puts
+    call    kfd_eputs
     mov     rdi, [hc_picks]
-    call    kfd_putu
+    call    kfd_eputu
     lea     rdi, [msg_sl]
-    call    kfd_puts
+    call    kfd_eputs
     mov     rdi, [hc_ups]
-    call    kfd_putu
+    call    kfd_eputu
     lea     rdi, [msg_sl]
-    call    kfd_puts
+    call    kfd_eputs
     mov     rax, [hc_tsc]
     xor     edx, edx
     mov     rcx, [hc_ups]
     div     rcx
     mov     rdi, rax
     shr     rdi, 10
-    call    kfd_putu                        ; kcycles per upload
+    call    kfd_eputu                        ; kcycles per upload
     lea     rdi, [msg_nl]
-    call    kfd_puts
+    call    kfd_eputs
 %endif
 .nolearn:
-%endif
 %ifdef Q4PROF
     call    kfd_now_ns
     sub     rax, [prof_t0]
@@ -4560,39 +4501,39 @@ gpu_forward:
     sub     rax, [prof_start]
     mov     rdi, rax
     shr     rdi, 10
-    call    kfd_putu                        ; step us
+    call    kfd_eputu                        ; step us
     lea     rdi, [msg_sp]
-    call    kfd_puts
+    call    kfd_eputs
     mov     rdi, [prof_tail]
     shr     rdi, 10
-    call    kfd_putu                        ; final wait
+    call    kfd_eputu                        ; final wait
     lea     rdi, [msg_sp]
-    call    kfd_puts
+    call    kfd_eputs
     mov     rdi, [prof_first]
     shr     rdi, 10
-    call    kfd_putu                        ; GPU up to the first CPU layer
+    call    kfd_eputu                        ; GPU up to the first CPU layer
     lea     rdi, [msg_sp]
-    call    kfd_puts
+    call    kfd_eputs
     mov     rdi, [prof_wait]
     shr     rdi, 10
-    call    kfd_putu                        ; CPU waiting for the GPU
+    call    kfd_eputu                        ; CPU waiting for the GPU
     lea     rdi, [msg_sp]
-    call    kfd_puts
+    call    kfd_eputs
     mov     rdi, [prof_cpu]
     shr     rdi, 10
-    call    kfd_putu                        ; CPU experts
+    call    kfd_eputu                        ; CPU experts
 %assign q 0
 %rep 6
     lea     rdi, [msg_sp]
-    call    kfd_puts
+    call    kfd_eputs
     mov     rdi, [cm_prof + 8 * q]
     shr     rdi, 12                         ; ~us at 4 GHz
-    call    kfd_putu
+    call    kfd_eputu
     mov     qword [cm_prof + 8 * q], 0
 %assign q q + 1
 %endrep
     lea     rdi, [msg_nl]
-    call    kfd_puts
+    call    kfd_eputs
     pop     rax
 %endif
     test    rax, rax
@@ -4613,7 +4554,7 @@ gpu_forward:
     ret
 .timeout:
     lea     rdi, [msg_timeout]
-    call    kfd_puts
+    call    kfd_eputs
     mov     eax, SYS_exit_group
     mov     edi, 3
     syscall
@@ -4680,9 +4621,6 @@ gpu_prefill_batch:
     mov     r12, rsi
     mov     r13, rdx
     mov     r14d, ecx
-%ifdef Q4SERIALPF
-    jmp     .serial
-%endif
 %ifdef Q4TS
 %ifndef Q4TSB
     jmp     .serial
@@ -4734,25 +4672,25 @@ gpu_prefill_batch:
 %ifdef Q4PROF
     mov     rdi, [pf_tg]
     shr     rdi, 20
-    call    kfd_putu                        ; prefill: GPU ms
+    call    kfd_eputu                        ; prefill: GPU ms
     lea     rdi, [msg_sp]
-    call    kfd_puts
+    call    kfd_eputs
     mov     rdi, [pf_tc]
     shr     rdi, 20
-    call    kfd_putu                        ; CPU experts ms
+    call    kfd_eputu                        ; CPU experts ms
 %assign q 0
 %rep 6
     lea     rdi, [msg_sp]
-    call    kfd_puts
+    call    kfd_eputs
     mov     rdi, [cb_prof + 8 * q]
 %if q < 4
     shr     rdi, 22                         ; ~ms at 4.2 GHz
 %endif
-    call    kfd_putu
+    call    kfd_eputu
 %assign q q + 1
 %endrep
     lea     rdi, [msg_nl]
-    call    kfd_puts
+    call    kfd_eputs
 %endif
     add     rsp, 8
     pop     qword [m_npk]
@@ -4840,7 +4778,7 @@ pf_flush:
     ret
 .timeout:
     lea     rdi, [msg_timeout]
-    call    kfd_puts
+    call    kfd_eputs
     mov     eax, SYS_exit_group
     mov     edi, 3
     syscall
@@ -4992,9 +4930,6 @@ pf_emit:
     inc     edx
     jmp     .cnt
 .col0:
-%ifdef PF_TOKORDER
-    jmp     .torder
-%endif
     xor     r13d, r13d                      ; record
 .col:
     cmp     r13, rbx
@@ -5110,7 +5045,7 @@ pf_emit:
     ret
 .mis:
     lea     rdi, [msg_pfmis]
-    call    kfd_puts
+    call    kfd_eputs
     mov     eax, SYS_exit_group
     mov     edi, 6
     syscall
@@ -5391,7 +5326,7 @@ pf_chunk:
     jmp     .stg
 .stgover:
     lea     rdi, [msg_pfover]
-    call    kfd_puts
+    call    kfd_eputs
     mov     eax, SYS_exit_group
     mov     edi, 6
     syscall
@@ -5417,9 +5352,6 @@ pf_chunk:
     jne     .go
     call    pf_cpu_pend
 .go:
-%ifdef PF_NOOVL
-    call    pf_cpu_pend
-%endif
     call    pf_go
     call    pf_cpu_pend                     ; overlaps the GPU
     call    pf_join
@@ -5480,6 +5412,4 @@ pf_chunk:
     pop     rbx
     ret
 
-%ifndef Q4NOHC
 %include "q4_hcache.inc"
-%endif

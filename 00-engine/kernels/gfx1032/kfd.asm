@@ -15,7 +15,7 @@
 ;                edx = grid_x, ecx = workgroup_x, r8d = dynamic LDS bytes)
 ;   kfd_wait(rdi = timeout ms)                   -> rax = 0 | -1 on timeout
 ;   kfd_puts(rdi = cstr), kfd_putu(rdi), kfd_puthex(rdi)   -> stdout
-;   kfd_eputs(rdi = cstr), kfd_eputu(rdi)                  -> stderr
+;   kfd_eputs(rdi = cstr), kfd_eputu(rdi), kfd_eputhex(rdi) -> stderr
 ; ============================================================================
 
 bits 64
@@ -35,6 +35,7 @@ global kfd_puts
 global kfd_putu
 global kfd_eputs
 global kfd_eputu
+global kfd_eputhex
 global kfd_puthex
 global kfd_csig, kfd_enqueue_barrier
 global kfd_now_ns
@@ -950,11 +951,20 @@ now_ns:
 ; kfd_puts/kfd_putu write to stdout (probe programs); kfd_eputs/kfd_eputu
 ; write to stderr, for anything linked into the engine: under --serve-abi
 ; stdout carries binary Engine ABI frames only.
+; They keep r8 (the fd travels in it internally) and, like any call, clobber
+; rax, rcx, rdx, rsi, rdi and r11.
 kfd_eputs:
+    push    r8
     mov     r8d, 2
-    jmp     put_fd
+    call    put_fd
+    pop     r8
+    ret
 kfd_puts:
+    push    r8
     mov     r8d, 1
+    call    put_fd
+    pop     r8
+    ret
 put_fd:                                     ; rdi = cstr, r8d = fd
     mov     rsi, rdi
     xor     edx, edx
@@ -969,10 +979,17 @@ put_fd:                                     ; rdi = cstr, r8d = fd
     ret
 
 kfd_eputu:
+    push    r8
     mov     r8d, 2
-    jmp     putu_fd
+    call    putu_fd
+    pop     r8
+    ret
 kfd_putu:
+    push    r8
     mov     r8d, 1
+    call    putu_fd
+    pop     r8
+    ret
 putu_fd:                                    ; rdi = value, r8d = fd
     mov     rax, rdi
     lea     rsi, [numbuf + 31]
@@ -988,7 +1005,19 @@ putu_fd:                                    ; rdi = value, r8d = fd
     mov     rdi, rsi
     jmp     put_fd
 
+kfd_eputhex:
+    push    r8
+    mov     r8d, 2
+    call    puthex_fd
+    pop     r8
+    ret
 kfd_puthex:
+    push    r8
+    mov     r8d, 1
+    call    puthex_fd
+    pop     r8
+    ret
+puthex_fd:                                  ; rdi = value, r8d = fd
     lea     rsi, [numbuf + 31]
     mov     byte [rsi], 0
     mov     rax, rdi
@@ -1004,7 +1033,7 @@ kfd_puthex:
     dec     rsi
     mov     byte [rsi], '0'
     mov     rdi, rsi
-    jmp     kfd_puts
+    jmp     put_fd
 
 section .rodata
 hexdig: db "0123456789abcdef"
