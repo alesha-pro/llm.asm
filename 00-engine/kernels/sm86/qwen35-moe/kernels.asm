@@ -1068,6 +1068,7 @@ KERNEL k_gemm_q4k_hmma_sm86
 %ifdef SASS_SM120
 %include "kernels_sm120_prefill.asm"
 %include "kernels_sm120_decode.asm"
+%include "kernels_mtp_pair.asm"
 %endif
 %ifdef PROFILE_QMD
 KERNEL k_profile_marker
