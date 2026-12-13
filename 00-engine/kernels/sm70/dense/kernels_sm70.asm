@@ -1404,19 +1404,44 @@ k_fused_qk_rope_gqa:
     ; Fused 8-lane sub-warp Q8_1 quantization (4 blocks of 32 floats in parallel, 0 extra QMDs!)
     S_MOV_C0            R8,  0x1f8, CTRL_ALU(1)     ; xds_va lo
     S_MOV_C0            R9,  0x1fc, CTRL_ALU(1)     ; xds_va hi
+    ; Block sum in k_quant_q8_1_vec's exact butterfly order: element i pairs with
+    ; i^16, i^8, i^4 (lanes ^4, ^2, ^1 per component), then i^2 and i^1 in-lane.
+    S_SHFL_BFLY         R33, R24, 4, CTRL_WR(0, 1)
+    S_SHFL_BFLY         R34, R25, 4, CTRL_WR(1, 1)
+    S_SHFL_BFLY         R35, R26, 4, CTRL_WR(2, 1)
+    S_SHFL_BFLY         R32, R27, 4, CTRL_WR(3, 4)
+    S_FADD_R            R28, R24, R33, CTRL_WAIT(1, 1)
+    S_FADD_R            R29, R25, R34, CTRL_WAIT(2, 1)
+    S_FADD_R            R30, R26, R35, CTRL_WAIT(4, 1)
+    S_FADD_R            R31, R27, R32, CTRL_WAIT(8, 6)
+    %assign _qd 2
+    %rep 2
+        S_SHFL_BFLY     R33, R28, _qd, CTRL_WR(0, 1)
+        S_SHFL_BFLY     R34, R29, _qd, CTRL_WR(1, 1)
+        S_SHFL_BFLY     R35, R30, _qd, CTRL_WR(2, 1)
+        S_SHFL_BFLY     R32, R31, _qd, CTRL_WR(3, 4)
+        S_FADD_R        R28, R28, R33, CTRL_WAIT(1, 1)
+        S_FADD_R        R29, R29, R34, CTRL_WAIT(2, 1)
+        S_FADD_R        R30, R30, R35, CTRL_WAIT(4, 1)
+        S_FADD_R        R31, R31, R32, CTRL_WAIT(8, 6)
+        %assign _qd (_qd >> 1)
+    %endrep
+    S_FADD_R            R28, R28, R30, CTRL_ALU(1)
+    S_FADD_R            R29, R29, R31, CTRL_ALU(6)
+    S_FADD_R            R17, R28, R29, CTRL_ALU(1)
+
+    ; Block amax across 32 elements (max(|x|) is associative/commutative)
     S_FMAX_ABS_R        R16, RZ,  R24, CTRL_ALU(1)
-    S_FADD_R            R17, R24, R25, CTRL_ALU(1)
-    S_FADD_R            R18, R26, R27, CTRL_ALU(6)
-    S_FMAX_ABS_R        R16, R16, R25, CTRL_ALU(6)
-    S_FMAX_ABS_R        R16, R16, R26, CTRL_ALU(6)
-    S_FMAX_ABS_R        R16, R16, R27, CTRL_ALU(1)
-    S_FADD_R            R17, R17, R18, CTRL_ALU(6)
+    S_FMAX_ABS_R        R18, RZ,  R25, CTRL_ALU(1)
+    S_FMAX_ABS_R        R19, RZ,  R26, CTRL_ALU(1)
+    S_FMAX_ABS_R        R20, RZ,  R27, CTRL_ALU(6)
+    S_FMAX_R            R16, R16, R18, CTRL_ALU(1)
+    S_FMAX_R            R19, R19, R20, CTRL_ALU(6)
+    S_FMAX_R            R16, R16, R19, CTRL_ALU(6)
     %assign _qd 4
     %rep 3
-        S_SHFL_BFLY     R18, R16, _qd, CTRL_WR(0, 1)
-        S_SHFL_BFLY     R19, R17, _qd, CTRL_WR(1, 4)
-        S_FMAX_R        R16, R16, R18, CTRL_WAIT(1, 1)
-        S_FADD_R        R17, R17, R19, CTRL_WAIT(2, 6)
+        S_SHFL_BFLY     R18, R16, _qd, CTRL_WR(0, 4)
+        S_FMAX_R        R16, R16, R18, CTRL_WAIT(1, 6)
         %assign _qd (_qd >> 1)
     %endrep
 
