@@ -217,29 +217,32 @@ k_matvec_q8_0:
     K_IMAD_I               R0, R3, 0x4, R0, 0x28
     K_ISETP_GE_U32_AND_C0  P0, PT, R0, 0x158, PRED_PT, 0x2c
     K_EXIT                 0x2e, PRED_P0
-    K_MOV_C0               R23, 0x160, 0x04
+    K_MOV_C0               R2, 0x15c, 0x04
     K_LOP32I_AND           R14, R14, 0x1f, 0x20
-    K_MOV32I               R5, 0x20, 0x04
-    K_MOV_C0               R15, 0x15c, 0x27
-    K_MOV                  R16, RZ, 0x04
-    K_IMAD_U32_CC_R_C0     R3, R0, R23, 0x148, 0x20
-    K_SHR_U32_I            R2, R14, 0x2, 0x28
-    K_PRMT_I               R15, RZ, 0x765, R15, 0x04
-    K_ISCADD_C0            R2, R2, 0x15c, 0x1, 0x22
-    K_IMAD_U32_HI_X_R_C0   R23, R0, R23, 0x14c, 0x20
-    K_ISCADD_CC_C0         R18, R14, 0x150, 0x5, 0x2c
-    K_IMAD_U32_HI_X_R_C0   R4, R14, R5, 0x154, 0x23
-    K_IMAD_U32_CC_I        R24, R14, 0x8, R3, 0x2c
+    K_MOV                  R16, RZ, 0x27
+    K_PRMT_I               R2, RZ, 0x765, R2, 0x28
+    K_ISETP_NE_AND         P0, PT, R2, RZ, PRED_PT, 0x2c
+    K_BRA                  .L_0298, 0x2f, PRED_NP0
+    K_ISCADD_CC_C0         R18, R14, 0x150, 0x5, 0x20
+    K_MOV32I               R3, 0x20, 0x04
+    K_MOV                  R15, R2, 0x20
+    K_MOV_C0               R23, 0x160, 0x2a
+    K_IMAD_U32_HI_X_R_C0   R4, R14, R3, 0x154, 0x20
+    K_SHR_U32_I            R3, R14, 0x2, 0x22
+    K_IMAD_U32_CC_R_C0     R5, R0, R23, 0x148, 0x25
+    K_ISCADD_C0            R3, R3, 0x15c, 0x1, 0x26
+    K_IMAD_U32_HI_X_R_C0   R23, R0, R23, 0x14c, 0x23
+    K_IMAD_U32_CC_I        R24, R14, 0x8, R5, 0x2c
     K_IMAD_U32_HI_X_I      R25, R14, 0x8, R23, 0x20
-    K_IADD_CC              R22, R2, R3, 0x2c
+    K_IADD_CC              R22, R3, R5, 0x2c
     K_IADD_X               R23, RZ, R23, 0x2f
-.L_00d8:
+.L_00f0:
     K_MOV                  R2, R18, 0x04
     K_MOV                  R3, R4, 0x20
     K_MOV                  R4, R24, 0x04
-    K_MOV                  R5, R25, 0x20
-    K_MOV                  R12, R22, 0x26
-    K_MOV                  R13, R23, 0x04
+    K_MOV                  R5, R25, 0x22
+    K_MOV                  R12, R22, 0x04
+    K_MOV                  R13, R23, 0x24
     K_IADD32I_CC           R6, R2, 0x10, 0x2c
     K_IADD_X               R7, RZ, R3, 0x04
     K_LDG_E_64_T           R18, R4, 0x20
@@ -249,40 +252,41 @@ k_matvec_q8_0:
     K_IADD32I              R15, R15, 0xffffffff, 0x28
     K_ISETP_NE_AND         P0, PT, R15, RZ, PRED_PT, 0x20
     K_TEXDEPBAR            0x3, 0xc2
-    K_I2F_F32_S8           R17, R18, 0, 0x04
-    K_PRMT_I               R13, RZ, 0xfff7, R18, 0x23
+    K_I2F_F32_S8           R17, R18, 0, 0x23
+    K_PRMT_I               R13, RZ, 0xfff7, R18, 0x04
     K_I2F_F32_S8           R20, R18, 1, 0x23
     K_I2F_F32_S8           R21, R18, 2, 0x20
     K_TEXDEPBAR            0x2, 0x23
-    K_FMUL                 R17, R8, R17, 0x04
-    K_I2F_F32_S32          R13, R13, 0x20
+    K_FMUL                 R17, R8, R17, 0x20
     K_FMUL                 R20, R9, R20, 0x04
-    K_IADD32I_CC           R18, R2, 0x400, 0x22
-    K_PRMT_I               R2, RZ, 0xfff7, R19, 0x04
-    K_I2F_F32_S8           R8, R19, 0, 0x23
-    K_I2F_F32_S8           R9, R19, 1, 0x20
+    K_IADD32I_CC           R18, R2, 0x400, 0x20
+    K_I2F_F32_S32          R13, R13, 0x04
+    K_PRMT_I               R2, RZ, 0xfff7, R19, 0x23
+    K_I2F_F32_S8           R8, R19, 0, 0x22
     K_FFMA                 R17, R10, R21, R17, 0x20
-    K_FFMA                 R20, R11, R13, R20, 0x21
-    K_I2F_F32_S8           R19, R19, 2, 0x23
-    K_I2F_F32_S32          R2, R2, 0x20
+    K_I2F_F32_S8           R9, R19, 1, 0x23
+    K_FFMA                 R20, R11, R13, R20, 0x04
+    K_I2F_F32_S32          R2, R2, 0x21
     K_TEXDEPBAR            0x1, 0x23
     K_FFMA                 R8, R4, R8, R17, 0x20
     K_IADD_X               R4, RZ, R3, 0x04
     K_IADD32I_CC           R24, R24, 0x100, 0x20
+    K_I2F_F32_S8           R19, R19, 2, 0x20
     K_FFMA                 R9, R5, R9, R20, 0x20
     K_TEXDEPBAR            0x0, 0xa2
     K_F2F_F32_F16          R3, R12, 0x04
     K_FFMA                 R2, R7, R2, R9, 0x20
-    K_FFMA                 R6, R6, R19, R8, 0x21
+    K_FFMA                 R6, R6, R19, R8, 0x20
     K_IADD_X               R25, RZ, R25, 0x04
     K_IADD32I_CC           R22, R22, 0x10, 0x2c
     K_FADD                 R6, R6, R2, 0x04
     K_IADD_X               R23, RZ, R23, 0x28
     K_FFMA                 R16, R6, R3, R16, 0x04
-    K_BRA                  .L_00d8, 0x2e, PRED_P0
+    K_BRA                  .L_00f0, 0x2e, PRED_P0
+.L_0298:
     K_SHFL_BFLY_I          PT, R3, R16, 0x10, 0x1f, 0x20
     K_ISETP_NE_AND         P0, PT, R14, RZ, PRED_PT, 0x36
-    K_FADD                 R3, R16, R3, 0x28
+    K_FADD                 R3, R3, R16, 0x28
     K_SHFL_BFLY_I          PT, R2, R3, 0x8, 0x1f, 0x37
     K_FADD                 R2, R3, R2, 0x28
     K_SHFL_BFLY_I          PT, R4, R2, 0x4, 0x1f, 0x37
@@ -291,15 +295,15 @@ k_matvec_q8_0:
     K_FADD                 R5, R4, R5, 0x28
     K_SHFL_BFLY_I          PT, R6, R5, 0x1, 0x1f, 0x04
     K_EXIT                 0x2f, PRED_P0
-    K_ISCADD_CC_C0         R2, R0, 0x140, 0x2, 0x04
-    K_FADD                 R6, R5, R6, 0x20
+    K_ISCADD_CC_C0         R2, R0, 0x140, 0x2, 0x20
     K_ISETP_NE_AND_C0      P0, PT, RZ, 0x164, PRED_PT, 0x04
-    K_MOV32I               R3, 0x4, 0x2c
+    K_FADD                 R6, R5, R6, 0x20
+    K_MOV32I               R3, 0x4, 0x2b
     K_IMAD_U32_HI_X_R_C0   R3, R0, R3, 0x144, 0x04
-    K_BRA                  .L_0328, 0x2e, PRED_NP0
+    K_BRA                  .L_0340, 0x2e, PRED_NP0
     K_LD_E                 R0, R2, 0x0, 0x3f
     K_FADD                 R6, R0, R6, 0x2f
-.L_0328:
+.L_0340:
     K_ST_E                 R2, 0x0, R6, 0x04
     K_EXIT                 0x2f
     K_END_KERNEL

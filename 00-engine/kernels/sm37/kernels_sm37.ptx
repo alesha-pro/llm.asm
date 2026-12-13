@@ -188,6 +188,7 @@ DONE:
 // k_matvec_q8_0: y[row] = sum over k of w[row][k] * x[k], or y[row] += that
 // when add_res != 0. A row of w holds K int8 weights, then one FP16 scale for
 // each 32 of them (row_stride = K + K / 16). K is a multiple of 256.
+// K=0 skips input loads; the empty dot product is +0 before adding any residual.
 // One warp per row, four rows per block. Each pass, lane l takes 8 weights
 // k = 256 * pass + 8 * l .. + 7: two partial sums, a then b, alternate over
 // the 8 products; their sum times the block's scale is added to the lane's
@@ -219,6 +220,10 @@ DONE:
     mad.lo.s32 %r9, %r6, 4, %r8;                // row
     setp.ge.u32 %p1, %r9, %r1;
     @%p1 bra DONE;
+    shr.u32 %r13, %r2, 8;                       // passes
+    mov.f32 %f1, 0f00000000;
+    setp.eq.s32 %p2, %r13, 0;
+    @%p2 bra REDUCE;                            // K=0: no input loads
     cvta.to.global.u64 %rd4, %rd2;
     mul.wide.u32 %rd5, %r9, %r3;
     add.s64 %rd6, %rd4, %rd5;                   // the row
@@ -232,8 +237,6 @@ DONE:
     cvta.to.global.u64 %rd11, %rd3;
     mul.wide.u32 %rd12, %r7, 32;
     add.s64 %rd13, %rd11, %rd12;                // x for this lane
-    shr.u32 %r13, %r2, 8;                       // passes
-    mov.f32 %f1, 0f00000000;
 PASS:
     .pragma "nounroll";
     ld.global.nc.v2.u32 {%r14, %r15}, [%rd8];
@@ -273,6 +276,7 @@ PASS:
     add.s32 %r13, %r13, -1;
     setp.ne.s32 %p2, %r13, 0;
     @%p2 bra PASS;
+REDUCE:
     shfl.sync.bfly.b32 %f22, %f1, 16, 31, 0xffffffff;
     add.rn.f32 %f1, %f1, %f22;
     shfl.sync.bfly.b32 %f22, %f1, 8, 31, 0xffffffff;

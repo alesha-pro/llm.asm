@@ -210,6 +210,23 @@ class KernelRunTests(unittest.TestCase):
                 exact = w64 @ x + (y_old if add_res else 0)
                 np.testing.assert_allclose(got, exact, rtol=1e-4, atol=1e-4 * np.sqrt(k))
 
+    def test_matvec_q8_0_zero_width(self):
+        q = np.empty((1, 0), np.int8)
+        scales = np.empty((1, 0), np.float16)
+        x = np.empty(0, np.float32)
+        for add_res in (0, 1):
+            with self.subTest(add_res=add_res):
+                out = np.array([-1.25, 3.25, -2.5], dtype=np.float32)
+                mem = ke.Memory()
+                py = mem.put(out)
+                end = mem.alloc(0)
+                # W and x have no readable bytes. Keep sentinels around y.
+                self.launch("k_matvec_q8_0", (1,), (128,),
+                            struct.pack("<QQQIIII", py + 4, end, end, 1, 0, 0, add_res), mem)
+                expected = out.copy()
+                expected[1:2] = ref.matvec(q, scales, x, out[1:2] if add_res else None)
+                self.assertBits(mem.get(py, np.float32, len(out)), expected)
+
     def argmax(self, logits):
         """Run both argmax kernels; check k_argmax_p1's block winners and
         return k_argmax_p2's index."""
