@@ -94,11 +94,13 @@ RAM     ?= 2G
 CMDLINE ?=
 CHAT_SESSIONS ?= 1
 # Optional bare-metal features, independent of each other, each built in its own directory; with
-# both off the kernel has none of their code:
+# all off the kernel has none of their code:
 #   TLOG=1  token log and /tlog (tlog= tlog_wrap= boot options)
 #   NET=1   network drivers (PCI cards) and /net (ip= gw=)
+#   KVM_IDLE=1  halt idle vCPUs at the console on KVM with xAPIC
 TLOG ?= 0
 NET ?= 0
+KVM_IDLE ?= 0
 
 ifneq ($(words $(CHAT_SESSIONS)),1)
 $(error CHAT_SESSIONS must be one integer from 1 to 4)
@@ -180,6 +182,10 @@ endif
 ifeq ($(NET),1)
 OS_SUFFIX := $(OS_SUFFIX)-net
 endif
+ifeq ($(KVM_IDLE),1)
+IDLE_SUFFIX := -idle
+OS_SUFFIX := $(OS_SUFFIX)$(IDLE_SUFFIX)
+endif
 OS_BUILD   := $(BUILD)/os$(OS_SUFFIX)
 OS_ELF64   := $(OS_BUILD)/asm-llm-os.elf64
 OS_ELF     := $(BUILD)/asm-llm-os$(OS_SUFFIX).elf
@@ -187,6 +193,9 @@ OS_ISO     := $(BUILD)/asm-llm-os$(OS_SUFFIX).iso
 OS_AFLAGS  := -f elf64 -DBARE_METAL -DFAST_Q8=$(FAST_Q8) -DAVX1=$(AVX1) -DSSE2=$(SSE2) -DMAX_CHAT_SESSIONS=$(CHAT_SESSIONS) -DTLOG=$(TLOG) -DNET=$(NET) -I$(SHARED_DIR)/ -I$(P2_DIR)/
 ifeq ($(MODEL_ARCH),qwen35)
 OS_AFLAGS  += -DQWEN35=1
+endif
+ifeq ($(KVM_IDLE),1)
+OS_AFLAGS  += -DKVM_IDLE=1
 endif
 OS_LDFLAGS := -m elf_x86_64 -T $(P2_DIR)/linker.ld --gc-sections -s -z max-page-size=0x1000 -z noexecstack
 
@@ -413,7 +422,8 @@ MODEL2  ?= models/qwen35-2b-q8_0-v3.asmbin
 os-iso-dual:
 	$(MAKE) os
 	$(MAKE) os-qwen35
-	KERNEL2=$(BUILD)/asm-llm-os-qwen35.elf MODEL2="$(MODEL2)" bash scripts/mkiso.sh $(BUILD)/asm-llm-os.elf "$(MODEL)" $(BUILD)/asm-llm-os-dual.iso '$(CMDLINE)'
+	KERNEL2=$(BUILD)/asm-llm-os-qwen35$(IDLE_SUFFIX).elf MODEL2="$(MODEL2)" \
+	  bash scripts/mkiso.sh $(BUILD)/asm-llm-os$(IDLE_SUFFIX).elf "$(MODEL)" $(BUILD)/asm-llm-os-dual$(IDLE_SUFFIX).iso '$(CMDLINE)'
 
 os-run: $(OS_ELF)
 	qemu-system-x86_64 $(QEMU_ACCEL) -m $(RAM) -smp $(SMP) \

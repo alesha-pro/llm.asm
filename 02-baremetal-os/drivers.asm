@@ -43,6 +43,10 @@ global g_vga_base
 
 extern g_boot_tsc
 extern g_smp_apic_base
+%ifdef KVM_IDLE
+extern console_idle
+extern console_wake
+%endif
 extern fb_draw_cell
 extern fb_redraw
 extern g_fb_on
@@ -722,7 +726,11 @@ console_readline:
     je      .hist_down
     jmp     .got_char                   ; a lone PS/2 Esc (27) is dropped there
 .idle:
+%ifdef KVM_IDLE
+    call    console_idle
+%else
     pause
+%endif
     jmp     .poll
 
     ; Serial arrow keys: ESC [ A / ESC [ B (or ESC O A / ESC O B). Parameter
@@ -832,6 +840,9 @@ console_readline:
     call    hist_save_line
     mov     edi, 10
     call    console_putc
+%ifdef KVM_IDLE
+    call    console_wake
+%endif
     mov     rax, rbx
     pop     r13
     pop     r12
@@ -878,6 +889,9 @@ console_readline:
 
 .got_eof:
     mov     byte [r12 + rbx], 0
+%ifdef KVM_IDLE
+    call    console_wake
+%endif
     mov     rax, -1
     pop     r13
     pop     r12

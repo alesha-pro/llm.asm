@@ -370,6 +370,44 @@ All 5 parity prompts (English technical, English concise, Russian UTF-8, arithme
 | CPU cache explanation (3 sentences) | 25 | 52 | 286.20 ms (**87.35 tok/s**) | 920.15 ms (**55.43 tok/s**) |
 | Alice & Bob apples word problem | 39 | 96 | 446.86 ms (**87.28 tok/s**) | 1770.49 ms (**53.66 tok/s**) |
 
+### Optional KVM console idle
+
+Use `make os KVM_IDLE=1` or `make os-qwen35 KVM_IDLE=1` to build a separate
+`-idle.elf`. The default kernel keeps polling. The idle build checks for the
+KVM CPUID signature and xAPIC MMIO mode before enabling the sleep path.
+On a supported guest, the boot CPU checks the keyboard and COM1 roughly
+every 4 ms using a one-shot local APIC timer. Input can take an extra poll
+interval plus host scheduling time. Worker CPUs halt until the line ends.
+A broadcast interrupt wakes them, with a 200 ms timer as a fallback.
+Inference continues to use the existing spin barrier.
+
+To compare the Qwen3.5 kernels on Linux, boot each separately with the
+same model and a private COM1 socket. For example, after exporting the
+v3 weights, run the following from the repository root.
+
+```sh
+make os-qwen35
+make os-qwen35 KVM_IDLE=1
+tmp=$(mktemp -d)
+kernel=asm-llm-os-qwen35-idle
+qemu-system-x86_64 -enable-kvm -cpu host -m 4G -smp 8 \
+  -kernel "build/$kernel.elf" -initrd models/qwen35-2b-q8_0-v3.asmbin \
+  -append 'max_tokens=64 single_turn=1 think=0 temp=0 print_tokens=1 ctx=2048' \
+  -display none -monitor none -nic none \
+  -serial "unix:$tmp/serial,server=on,wait=off" &
+pid=$!
+# Allow the guest to reach an empty prompt.
+sleep 5
+python3 scripts/bench_console_idle.py "$pid" "$tmp/serial" > "$tmp/$kernel.log"
+kill "$pid"
+cat "$tmp/$kernel.log"
+```
+
+Repeat with `kernel=asm-llm-os-qwen35`. The probe samples whole-process CPU
+over 10 seconds (100% = one host logical CPU), measures first echo and full
+reply times over 100 `/status` requests, then runs one short and three longer
+generations. Compare the four `GEN_TOKENS:` lines across both successful runs.
+
 ### Query an idle guest from the host
 
 Start the kernel with a dedicated COM1 socket on the loopback interface. QEMU
