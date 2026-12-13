@@ -1,6 +1,7 @@
 bits 64
 default rel
 %define CHUNK 512
+%include "p20_flags.inc"
 %include "nvrm_consts.inc"
 extern gpu_init,gpu_alloc,gpu_fill_qmd_base,gpu_submit_compute,gpu_wait_u64,gpu_dma_copy
 %ifdef SASS_SM120
@@ -46,6 +47,98 @@ extern k_hc_broadcast,k_hc_norm4,k_hc_down_silu,k_hc_gate_mean,k_hc_write
 extern k_ple_gate_bcast,k_ple_conv_add,k_moe_gate_up_swiglu_iq4xs,k_mtp_eh_combine,k_rmsnorm_sigmoid_heads
 extern k_gemv_q5k_1w,k_mtp_pack_eh,k_vram_copy_128
 extern k_gemv_q8_b4,k_gemv_q5k_b4,k_gemv_q6k_b4,k_gemv_q8_b2,k_gemv_q5k_b2,k_gemv_q6k_b2
+%ifdef SASS_SM120
+extern k_gemm_q4k_hmma_sm86,k_delta128_prefill_c4,k_delta128_prefill_c2,k_swiglu_batch_f32
+extern k_gemm_q4k_hmma_sk,k_gemm_q5k_hmma_sk,k_gemm_q6k_hmma_sk,k_gemm_f32_hmma_sk
+extern k_moe_bucket_fast_p1,k_moe_bucket_fast_p2,k_moe_bucket_fast_p3
+%ifndef NO_IMMA_SK
+extern k_gemm_imma_64x128_sk_q8_0
+%endif
+%ifndef NO_DELTA_WY
+extern k_delta_gates_log_precompute,k_delta_chunk_prep,k_delta_chunk_state
+%endif
+%ifndef NO_MOE_Q4K_128
+extern k_moe_grouped_q4k_hmma_sm120
+%endif
+%ifndef NO_MOE_Q5K_128
+extern k_moe_grouped_q5k_hmma_sm120,k_moe_grouped_q4k_down_hmma_sm120
+%endif
+%ifndef NO_P20_RMS_QUANT
+extern k_rmsnorm_quant_q8_batch
+%endif
+%ifndef NO_P20_SHARED_GU
+extern k_swiglu_quant_q8_batch
+%endif
+%ifndef NO_P20_ROUTER_F16
+extern k_f32_to_f16,k_gemm_f16w_hmma_sk
+%endif
+%ifndef NO_P20_BUCKET_DELTA
+extern k_moe_scatter_add_t8
+%endif
+%ifndef NO_P21_MOE_FP16X
+extern k_moe_grouped_q4k_hmma_sm120_f16,k_moe_grouped_q5k_hmma_sm120_f16
+extern k_moe_grouped_q4k_down_hmma_sm120_f16
+%endif
+%ifndef NO_P21_ROUTER_F16X
+extern k_gemm_f16wx_hmma_sk
+%endif
+%ifndef NO_P21_IMMA_MULTI
+extern k_gemm_imma_64x128_multi_q8_0
+%endif
+%ifndef NO_P22_SHARED_NOSK
+extern k_gemm_imma_64x128_sig_q8_0
+%endif
+%ifndef NO_P22_FLASH_PF
+extern k_flash256_half_pf
+%endif
+%ifndef NO_P22_BUCKET_FUSE
+extern k_moe_router_topk_bkt,k_moe_bucket_fast_p2z
+%endif
+%ifndef NO_P23_RMS_SWIGLU_Q8
+extern k_rmsnorm_swiglu_heads_q8_batch
+%endif
+%ifndef NO_P23_ROUTER_NOSK
+extern k_gemm_f16wx_hmma_router
+%endif
+%ifndef NO_P23_FLASH_4W
+extern k_flash256_half_4w
+%endif
+extern k_router_gemv2048_rank,k_moe_down_q5k_shared_accum,k_moe_gu_shared_dp4a_softmax,k_delta128_dec,k_gemv_q8_dp4a_k4096,k_router_norm_gemv2048_rank
+extern k_rmsnorm_swiglu_heads_q8_1,k_attn_gate_256_half_q8_1,k_attn_merge_stripes_q8_1,k_conv4_l2_dec
+extern k_gemv_q8_dp4a_k2048,k_gemv_q8_dp4a_k4096_2w,k_gemv_q8_dp4a_k4096_4w,k_moe_down_q5k_shared_pf,k_moe_gu_shared_dp4a_smem
+extern k_f32_to_bf16,k_router_bf16_gemv2048
+extern k_moe_down_q5k_shared_2w,k_router_norm_bf16_rank,k_router_bf16_rank,k_router_norm_bf16
+extern k_gemv_q8_dp4a_k2048_l1,k_gemv_q8_dp4a_k4096_l1,k_moe_gu_shared_dp4a_l1p2
+extern k_delta128_conv4_dec,k_rmsnorm_swiglu_heads_q8_1_cs,k_matvec_q6_k_q8_1_argmax
+extern k_moe_gu_shared_dp4a_bal,k_moe_down_q5k_shared_4w,k_router_norm_bf16_rank_pf,k_delta128_conv4_smem,k_matvec_q6_k_q8_1_argmax46,k_gemv_q8_dp4a_k4096_l1w2
+%ifndef NO_D7_K4096_OCC
+extern k_gemv_q8_dp4a_k4096_2w_l2
+%endif
+%ifndef NO_D7_NORM_L2EL
+extern k_norm_quant256_l2el
+%endif
+%ifndef NO_D7_ROUTER_IN_MOE_GU
+extern k_moe_gu_shared_dp4a_bal_rank
+%endif
+%ifndef NO_D7_MOE_Q5K_DP4A
+extern k_moe_gu_q8out,k_moe_down_q5k_q8_shared_2w
+%ifndef NO_D7_ROUTER_IN_MOE_GU
+extern k_moe_gu_q8out_rank
+%endif
+%endif
+%ifndef NO_D8_DELTA_HEADNORM
+extern k_delta128_conv4_smem_norm
+%endif
+%ifndef NO_D8_QKNORM_IN_ATTN
+extern k_attn_gate_256_half_q8_1_qk
+%endif
+%ifndef NO_D8_ROUTER_FAST
+extern k_router_norm_bf16_c130
+%ifndef NO_D7_MOE_Q5K_DP4A
+extern k_moe_down_q5k_q8_shared_2w_ef
+%endif
+%endif
+%endif
 section .rodata
 usage: db 'qwen35 -m MODEL --gpu N [-p TEXT | --chat | --token ID | --input-ids FILE] [-n COUNT]',10
     db '  [--raw] [--no-think] [--tokens] [--max-seq N] [--kv-fp16 | --kv-fp32]',10

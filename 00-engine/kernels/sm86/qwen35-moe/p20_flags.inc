@@ -110,7 +110,6 @@
 %define NO_P23_FLASH_4W
 %endif
 %ifdef SASS_SM120
-%ifdef P23_L2_POLICIES
 %ifndef NO_P23_L2_POLICIES
 %define SASS_SM120_L2POL
 ; measured fastest with the L2 policies on the RTX 5090 (19,324 tok/s)
@@ -119,7 +118,6 @@
 %endif
 %ifndef P22_MOE_DN_CFG26
 %define P22_MOE_DN_CFG26
-%endif
 %endif
 %endif
 %endif

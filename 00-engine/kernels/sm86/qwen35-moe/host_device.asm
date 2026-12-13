@@ -35,6 +35,9 @@ k_prefetch: resd 1
 %define QMD5_MAX_POOLS 3
 qmd5_pools: resq 3*QMD5_MAX_POOLS      ; base, end, shadow - base
 qmd5_npools: resq 1
+alignb 64
+dec_last_fwd_v3: resb 256              ; host mirror of dec_pool[dec_fwd_cnt-1] (avoids BAR readback)
+dec_last_tot_v3: resb 256              ; host mirror of dec_pool[dec_tot_cnt-1] (avoids BAR readback)
 %endif
 section .text
 ; gpu_init already ranks NVRM CARD_INFO entries by PCI domain/bus/device/function.
@@ -268,6 +271,11 @@ launch_ex:
     mov r8d,[k_regs]
     mov r9d,[k_shmem]
     call gpu_fill_qmd_base
+%ifdef SASS_SM120
+%ifndef NO_SM120_L1_NONE
+    mov dword [rbx+11*4],0x44000000 ; SM120: L1 write-through, DW5 invalidates L1 on next QMD
+%endif
+%endif
     ; Override smem_cfg if != 9 (e.g., 17 = 64KB SMEM for HMMA prefill)
     mov eax,[k_smem_cfg]
     cmp eax,9
@@ -423,6 +431,21 @@ bake_decode_pool:
     mov esi,qmd_host
     call stream_to_gpu
 %ifdef SASS_SM120
+    ; Mirror the two patchable v03 QMDs in cached host RAM so run_decode_pool never reads BAR VRAM.
+    mov rsi,[dec_fwd_cnt]
+    dec rsi
+    shl rsi,10
+    add rsi,qmd_host
+    mov edi,dec_last_fwd_v3
+    mov ecx,32
+    rep movsq
+    mov rsi,[dec_tot_cnt]
+    dec rsi
+    shl rsi,10
+    add rsi,qmd_host
+    mov edi,dec_last_tot_v3
+    mov ecx,32
+    rep movsq
     mov edi,qmd_host
     mov rsi,[dec_pool]
     mov edx,[dec_tot_cnt]
@@ -458,14 +481,22 @@ run_decode_pool:
     cmp byte [dec_linked],1
     je .patch_tot_seq
     ; Relink dec_fwd_cnt-1 -> dec_fwd_cnt and disable its release0 (DW25=0!)
+%ifdef SASS_SM120
+    mov dword [dec_last_fwd_v3+100],0
+    mov dword [dec_last_fwd_v3+44],QMD_DW11_FLAGS
+    or dword [dec_last_fwd_v3+QMD_DEP0_CTRL_OFF],QMD_DEP0_LINK
+    mov byte [dec_linked],1
+    mov edi,dec_last_fwd_v3
+    mov rsi,rbx
+    mov edx,1
+    call qmd5_sync
+%else
     mov dword [rbx+100],0
     mov dword [rbx+44],QMD_DW11_FLAGS
     mov eax,[rbx+QMD_DEP0_CTRL_OFF]
     or eax,QMD_DEP0_LINK
     mov [rbx+QMD_DEP0_CTRL_OFF],eax
     mov byte [dec_linked],1
-%ifdef SASS_SM120
-    call .sync_rbx
 %endif
 .patch_tot_seq:
     mov rbx,[dec_tot_cnt]
@@ -473,10 +504,15 @@ run_decode_pool:
     shl rbx,10
     add rbx,[dec_pool]
     mov rax,[sequence]
+%ifdef SASS_SM120
+    mov [dec_last_tot_v3+104],rax
+    mov edi,dec_last_tot_v3
+    mov rsi,rbx
+    mov edx,1
+    call qmd5_sync
+%else
     mov [rbx+104],rax
     sfence
-%ifdef SASS_SM120
-    call .sync_rbx
 %endif
     mov rdi,[dec_pool]
     call submit_decode_and_wait
@@ -487,6 +523,17 @@ run_decode_pool:
     ; Forward only: unlink dec_fwd_cnt-1 and enable its release0 (DW24..27!)
     cmp byte [dec_linked],0
     je .patch_fwd_seq
+%ifdef SASS_SM120
+    and dword [dec_last_fwd_v3+QMD_DEP0_CTRL_OFF],~QMD_DEP0_LINK
+    mov dword [dec_last_fwd_v3+44],QMD_DW11_SYSMEMBAR
+    mov rax,[ctrl]
+    add rax,0x2000
+    mov [dec_last_fwd_v3+96],eax
+    shr rax,32
+    or eax,QMD_REL0_FLAGS_64B
+    mov [dec_last_fwd_v3+100],eax
+    mov byte [dec_linked],0
+%else
     mov eax,[rbx+QMD_DEP0_CTRL_OFF]
     and eax,~QMD_DEP0_LINK
     mov [rbx+QMD_DEP0_CTRL_OFF],eax
@@ -498,26 +545,24 @@ run_decode_pool:
     or eax,QMD_REL0_FLAGS_64B
     mov [rbx+100],eax
     mov byte [dec_linked],0
+%endif
 .patch_fwd_seq:
     mov rax,[sequence]
+%ifdef SASS_SM120
+    mov [dec_last_fwd_v3+104],rax
+    mov edi,dec_last_fwd_v3
+    mov rsi,rbx
+    mov edx,1
+    call qmd5_sync
+%else
     mov [rbx+104],rax
     sfence
-%ifdef SASS_SM120
-    call .sync_rbx
 %endif
     mov rdi,[dec_pool]
     call submit_decode_and_wait
     pop r12
     pop rbx
     ret
-%ifdef SASS_SM120
-; Rewrite the shadow of the patched slot RBX from the pool (one 256 B read).
-.sync_rbx:
-    mov rdi,rbx
-    mov rsi,rbx
-    mov edx,1
-    jmp qmd5_sync
-%endif
 
 ; Bake pending QMDs in qmd_host into static BAR-mapped pool RDI. Returns RAX = QMD count.
 bake_static_pool:
@@ -667,3 +712,4 @@ profile_dump:
 .done:
     ret
 %endif
+

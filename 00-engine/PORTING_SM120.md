@@ -342,6 +342,17 @@ Live RTX 5090 results (`Qwen3.5-0.8B-GGUF` Q8_0 / Q4_K_M and `Qwen3.5-35B-A3B-GG
 | `Qwen3.5-0.8B-Q4_K_M` | 10,733 | 53,635 | 949.4 | 894.1 |
 | `Qwen3.5-35B-A3B-Q4_K_M` | 10,627 | 13,674 | 364.2 | 294.5 |
 
+### SM120 `qwen35-moe` Prefill & Decode Switchover (`host_graph.asm`, `host_device.asm`, `p20_flags.inc`)
+
+Each optimization group carries a compile-time bisect flag in `p20_flags.inc` (`-DNO_P20..P23`, `-DNO_D2..D8_*`; default-off / opt-in cuts: `P20_MOE_UNROLL`, `P20_IMMA_64X64`, `P22_MOE_CFG21`, `P22_SSM_SK4`, `D6_LMHEAD_LTC256`, `D8_DELTA_HEADNORM`). Default SM86 `qwen35` `kernels.o` (`9759ef45...`) and `.rodata` (`f56f178e...`) remain byte-identical.
+
+- **Prefill (`kernels_sm120_prefill.asm`, P20-P23, RoPE cache):** dispatches Q4_K / Q5_K / Q6_K / F32 split-K HMMA prefill tiles (removing the per-token GEMV fallback on dense Q4_K layers), Chunkwise WY DeltaNet (`C=32` HMMA), 5-CTA `BN=32` FP16-X grouped MoE HMMA, fused RMSNorm+Q8_0 packing, non-split-K FP16 router with shared-expert gate row, 4-warp shared-KV `k_flash256_half_4w`, SM120 L2 cache policies (`SASS_SM120_L2POL`: `UR8:UR9=0x12f00000` L2EF + `LTC256B` weights, `UR4:UR5=0x14f00000` L2EL `ssm_state`), and a 1,024-position RoPE cos/sin table precomputed at `graph_alloc`.
+- **Decode (`kernels_sm120_decode.asm`, `CWD_MEMBAR=L1_NONE`, D2-D8):** sets `CWD_MEMBAR_TYPE=L1_NONE` on intermediate QMDs, mirrors the two patchable v03 QMDs in host RAM to eliminate BAR readbacks during `run_decode_pool`, fuses MoE gate/up + shared expert + Q8_1 `sup` output, dispatches Q5_K x Q8_1 DP4A MoE down, 130-CTA BF16 router + post-attention norm publish, `K=4096` 24-warp L2-cached Q8 GEMV, conv4+SiLU+L2 inside the delta step, and QK-norm/RoPE inside decode attention.
+- **Live RTX 5090 verification (`620.73.04`, `--bench`, 0 Xids):**
+  - `Qwen3.5-0.8B-Q8_0`: `107,869 tok/s` pp512 (`2.33x` vs `46,269` baseline), `1,294.7 tok/s` tg128 (`1.25x` vs `1,034.5` baseline), deterministic greedy match across repeated runs.
+  - `Qwen3.5-0.8B-Q4_K_M`: `76,744 tok/s` pp512 (`7.15x` baseline, `1.43x` llama.cpp), `1,193.8 tok/s` tg128 (`1.34x` llama.cpp).
+  - `Qwen3.5-35B-A3B-Q4_K_M`: `20,357 tok/s` pp512 (`1.92x` baseline, `1.49x` llama.cpp), `488.4 tok/s` tg128 (`1.34x` baseline, `1.66x` llama.cpp).
+
 ---
 
 ## 7. Remaining Work
