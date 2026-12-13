@@ -101,11 +101,9 @@ hc_chunk_:
     and     edx, 0x7fff
     cmp     edx, 0x7fff
     je      .rep
-    mov     rax, [rbx + L_TAB]              ; old expert -> the zero expert
-    mov     r8, [hc_zero]
-    mov     [rax + rdx * 8], r8
-    add     r8, GU_BLK
-    mov     [rax + 2048 + rdx * 8], r8
+    mov     rax, [rbx + L_TAB]              ; old expert -> NULL (skip on GPU)
+    mov     qword [rax + rdx * 8], 0
+    mov     qword [rax + 2048 + rdx * 8], 0
     mov     rcx, r12
     shl     rcx, 8
     add     rcx, rdx
@@ -226,12 +224,10 @@ hc_layer_init:
     mov     r14, r12
     shl     r14, 8                          ; l * 256
     xor     r13d, r13d
-.e:                                         ; all experts: zero, none, score 0
+.e:                                         ; all experts: NULL (skip on GPU), none, score 0
     mov     rax, [rbx + L_TAB]
-    mov     rcx, [hc_zero]
-    mov     [rax + r13 * 8], rcx
-    add     rcx, GU_BLK
-    mov     [rax + 2048 + r13 * 8], rcx
+    mov     qword [rax + r13 * 8], 0
+    mov     qword [rax + 2048 + r13 * 8], 0
     lea     rax, [hc_slot]
     add     rax, r14
     mov     byte [rax + r13], HC_NONE

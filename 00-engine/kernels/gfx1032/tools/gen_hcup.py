@@ -43,7 +43,7 @@ for t in range(4):
         e(f"  global_load_ubyte v{24 + 6 * t + k}, v1, s[{sb}:{sb + 1}] offset:{off}")
 e("  v_cmp_le_u32 s60, 16, v1")            # lanes 16..31 take the odd scale
 e("  s_mov_b32 s61, 0xbfb8aa3b")
-e("  s_waitcnt vmcnt(0) lgkmcnt(0)")
+e("  s_waitcnt vmcnt(28)")                 # li[0..7] ready; overlap silu(li) with xn + U loads
 for m in range(8):                         # h = silu(s_in * li)
     v = 8 + m
     e(f"  v_mul_f32 v{v}, s12, v{v}")
@@ -54,6 +54,7 @@ for m in range(8):                         # h = silu(s_in * li)
     e(f"  v_mul_f32 v{v}, v{v}, v48")
 for t in range(4):
     acc = 61 + t
+    e(f"  s_waitcnt vmcnt({(3 - t) * 6}) lgkmcnt({(3 - t) * 2})")
     e(f"  v_mov_b32 v{acc}, 0")
     for n in range(2):
         va, vb, vh = (24 + 6 * t + 3 * n + k for k in range(3))

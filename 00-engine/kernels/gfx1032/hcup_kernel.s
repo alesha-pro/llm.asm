@@ -86,7 +86,7 @@
   global_load_ubyte v47, v1, s[26:27] offset:160
   v_cmp_le_u32 s60, 16, v1
   s_mov_b32 s61, 0xbfb8aa3b
-  s_waitcnt vmcnt(0) lgkmcnt(0)
+  s_waitcnt vmcnt(28)
   v_mul_f32 v8, s12, v8
   v_mul_f32 v48, s61, v8
   v_exp_f32 v48, v48
@@ -135,6 +135,7 @@
   v_add_f32 v48, 1.0, v48
   v_rcp_f32 v48, v48
   v_mul_f32 v15, v15, v48
+  s_waitcnt vmcnt(18) lgkmcnt(6)
   v_mov_b32 v61, 0
   v_bfe_u32 v49, v24, 0, 4
   v_bfe_u32 v50, v26, 0, 2
@@ -232,6 +233,7 @@
   v_cvt_f32_i32 v52, s17
   v_cndmask_b32_e64 v51, v51, v52, s60
   v_fmac_f32 v61, v49, v51
+  s_waitcnt vmcnt(12) lgkmcnt(4)
   v_mov_b32 v62, 0
   v_bfe_u32 v49, v30, 0, 4
   v_bfe_u32 v50, v32, 0, 2
@@ -329,6 +331,7 @@
   v_cvt_f32_i32 v52, s17
   v_cndmask_b32_e64 v51, v51, v52, s60
   v_fmac_f32 v62, v49, v51
+  s_waitcnt vmcnt(6) lgkmcnt(2)
   v_mov_b32 v63, 0
   v_bfe_u32 v49, v36, 0, 4
   v_bfe_u32 v50, v38, 0, 2
@@ -426,6 +429,7 @@
   v_cvt_f32_i32 v52, s17
   v_cndmask_b32_e64 v51, v51, v52, s60
   v_fmac_f32 v63, v49, v51
+  s_waitcnt vmcnt(0) lgkmcnt(0)
   v_mov_b32 v64, 0
   v_bfe_u32 v49, v42, 0, 4
   v_bfe_u32 v50, v44, 0, 2

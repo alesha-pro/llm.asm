@@ -1,4 +1,4 @@
-// kd: name=gemv_f32 karg=36 lds=0 vgprs=24 rsrc2=RSRC2_KARG_TGIDX
+// kd: name=gemv_f32 karg=36 lds=0 vgprs=40 rsrc2=RSRC2_KARG_TGIDX
 // doc: y[r] (+)= W[r] . x with f32 row-major W [N][K]; one wave per row, 8 rows per
 // doc: 256-thread workgroup (grid ceil(N/8)*256). K % 128 == 0, any N.
 // doc: kernarg +0 W, +8 x, +16 y, +24 u32 N, +28 u32 K, +32 u32 acc
@@ -23,6 +23,43 @@
   v_mov_b32 v4, 0
   s_lshr_b32 s15, s11, 7
   s_movk_i32 s16, 512
+  s_movk_i32 s17, 2048
+  s_cmp_lt_u32 s15, 4
+  s_cbranch_scc1 .Ltail
+.Lloop4:
+  global_load_dwordx4 v[8:11], v2, s[4:5] offset:0
+  global_load_dwordx4 v[12:15], v2, s[4:5] offset:512
+  global_load_dwordx4 v[16:19], v2, s[4:5] offset:1024
+  global_load_dwordx4 v[20:23], v2, s[4:5] offset:1536
+  global_load_dwordx4 v[24:27], v3, s[6:7] offset:0
+  global_load_dwordx4 v[28:31], v3, s[6:7] offset:512
+  global_load_dwordx4 v[32:35], v3, s[6:7] offset:1024
+  global_load_dwordx4 v[36:39], v3, s[6:7] offset:1536
+  s_waitcnt vmcnt(0)
+  v_fmac_f32 v4, v8, v24
+  v_fmac_f32 v4, v9, v25
+  v_fmac_f32 v4, v10, v26
+  v_fmac_f32 v4, v11, v27
+  v_fmac_f32 v4, v12, v28
+  v_fmac_f32 v4, v13, v29
+  v_fmac_f32 v4, v14, v30
+  v_fmac_f32 v4, v15, v31
+  v_fmac_f32 v4, v16, v32
+  v_fmac_f32 v4, v17, v33
+  v_fmac_f32 v4, v18, v34
+  v_fmac_f32 v4, v19, v35
+  v_fmac_f32 v4, v20, v36
+  v_fmac_f32 v4, v21, v37
+  v_fmac_f32 v4, v22, v38
+  v_fmac_f32 v4, v23, v39
+  v_add_nc_u32 v2, s17, v2
+  v_add_nc_u32 v3, s17, v3
+  s_sub_u32 s15, s15, 4
+  s_cmp_ge_u32 s15, 4
+  s_cbranch_scc1 .Lloop4
+.Ltail:
+  s_cmp_eq_u32 s15, 0
+  s_cbranch_scc1 .Lred
 .Lloop:
   global_load_dwordx4 v[8:11], v2, s[4:5]
   global_load_dwordx4 v[16:19], v3, s[6:7]
@@ -36,6 +73,7 @@
   s_sub_u32 s15, s15, 1
   s_cmp_lg_u32 s15, 0
   s_cbranch_scc1 .Lloop
+.Lred:
   ds_swizzle_b32 v5, v4 offset:swizzle(SWAP,16)
   s_waitcnt lgkmcnt(0)
   v_add_f32 v4, v4, v5

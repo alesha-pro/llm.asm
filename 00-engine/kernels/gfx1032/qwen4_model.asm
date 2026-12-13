@@ -175,6 +175,7 @@ rk_start:
 %include "swiglu_kernel.inc"
 %include "gemv_q8_kernel.inc"
 %include "gemv_q5k_kernel.inc"
+%include "gemv_q5k_gdn_kernel.inc"
 %include "gemv_q6k_kernel.inc"
 %include "gemv_f32_kernel.inc"
 %include "gemv_f16_kernel.inc"
@@ -478,6 +479,8 @@ hcc_fold:   resq 1
 hcc_pend:   resq 1                      ; a decode HCCOMB waits for the next RMSNorm
 ew_pos:     resq 1
 rms_z:      resq 1
+gemv_acc:   resd 1                      ; gemv_q8 +40: 0 store, 1 acc, >1 SwiGLU pair half
+qsa_ilist_done: resq 1                  ; decode: A_ILIST already filled (when max_seq <= QSA_TOPK)
 q4_namebuf: resb 128
 q4_path2:   resb 4096
 alignb 8
@@ -1795,7 +1798,7 @@ pk_gemv:
     mov     r10d, r13d
     shr     r10d, 2
     shlx    r10d, r10d, r11d
-    cmp     r10d, 1024                      ; enough waves already
+    cmp     r10d, 512                       ; enough waves already (avoids LDS split on L_OUT)
     jae     .ks_done
     inc     r11d
     jmp     .ks
@@ -1805,6 +1808,8 @@ pk_gemv:
     shlx    esi, esi, r11d
     mov     edx, 256
     call    pk_add
+    mov     ecx, [gemv_acc]
+    mov     [rax + 40], ecx
     mov     [rax + 44], r11d
     mov     [rax + 0], r12
     mov     [rax + 16], r15
@@ -3280,6 +3285,7 @@ gpu_model_init:
 
     ; ---- bake the decode chain
     mov     qword [m_npk], 0
+    mov     qword [qsa_ilist_done], 0
     mov     edi, EW_BCAST4                  ; res = 4 copies of the embedding
     mov     rsi, [m_xfer]
     xor     edx, edx
@@ -3483,6 +3489,7 @@ bake_ple:
     ACTP    r8, A_PX
     ACTP    r9, A_PVAL
     call    pk_gemv
+    NOBAR                                   ; beside w_pk: both read A_PX only
     ACTP    rdi, A_PKEY
     mov     rsi, [w_pnk]
     ACTP    rdx, A_PKN
@@ -3497,6 +3504,7 @@ bake_ple:
     mov     r8d, Q_D
     mov     r9d, Q_D
     call    pk_rms
+    NOBAR                                   ; beside A_PKEY rms: independent buffers
     KD      rdi, plegate
     mov     esi, 4 * 256
     mov     edx, 256
@@ -3539,6 +3547,38 @@ bake_ple:
 bake_gdn:
     push    rbx
     mov     rbx, rdi
+    cmp     qword [pf_mode], 0
+    jne     .pf_gdn
+    cmp     dword [rbx + L_MIXTYPE], GGML_Q5_K
+    jne     .pf_gdn
+    ; decode: fused Q5_K 12288x2048 + EW_GDNCONV on rows 0..8191 -> A_CO, rows 8192..12287 -> z
+    KD      rdi, gemv_q5k_gdn
+    mov     esi, 12288 * 8
+    mov     edx, 256
+    xor     ecx, ecx
+    call    pk_add
+    mov     rcx, [rbx + L_MIX]
+    mov     [rax + 0], rcx
+    ACTP    rcx, A_X
+    mov     [rax + 8], rcx
+    ACTP    rcx, A_QKVZ + 8192 * 4
+    mov     [rax + 16], rcx
+    ACTP    rcx, A_CO
+    mov     [rax + 24], rcx
+    mov     rcx, [rbx + L_CST]
+    mov     [rax + 32], rcx
+    mov     rcx, [rbx + L_CONV]
+    mov     [rax + 40], rcx
+    mov     edi, GGML_Q8_0
+    mov     rsi, [rbx + L_BA]
+    mov     edx, 64
+    mov     ecx, Q_D
+    ACTP    r8, A_X
+    ACTP    r9, A_BA
+    call    pk_gemv
+    NOBAR                                   ; beside qkvz+conv: both read A_X only
+    jmp     .gdn_rec
+.pf_gdn:
     mov     edi, [rbx + L_MIXTYPE]
     mov     rsi, [rbx + L_MIX]
     mov     edx, 12288
@@ -3563,6 +3603,7 @@ bake_gdn:
     vxorps  xmm0, xmm0, xmm0
     call    pk_ew
     SERIAL
+.gdn_rec:
     KD      rdi, gdn_rec
     mov     esi, 32 * 128
     mov     edx, 128
@@ -3578,21 +3619,14 @@ bake_gdn:
     mov     [rax + 24], rcx
     mov     rcx, [rbx + L_SST]
     mov     [rax + 32], rcx
-    ACTP    rcx, A_O
+    ACTP    rcx, A_QKVZ + 8192 * 4
     mov     [rax + 40], rcx
+    mov     rcx, [rbx + L_SSMN]
+    mov     [rax + 48], rcx
     mov     ecx, [q4_eps]
-    mov     [rax + 48], ecx
+    mov     [rax + 56], ecx
+    mov     dword [rax + 60], A_ON - (A_QKVZ + 8192 * 4)
     SERIAL
-    ACTP    rax, A_QKVZ + 8192 * 4
-    mov     [rms_z], rax
-    ACTP    rdi, A_O
-    mov     rsi, [rbx + L_SSMN]
-    ACTP    rdx, A_ON
-    mov     ecx, 32
-    mov     r8d, 128
-    xor     r9d, r9d
-    call    pk_rms
-    mov     qword [rms_z], 0
     mov     edi, GGML_Q8_0
     mov     rsi, [rbx + L_OUT]
     mov     edx, Q_D
@@ -3614,6 +3648,55 @@ bake_qsa:
     ACTP    r8, A_X
     ACTP    r9, A_QKV
     call    pk_gemv
+    ; When max_seq <= QSA_TOPK (2048), nv = (pos+1)/4 <= QSA_NTOP always:
+    ; every block is attended, so L_IDXW/qsaidx/qsascore are dead and qsasel
+    ; writes [pos+1, 0..pos] (once per decode token into the shared A_ILIST).
+    cmp     qword [g_ctx + CTX_MAX_SEQ], QSA_TOPK
+    ja      .full_qsa
+    KD      rdi, qsaprep
+    mov     esi, 18 * 256
+    mov     edx, 256
+    mov     ecx, 1088
+    call    pk_add
+    ACTP    rcx, A_QKV
+    mov     [rax + 0], rcx
+    mov     rcx, [rbx + L_QN]
+    mov     [rax + 8], rcx
+    mov     rcx, [rbx + L_KN]
+    mov     [rax + 16], rcx
+    mov     rcx, [m_P]
+    mov     [rax + 24], rcx
+    mov     rcx, [rbx + L_CST]
+    mov     [rax + 32], rcx
+    mov     rcx, [rbx + L_SST]
+    mov     [rax + 40], rcx
+    ACTP    rcx, A_Q
+    mov     [rax + 48], rcx
+    mov     rcx, [g_ctx + CTX_MAX_SEQ]
+    mov     [rax + 56], ecx
+    mov     ecx, [q4_eps]
+    mov     [rax + 60], ecx
+    cmp     qword [pf_mode], 0
+    jne     .dense_sel
+    cmp     qword [qsa_ilist_done], 0
+    jne     .do_attn
+    mov     qword [qsa_ilist_done], 1
+.dense_sel:
+    KD      rdi, qsasel
+    mov     esi, 256
+    mov     edx, 256
+    mov     ecx, 3200
+    call    pk_add
+    ACTP    rcx, A_ISC
+    mov     [rax + 0], rcx
+    mov     rcx, [m_P]
+    mov     [rax + 8], rcx
+    ACTP    rcx, A_ILIST
+    mov     [rax + 16], rcx
+    mov     dword [rax + 24], QSA_NTOP
+    NOBAR                                   ; reads only m_P: overlaps qsaprep
+    jmp     .do_attn
+.full_qsa:
     ; QSA indexer: which blocks of 4 cells this token attends to
     mov     edi, GGML_BF16
     mov     rsi, [rbx + L_IDXW]
@@ -3698,6 +3781,7 @@ bake_qsa:
     ACTP    rcx, A_ILIST
     mov     [rax + 16], rcx
     mov     dword [rax + 24], QSA_NTOP
+.do_attn:
     KD      rdi, attn256s
     mov     esi, 16 * 17 * 256
     mov     edx, 256
@@ -3762,7 +3846,9 @@ bake_moe_cpu:
     ACTP    r8, A_X
     ACTP    r9, A_RL
     call    pk_gemv
-    ; shared gate|up and the x copy need only A_X: they overlap the router
+    cmp     qword [pf_mode], 0
+    je      .dec_copy                       ; decode: L_SGU runs after topk (beside iq4xs_moe)
+    ; prefill: shared gate|up overlaps the router
     mov     edi, GGML_Q8_0
     mov     rsi, [rbx + L_SGU]
     mov     edx, 1024
@@ -3771,7 +3857,8 @@ bake_moe_cpu:
     ACTP    r9, A_SGU
     call    pk_gemv
     NOBAR
-    KD      rdi, copy                       ; x -> host
+.dec_copy:
+    KD      rdi, copy                       ; x -> host (coalesced, beside router)
     mov     esi, Q_D
     mov     edx, 256
     xor     ecx, ecx
@@ -3781,6 +3868,7 @@ bake_moe_cpu:
     mov     rcx, [m_hx]
     mov     [rax + 8], rcx
     NOBAR
+.dec_topk:
     KD      rdi, moe_topk
     mov     esi, 32                         ; one wave
     mov     edx, 32
@@ -3802,9 +3890,9 @@ bake_moe_cpu:
     mov     dword [r9 + 32], KQ_SYSTEM | KQ_CSIG
     mov     [r9 + 40], r12
     cmp     qword [hc_on], 0
-    je      .nosig
+    je      .dec_nohc
     mov     rdi, rbx
-    mov     esi, 9                          ; + the shared expert's swiglu
+    mov     esi, 9                          ; + the shared expert's L_SGU and swiglu
     call    bake_moe_routed                 ; the cached picks (the rest are zero)
     mov     edi, GGML_F16
     mov     rsi, [rbx + L_SDN]
@@ -3815,6 +3903,17 @@ bake_moe_cpu:
     call    pk_gemv
     NOBAR                                   ; beside the routed down: A_SH is ready
     jmp     .shared_done
+.dec_nohc:
+    mov     dword [gemv_acc], 512           ; fused SwiGLU -> A_SH[512]
+    mov     edi, GGML_Q8_0
+    mov     rsi, [rbx + L_SGU]
+    mov     edx, 1024
+    mov     ecx, Q_D
+    ACTP    r8, A_X
+    ACTP    r9, A_SH
+    call    pk_gemv
+    mov     dword [gemv_acc], 0
+    jmp     .sdn_only
 .nosig:
     KD      rdi, swiglu
     mov     esi, 512
@@ -3826,6 +3925,7 @@ bake_moe_cpu:
     ACTP    rcx, A_SH
     mov     [rax + 8], rcx
     mov     dword [rax + 16], 512
+.sdn_only:
     mov     edi, GGML_F16
     mov     rsi, [rbx + L_SDN]
     mov     edx, Q_D
@@ -3855,23 +3955,53 @@ bake_moe_cpu:
     shr     r8, 4                           ; Q8_0 SoA: 17 / 16
 .pfgo:
     push    r14
+    push    r15
     lea     r14, [rbx + L_SIZE]
-    mov     rdi, [r14 + L_HCA_DI]
-    mov     esi, Q_DINJ * Q_HCD * 17 / 16
-    push    r8
-    call    pk_fetch
-    mov     rdi, [r14 + L_HCA_UP]
-    mov     esi, Q_HCD * 224
-    call    pk_fetch
-    pop     rsi
-    mov     rdi, [r14 + L_MIX]
-    call    pk_fetch
+    mov     r15d, r8d                       ; n2 = L_MIX bytes
+    ; combine up to 4 prefetch buffers into one dispatch (16 KB per group)
+    mov     eax, (Q_DINJ * Q_HCD * 17 / 16 + 16383) >> 14
+    mov     ecx, (Q_HCD * 224 + 16383) >> 14
+    add     ecx, eax                        ; g1
+    lea     edx, [r15d + 16383]
+    shr     edx, 14
+    add     edx, ecx                        ; g2
+    mov     esi, edx                        ; total groups
+    xor     r8d, r8d                        ; n3
     cmp     qword [r14 + L_RECR], 0
-    je      .pfd                            ; QSA: 21 MB of mixer already
-    mov     rdi, [r14 + L_OUT]
-    mov     esi, Q_D * 4096 * 17 / 16
-    call    pk_fetch
-.pfd:
+    je      .pfadd                          ; QSA: 21 MB of mixer already
+    mov     r8d, Q_D * 4096 * 17 / 16
+    add     esi, (Q_D * 4096 * 17 / 16 + 16383) >> 14
+.pfadd:
+    push    rax                             ; g0
+    push    rcx                             ; g1
+    push    rdx                             ; g2
+    push    r8                              ; n3
+    KD      rdi, prefetch
+    shl     esi, 8
+    mov     edx, 256
+    xor     ecx, ecx
+    call    pk_add
+    mov     rcx, [r14 + L_HCA_DI]
+    mov     [rax + 0], rcx
+    mov     rcx, [r14 + L_HCA_UP]
+    mov     [rax + 8], rcx
+    mov     rcx, [r14 + L_MIX]
+    mov     [rax + 16], rcx
+    mov     rcx, [r14 + L_OUT]
+    mov     [rax + 24], rcx
+    pop     r8                              ; n3
+    pop     rdx                             ; g2
+    pop     rcx                             ; g1
+    pop     rsi                             ; g0
+    mov     [rax + 32], esi
+    mov     [rax + 36], ecx
+    mov     [rax + 40], edx
+    mov     dword [rax + 44], Q_DINJ * Q_HCD * 17 / 16
+    mov     dword [rax + 48], Q_HCD * 224
+    mov     [rax + 52], r15d
+    mov     [rax + 56], r8d
+    NOBAR
+    pop     r15
     pop     r14
 .nopf:
     ; wait for the CPU (a packet record with no kernel)
@@ -3902,28 +4032,6 @@ bake_moe_cpu:
     call    bake_moe_add
 .pre_only:
     pop     r13
-    pop     r12
-    pop     rbx
-    ret
-
-; pk_fetch(rdi = buffer, esi = bytes): a prefetch record beside the packets before it
-pk_fetch:
-    push    rbx
-    push    r12
-    sub     rsp, 8
-    mov     rbx, rdi
-    mov     r12d, esi
-    KD      rdi, prefetch
-    lea     esi, [r12 + 16383]
-    shr     esi, 14
-    shl     esi, 8
-    mov     edx, 256
-    xor     ecx, ecx
-    call    pk_add
-    mov     [rax + 0], rbx
-    mov     [rax + 8], r12d
-    NOBAR
-    add     rsp, 8
     pop     r12
     pop     rbx
     ret
@@ -4135,21 +4243,26 @@ bake_moe_routed:
     mov     [rax + 8], rcx
     ACTP    rcx, A_X
     mov     [rax + 16], rcx
-    ACTP    rcx, A_GU8
+    ACTP    rcx, A_H8                       ; fused SwiGLU -> A_H8[8][512]
     mov     [rax + 24], rcx
     mov     dword [rax + 32], 2
     mov     dword [rax + 36], Q_D
     mov     dword [rax + 40], 0
     mov     dword [rax + 44], 1024
     mov     dword [rax + 48], 0
-    mov     edi, EW_SWIGLU8
-    ACTP    rsi, A_GU8
-    xor     edx, edx
-    xor     ecx, ecx
-    ACTP    r8, A_H8
-    mov     r9d, r12d
-    vxorps  xmm0, xmm0, xmm0
-    call    pk_ew
+    cmp     r12d, 9 * 512
+    jne     .no_sgu
+    mov     dword [gemv_acc], 512           ; shared gate|up + SwiGLU -> A_SH[512]
+    mov     edi, GGML_Q8_0
+    mov     rsi, [rbx + L_SGU]
+    mov     edx, 1024
+    mov     ecx, Q_D
+    ACTP    r8, A_X
+    ACTP    r9, A_SH
+    call    pk_gemv
+    mov     dword [gemv_acc], 0
+    NOBAR
+.no_sgu:
     ; routed down: 8 slots x 2048 rows, K = 512
     KD      rdi, gemv_q4k_moe512
     mov     esi, 8 * 2048 * 4
