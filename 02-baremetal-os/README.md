@@ -198,6 +198,45 @@ greater than one. In single-session builds `/new` is an alias for `/clear`.
 | `Ctrl-R` or serial BREAK | Same hard reset, works at any time over COM1, including mid-prefill/mid-generation (polled once per token) |
 | `/help` | Show available console commands |
 
+### Tab completion
+
+Press **Tab** at the `asm-llm>` prompt to complete a built-in
+slash command. Completion works with keyboard and COM1 serial
+input, on BIOS VGA and UEFI framebuffer consoles.
+
+| Input | Result |
+|---|---|
+| `/statu` + Tab | `/status` |
+| `/gre` + Tab | `/greedy` |
+| `/st` + Tab | `/stat` |
+| `/stat` + Tab | Lists `/stats` and `/status` |
+| `/top` + Tab | `/top_` |
+| `/top_` + Tab | Lists `/top_k` and `/top_p` |
+| `/cl` + Tab | Lists `/clear` and `/clock` |
+| `/` + Tab | Lists all compiled commands |
+| `/xyz` + Tab | No change |
+| `Hello` + Tab | No change |
+
+If several commands match, Tab extends the input to their longest
+common prefix. When no further extension is possible, Tab lists
+the matches and redisplays the prompt and current input.
+
+An exact command with no other matches is left unchanged.
+Completion neither inserts a trailing space nor executes commands.
+Arguments must be entered manually, for example `/use 2` or
+`/turbo off`. Ordinary chat messages are not completed.
+
+The command list follows the build configuration:
+
+- `/sessions` and `/use` require `CHAT_SESSIONS > 1`.
+- `/net` requires `NET=1`.
+- `/tlog` requires `TLOG=1`.
+- `/system` is available in Qwen3 builds, not Qwen3.5.
+
+Completion uses the existing input buffer without dynamic
+allocation or additional history entries. Backspace and Up/Down
+history navigation continue to work after completion.
+
 ### Multiboot Kernel Cmdline Options
 
 Pass via QEMU `-append "..."`, `make os-run CMDLINE='...'`, or `make os-iso CMDLINE='...'`:
@@ -392,3 +431,62 @@ The UEFI test uses the model embedded in the ISO.
 Use `--ovmf` to specify a different firmware path if needed.
 
 Expected result: `44/44 cases passed`.
+
+### Tab completion verification
+
+From the repository root:
+
+~~~bash
+MODEL=models/qwen3-0.6b-q8_0.asmbin
+make os FAST_Q8=1
+
+python3 scripts/verify_completion.py --model "$MODEL"
+~~~
+
+Expected result: `RESULT: 35 checks passed`.
+
+To test BIOS VGA with serial and PS/2 input:
+
+~~~bash
+python3 scripts/verify_completion.py --model "$MODEL" \
+    --vga-colors
+
+python3 scripts/verify_completion.py --model "$MODEL" \
+    --input ps2 --vga-colors
+~~~
+
+To test the UEFI GOP framebuffer:
+
+~~~bash
+make os-iso FAST_Q8=1 MODEL="$MODEL"
+
+python3 scripts/verify_completion.py --model "$MODEL" \
+    --boot uefi --fb-colors
+
+python3 scripts/verify_completion.py --model "$MODEL" \
+    --boot uefi --input ps2 --fb-colors
+~~~
+
+Each graphical run expects 44 checks: 35 functional checks
+and 9 graphical checks.
+
+The suite covers unique and ambiguous prefixes, exact and unknown
+commands, conditional commands, ordinary chat input, arguments,
+backspace, history, draft restoration and the full 1023-byte
+input buffer.
+
+Graphical checks verify proposal placement, prompt colour,
+restored input and continued typing.
+
+The suite uses Python's standard library and QEMU/KVM.
+UEFI tests require OVMF (default: `/usr/share/ovmf/OVMF.fd`).
+Pillow is not required.
+
+For non-default builds, select the matching binary with
+`--kernel` or `--iso` and specify the corresponding
+`--sessions`, `--net`, `--tlog` or `--qwen35` options.
+These options describe the build under test.
+
+PS/2 tests take longer because QMP injects individual keystrokes.
+Use `--help` for all options and `--log` to select the raw
+serial transcript output file.
