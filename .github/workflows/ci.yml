@@ -50,6 +50,8 @@ jobs:
         run: make -C 00-engine/kernels/sm86/qwen35-moe test-emu
       - name: Check SM120 decode verification scripts
         run: make -C 00-engine/kernels/sm86/qwen35-moe test-decode-checks
+      - name: Test SM120 prefill references (Chunkwise WY DeltaNet + MoE HMMA simulator)
+        run: make -C 00-engine/kernels/sm86/qwen35-moe test-prefill-ref
       - name: Test Safetensors shard merge
         run: python3 -B scripts/test_merge_safetensors.py
       - name: Test Tiny C and the bare-metal HTTP handler
