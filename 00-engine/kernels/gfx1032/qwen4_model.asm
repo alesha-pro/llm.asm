@@ -202,6 +202,7 @@ rk_start:
 %include "attncomb_kernel.inc"
 %include "prefetch_kernel.inc"
 %include "moe_topk_kernel.inc"
+%include "moe_router_topk_kernel.inc"
 %include "plegate_kernel.inc"
 rk_end:
 
@@ -505,6 +506,9 @@ ACT A_RES, 8192                         ; per token (kept across layers)
 ACT A_LI, 512                           ; per token: hc lo | inject (inject read after the CPU)
 ACT A_IDS, 64                           ; per token: picks | weights -> host
 ACT A_WTS, 64
+%if (A_WTS - A_IDS) != 256
+%error "moe_router_topk_kernel assumes A_WTS == A_IDS + 256"
+%endif
 ACT A_SHY, 2048                         ; per token: shared expert output
 %assign PT_BYTES ((_o * 4 + 255) & ~255)
 %assign _o PT_BYTES / 4
@@ -1427,6 +1431,56 @@ up_f32:
     test    rax, rax
     js      .fail
     lea     r12, [r12 + r15 * 4]
+    add     r14, r15
+    sub     r13, r15
+    jmp     .chunk
+.done:
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+.fail:
+    mov     rdi, rbx
+    jmp     q4_badt
+
+; up_f32_as_f16(rdi = VRAM dst, rsi = GGML_F32 entry, rdx = elements (mult of 8))
+up_f32_as_f16:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    mov     r12, rdi
+    mov     rbx, [rsi + te.data]
+    mov     r13, rdx
+    xor     r14d, r14d
+.chunk:
+    test    r13, r13
+    jz      .done
+    mov     r15, STAGE_HALF / 2
+    cmp     r15, r13
+    cmova   r15, r13
+    mov     rdi, [m_stage]
+    lea     rsi, [rbx + r14 * 4]
+    xor     ecx, ecx
+.cv:
+    vmovups ymm0, [rsi + rcx * 4]
+    vcvtps2ph [rdi + rcx * 2], ymm0, 0
+    add     rcx, 8
+    cmp     rcx, r15
+    jb      .cv
+    vzeroupper
+    sfence
+    mov     rdi, r12
+    xor     esi, esi
+    lea     rdx, [r15 * 2 + 1023]
+    and     rdx, -1024
+    call    stage_copy
+    test    rax, rax
+    js      .fail
+    lea     r12, [r12 + r15 * 2]
     add     r14, r15
     sub     r13, r15
     jmp     .chunk
@@ -2941,8 +2995,8 @@ gpu_model_init:
     call    vbytes
     mov     [r13 + L_SST], rax
 .ffn_w:
-    ; router: 256 rows + the shared-expert gate row, f32
-    mov     edi, 257 * Q_D * 4 + 1024
+    ; router: 256 rows + the shared-expert gate row, f16
+    mov     edi, 257 * Q_D * 2 + 1024
     mov     esi, KA_VRAM
     call    vbytes
     mov     [r13 + L_ROUT], rax
@@ -2952,17 +3006,15 @@ gpu_model_init:
     mov     rsi, rax
     mov     rdi, [r13 + L_ROUT]
     mov     edx, 256 * Q_D
-    xor     ecx, ecx
-    call    up_f32
+    call    up_f32_as_f16
     LT      n_rsh
     cmp     dword [rax + te.type], GGML_F32
     jne     .badt
     mov     rsi, rax
     mov     rdi, [r13 + L_ROUT]
-    add     rdi, 256 * Q_D * 4
+    add     rdi, 256 * Q_D * 2
     mov     edx, Q_D
-    xor     ecx, ecx
-    call    up_f32
+    call    up_f32_as_f16
     ; shared expert gate|up (Q8_0), down as f16
     mov     edi, GGML_Q8_0
     mov     esi, 1024
@@ -3277,6 +3329,13 @@ gpu_model_init:
     xor     ecx, ecx
     mov     r8, [m_ple_ring]
     mov     r9d, 9 * Q_HCD
+    call    pk_ew
+    mov     edi, EW_ZERO                    ; clear A_RL atomic completion counter (+1028)
+    xor     esi, esi
+    xor     edx, edx
+    xor     ecx, ecx
+    ACTP    r8, A_RL
+    mov     r9d, 512
     call    pk_ew
     call    q4_run
     test    rax, rax
@@ -3839,15 +3898,35 @@ bake_moe_cpu:
     imul    r12d, esi, 128
     add     r12, [m_sigs]                   ; GPU -> CPU at +0, CPU -> GPU at +64
     mov     r13d, esi
-    mov     edi, GGML_F32
+    cmp     qword [pf_mode], 0
+    jne     .pf_router
+    ; decode: fused router GEMV (257x2048) + A_X->m_hx copy + top-8 + signal CPU
+    KD      rdi, moe_router_topk
+    mov     esi, 65 * 128
+    mov     edx, 128
+    xor     ecx, ecx
+    call    pk_add
+    mov     rcx, [rbx + L_ROUT]
+    mov     [rax + 0], rcx
+    ACTP    rcx, A_X
+    mov     [rax + 8], rcx
+    ACTP    rcx, A_RL
+    mov     [rax + 16], rcx
+    ACTP    rcx, A_IDS
+    mov     [rax + 24], rcx
+    mov     rcx, [m_hx]
+    mov     [rax + 32], rcx
+    mov     dword [r9 + 32], KQ_SYSTEM | KQ_CSIG
+    mov     [r9 + 40], r12
+    jmp     .after_topk
+.pf_router:
+    mov     edi, GGML_F16
     mov     rsi, [rbx + L_ROUT]
     mov     edx, 257
     mov     ecx, Q_D
     ACTP    r8, A_X
     ACTP    r9, A_RL
     call    pk_gemv
-    cmp     qword [pf_mode], 0
-    je      .dec_copy                       ; decode: L_SGU runs after topk (beside iq4xs_moe)
     ; prefill: shared gate|up overlaps the router
     mov     edi, GGML_Q8_0
     mov     rsi, [rbx + L_SGU]
@@ -3857,7 +3936,6 @@ bake_moe_cpu:
     ACTP    r9, A_SGU
     call    pk_gemv
     NOBAR
-.dec_copy:
     KD      rdi, copy                       ; x -> host (coalesced, beside router)
     mov     esi, Q_D
     mov     edx, 256
@@ -3868,7 +3946,6 @@ bake_moe_cpu:
     mov     rcx, [m_hx]
     mov     [rax + 8], rcx
     NOBAR
-.dec_topk:
     KD      rdi, moe_topk
     mov     esi, 32                         ; one wave
     mov     edx, 32
@@ -3885,10 +3962,8 @@ bake_moe_cpu:
     mov     [rax + 24], rcx
     add     rcx, 256
     mov     [rax + 32], rcx
-    cmp     qword [pf_mode], 0
-    jne     .nosig
-    mov     dword [r9 + 32], KQ_SYSTEM | KQ_CSIG
-    mov     [r9 + 40], r12
+    jmp     .nosig
+.after_topk:
     cmp     qword [hc_on], 0
     je      .dec_nohc
     mov     rdi, rbx
@@ -4195,7 +4270,7 @@ bake_moe_add:
 bake_moe:
     push    rbx
     mov     rbx, rdi
-    mov     edi, GGML_F32
+    mov     edi, GGML_F16
     mov     rsi, [rbx + L_ROUT]
     mov     edx, 257
     mov     ecx, Q_D
