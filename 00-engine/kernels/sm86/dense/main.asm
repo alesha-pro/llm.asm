@@ -160,6 +160,10 @@ load_text_file:
     call    sys_fstat
     test    rax, rax
     js      .failc
+    mov     eax, [rsp + 24]             ; st_mode: a regular file only
+    and     eax, 0xF000
+    cmp     eax, 0x8000
+    jne     .failc
     mov     r12, [rsp + 48]             ; st_size
     lea     rdi, [r12 + 1]
     call    sys_mmap_anon
