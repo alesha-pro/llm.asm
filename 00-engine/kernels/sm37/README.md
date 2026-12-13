@@ -2,12 +2,23 @@
 
 The GPU kernels for `TARGET=nvidia-gk210`, the Tesla K80.
 
-**Status:** one kernel, `k_smoke` (`out[i] = i * 3 + base`), a smoke kernel for a first run on a K80. This target does not include inference kernels or a driver path. Nothing here has run on a K80.
+**Status:** one smoke kernel and five inference kernels in a CPU-verifiable
+pack. There is no driver or host inference path for GK210 here, and this pack
+has not run on a physical K80.
+
+| Kernel | Operation |
+| --- | --- |
+| `k_smoke` | `out[i] = i * 3 + base` |
+| `k_embed_dequant` | Q8_0 embedding row to FP32 |
+| `k_rmsnorm` | RMS normalization of one FP32 vector |
+| `k_matvec_q8_0` | Q8_0 weights times an FP32 vector |
+| `k_argmax_p1`, `k_argmax_p2` | Per-block argmax and the final reduction |
 
 | File | What it is |
 | --- | --- |
 | `sass_sm37.inc` | NASM macros that encode Kepler instructions, one per instruction form, plus the macros that lay out groups and control words |
 | `kernels_sm37.asm` | The kernel pack: `sass_kernels_start`, one `k_*` symbol per kernel, `sass_kernels_end` |
+| `kernels_sm37.ptx`, `reference_sm37.py` | PTX byte reference and independent NumPy results; verification only |
 | `test_sass_sm37.asm`, `test_sass_sm37.sass` | Every macro with edge-case operands, and the same code in the SASS toolchain's text format |
 | `test_kernels_sm37.py` | The checks below |
 
@@ -18,7 +29,7 @@ Built with NASM only, like the SM86 pack. The checks run on the CPU and need no 
 ```sh
 make -C 00-engine TARGET=nvidia-gk210                      # the pack, and the host programs without AVX
 make -C 00-engine TARGET=nvidia-gk210 verify-static verify-sse2
-make -C 00-engine/kernels/sm37 test
+PTXAS_SM37=/path/to/cuda-11.4/ptxas make -C 00-engine/kernels/sm37 test
 make -C 00-engine TARGET=nvidia-gk210 verify-sass NVDISASM=/path/to/cuda-11.4/nvdisasm
 ```
 
@@ -29,9 +40,24 @@ the default target.
 
 - `make test` requires:
   - `k_smoke` to equal [`hello_sm37.sass`](../../tools/sass-toolchain/hello_sm37.sass), which the toolchain's tests hold to the bytes CUDA 11.4 `ptxas` emits;
+  - with CUDA 11.4.152 `ptxas` and NumPy, the five inference kernels to match
+    the reference instruction and schedule bytes, and their emulator results to
+    match independent NumPy calculations;
   - the test source to assemble to the same bytes as its listing;
   - bad operands to stop NASM.
 - `verify-sass` decodes the pack with [`tools/sass-toolchain`](../../tools/sass-toolchain) and reassembles it to the same bytes. With `NVDISASM` it also requires CUDA 11.4 `nvdisasm` to agree on every word.
+
+## Design and source credits
+
+The existing [SM86 pack](../sm86/dense/kernels_sm86.asm) informed argument
+order, launch dimensions, the one-warp-per-row Q8_0 reduction, and the
+two-pass argmax. No SM86 SASS was copied. The Kepler code originated in
+[fork PR #13](https://github.com/dlworrell/llm.asm/pull/13): the PTX here was
+compiled with CUDA 11.4.152 `ptxas`, and its instructions and schedule bytes
+were transcribed to NASM macro calls. `ptxas`, `nvdisasm`, and NumPy are
+verification tools, not runtime dependencies. See the
+[SM37 toolchain notes](../../tools/sass-toolchain/README.md#sm37-kepler-gk210-tesla-k80)
+for the envytools opcode/field and KeplerAs scheduling-notation credits.
 
 ## Writing kernels
 
