@@ -758,7 +758,7 @@ Q8_SWIGLU_KERNEL k_gemv_q8_swiglu_4w, 4
 %macro EMIT_Q4K_COMPUTE_BLK 3
     S_SHF_R_U32_I       R31, %2, 16, CTRL_WAIT(%3, 1)
     S_LOP3_3I           R24, %2, 0x000f, R4, LOP3_AB_OR_C, CTRL_ALU(1)
-    S_LOP3_3I           R25, %2, 0x0f00, R5, LOP3_AB_OR_C, CTRL_ALU(2)
+    S_LOP3_3I           R25, %2, 0x0f00, R5, LOP3_AB_OR_C, CTRL_ALU(PAD120(2, 1)) ; SM120: R31 read 5 cycles after its SHF (3.2)
     S_LOP3_3I           R26, R31, 0x000f, R4, LOP3_AB_OR_C, CTRL_ALU(1)
     S_LOP3_3I           R27, R31, 0x0f00, R5, LOP3_AB_OR_C, CTRL_ALU(1)
     S_FADD_I            R24, R24, F32_NEG_MAGIC_B0, CTRL_ALU(1)
@@ -1128,7 +1128,7 @@ KERNEL k_moe_gate_up_swiglu_q4k
     S_LOP3_I            R25, R25, 0x30303030, LOP3_AND, CTRL_ALU(1), PRED_P4
     S_F16_TO_F32_H0     R26, R40, CTRL_ALU(1)
     S_LOP3_3I           R41, R43, 0x0f0f0f0f, R24, LOP3_AB_OR_C, CTRL_ALU(1), PRED_P4
-    S_F16_TO_F32_H1     R27, R40, CTRL_ALU(1)
+    S_F16_TO_F32_H1     R27, R40, CTRL_ALU(PAD120(1, 1)) ; SM120: R25 read 5 cycles after its LOP3 (3.2)
     S_LOP3_3I           R42, R53, 0x0f0f0f0f, R25, LOP3_AB_OR_C, CTRL_ALU(PAD120(3, 1)), PRED_P4
     S_SHF_R_U32_I       R41, R41, 16, CTRL_ALU(1), PRED_P5
     S_SHF_R_U32_I       R42, R42, 16, CTRL_ALU(4), PRED_P5
@@ -1512,7 +1512,7 @@ KERNEL k_moe_down_q5k_accum
     ; Scratch modified: hdr_base+1/2, R24..27, R31..36, R46, R29.
     S_SHF_R_U32_I       R31, %2, 16, CTRL_WAIT(%3, 1)
     S_LOP3_3I           R24, %2,  0x000f, R2,  LOP3_AB_OR_C, CTRL_ALU(1)
-    S_LOP3_3I           R25, %2,  0x0f00, R4,  LOP3_AB_OR_C, CTRL_ALU(2)
+    S_LOP3_3I           R25, %2,  0x0f00, R4,  LOP3_AB_OR_C, CTRL_ALU(PAD120(2, 1)) ; SM120: R31 read 5 cycles after its SHF (3.2)
     S_LOP3_3I           R26, R31, 0x000f, R2,  LOP3_AB_OR_C, CTRL_ALU(1)
     S_LOP3_3I           R27, R31, 0x0f00, R4,  LOP3_AB_OR_C, CTRL_ALU(1)
     S_FADD_I            R24, R24, F32_NEG_MAGIC_B0, CTRL_ALU(1)
