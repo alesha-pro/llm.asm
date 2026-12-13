@@ -90,7 +90,7 @@ global gpu_model_init, gpu_forward, gpu_prefill_batch, gpu_dma_copy
 %define STAGE_HALF      (STAGE_BYTES / 2)
 %define DEC_PKTS        1400            ; decode chain records [0, DEC_PKTS)
 %ifndef PF_T
-%define PF_T            256             ; prompt tokens per prefill chunk
+%define PF_T            512             ; prompt tokens per prefill chunk (384..512 is fastest)
 %endif
 %define PF_PKMAX        8192            ; records per prefill sub-chain (the ring refills as it drains)
 %ifndef PF_W

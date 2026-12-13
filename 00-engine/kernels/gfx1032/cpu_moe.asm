@@ -37,7 +37,7 @@ global cm_init, cm_layer, cm_prof, cm_batch, cb_prof
 %define PRIV        20480               ; per-thread buffer
 %define HSUM        16384               ; hsum offset in it
 %ifndef PF_T
-%define PF_T        256                 ; tokens per cm_batch call (qwen4_model.asm)
+%define PF_T        512                 ; tokens per cm_batch call (as in qwen4_model.asm)
 %endif
 %define CB_HX       16384               ; cm_batch slot strides
 %define CB_HY       8192
