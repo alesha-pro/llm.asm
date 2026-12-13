@@ -22,6 +22,9 @@
 section .data
 align 4
 hc_decay:   dd 0.98
+hc_pf_dec:  dd 0.5
+hc_warm_hi: dd 1.5
+hc_half:    dd 0.5
 hc_admit:   dd 0.8
 hc_one:     dd 1.0
 hc_big:     dd 1.0e30
@@ -33,7 +36,16 @@ hc_slot:    resb Q_NL * 256                 ; expert -> slot | HC_PEND | HC_NONE
 alignb 2
 hc_exp:     resw Q_NL * 256                 ; slot -> expert (0x7fff empty), bit 15: reserved
 alignb 8
-hc_base:    resq Q_NL                       ; the layer's slots (GPU VA == CPU VA)
+hc_base:    resq Q_NL                       ; unused (kept for layout compat)
+hc_Cl:      resq Q_NL                       ; slots owned by each layer
+hc_off:     resq Q_NL                       ; starting global slot index of each layer
+hc_newC:    resq Q_NL                       ; scratch for global partition
+hc_slot_va: resq Q_NL * 256                 ; global slot index -> VRAM VA
+alignb 32
+hc_prob:    resd Q_NL * 256                 ; normalized per-layer expert probabilities
+hc_pf_tot:  resd Q_NL * 256                 ; undecayed prefill pick counts for global partition
+hc_Ntot:    resq 1                          ; total pooled VRAM slots
+hc_part_dn: resq 1                          ; 1 once global partition applied
 hc_q:       resq HC_QMAX                    ; uploads: l | e << 8 | slot << 16 | chunk << 32
 hc_qn:      resd 1
 hc_budget:  resd 1                      ; uploads this layer may still start
@@ -45,6 +57,8 @@ hc_ups:     resq 1                          ; uploads done
 hc_hits:    resq 1
 hc_picks:   resq 1
 hc_tsc:     resq 1
+alignb 64
+hc_warm_nx: resd 16
 
 section .text
 
@@ -84,9 +98,11 @@ hc_chunk_:
     mov     r13d, esi
     mov     r14d, edx
     mov     r15d, ecx
-    imul    rbp, r14, HC_SLOT
-    lea     rax, [hc_base]
-    add     rbp, [rax + r12 * 8]            ; the slot
+    lea     rax, [hc_off]
+    mov     rax, [rax + r12 * 8]
+    add     rax, r14                        ; global slot index
+    lea     rcx, [hc_slot_va]
+    mov     rbp, [rcx + rax * 8]            ; the slot VA
     imul    rbx, r12, L_SIZE
     lea     rax, [m_lw]
     add     rbx, rax                        ; the layer
@@ -110,22 +126,22 @@ hc_chunk_:
     lea     rax, [hc_slot]
     mov     byte [rax + rcx], HC_NONE
 .rep:
-    cmp     r15d, 16
+    cmp     r15d, 64
     jae     .down
-    ; 64 gate|up rows: dst rows 64c.., src rows 64 (c & 7) of gate (c < 8) or up
+    ; 16 gate|up rows: dst rows 16c.., src rows 16 (c & 31) of gate (c < 32) or up
     mov     rsi, [rbx + L_CDESC]
-    cmp     r15d, 8
+    cmp     r15d, 32
     jb      .gate
     mov     rsi, [rbx + L_CDESC + 8]
 .gate:
     imul    rax, r13, 512 * GU_ROW
     add     rsi, rax
     mov     eax, r15d
-    and     eax, 7
-    imul    eax, eax, 64 * GU_ROW
+    and     eax, 31
+    imul    eax, eax, 16 * GU_ROW
     add     rsi, rax
     mov     eax, r15d
-    shl     eax, 6                          ; dst row
+    shl     eax, 4                          ; dst row
     mov     rdi, rax
     shl     rdi, 10
     add     rdi, rbp                        ; Q: row * 1024
@@ -135,7 +151,7 @@ hc_chunk_:
     mov     rcx, rax
     shl     rcx, 4
     lea     rcx, [rbp + rcx + 1024 * 1024 + 65536] ; d: row * 16
-    mov     ebx, 64 * 8
+    mov     ebx, 16 * 8
 .gb:
     call    kq_repack_iq4xs
     add     rsi, 136
@@ -146,13 +162,13 @@ hc_chunk_:
     jnz     .gb
     jmp     .done
 .down:
-    ; 128 down rows: rows 128 (c - 16)..
+    ; 32 down rows: rows 32 (c - 64)..
     imul    rax, r13, 2048 * DN_ROW
     mov     rsi, [rbx + L_CDESC + 16]
     add     rsi, rax
     mov     eax, r15d
-    sub     eax, 16
-    shl     eax, 7                          ; row
+    sub     eax, 64
+    shl     eax, 5                          ; row
     imul    r8d, eax, DN_ROW
     add     rsi, r8
     lea     r9, [rbp + GU_BLK]
@@ -165,7 +181,7 @@ hc_chunk_:
     mov     rcx, rax
     shl     rcx, 3
     lea     rcx, [r9 + rcx + 524288 + 65536] ; d: row * 8
-    mov     ebx, 128 * 2
+    mov     ebx, 32 * 2
 .db:
     call    kq_repack_q4k                   ; rdi += 128
     add     rsi, 144
@@ -191,7 +207,7 @@ hc_chunk_:
     add     rcx, r14
     lea     rax, [hc_exp]
     mov     [rax + rcx * 2], r13w
-    inc     qword [hc_ups]
+    lock inc qword [hc_ups]
 .out:
     add     rsp, 8
     pop     r15
@@ -202,22 +218,83 @@ hc_chunk_:
     pop     rbx
     ret
 
-; hc_layer_init(edi = layer) -> rax = 0 | negative: the layer's slots hold
-; experts 0 .. C-1, every other expert points at the zero expert
+; hc_pool_init() -> rax = 0 | negative: allocate hc_Ntot pooled VRAM slots in safe
+; 256-slot BO chunks, fill hc_slot_va[], and initialize uniform hc_Cl[] / hc_off[].
+hc_pool_init:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    xor     r12d, r12d                      ; slots allocated so far
+    mov     r13, [hc_Ntot]
+.chunk:
+    cmp     r12, r13
+    jae     .dist
+    mov     rbx, r13
+    sub     rbx, r12
+    cmp     rbx, 256
+    jbe     .alloc
+    mov     ebx, 256
+.alloc:
+    imul    rdi, rbx, HC_SLOT
+    mov     esi, KA_PUBLIC
+    call    kfd_alloc
+    test    rax, rax
+    js      .out
+    lea     rcx, [hc_slot_va]
+    xor     ebp, ebp
+.fill:
+    cmp     rbp, rbx
+    jae     .chunk
+    mov     [rcx + r12 * 8], rax
+    add     rax, HC_SLOT
+    inc     r12
+    inc     rbp
+    jmp     .fill
+.dist:
+    ; distribute hc_Ntot evenly across layers [m_expv .. Q_NL - 1] (zero wasted remainder)
+    mov     rcx, Q_NL
+    sub     rcx, [m_expv]
+    mov     rax, r13
+    xor     edx, edx
+    div     rcx                             ; rax = base per layer, rdx = remainder
+    mov     [hc_C], rax
+    mov     r8, [m_expv]
+    xor     r9d, r9d                        ; running offset
+    lea     r10, [hc_Cl]
+    lea     r11, [hc_off]
+.dl:
+    cmp     r8, Q_NL
+    jae     .ok
+    mov     rcx, rax
+    test    rdx, rdx
+    jz      .nrem
+    inc     rcx
+    dec     rdx
+.nrem:
+    mov     [r10 + r8 * 8], rcx
+    mov     [r11 + r8 * 8], r9
+    add     r9, rcx
+    inc     r8
+    jmp     .dl
+.ok:
+    mov     qword [hc_part_dn], 0
+    xor     eax, eax
+.out:
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+; hc_layer_init(edi = layer) -> rax = 0: populate layer's initial hc_Cl[layer] slots
+; with experts 0 .. hc_Cl[layer]-1; every other expert is NULL (skip on GPU).
 hc_layer_init:
     push    rbx
     push    r12
     push    r13
     push    r14
     mov     r12d, edi
-    mov     rdi, [hc_C]
-    imul    rdi, rdi, HC_SLOT
-    mov     esi, KA_PUBLIC
-    call    kfd_alloc
-    test    rax, rax
-    js      .out
-    lea     rcx, [hc_base]
-    mov     [rcx + r12 * 8], rax
     imul    rbx, r12, L_SIZE
     lea     rax, [m_lw]
     add     rbx, rax
@@ -241,7 +318,8 @@ hc_layer_init:
     jb      .e
     xor     r13d, r13d                      ; slot s <- expert s
 .s:
-    cmp     r13, [hc_C]
+    lea     rax, [hc_Cl]
+    cmp     r13, [rax + r12 * 8]
     jae     .ok
     xor     ebx, ebx
 .c:
@@ -257,7 +335,6 @@ hc_layer_init:
     jmp     .s
 .ok:
     xor     eax, eax
-.out:
     pop     r14
     pop     r13
     pop     r12
@@ -361,7 +438,8 @@ hc_learn:
     vmovss  xmm2, [hc_big]
     xor     ecx, ecx
 .v:
-    cmp     rcx, [hc_C]
+    lea     rax, [hc_Cl]
+    cmp     rcx, [rax + r12 * 8]
     jae     .vd
     movzx   eax, word [r8 + rcx * 2]
     test    eax, 0x8000
@@ -472,5 +550,435 @@ hc_work:
 .out:
     add     rsp, 8
     pop     r12
+    pop     rbx
+    ret
+
+; hc_pf_learn(edi = layer): accumulate prefill chunk expert pick counts (cb_ue/cb_ucnt)
+; into hc_score[layer] with chunk decay so recent prompt context dominates.
+hc_pf_learn:
+    cmp     qword [hc_on], 0
+    je      .done
+    mov     eax, edi
+    cmp     rax, [m_expv]
+    jb      .done
+    shl     rax, 8
+    lea     rdx, [hc_score]
+    lea     rdx, [rdx + rax * 4]
+    lea     r11, [hc_pf_tot]
+    lea     r11, [r11 + rax * 4]
+    vbroadcastss ymm1, [hc_pf_dec]
+    xor     ecx, ecx
+.dec:
+    vmulps  ymm0, ymm1, [rdx + rcx * 4]
+    vmovaps [rdx + rcx * 4], ymm0
+    add     ecx, 8
+    cmp     ecx, 256
+    jb      .dec
+    vzeroupper
+    mov     r8d, [cb_nue]
+    lea     r9, [cb_ue]
+    lea     r10, [cb_ucnt]
+    xor     ecx, ecx
+.add:
+    cmp     ecx, r8d
+    jae     .done
+    mov     eax, [r9 + rcx * 4]
+    and     eax, 255
+    vcvtsi2ss xmm0, xmm0, dword [r10 + rcx * 4]
+    vaddss  xmm1, xmm0, [rdx + rax * 4]
+    vmovss  [rdx + rax * 4], xmm1
+    vaddss  xmm1, xmm0, [r11 + rax * 4]
+    vmovss  [r11 + rax * 4], xmm1
+    inc     ecx
+    jmp     .add
+.done:
+    ret
+
+; hc_pf_warm(): warm VRAM expert cache across all layers in parallel using hc_score
+; accumulated during prefill, then normalize scores for smooth decode adaptation.
+hc_pf_warm:
+    cmp     qword [hc_on], 0
+    je      .ret
+    mov     dword [hc_qn], 0
+    mov     rcx, [m_expv]
+    mov     [hc_warm_nx], ecx
+    ; clear any pending reservations from an earlier decode turn
+    shl     rcx, 8
+    lea     rax, [hc_exp]
+    lea     rdx, [hc_slot]
+.clr:
+    cmp     rcx, Q_NL * 256
+    jae     .go
+    and     word [rax + rcx * 2], 0x7fff
+    cmp     byte [rdx + rcx], HC_PEND
+    jne     .clrn
+    mov     byte [rdx + rcx], HC_NONE
+.clrn:
+    inc     rcx
+    jmp     .clr
+.go:
+    ; on first long prefill (>= 128 tok), globally partition hc_Ntot across layers
+    cmp     qword [hc_part_dn], 0
+    jne     .warm_go
+    cmp     qword [pf_totn], 128
+    jb      .warm_go
+    call    hc_repart
+.warm_go:
+    lea     rdi, [hc_warm_worker]
+    call    cm_run_parallel
+.ret:
+    ret
+
+; hc_repart(): globally partition hc_Ntot VRAM slots across [m_expv .. Q_NL - 1]
+; by normalized expert probability P(l, e) via 24-step binary search on threshold T.
+hc_repart:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    ; 1. normalize undecayed full-context hc_pf_tot[l] -> hc_prob[l]
+    mov     r12, [m_expv]
+.norml:
+    cmp     r12, Q_NL
+    jae     .normd
+    mov     r14, r12
+    shl     r14, 10                         ; l * 256 * 4
+    lea     rsi, [hc_pf_tot]
+    add     rsi, r14
+    lea     rdi, [hc_prob]
+    add     rdi, r14
+    vxorps  xmm0, xmm0, xmm0
+    xor     ecx, ecx
+.nsum:
+    vaddss  xmm0, xmm0, [rsi + rcx * 4]
+    inc     ecx
+    cmp     ecx, 256
+    jb      .nsum
+    vxorps  xmm1, xmm1, xmm1
+    vucomiss xmm0, xmm1
+    jbe     .bail                           ; uninitialized layer -> keep uniform
+    vmovss  xmm1, [hc_one]
+    vdivss  xmm1, xmm1, xmm0
+    vbroadcastss ymm1, xmm1
+    xor     ecx, ecx
+.ndiv:
+    vmulps  ymm0, ymm1, [rsi + rcx * 4]
+    vmovaps [rdi + rcx * 4], ymm0
+    add     ecx, 8
+    cmp     ecx, 256
+    jb      .ndiv
+    vzeroupper
+    inc     r12
+    jmp     .norml
+.normd:
+    ; 2. gentle bounds: min_C = max(8, hc_C * 3 / 4), max_C = min(hc_C + 40, HC_CMAX)
+    mov     r13, [hc_C]
+    imul    r13, r13, 3
+    shr     r13, 2
+    cmp     r13, 8
+    jae     .m1
+    mov     r13d, 8
+.m1:
+    mov     r14, [hc_C]
+    add     r14, 40
+    cmp     r14, HC_CMAX
+    jbe     .m2
+    mov     r14d, HC_CMAX
+.m2:
+    cmp     r14, [hc_C]
+    ja      .bs0
+    mov     r14, [hc_C]
+    inc     r14
+    cmp     r14, HC_CMAX
+    jbe     .bs0
+    mov     r14d, HC_CMAX
+.bs0:
+    vxorps  xmm6, xmm6, xmm6                ; lo = 0.0
+    vmovss  xmm7, [hc_one]                  ; hi = 1.0
+    mov     ebp, 24
+.bs:
+    vaddss  xmm5, xmm6, xmm7
+    vmulss  xmm5, xmm5, [hc_half]           ; mid
+    xor     r10d, r10d                      ; total
+    mov     r12, [m_expv]
+.bsl:
+    cmp     r12, Q_NL
+    jae     .bsld
+    mov     rax, r12
+    shl     rax, 10
+    lea     rsi, [hc_prob]
+    add     rsi, rax
+    xor     edx, edx
+    xor     ecx, ecx
+.bse:
+    vmovss  xmm0, [rsi + rcx * 4]
+    vucomiss xmm0, xmm5
+    jb      .bsen
+    inc     edx
+.bsen:
+    inc     ecx
+    cmp     ecx, 256
+    jb      .bse
+    cmp     edx, r13d
+    cmovb   edx, r13d
+    cmp     edx, r14d
+    cmova   edx, r14d
+    add     r10, rdx
+    inc     r12
+    jmp     .bsl
+.bsld:
+    cmp     r10, [hc_Ntot]
+    ja      .bs_hi
+    vmovss  xmm7, xmm5                      ; total <= Ntot: lower hi
+    jmp     .bsn
+.bs_hi:
+    vmovss  xmm6, xmm5                      ; total > Ntot: raise lo
+.bsn:
+    dec     ebp
+    jnz     .bs
+    ; 3. record hc_newC[l] at threshold hi (xmm7)
+    xor     r10d, r10d
+    mov     r12, [m_expv]
+    lea     r11, [hc_newC]
+.finl:
+    cmp     r12, Q_NL
+    jae     .adj
+    mov     rax, r12
+    shl     rax, 10
+    lea     rsi, [hc_prob]
+    add     rsi, rax
+    xor     edx, edx
+    xor     ecx, ecx
+.fine:
+    vmovss  xmm0, [rsi + rcx * 4]
+    vucomiss xmm0, xmm7
+    jb      .finen
+    inc     edx
+.finen:
+    inc     ecx
+    cmp     ecx, 256
+    jb      .fine
+    cmp     edx, r13d
+    cmovb   edx, r13d
+    cmp     edx, r14d
+    cmova   edx, r14d
+    mov     [r11 + r12 * 8], rdx
+    add     r10, rdx
+    inc     r12
+    jmp     .finl
+.adj:
+    ; adjust hc_newC[] so sum == hc_Ntot exactly
+    cmp     r10, [hc_Ntot]
+    je      .apply
+    jb      .grow
+.shrink:
+    mov     r12, [m_expv]
+.shl:
+    cmp     r10, [hc_Ntot]
+    je      .apply
+    cmp     r12, Q_NL
+    jae     .shrink
+    cmp     [r11 + r12 * 8], r13
+    jbe     .shn
+    dec     qword [r11 + r12 * 8]
+    dec     r10
+.shn:
+    inc     r12
+    jmp     .shl
+.grow:
+    mov     r12, [m_expv]
+.grl:
+    cmp     r10, [hc_Ntot]
+    je      .apply
+    cmp     r12, Q_NL
+    jae     .grow
+    cmp     [r11 + r12 * 8], r14
+    jae     .grn
+    inc     qword [r11 + r12 * 8]
+    inc     r10
+.grn:
+    inc     r12
+    jmp     .grl
+.apply:
+    ; 4. install hc_Cl[] / hc_off[] and clear L_TAB / hc_slot / hc_exp (slots moved)
+    xor     r9d, r9d                        ; running offset
+    mov     r12, [m_expv]
+.appl:
+    cmp     r12, Q_NL
+    jae     .done
+    mov     rax, [r11 + r12 * 8]
+    lea     rcx, [hc_Cl]
+    mov     [rcx + r12 * 8], rax
+    lea     rcx, [hc_off]
+    mov     [rcx + r12 * 8], r9
+    add     r9, rax
+    imul    rbx, r12, L_SIZE
+    lea     rcx, [m_lw]
+    mov     rbx, [rcx + rbx + L_TAB]
+    mov     r15, r12
+    shl     r15, 8
+    xor     ecx, ecx
+.clre:
+    mov     qword [rbx + rcx * 8], 0
+    mov     qword [rbx + 2048 + rcx * 8], 0
+    lea     rax, [hc_slot]
+    add     rax, r15
+    mov     byte [rax + rcx], HC_NONE
+    lea     rax, [hc_exp]
+    lea     rdx, [r15 + rcx]
+    mov     word [rax + rdx * 2], 0x7fff
+    inc     ecx
+    cmp     ecx, 256
+    jb      .clre
+    inc     r12
+    jmp     .appl
+.done:
+    sfence
+    mov     qword [hc_part_dn], 1
+.bail:
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+; hc_warm_worker(edi = tid): steal layers from hc_warm_nx, upload top-hc_C experts
+hc_warm_worker:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 1544                       ; +0 tmp_score[256], +1024 want[256], +1280 free[256], +1536 max_score, +1540 chunk
+.next_layer:
+    mov     eax, 1
+    lock xadd [hc_warm_nx], eax
+    cmp     eax, Q_NL
+    jae     .done
+    mov     r12d, eax                       ; layer l
+    mov     r14, r12
+    shl     r14, 8                          ; l * 256
+    lea     r13, [hc_score]
+    lea     r13, [r13 + r14 * 4]            ; &hc_score[l][0]
+    ; copy scores -> [rsp] and find max score
+    vxorps  xmm7, xmm7, xmm7                ; max_score
+    xor     ecx, ecx
+.cp:
+    vmovss  xmm0, [r13 + rcx * 4]
+    vmovss  [rsp + rcx * 4], xmm0
+    vmaxss  xmm7, xmm7, xmm0
+    inc     ecx
+    cmp     ecx, 256
+    jb      .cp
+    vxorps  xmm0, xmm0, xmm0
+    vucomiss xmm7, xmm0
+    jbe     .next_layer                     ; no picks recorded for this layer
+    vmovss  [rsp + 1536], xmm7              ; preserve max_score across hc_chunk calls
+    ; zero want[256]
+    lea     rdi, [rsp + 1024]
+    xor     eax, eax
+    mov     ecx, 32
+    rep     stosq
+    ; select top hc_Cl[l] experts with score > 0
+    lea     rax, [hc_Cl]
+    mov     r15, [rax + r12 * 8]
+.sel:
+    test    r15, r15
+    jz      .seld
+    vxorps  xmm1, xmm1, xmm1                ; best score (must be > 0)
+    mov     edx, -1                         ; best expert
+    xor     ecx, ecx
+.sc:
+    vmovss  xmm0, [rsp + rcx * 4]
+    vucomiss xmm0, xmm1
+    jbe     .scn
+    vmovss  xmm1, xmm0
+    mov     edx, ecx
+.scn:
+    inc     ecx
+    cmp     ecx, 256
+    jb      .sc
+    test    edx, edx
+    js      .seld
+    mov     byte [rsp + 1024 + rdx], 1
+    mov     dword [rsp + rdx * 4], 0xbf800000 ; -1.0f
+    dec     r15
+    jmp     .sel
+.seld:
+    ; pass 1: keep cached slots that are in want[], collect the rest as free slots
+    lea     r8, [hc_exp]
+    lea     r8, [r8 + r14 * 2]
+    xor     ebp, ebp                        ; nfree
+    xor     ecx, ecx                        ; slot s
+.p1:
+    lea     rax, [hc_Cl]
+    cmp     rcx, [rax + r12 * 8]
+    jae     .p1d
+    movzx   eax, word [r8 + rcx * 2]
+    and     eax, 0x7fff
+    cmp     eax, 256
+    jae     .is_free
+    cmp     byte [rsp + 1024 + rax], 0
+    je      .is_free
+    mov     byte [rsp + 1024 + rax], 0      ; already resident in VRAM
+    jmp     .p1n
+.is_free:
+    mov     [rsp + 1280 + rbp], cl
+    inc     ebp
+.p1n:
+    inc     ecx
+    jmp     .p1
+.p1d:
+    ; pass 2: upload wanted experts into free slots
+    xor     r15d, r15d                      ; expert e
+.p2:
+    cmp     r15d, 256
+    jae     .norm
+    cmp     byte [rsp + 1024 + r15], 0
+    je      .p2n
+    test    ebp, ebp
+    jz      .norm
+    dec     ebp
+    movzx   ebx, byte [rsp + 1280 + rbp]    ; target slot
+    xor     ecx, ecx                        ; chunk
+.up:
+    mov     [rsp + 1540], ecx
+    mov     edi, r12d
+    mov     esi, r15d
+    mov     edx, ebx
+    call    hc_chunk
+    mov     ecx, [rsp + 1540]
+    inc     ecx
+    cmp     ecx, HC_CHUNKS
+    jb      .up
+.p2n:
+    inc     r15d
+    jmp     .p2
+.norm:
+    ; normalize hc_score[l] so max == 8.0 for smooth decode adaptation
+    vmovss  xmm0, [hc_warm_hi]
+    vdivss  xmm0, xmm0, [rsp + 1536]
+    vbroadcastss ymm1, xmm0
+    xor     ecx, ecx
+.nl:
+    vmulps  ymm0, ymm1, [r13 + rcx * 4]
+    vmovaps [r13 + rcx * 4], ymm0
+    add     ecx, 8
+    cmp     ecx, 256
+    jb      .nl
+    vzeroupper
+    jmp     .next_layer
+.done:
+    add     rsp, 1544
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
     pop     rbx
     ret
