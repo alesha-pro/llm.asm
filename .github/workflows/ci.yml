@@ -31,13 +31,17 @@ jobs:
           sudo apt-get install -y --no-install-recommends binutils-aarch64-linux-gnu clang lld qemu-user python3-numpy
       - name: Check the baseline kernels against NumPy
         run: make -C shared/arm64 test
-      - name: Check the same kernels with Clang's integrated assembler and LLD
-        working-directory: shared/arm64
+      - name: Check ARM64 kernels and Phase 1 with Clang and LLD
         run: |
-          clang --target=aarch64-linux-gnu -march=armv8-a -nostdlib -static -fuse-ld=lld -Wl,-z,noexecstack \
-            -x assembler test_math.S math.S matmul.S -o build/test_math_clang
-          python3 ../../scripts/test_math.py qemu-aarch64 -cpu cortex-a72 build/test_math_clang
-          python3 test_edges.py qemu-aarch64 -cpu cortex-a72 build/test_math_clang
+          flags=(--target=aarch64-linux-gnu -march=armv8-a -nostdlib -static -fuse-ld=lld -Wl,-z,noexecstack -x assembler)
+          out=shared/arm64/build
+          clang "${flags[@]}" shared/arm64/{test_math,math,matmul}.S -o "$out/test_math_clang"
+          python3 scripts/test_math.py qemu-aarch64 -cpu cortex-a72 "$out/test_math_clang"
+          python3 shared/arm64/test_edges.py qemu-aarch64 -cpu cortex-a72 "$out/test_math_clang"
+          phase1=01-qwen3-inference/arm64
+          clang "${flags[@]}" -I"$phase1" "$phase1"/{main,transformer,attention,syscalls}.S \
+            shared/arm64/{math,matmul}.S -o "$out/asm-llm-clang"
+          python3 "$phase1/test_parity.py" --smoke qemu-aarch64 -cpu cortex-a72 "$out/asm-llm-clang"
 
   arm64-inference:
     name: Phase 1 ARMv8-A token parity (Cortex-A72, QEMU)

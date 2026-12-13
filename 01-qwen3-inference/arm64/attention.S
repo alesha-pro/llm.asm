@@ -137,7 +137,7 @@ softmax:
     add     x3, x2, #4
     cmp     x3, x20
     b.gt    .Lsm_n1
-    mov     x4, x2, lsl #2
+    orr     x4, xzr, x2, lsl #2
     ldr     q0, [x19, x4]
     fmul    v0.4s, v0.4s, v9.4s
     str     q0, [x19, x4]
