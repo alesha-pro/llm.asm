@@ -379,3 +379,7 @@ align 256
 %define SOP1_MOV_B64             0x04
 %define GLOBAL_ATOMIC_ADD        0x32
 %define SOPK_WAITCNT_VSCNT       0x17
+%define GLOBAL_STORE_BYTE        0x18
+%define VOP1_CVT_I32_F32         0x08
+%define VOP1_RNDNE_F32           0x23
+%define VOP2_MIN_F32             0x0f

@@ -544,7 +544,7 @@ ACT A_PV, 16384
 ACT A_PI, 16384
 ACT A_ISC, (Q4_MAX_SEQ / 4 + 1024)    ; QSA indexer scores
 ACT A_ILIST, (4 * QSA_NTOP + 8 + 256)   ; QSA cell list
-ACT A_APART, (16 * 17 * 260)            ; attn256s parts
+ACT A_APART, (16 * 17 * 260 + 16)       ; attn256s parts + 16 head completion counters
 %assign WK_END ((_o * 4 + 255) & ~255)
 %assign WK_BYTES (WK_END - PT_BYTES)
 %assign _o WK_END / 4
@@ -2972,7 +2972,7 @@ gpu_model_init:
     call    vbytes
     mov     [r13 + L_IKR], rax
     mov     rdi, [rbx + CTX_MAX_SEQ]
-    shl     rdi, 7
+    shl     rdi, 6                          ; [max_seq / 4][128] f16 = max_seq * 64 B
     add     rdi, 1024
     mov     esi, KA_VRAM
     call    vbytes
@@ -2983,14 +2983,12 @@ gpu_model_init:
     mov     rdi, rax
     call    up_q
     mov     [r13 + L_OUT], rax
-    ; KV cache: [2][max_seq][256] f16 each
-    mov     rdi, [rbx + CTX_MAX_SEQ]
-    shl     rdi, 10
+    ; KV cache: [2][max_seq] Q8_0 cells (272 B = 256 i8 + 8 f16 scales each)
+    imul    rdi, [rbx + CTX_MAX_SEQ], 2 * 272
     mov     esi, KA_VRAM
     call    vbytes
     mov     [r13 + L_CST], rax
-    mov     rdi, [rbx + CTX_MAX_SEQ]
-    shl     rdi, 10
+    imul    rdi, [rbx + CTX_MAX_SEQ], 2 * 272
     mov     esi, KA_VRAM
     call    vbytes
     mov     [r13 + L_SST], rax
@@ -3096,7 +3094,7 @@ gpu_model_init:
     jbe     .expv
     ; whole layers (HC_FULL), then an expert cache over the others
     mov     r8, rax
-    sub     r8, (64 << 20) + HC_SLOT        ; the zero expert
+    sub     r8, 64 << 20
     jbe     .nohc
     mov     rax, r8
     xor     edx, edx
@@ -3124,27 +3122,7 @@ gpu_model_init:
     mov     [hc_C], rax
     mov     qword [hc_on], 1
     mov     [m_expv], rcx
-    push    rcx
-    push    rcx
-    mov     edi, HC_SLOT                    ; the zero expert (kfd_alloc zeroes VRAM)
-    mov     esi, KA_PUBLIC
-    call    kfd_alloc
-    test    rax, rax
-    js      .hcfail
-    mov     [hc_zero], rax
-    mov     rdi, rax                        ; zero it anyway
-    xor     eax, eax
-    mov     ecx, HC_SLOT / 8
-    rep     stosq
-    sfence
-    pop     rcx
-    pop     rcx
     jmp     .expv
-.hcfail:
-    pop     rcx
-    pop     rcx
-    mov     qword [hc_on], 0
-    xor     eax, eax
 .nohc:
     mov     rax, [rsp + 168]
     xor     ecx, ecx
@@ -3303,8 +3281,7 @@ gpu_model_init:
     mov     r14d, 32 * 128 * 128
     cmp     qword [r13 + L_RECR], 0
     jne     .zst
-    mov     r9, [rbx + CTX_MAX_SEQ]
-    shl     r9, 8                           ; f16 K / V: 256 floats' worth per cell
+    imul    r9, [rbx + CTX_MAX_SEQ], (2 * 272) / 4 ; Q8_0 K / V: 136 dwords per cell-pair
     mov     r14, r9
 .zst:
     mov     edi, EW_ZERO
@@ -3336,6 +3313,20 @@ gpu_model_init:
     xor     ecx, ecx
     ACTP    r8, A_RL
     mov     r9d, 512
+    call    pk_ew
+    mov     edi, EW_ZERO                    ; clear decode A_APART head counters
+    xor     esi, esi
+    xor     edx, edx
+    xor     ecx, ecx
+    ACTP    r8, A_APART + 16 * 17 * 260 * 4
+    mov     r9d, 16
+    call    pk_ew
+    mov     edi, EW_ZERO                    ; clear prefill work buffers (A_APART counters)
+    xor     esi, esi
+    xor     edx, edx
+    xor     ecx, ecx
+    mov     r8, [pf_wk]
+    mov     r9d, (PF_W * WK_BYTES) / 4
     call    pk_ew
     call    q4_run
     test    rax, rax
@@ -3744,7 +3735,7 @@ bake_qsa:
     KD      rdi, qsasel
     mov     esi, 256
     mov     edx, 256
-    mov     ecx, 3200
+    mov     ecx, 9344
     call    pk_add
     ACTP    rcx, A_ISC
     mov     [rax + 0], rcx
@@ -3812,10 +3803,7 @@ bake_qsa:
     mov     [rax + 60], ecx
     NOBAR                                   ; needs only qkv, done before qsaidx began
     KD      rdi, qsascore
-    mov     rsi, [g_ctx + CTX_MAX_SEQ]
-    shr     rsi, 5
-    add     rsi, 1
-    shl     rsi, 8
+    mov     esi, 112 * 256
     mov     edx, 256
     xor     ecx, ecx
     call    pk_add
@@ -3831,7 +3819,7 @@ bake_qsa:
     KD      rdi, qsasel
     mov     esi, 256
     mov     edx, 256
-    mov     ecx, 3200
+    mov     ecx, 9344
     call    pk_add
     ACTP    rcx, A_ISC
     mov     [rax + 0], rcx
@@ -3854,7 +3842,7 @@ bake_qsa:
     mov     [rax + 16], rcx
     ACTP    rcx, A_APART
     mov     [rax + 24], rcx
-    mov     rcx, [m_P]
+    ACTP    rcx, A_ATT                      ; fused attncomb output
     mov     [rax + 32], rcx
     mov     rcx, [g_ctx + CTX_MAX_SEQ]
     mov     [rax + 40], ecx
@@ -3864,19 +3852,6 @@ bake_qsa:
     mov     [rax + 48], rcx
     ACTP    rcx, A_ILIST
     mov     [rax + 56], rcx
-    KD      rdi, attncomb
-    mov     esi, 16 * 256
-    mov     edx, 256
-    xor     ecx, ecx
-    call    pk_add
-    ACTP    rcx, A_APART
-    mov     [rax + 0], rcx
-    ACTP    rcx, A_ATT
-    mov     [rax + 8], rcx
-    ACTP    rcx, A_QKV
-    mov     [rax + 16], rcx
-    ACTP    rcx, A_ILIST
-    mov     [rax + 24], rcx
     mov     edi, GGML_Q8_0
     mov     rsi, [rbx + L_OUT]
     mov     edx, Q_D

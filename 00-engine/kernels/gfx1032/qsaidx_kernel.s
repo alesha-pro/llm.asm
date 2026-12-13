@@ -5,7 +5,7 @@
 // doc: pooled: mean of the 4 raw keys, RMSNorm (k_norm), RoPE at pos - 3 -> pooled[pos / 4].
 // doc: kernarg +0 qk in (q [4][128] | k [128] at +2048), +8 q_norm, +16 k_norm,
 // doc:         +24 P (u32 pos at +4, cos/sin at +64/+192, of pos - 3 at +320/+448),
-// doc:         +32 raw key ring [4][128] (cell pos at pos % 4), +40 pooled keys [max_seq / 4][128],
+// doc:         +32 raw key ring [4][128] (cell pos at pos % 4), +40 pooled keys [max_seq / 4][128] f16,
 // doc:         +48 q out [4][128], +56 f32 eps
   s_load_dwordx8 s[4:11], s[0:1], 0x0
   s_load_dwordx8 s[12:19], s[0:1], 0x20
@@ -52,7 +52,7 @@
   s_mov_b32 s25, s9
   s_movk_i32 s26, 0x140
   s_lshr_b32 s21, s20, 2
-  s_lshl_b32 s21, s21, 9
+  s_lshl_b32 s21, s21, 8
   s_add_u32 s28, s14, s21
   s_addc_u32 s29, s15, 0
 .Lnorm:
@@ -108,6 +108,13 @@
   v_mul_f32 v2, v2, v6
   v_fmac_f32 v2, v4, v7
   s_mov_b32 exec_lo, s30
+  s_cmp_lt_u32 s2, 4
+  s_cbranch_scc0 .Lstore_kp
   global_store_dword v1, v2, s[28:29]
+  s_endpgm
+.Lstore_kp:
+  v_cvt_f16_f32 v2, v2
+  v_lshrrev_b32 v1, 1, v1
+  global_store_short v1, v2, s[28:29]
 .Lend:
   s_endpgm
