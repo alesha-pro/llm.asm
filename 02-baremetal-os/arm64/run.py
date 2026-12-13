@@ -24,7 +24,7 @@ def loader(path, addr):
     return ["-device", f"loader,file={name},addr={addr:#x},force-raw=on"]
 
 
-def boot(model, payload, cpus, timeout=120):
+def boot(model, payload, cpus, timeout=120, *, kernel=KERNEL):
     if not 0 < model.stat().st_size <= MODEL_LIMIT or len(payload) > 65536:
         raise ValueError("input exceeds the guest memory map")
     with tempfile.TemporaryDirectory() as tmp:
@@ -33,7 +33,7 @@ def boot(model, payload, cpus, timeout=120):
         cmd = ["qemu-system-aarch64", "-machine", "virt,virtualization=off",
                "-cpu", "cortex-a72", "-m", "1G", "-smp", str(cpus),
                "-nodefaults", "-display", "none", "-serial", "stdio",
-               "-kernel", KERNEL, *loader(config, REQUEST), *loader(model, MODEL)]
+               "-kernel", kernel, *loader(config, REQUEST), *loader(model, MODEL)]
         result = subprocess.run(cmd, stdout=subprocess.PIPE, stdin=subprocess.DEVNULL,
                                 text=True, check=True, timeout=timeout)
         return result.stdout

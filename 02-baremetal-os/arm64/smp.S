@@ -28,7 +28,24 @@ start_worker:
     mov     x3, xzr
     hvc     #0
     cbnz    w0, 2f
-    wait_idle
+    /* CPU_ON only accepts the request. A worker that never reaches
+     * .Lready cannot send an event, so poll for one counter second.
+     * No rows have been assigned yet; a late CPU1 cannot own a job. */
+    mrs     x10, cntfrq_el0
+    isb
+    mrs     x11, cntvct_el0
+.Lstarting:
+    ldar    w9, [x19]
+    cbz     w9, .Lstarted
+    yield
+    isb
+    mrs     x12, cntvct_el0
+    sub     x12, x12, x11
+    cmp     x12, x10
+    b.lo    .Lstarting
+    mov     w0, #1                      /* CPU unavailable */
+    b       2f
+.Lstarted:
     mov     w9, #1
     str     w9, [x19, #4]               /* enable row splitting */
 2:  ldp     x19, x30, [sp], #16

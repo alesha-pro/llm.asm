@@ -16,8 +16,10 @@ build:
 build/%.o: %.S $(PHASE1)/constants.inc | build
 	$(CROSS_COMPILE)as -march=armv8-a --fatal-warnings --defsym BAREMETAL=1 -I$(PHASE1) -o $@ $<
 
-build/kernel.elf: $(OBJECTS:%=build/%.o) linker.ld
-	$(CROSS_COMPILE)ld --fatal-warnings -T linker.ld --wrap=matmul_q8_0_range -o $@ $(filter %.o,$^)
+build/stalled.elf: build/test_stall.o
+build/stalled.elf: EXTRA_LDFLAGS := --wrap=worker_main
+build/kernel.elf build/stalled.elf: $(OBJECTS:%=build/%.o) linker.ld
+	$(CROSS_COMPILE)ld --fatal-warnings -T linker.ld --wrap=matmul_q8_0_range $(EXTRA_LDFLAGS) -o $@ $(filter %.o,$^)
 
 MODEL ?= ../../models/qwen3-0.6b-q8_0.asmbin
 CPUS ?= 1
@@ -26,6 +28,6 @@ COUNT ?= 8
 run: build/kernel.elf
 	python3 run.py "$(MODEL)" --cpus "$(CPUS)" --tokens "$(TOKENS)" -n "$(COUNT)"
 
-test: build/kernel.elf
+test: build/kernel.elf build/stalled.elf
 	$(MAKE) -C $(PHASE1) all
 	cd ../.. && python3 -B 02-baremetal-os/arm64/test_boot.py

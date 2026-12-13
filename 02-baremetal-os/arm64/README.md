@@ -23,7 +23,9 @@ The test generates synthetic weights locally. It boots a fresh guest for
 each request, checks the complete serial output against Phase 1 Linux and
 requires a successful PSCI shutdown. Seven prompts also use the recorded
 x86-64 reference IDs. The two-vCPU case requires a message from CPU1 after
-its first matrix multiply. The host timeout fails a hung guest.
+its first matrix multiply. A separate test parks CPU1 before it signals
+readiness and checks that the guest reports CPU unavailability and shuts
+down before the host timeout.
 
 To run a local model, set `MODEL` to an absolute path or a path relative
 to the ARM64 Makefile directory.
@@ -56,6 +58,11 @@ baseline FP/NEON configuration. CPU0 quantizes each activation once.
 The linker wraps the shared matrix kernel to split its row range across
 the two CPUs. Release stores and acquire loads publish the arguments
 and completed rows in each direction.
+
+After PSCI accepts CPU_ON, CPU0 waits up to one second on the virtual
+counter for CPU1 to signal readiness. If the worker fails to start, the
+guest rejects the two-CPU request before assigning any rows. The startup
+deadline does not apply to matrix jobs already in progress.
 
 ## Local verification
 

@@ -6,7 +6,7 @@ import subprocess
 import sys
 import tempfile
 
-from run import MODEL_LIMIT, boot, request
+from run import KERNEL, MODEL_LIMIT, boot, request
 
 PHASE1 = Path("01-qwen3-inference/arm64")
 sys.path.insert(0, str(PHASE1.resolve()))
@@ -41,6 +41,14 @@ def reject(model, payload, reason):
 
 def check(tmp):
     tiny = make_model(tmp, "tiny")
+    # Exercise the wait after a successful CPU_ON, not a missing vCPU.
+    payload = request(tiny.stat().st_size, "1,2", 1, 2)
+    output = boot(tiny, payload, 2, timeout=10, kernel=KERNEL.with_name("stalled.elf"))
+    if output.splitlines() != ["ARM64 EL1 Q8_0", "CPU1 PARKED",
+                               "error: invalid boot request or CPU unavailable", "FAILED"]:
+        raise AssertionError(("worker startup timeout", output))
+    print("PASS CPU1 startup timeout after successful CPU_ON")
+
     wide = make_model(tmp, "hd128")
     for model, cases in ((tiny, REFERENCE), (wide, HD128_REFERENCE)):
         for prompt, expected in cases.items():
