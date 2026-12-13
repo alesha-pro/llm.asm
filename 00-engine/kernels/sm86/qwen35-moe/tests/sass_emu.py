@@ -365,7 +365,7 @@ class Cta:
 
     def exec(self, w, ins, g, mask):
         op, m, o = ins.op, ins.mods, ins.ops
-        if op in ("NOP", "CCTL", "MEMBAR", "ERRBAR", "CGAERRBAR", "DEPBAR", "WARPSYNC", "FENCE"):
+        if op in ("NOP", "CCTL", "MEMBAR", "ERRBAR", "CGAERRBAR", "DEPBAR", "WARPSYNC", "FENCE", "PREEXIT", "ACQBULK"):
             return None
         if op == "UMOV":
             # P23: uniform registers only name L2 policy descriptors (desc[UR8] /

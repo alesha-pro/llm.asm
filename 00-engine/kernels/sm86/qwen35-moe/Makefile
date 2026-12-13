@@ -58,3 +58,11 @@ test-prefill-ref:
 	python3 -m py_compile tests/check_p2*_prefill.py tests/sim_moe_hmma_sm120.py tests/test_delta_wy.py
 	python3 tests/test_delta_wy.py
 	python3 tests/sim_moe_hmma_sm120.py
+
+.PHONY: test-pdl
+$(BUILD)/libpdl_test.so: tests/native_pdl_test.asm host_pdl.inc | $(BUILD)
+	nasm -Werror -f elf64 -I./ $< -o $(BUILD)/native_pdl_test.o
+	ld -shared -Bsymbolic -z noexecstack -o $@ $(BUILD)/native_pdl_test.o
+
+test-pdl: $(BUILD)/libpdl_test.so tests/test_pdl_bake.py
+	python3 -B tests/test_pdl_bake.py $(BUILD)/libpdl_test.so

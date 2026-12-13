@@ -396,6 +396,16 @@ def test_ldg_256_two_quad_destinations():
         pass
 
 
+
+
+def test_sm120_pdl_and_umov_decode():
+    """SM120 PREEXIT, ACQBULK, and UMOV decode cleanly with zero R* register operands."""
+    for text in ("PREEXIT", "ACQBULK", "UMOV UR8, 0x12f00000"):
+        op, dests, sources, written = decode(text)
+        assert op in ("PREEXIT", "ACQBULK", "UMOV"), op
+        assert dests == [] and sources == [] and written == set()
+
+
 if __name__ == "__main__":
     tests = [(name, fn) for name, fn in globals().items() if name.startswith("test_")]
     for name, fn in tests:

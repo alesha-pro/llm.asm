@@ -450,6 +450,11 @@ bake_decode_pool:
     mov rsi,[dec_pool]
     mov edx,[dec_tot_cnt]
     call qmd5_sync
+%ifndef NO_D8_PDL
+    ; [GHI D8 PDL] Enable Blackwell QMD v5 Programmatic Dependent Launch on every
+    ; dec_pool_v5 edge (i -> i+1) whose child is in the 10-kernel S_ACQBULK whitelist.
+    call bake_dec_pdl
+%endif
 %endif
     mov qword [pending],0
     mov byte [dec_ready],1
@@ -713,3 +718,4 @@ profile_dump:
     ret
 %endif
 
+%include "host_pdl.inc"

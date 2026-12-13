@@ -97,7 +97,7 @@ FAMILIES = {
     "IADD3": (0, True, 2), "IMAD": (0, True, 1), "LEA": (0, True, 1), "VOTE": (0, True, 1),
     "FMNMX": (0, True, 1),
     **dict.fromkeys(("STG", "ST", "STS", "REDG", "BAR", "BRA", "EXIT", "CCTL", "NOP", "MEMBAR",
-                     "ERRBAR", "CGAERRBAR", "WARPSYNC", "BSSY", "BSYNC", "DEPBAR"), NONE),
+                     "ERRBAR", "CGAERRBAR", "WARPSYNC", "BSSY", "BSYNC", "DEPBAR", "PREEXIT", "ACQBULK", "UMOV"), NONE),
     **dict.fromkeys(("MOV", "S2R", "CS2R", "P2R", "LDC", "LDS", "LDSM", "ATOMS", "MUFU", "F2I",
                      "I2FP", "F2FP", "I2IP", "SHF", "PRMT", "SEL", "FSEL", "FADD", "FMUL", "FFMA",
                      "HADD2", "HFMA2", "HMUL2", "HMMA", "IMMA", "IDP", "VIMNMX", "POPC",
