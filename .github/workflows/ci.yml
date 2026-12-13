@@ -137,7 +137,9 @@ jobs:
           tar -xJf cuda_nvcc-linux-x86_64-11.4.152-archive.tar.xz --strip-components=2 cuda_nvcc-linux-x86_64-11.4.152-archive/bin/ptxas
           ./nvdisasm --version | tail -n 1
           ./ptxas --version | tail -n 1
-      - name: Build the GK210 host helpers and verify the SM37 smoke pack
+      - name: Build the GK210 host helpers and verify the SM37 kernel pack
+        env:
+          PTXAS_SM37: ${{ runner.temp }}/cuda114/ptxas
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends nasm binutils
