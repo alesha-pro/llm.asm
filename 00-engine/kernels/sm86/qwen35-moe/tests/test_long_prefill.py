@@ -3,8 +3,8 @@
 Prefill chunks above 192 tokens take the SM120 IMMA GEMM paths (P20-P23); 64-token
 chunks do not. Both runs must agree: cosine >= MIN_COSINE and each run's top token among
 the other's TOP_K. Qwen4's top logits sit close together, so the argmax alone can differ
-between chunk sizes (cosine 0.98-0.99 on a sound build, 0.979 with PLE). P21_IMMA_MULTI gave 0.72 on
-Qwen4 and 0.32 on Qwen3.5-0.8B.
+between chunk sizes (cosine 0.98-0.99 on a sound build, 0.979 with PLE). The P21 quantizer input
+bug fixed in #316 gave 0.80 on Qwen4 with PLE and 0.31 on Qwen3.5-0.8B.
 
     python3 tests/test_long_prefill.py ../../../bin/qwen35 MODEL.gguf --gpu 0 [--ple-gguf PLE.gguf]
 """
