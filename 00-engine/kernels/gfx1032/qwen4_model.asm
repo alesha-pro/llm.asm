@@ -35,7 +35,7 @@ extern sample_temp
 extern cm_init, cm_layer, cm_batch, cm_prof, cb_prof, cb_nue, cb_ue, cb_ucnt, cm_run_parallel, kfd_csig, kfd_enqueue_barrier, kfd_now_ns
 
 global g_ctx, g_gmod, g_gpu, kv_fp16, pp_serial
-global gpu_model_init, gpu_forward, gpu_prefill_batch, gpu_dma_copy
+global gpu_model_init, gpu_forward, gpu_prefill_batch, gpu_dma_copy, gpu_reset_state
 
 %define GGML_Q5_K       13
 %define GGML_IQ4_XS     23
@@ -5057,6 +5057,62 @@ q4_service:
 %endif
     xor     eax, eax
 .out:
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; gpu_reset_state(): zero GDN recurrent/conv states and PLE ring for a new conversation
+; (preserves baked decode chain [0..DEC_PKTS) and VRAM expert cache).
+gpu_reset_state:
+    push    rbx
+    push    r12
+    push    r13
+    push    qword [m_pk0]
+    push    qword [m_npk]
+    mov     qword [m_pk0], DEC_PKTS
+    mov     qword [m_npk], DEC_PKTS
+    mov     qword [m_service], 0
+    mov     qword [ew_d], 0
+    mov     qword [ew_pos], 0
+    xor     r12d, r12d
+.l:
+    cmp     r12d, Q_NL
+    jae     .ring
+    imul    r13, r12, L_SIZE
+    lea     rax, [m_lw]
+    add     r13, rax
+    cmp     qword [r13 + L_RECR], 0
+    je      .ln
+    mov     edi, EW_ZERO
+    xor     esi, esi
+    xor     edx, edx
+    xor     ecx, ecx
+    mov     r8, [r13 + L_CST]
+    mov     r9d, 3 * Q_HCD
+    call    pk_ew
+    mov     edi, EW_ZERO
+    xor     esi, esi
+    xor     edx, edx
+    xor     ecx, ecx
+    mov     r8, [r13 + L_SST]
+    mov     r9d, 32 * 128 * 128
+    call    pk_ew
+.ln:
+    inc     r12d
+    jmp     .l
+.ring:
+    mov     edi, EW_ZERO
+    xor     esi, esi
+    xor     edx, edx
+    xor     ecx, ecx
+    mov     r8, [m_ple_ring]
+    mov     r9d, 9 * Q_HCD
+    call    pk_ew
+    call    q4_run
+    mov     qword [qsa_ilist_done], 0
+    pop     qword [m_npk]
+    pop     qword [m_pk0]
     pop     r13
     pop     r12
     pop     rbx
