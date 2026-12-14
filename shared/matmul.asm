@@ -359,9 +359,12 @@ quantize_x_q8_0_to:
     vpsubd     xmm2, xmm3, xmm2
     vmovd      [rsi + rax*4], xmm2      ; dst_c[b] = -128 * sum
 .qnoc:
+    test       rsi, rsi
+    jnz        .qsum_done
     vcvtdq2ps  xmm1, xmm1
     vmulss     xmm1, xmm1, xmm5
     vmovss     [r11 + rax*4], xmm1
+.qsum_done:
 %endif
 
     add     r8, 128
