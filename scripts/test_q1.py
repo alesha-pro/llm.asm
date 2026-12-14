@@ -38,12 +38,18 @@ SIGNS = [bytes(1 if b & (1 << j) else 255 for j in range(8)) for b in range(256)
 FORMAT_ERR = b"error: invalid Q1_0 version, flags or Q4 mask (requires v4 with FP16 scales)\n"
 BUILD_ERR = b"error: Q1_0 requires the Linux AVX2 FAST_Q8=1 build\n"
 K_ERR = b"error: Q1_0 requires dim, hidden_dim and n_heads*head_dim to be multiples of 128\n"
+GQA_ERR = b"error: n_heads must be a multiple of n_kv_heads\n"
 ALIGN_ERR = b"error: Q1_0 layer offset and stride must be 64-byte aligned\n"
 RANGE_ERR = b"error: a tensor in the model header lies outside the file\n"
 
 
-def write_fixture(path, packed, tied):
+def write_fixture(path, packed, tied, heads=HEADS, kv_heads=KV_HEADS, head_dim=HEAD_DIM):
     rng = random.Random(849)
+    q_dim, kv_dim = heads * head_dim, kv_heads * head_dim
+    projections = (
+        (q_dim, DIM), (kv_dim, DIM), (kv_dim, DIM), (DIM, q_dim),
+        (HIDDEN, DIM), (HIDDEN, DIM), (DIM, HIDDEN),
+    )
     block_bytes = 18 if packed else 4 * 34
 
     with path.open("wb") as out:
@@ -97,8 +103,8 @@ def write_fixture(path, packed, tied):
         emb = matrix(VOCAB, DIM, 2**-7, sparse=True)
         layers = align()
         for _ in range(LAYERS):
-            norms(2 * DIM + 2 * HEAD_DIM)
-            for i, (m, k) in enumerate(PROJECTIONS):
+            norms(2 * DIM + 2 * head_dim)
+            for i, (m, k) in enumerate(projections):
                 before = out.tell()
                 start = matrix(m, k, 2**-10)
                 if i in (1, 2, 5):
@@ -114,7 +120,7 @@ def write_fixture(path, packed, tied):
         flags = QK_NORM | FP16 | (TIED if tied else 0) | (Q1 if packed else 0)
         out.write(struct.pack(
             "<4sIIIIIIIIIffIIIIQQQQQQQI4x", b"ASML", 4 if packed else 2,
-            DIM, HIDDEN, LAYERS, HEADS, KV_HEADS, HEAD_DIM, VOCAB, 64,
+            DIM, HIDDEN, LAYERS, heads, kv_heads, head_dim, VOCAB, 256,
             1e-6, 1e6, 151645, 151643, HT_SLOTS - 1, flags,
             tok, emb, layers, stride, final, size, head, 0,
         ))
@@ -122,23 +128,34 @@ def write_fixture(path, packed, tied):
     return size
 
 
-def infer(cmd, model, threads, logits, dump_all):
+def infer(cmd, model, threads, logits, dump_all, no_batch=False, tokens=PROMPT):
     logits.unlink(missing_ok=True)
     flag = "--dump-all-logits" if dump_all else "--dump-logits"
-    p = subprocess.run(
-        [*cmd, "-m", model, "--tokens", ",".join(map(str, PROMPT)),
-         "-t", str(threads), "-n", str(N_GEN), "--print-tokens", flag, logits],
-        capture_output=True, timeout=120,
-    )
+    argv = [*cmd, "-m", model, "--tokens", ",".join(map(str, tokens)),
+            "-t", str(threads), "-n", str(N_GEN), "--print-tokens", flag, logits]
+    if no_batch:
+        argv.append("--no-batch")
+    p = subprocess.run(argv, capture_output=True, timeout=120)
     assert p.returncode == 0, (model, threads, p.returncode, p.stderr)
     assert f"threads={threads})".encode() in p.stderr, p.stderr
-    tokens = re.search(rb"^GEN_TOKENS:([0-9,]+)$", p.stderr, flags=re.M)
-    assert tokens, p.stderr
-    ids = tuple(map(int, tokens[1].split(b",")))
+    token_match = re.search(rb"^GEN_TOKENS:([0-9,]+)$", p.stderr, flags=re.M)
+    assert token_match, p.stderr
+    ids = tuple(map(int, token_match[1].split(b",")))
     assert len(ids) == N_GEN, ids
     data = logits.read_bytes()
-    assert len(data) == LOGIT_BYTES * (len(PROMPT) if dump_all else 1), len(data)
+    assert len(data) == LOGIT_BYTES * (len(tokens) if dump_all else 1), len(data)
     return data, ids, p.stdout
+
+
+def check_batch_boundaries(cmd, model, threads, logits, label):
+    # Cross the blocked-attention quantum (ATT_Q=8) and the maximum
+    # transformer batch (PREFILL_BATCH_MAX=128), comparing batched and
+    # scalar-prefill logits plus generated tokens at both sides of each edge.
+    for n in (8, 9, 32, 33, 128, 129):
+        tokens = tuple((PROMPT[i % len(PROMPT)] + 17 * i) % VOCAB for i in range(n))
+        batched = infer(cmd, model, threads, logits, dump_all=False, tokens=tokens)
+        scalar = infer(cmd, model, threads, logits, dump_all=False, no_batch=True, tokens=tokens)
+        compare(f"{label}, batch boundary {n}", batched, scalar)
 
 
 def compare(label, got, expected):
@@ -178,6 +195,7 @@ def check_guards(cmd, model):
             *(("flags", flags | bit, FORMAT_ERR) for bit in (8, 16, 32, 128)),
             ("q4_mask", 1, FORMAT_ERR), ("q4_mask", 1 << 31, FORMAT_ERR),
             ("dim", DIM + 32, K_ERR), ("hidden_dim", HIDDEN + 32, K_ERR),
+            ("n_heads", HEADS - 1, GQA_ERR),
             ("n_heads", HEADS - KV_HEADS, K_ERR),
             ("off_layers", layers + 1, ALIGN_ERR), ("layer_stride", stride + 1, ALIGN_ERR),
             ("layer_stride", stride - 64, b"error: layer_stride is smaller than one layer's tensors\n"),
@@ -204,8 +222,12 @@ def main():
     ap.add_argument("--threads", default="1,3,7", help="comma-separated counts or 'all' (1..64)")
     ap.add_argument("--runner", default="", help="optional command prefix, e.g. qemu-x86_64 -cpu max")
     ap.add_argument("--reject-bin", type=Path, action="append", default=[], help="an unsupported build")
+    ap.add_argument("--batch-fail-bin", type=Path, action="append", default=[],
+                    help="test-only binary with TEST_BB_FAIL_ALLOC=1, 2 or 3 (in order)")
     ap.add_argument("--base-bin", type=Path, help="main's engine for the Q8_0 reference and Q1_0 rejection")
     args = ap.parse_args()
+    if args.batch_fail_bin and len(args.batch_fail_bin) != 3:
+        ap.error("pass exactly three --batch-fail-bin paths, in TEST_BB_FAIL_ALLOC=1,2,3 order")
     threads = list(range(1, 65)) if args.threads == "all" else list(map(int, args.threads.split(",")))
     if not all(1 <= t <= 64 for t in threads):
         ap.error("--threads must be in 1..64")
@@ -232,9 +254,41 @@ def main():
             for t in threads:
                 compare(f"{label}, {t}T", infer(cmd, q1, t, logits, dump_all=True), ref)
             last = (ref[0][-LOGIT_BYTES:], *ref[1:])
-            if tied:
-                compare(f"{label}, Q8 batched prefill", infer(cmd, q8, threads[-1], logits, dump_all=False), last)
-            compare(f"{label}, default prefill", infer(cmd, q1, threads[-1], logits, dump_all=False), last)
+            compare(f"{label}, Q8 batched prefill",
+                    infer(cmd, q8, threads[-1], logits, dump_all=False), last)
+            compare(f"{label}, Q8 --no-batch",
+                    infer(cmd, q8, threads[-1], logits, dump_all=False, no_batch=True), last)
+            compare(f"{label}, Q1_0 default prefill",
+                    infer(cmd, q1, threads[-1], logits, dump_all=False), last)
+            compare(f"{label}, Q1_0 --no-batch",
+                    infer(cmd, q1, threads[-1], logits, dump_all=False, no_batch=True), last)
+
+            check_batch_boundaries(cmd, q8, threads[-1], logits, f"{label}, Q8_0")
+            check_batch_boundaries(cmd, q1, threads[-1], logits, f"{label}, Q1_0")
+
+            if args.batch_fail_bin:
+                per_token = infer(cmd, q8, threads[-1], logits, dump_all=False, no_batch=True)
+                batched = infer(cmd, q8, threads[-1], logits, dump_all=False)
+                for mode, binary in enumerate(args.batch_fail_bin, 1):
+                    fail_cmd = [*runner, binary.resolve()]
+                    expected = batched if mode == 3 else per_token
+                    got = infer(fail_cmd, q8, threads[-1], logits, dump_all=False)
+                    compare(f"{label}, forced allocation failure {mode}", got, expected)
+        # Odd GQA ratio (9 query heads / 3 KV heads) must take the generic
+        # per-head batched-attention fallback instead of the pair-blocked path.
+        odd_q1, odd_q8 = root / "odd-q1.asmbin", root / "odd-q8.asmbin"
+        write_fixture(odd_q1, packed=True, tied=True, heads=9, kv_heads=3, head_dim=128)
+        write_fixture(odd_q8, packed=False, tied=True, heads=9, kv_heads=3, head_dim=128)
+        for n in (9, 33, 129):
+            tokens = tuple((PROMPT[i % len(PROMPT)] + 19 * i) % VOCAB for i in range(n))
+            for label, model in (("odd-GQA Q8_0", odd_q8), ("odd-GQA Q1_0", odd_q1)):
+                batched = infer(cmd, model, threads[-1], logits, dump_all=False, tokens=tokens)
+                scalar = infer(cmd, model, threads[-1], logits, dump_all=False, no_batch=True, tokens=tokens)
+                compare(f"{label}, ratio 3, boundary {n}", batched, scalar)
+            compare(f"odd-GQA ratio 3, Q1/Q8 parity {n}",
+                    infer(cmd, odd_q1, threads[-1], logits, dump_all=False, tokens=tokens),
+                    infer(cmd, odd_q8, threads[-1], logits, dump_all=False, tokens=tokens))
+
         check_guards(cmd, q1)
         for binary in args.reject_bin:
             reject([*runner, binary.resolve()], q1, BUILD_ERR)
