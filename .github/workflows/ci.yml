@@ -312,6 +312,8 @@ jobs:
           echo "multiboot headers OK"
       - name: --tokens bounds vs synthetic tiny model (no HF)
         run: bash scripts/test_tokens_bounds.sh
+      - name: Bench comparison harness (stub binaries, no model needed)
+        run: bash scripts/tests/bench_compare_test.sh
       - name: Boot and exercise Phase 6 in QEMU (no model)
         run: make -C 06-zero-app-os smoke
 
