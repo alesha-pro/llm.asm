@@ -50,6 +50,10 @@ q4_mtp_hcu:     db 'blk.40.nextn.hc_head_up.weight',0
 ; SM86 keeps 64, not measured there.
 %ifdef SASS_SM120
 %define MTP_CHUNK 512
+; The placeholder pair in mtp_after_forward assumes one prefill chunk fits one bridge batch.
+%if CHUNK > MTP_CHUNK
+%error "SM120 MTP bridge needs CHUNK <= MTP_CHUNK"
+%endif
 %else
 %define MTP_CHUNK 64
 %endif

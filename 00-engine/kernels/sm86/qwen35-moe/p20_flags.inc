@@ -30,7 +30,8 @@
 ; 64-token chunks with a ~1K-token prompt: Qwen4 cosine 0.72 (0.78 with PLE), Qwen3.5-0.8B
 ; 0.32, Qwen3.5-35B 0.998. sass_emu shows the kernel bit-exact and writing only Y, so the
 ; cause is still open. tests/test_long_prefill.py checks it.
-; ponytail: off costs 4-9% of Qwen3.5 pp512; turn it back on once the cause is fixed.
+; Off costs 3% of Qwen3.5-35B pp512 and 7% of Qwen3.5-0.8B pp512 (8,323 -> 8,106 and
+; 57,479 -> 53,200 against main); turn it back on once the cause is fixed (#293).
 %ifndef P21_IMMA_MULTI
 %define NO_P21_IMMA_MULTI
 %endif
