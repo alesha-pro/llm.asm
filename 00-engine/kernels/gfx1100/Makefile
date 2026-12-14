@@ -80,7 +80,7 @@ clean:
 	rm -rf $(BUILD)/* 2>/dev/null || true
 
 # gpu_model.asm: shared from gfx1032, compiled with -DGFX1100 for RDNA3 descriptors
-$(BUILD)/gpu_model.o: $(GFX1032)/gpu_model.asm $(GFX1032)/kfd_consts.inc rdna3.inc $(KERNELS) | $(BUILD)
+$(BUILD)/gpu_model.o: $(GFX1032)/gpu_model.asm $(GFX1032)/rdna2_common.inc $(GFX1032)/kfd_consts.inc rdna3.inc $(KERNELS) | $(BUILD)
 	$(NASM) $(ENGFLAGS) -I$(GFX1032)/ -DGFX1100 -o $@ $<
 
 $(BUILD)/main.o: $(DENSE)/main.asm | $(BUILD)
