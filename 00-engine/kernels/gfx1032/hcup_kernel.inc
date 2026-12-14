@@ -150,7 +150,7 @@ amd_hcup_code:
     V_VOP2      VOP2_ADD_F32, 48, 242, 48                      ; v_add_f32_e32 v48, 1.0, v48
     V_VOP1      VOP1_RCP_F32, 48, V(48)                        ; v_rcp_f32_e32 v48, v48
     V_VOP2      VOP2_MUL_F32, 15, V(15), 48                    ; v_mul_f32_e32 v15, v15, v48
-    S_WAITCNT   18, 7, 6                                       ; s_waitcnt vmcnt(18) lgkmcnt(6)
+    S_WAITCNT   18, 7, 0                                       ; s_waitcnt vmcnt(18) lgkmcnt(0)
     V_VOP1      VOP1_MOV_B32, 61, IK(0)                        ; v_mov_b32_e32 v61, 0
     V_VOP3      VOP3_BFE_U32, 49, V(24), IK(0), IK(4), 0x0, 0x0 ; v_bfe_u32 v49, v24, 0, 4
     V_VOP3      VOP3_BFE_U32, 50, V(26), IK(0), IK(2), 0x0, 0x0 ; v_bfe_u32 v50, v26, 0, 2
@@ -264,7 +264,7 @@ amd_hcup_code:
     V_VOP1      VOP1_CVT_F32_I32, 52, 17                       ; v_cvt_f32_i32_e32 v52, s17
     V_VOP3      VOP3_CNDMASK_B32, 51, V(51), V(52), 60, 0x0, 0x0 ; v_cndmask_b32_e64 v51, v51, v52, s60
     V_VOP2      VOP2_FMAC_F32, 61, V(49), 51                   ; v_fmac_f32_e32 v61, v49, v51
-    S_WAITCNT   12, 7, 4                                       ; s_waitcnt vmcnt(12) lgkmcnt(4)
+    S_WAITCNT   12, 7, 63                                      ; s_waitcnt vmcnt(12)
     V_VOP1      VOP1_MOV_B32, 62, IK(0)                        ; v_mov_b32_e32 v62, 0
     V_VOP3      VOP3_BFE_U32, 49, V(30), IK(0), IK(4), 0x0, 0x0 ; v_bfe_u32 v49, v30, 0, 4
     V_VOP3      VOP3_BFE_U32, 50, V(32), IK(0), IK(2), 0x0, 0x0 ; v_bfe_u32 v50, v32, 0, 2
@@ -378,7 +378,7 @@ amd_hcup_code:
     V_VOP1      VOP1_CVT_F32_I32, 52, 17                       ; v_cvt_f32_i32_e32 v52, s17
     V_VOP3      VOP3_CNDMASK_B32, 51, V(51), V(52), 60, 0x0, 0x0 ; v_cndmask_b32_e64 v51, v51, v52, s60
     V_VOP2      VOP2_FMAC_F32, 62, V(49), 51                   ; v_fmac_f32_e32 v62, v49, v51
-    S_WAITCNT   6, 7, 2                                        ; s_waitcnt vmcnt(6) lgkmcnt(2)
+    S_WAITCNT   6, 7, 63                                       ; s_waitcnt vmcnt(6)
     V_VOP1      VOP1_MOV_B32, 63, IK(0)                        ; v_mov_b32_e32 v63, 0
     V_VOP3      VOP3_BFE_U32, 49, V(36), IK(0), IK(4), 0x0, 0x0 ; v_bfe_u32 v49, v36, 0, 4
     V_VOP3      VOP3_BFE_U32, 50, V(38), IK(0), IK(2), 0x0, 0x0 ; v_bfe_u32 v50, v38, 0, 2
@@ -492,7 +492,7 @@ amd_hcup_code:
     V_VOP1      VOP1_CVT_F32_I32, 52, 17                       ; v_cvt_f32_i32_e32 v52, s17
     V_VOP3      VOP3_CNDMASK_B32, 51, V(51), V(52), 60, 0x0, 0x0 ; v_cndmask_b32_e64 v51, v51, v52, s60
     V_VOP2      VOP2_FMAC_F32, 63, V(49), 51                   ; v_fmac_f32_e32 v63, v49, v51
-    S_WAITCNT   0, 7, 0                                        ; s_waitcnt vmcnt(0) lgkmcnt(0)
+    S_WAITCNT   0, 7, 63                                       ; s_waitcnt vmcnt(0)
     V_VOP1      VOP1_MOV_B32, 64, IK(0)                        ; v_mov_b32_e32 v64, 0
     V_VOP3      VOP3_BFE_U32, 49, V(42), IK(0), IK(4), 0x0, 0x0 ; v_bfe_u32 v49, v42, 0, 4
     V_VOP3      VOP3_BFE_U32, 50, V(44), IK(0), IK(2), 0x0, 0x0 ; v_bfe_u32 v50, v44, 0, 2

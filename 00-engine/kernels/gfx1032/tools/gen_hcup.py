@@ -54,7 +54,10 @@ for m in range(8):                         # h = silu(s_in * li)
     e(f"  v_mul_f32 v{v}, v{v}, v48")
 for t in range(4):
     acc = 61 + t
-    e(f"  s_waitcnt vmcnt({(3 - t) * 6}) lgkmcnt({(3 - t) * 2})")
+    if t == 0:
+        e(f"  s_waitcnt vmcnt({(3 - t) * 6}) lgkmcnt(0)")
+    else:
+        e(f"  s_waitcnt vmcnt({(3 - t) * 6})")
     e(f"  v_mov_b32 v{acc}, 0")
     for n in range(2):
         va, vb, vh = (24 + 6 * t + 3 * n + k for k in range(3))

@@ -442,20 +442,22 @@ cm_work:
     pause
     jmp     .b1
 .h:
-    cmp     r15d, [cm_nk]
+    mov     ebp, r15d
+.h_loop:
+    cmp     ebp, [cm_nk]
     jae     .h_done
-    mov     r12, r15
+    mov     r12, rbp
     shl     r12, 12
     lea     rax, [cm_G]
-    add     r12, rax                        ; G[tid] (gate at +0 -> h in-place, up at +2048)
+    add     r12, rax                        ; G[slot] (gate at +0 -> h in-place, up at +2048)
     mov     rdi, r12
     lea     rsi, [r12 + 2048]
     mov     edx, 512
     call    silu_mul_avx2
-    mov     rax, r15
+    mov     rax, rbp
     shl     rax, 6
     lea     r14, [cm_hsum]
-    add     r14, rax                        ; cm_hsum[tid]
+    add     r14, rax                        ; cm_hsum[slot]
     xor     ecx, ecx
 .hs:
     mov     rax, rcx
@@ -472,6 +474,8 @@ cm_work:
     inc     ecx
     cmp     ecx, 16
     jb      .hs
+    add     ebp, CM_T
+    jmp     .h_loop
 .h_done:
     lock inc dword [cm_bar2]
 .b2:

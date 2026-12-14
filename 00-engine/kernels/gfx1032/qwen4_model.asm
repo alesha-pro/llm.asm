@@ -46,6 +46,7 @@ global gpu_model_init, gpu_forward, gpu_prefill_batch, gpu_dma_copy, gpu_reset_s
 %define Q_HCD           8192
 %define Q_NL            40
 %define Q_NE            256
+%define Q_VOCAB         248320
 %define Q_DINJ          260             ; hc down (256) | inject (4)
 %define Q_PLE_LAYER     1
 %define GU_BLK          1130496         ; IQ4_XS 1024 x 2048, repacked
@@ -773,6 +774,7 @@ q4_index:
     push    r13
     push    r14
     push    r15
+    sub     rsp, 8                          ; [rsp] = this shard's general.alignment kv ptr
     mov     r12, rdi
     mov     r15, rsi
     mov     ebp, edx
@@ -790,6 +792,7 @@ q4_index:
     ja      .bad
     mov     r14, [r12 + 16]                 ; key/values
     lea     rbx, [r12 + 24]
+    mov     qword [rsp], 0
     mov     qword [q4_align], 32
 .kv:
     test    r14, r14
@@ -805,17 +808,19 @@ q4_index:
     mov     rcx, rax
     lea     rsi, [rbx + 8]
     lea     rbx, [rbx + rcx + 8]
-    mov     eax, -1
-    test    ebp, ebp
-    jz      .nomatch
     call    q4_keymatch
-.nomatch:
     mov     edi, [rbx]
     add     rbx, 4
     cmp     eax, -1
     je      .skipv
-    lea     rdx, [q4_kv]
     lea     rcx, [rbx - 4]
+    cmp     eax, K_ALIGN
+    jne     .rec_kv
+    mov     [rsp], rcx
+.rec_kv:
+    test    ebp, ebp
+    jz      .skipv
+    lea     rdx, [q4_kv]
     mov     [rdx + rax * 8], rcx
 .skipv:
     call    q4_skip
@@ -900,9 +905,7 @@ q4_index:
     dec     rdx
     jmp     .t
 .layout:
-    test    ebp, ebp
-    jz      .al
-    mov     rax, [q4_kv + K_ALIGN * 8]
+    mov     rax, [rsp]
     test    rax, rax
     jz      .al
     cmp     dword [rax], 4                  ; u32, a power of two up to 64 KiB
@@ -949,6 +952,7 @@ q4_index:
 .done:
     mov     rax, r13
 .ret:
+    add     rsp, 8
     pop     r15
     pop     r14
     pop     r13
@@ -1183,7 +1187,24 @@ vbytes:
     mov     edi, 5
     syscall
 
-; q8_bytes(rsi = N, rdx = K) -> rax = Q8_0-SoA bytes;  kq bytes via the type
+; q4_chk_kq(rdi = entry): require a type kq_dequant_row / upload_mat implements
+q4_chk_kq:
+    mov     eax, [rdi + te.type]
+    cmp     eax, GGML_Q8_0
+    je      .ok
+    cmp     eax, GGML_Q4_K
+    je      .ok
+    cmp     eax, GGML_Q5_K
+    je      .ok
+    cmp     eax, GGML_Q6_K
+    je      .ok
+    cmp     eax, GGML_IQ4_XS
+    je      .ok
+    jmp     q4_badt
+.ok:
+    ret
+
+; q8_bytes(rsi = N, rdx = K) -> rax = Q8_0-SoA bytes;  kq bytes via the type, or -1
 q4_matbytes:                                ; edi = type, rsi = N, rdx = K
     mov     rax, rsi
     imul    rax, rdx
@@ -1193,6 +1214,7 @@ q4_matbytes:                                ; edi = type, rsi = N, rdx = K
     je      .q5
     cmp     edi, GGML_Q6_K
     je      .q6
+    mov     rax, -1
     ret
 .q8:
     mov     rcx, rax
@@ -1218,6 +1240,8 @@ up_q:
     mov     rsi, [rbx + te.dims + 8]
     mov     rdx, [rbx + te.dims]
     call    q4_matbytes
+    test    rax, rax
+    js      .fail
     mov     rdi, rax
     add     rdi, 1024
     mov     esi, KA_VRAM
@@ -1370,6 +1394,8 @@ up_cat:
     mov     r14, rdx
     mov     rbx, rcx
     mov     rdi, rbx
+    call    q4_chk_kq
+    mov     rdi, rbx
     xor     esi, esi
     mov     rdx, [rbx + te.dims + 8]
     lea     rcx, [q4_gt]
@@ -1398,6 +1424,8 @@ cvt_f32:
     je      .f32
     cmp     eax, GGML_F16
     je      .f16
+    cmp     eax, GGML_BF16
+    jne     q4_badt
 .bf16:
     test    rdx, rdx
     jz      .ret
@@ -1486,6 +1514,8 @@ up_f32_as_f16:
     push    r15
     mov     r12, rdi
     mov     rbx, rsi                        ; te* (for q4_badt on error)
+    cmp     dword [rbx + te.type], GGML_F32
+    jne     .fail
     mov     r13, rdx
     xor     r14d, r14d
 .chunk:
@@ -1636,6 +1666,7 @@ new_f16:
     push    r14
     push    r15
     mov     rbx, rdi
+    call    q4_chk_kq
     mov     rbp, [rbx + te.dims]            ; cols
     mov     r12, [rbx + te.dims + 8]        ; rows
     mov     rdi, rbp
@@ -1676,6 +1707,8 @@ new_f16:
     call    kq_dequant_row
     pop     rdi
     pop     rcx
+    test    rax, rax
+    js      .fail
     xor     eax, eax
 .cv:
     vmovups ymm0, [q4_rowf + rax * 4]
@@ -2583,6 +2616,14 @@ gpu_model_init:
     lea     rsi, [n_tok]
     call    q4_t
     mov     [m_tok], rax
+    mov     rdi, rax
+    call    q4_chk_kq
+    mov     rcx, [rbx + CTX_VOCAB_SIZE]
+    test    rcx, rcx
+    mov     eax, -25
+    jle     .fail
+    cmp     rcx, Q_VOCAB
+    ja      .fail
 
     ; ---- PLE file: the second split next to the main one
     mov     rsi, [rsp + 160]
@@ -2994,6 +3035,11 @@ gpu_model_init:
     ; Gated DeltaNet
     LT      n_qkvz
     mov     ecx, [rax + te.type]
+    cmp     ecx, GGML_Q5_K
+    je      .gdn_mix_ok
+    cmp     ecx, GGML_Q8_0
+    jne     .badt
+.gdn_mix_ok:
     mov     [r13 + L_MIXTYPE], rcx
     mov     rdi, rax
     call    up_q
@@ -3251,8 +3297,9 @@ gpu_model_init:
 .nohc:
     call    free_vram
     xor     ecx, ecx
-    sub     rax, [m_reserve]
-    sub     rax, 64 << 20
+    mov     rdx, [m_reserve]
+    add     rdx, 64 << 20
+    sub     rax, rdx
     jbe     .expv
     xor     edx, edx
     mov     rcx, EXP_LAYER

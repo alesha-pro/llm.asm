@@ -151,7 +151,12 @@ load_text_file:
     push    r12
     push    r13
     sub     rsp, 160                    ; struct stat
-    call    sys_openat_ro
+    mov     rsi, rdi                    ; path
+    mov     rdi, AT_FDCWD
+    mov     edx, O_RDONLY | 0x800       ; O_NONBLOCK: do not block on FIFOs before S_IFREG check
+    xor     r10d, r10d
+    mov     eax, SYS_openat
+    syscall
     test    rax, rax
     js      .fail
     mov     rbx, rax
