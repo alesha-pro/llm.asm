@@ -125,6 +125,12 @@ jobs:
       - name: Build and binary-audit the S9 M3 engine EFI
         working-directory: 00-engine/baremetal
         run: make m3hw-audit
+      - name: Build and binary-audit the S9 M5 qwen35-moe engine EFI and blob
+        working-directory: 00-engine/baremetal
+        run: make m5hw-audit
+      - name: Boot M5 qwen35-moe simulator in QEMU/OVMF and verify VRAM QMDs + HTTP completion
+        working-directory: 00-engine/baremetal
+        run: make m5sim-test
       - name: Run GB202 engine HAL QEMU/OVMF test (ehsim)
         working-directory: 00-engine/baremetal
         run: make ehsim-test

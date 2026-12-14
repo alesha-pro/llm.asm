@@ -134,5 +134,17 @@ class HttpSecurity(unittest.TestCase):
         _, reply = self.exchange(request(CHAT, HOST, AUTH, CT, field, body=MESSAGES), 200, "model")
         self.assertEqual(json.loads(reply)["model"], "bmnet-snp-mock")
 
+    def test_nonstream_buffer_exhaustion_sets_length_and_stops(self):
+        field = b"Content-Length: " + str(len(MESSAGES)).encode()
+        _, reply = self.exchange(request(CHAT, HOST, AUTH, CT, field, body=MESSAGES), 200, "buf")
+        # Strictly decode as UTF-8: trailing split 0xE2 lead byte must have been trimmed cleanly.
+        data = json.loads(reply.decode("utf-8"))
+        content = data["choices"][0]["message"]["content"]
+        self.assertEqual(data["choices"][0]["finish_reason"], "length")
+        self.assertEqual(len(content.encode("utf-8")), 32766)
+        self.assertTrue(content.endswith("abcdab"))
+        self.assertEqual(data["usage"]["completion_tokens"], 8192)
+
+
 if __name__ == "__main__":
     unittest.main()

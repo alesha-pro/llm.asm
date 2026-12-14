@@ -362,6 +362,14 @@ Each optimization group carries a compile-time bisect flag in `p20_flags.inc` (`
 
 - **Blackwell QMD v5 Hardware PDL (`bake_dec_pdl`, `S_PREEXIT` `0x782d` / `S_ACQBULK` `0x782e`, `-DNO_D8_PDL` opts out):** overlaps tail execution of parent QMD `i` with independent weight/norm/state pre-loads in whitelisted child QMD `i+1` via CWD latch arrive/wait + shader/tex acquire invalidation. **Last-node and aborted-chain behavior:** `bake_dec_pdl` iterates only `i = 0 .. dec_tot_cnt - 3` (child `<= dec_tot_cnt - 2`) and skips both `dec_fwd_cnt - 1` (as parent) and `dec_fwd_cnt - 2` (so `dec_fwd_cnt - 1` is never a PDL child whose latch wait bits could be wiped on relink), and keeps the per-token re-synced tail QMD (`dec_tot_cnt - 1`) completely outside PDL. `CWD_MEMBAR_TYPE = L1_MEMBAR` (`0x00030000`) is required on PDL parents so L1 stores drain to L2 before `ARRIVE_AT_LATCH` releases the child's `ACQBULK` (verified on RTX 5090 `Qwen3.5-35B-A3B-Q4_K_M`: `481.2 -> 513.9 tok/s` tg128 with exact greedy parity vs `-DNO_D8_PDL`, whereas dropping `L1_MEMBAR` to `L1_NONE` causes greedy divergence) and no trailing child is left waiting on a latch. On early kernel exit without reaching `S_PREEXIT`, Blackwell hardware still signals the parent's CWD latch automatically at full grid completion (`PRE_EXIT_AT_LAST_CTA_LAUNCH`); on a channel fault/abort, RM tears down the compute channel with no persistent cross-launch latch state.
 
+
+### Bare-Metal Zero-OS UEFI M5 (`baremetal/m5/`, `make -C baremetal m5hw`)
+
+Cold-booting `bmb-m5hw` directly from UEFI on the RTX 5090 (no Linux, no Windows) fetches `Qwen3.5-35B-A3B-Q4_K_M` (22.02 GB) over LAN via UEFI SNP/iPXE, boots GSP-RM 610.43.02 through the FSP chain of trust, enables `PERF_BOOST_2X` P0 clocks, DMA-uploads weights into VRAM in `1,625 ms`, runs the SM120 `qwen35-moe` engine with VRAM-resident QMDs, `CWD_MEMBAR_TYPE=L1_NONE`, and Blackwell QMD v5 hardware PDL (`m5_bake_dec_pdl` in `bake_decode_pool`), serves OpenAI `/v1/chat/completions` on `:8080`, and cleanly unloads/halts GSP (`code 360`):
+
+- **Throughput (RTX 5090, Zero-OS UEFI):** `pp512 = 20,371.73 tok/s` (`+0.07%` vs Linux SM120 peak), `tg64 = 519.98 tok/s`, `tg128 = 514.04 tok/s` (`-0.45%` vs Linux `516.38`), LAN non-stream `535.6 tok/s`, LAN SSE `532.8 tok/s` (`tests/m3_check.py` PASS).
+- **Parity & Safety:** 32/32 bit-identical greedy tokens vs Linux SM120, `bmb_audit.py 9 --fw 610 --engine --blob` 0 failures, QEMU `m5sim` 6,663/6,663 VRAM QMDs / 0 sim errors, clean GSP unload (`MAILBOX0 80000000`, `CPUCTL 00000410`, `WPR2_HI 0/0`, `BUS_MASTER off`, `PCI cmd 0002`, 0 GPU faults, 0 Xids).
+
 ---
 
 ## 7. Remaining Work

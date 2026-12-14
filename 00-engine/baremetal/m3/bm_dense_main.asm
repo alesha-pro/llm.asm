@@ -413,9 +413,9 @@ bm_dense_generate:
     jae .length
     mov edi,r15d
     call tok_write_stdout
-    inc qword [r14+HSTAT_COMP_TOKS]
     cmp qword [rel sink_stop],0
     jne .abort
+    inc qword [r14+HSTAT_COMP_TOKS]
     cmp [r14+HSTAT_COMP_TOKS],rbp
     jae .length
     mov edi,r15d

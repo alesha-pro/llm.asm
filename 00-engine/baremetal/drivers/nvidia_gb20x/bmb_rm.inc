@@ -179,6 +179,9 @@ m1_rm:
     jz .fail
 %if BMB_STEP >= 9
     call m2_run                                 ; its result is m2_ok; the free below follows either way
+%ifdef BMB_ENGINE
+    call bm_engine_run                          ; M3 (gb20x_m3_bmb.inc) when m2_ok
+%endif
 %endif
 
     mov byte [m_step],9
@@ -201,6 +204,9 @@ m1_rm:
 .out:
 %if BMB_STEP >= 9
     call m2_release                             ; arena back once the client is gone
+%ifdef BMB_ENGINE
+    call bm_engine_end                          ; HAL pool likewise, then the network stops
+%endif
 %endif
     pop r13
     pop r12

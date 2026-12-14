@@ -60,7 +60,7 @@ test-prefill-ref:
 	python3 tests/sim_moe_hmma_sm120.py
 
 .PHONY: test-pdl
-$(BUILD)/libpdl_test.so: tests/native_pdl_test.asm host_pdl.inc | $(BUILD)
+$(BUILD)/libpdl_test.so: tests/native_pdl_test.asm host_pdl.inc pdl_whitelist.inc | $(BUILD)
 	nasm -Werror -f elf64 -I./ $< -o $(BUILD)/native_pdl_test.o
 	ld -shared -Bsymbolic -z noexecstack -o $@ $(BUILD)/native_pdl_test.o
 

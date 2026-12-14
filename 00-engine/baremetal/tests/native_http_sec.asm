@@ -22,6 +22,8 @@ _start:
     je test_entropy
     cmp byte [rsi],'m'
     je .with_model
+    cmp byte [rsi],'b'
+    je .with_overflow
     jmp .slot
 .with_model:
     lea rdi,[fixture_model]
@@ -32,9 +34,18 @@ _start:
     lea rdi,[http_token]
     mov ecx,32
     rep movsb
+.with_overflow:
+    lea rsi,[fixture_token]
+    lea rdi,[http_token]
+    mov ecx,32
+    rep movsb
+    lea rdi,[fixture_generate_overflow]
+    call http_register_engine
+    jmp .slot_conn
 .slot:
     lea rdi,[fixture_generate]
     call http_register_engine
+.slot_conn:
     lea rbx,[net_tcp_conns]
     mov byte [rbx+TCB_STATE],TCP_ESTABLISHED
     lea r12,[rx]
@@ -122,6 +133,61 @@ test_entropy:
 fixture_generate:
     mov eax,1
     ret
+
+; Emits 8191 four-byte tokens (32764 B), then a 5-byte token that exceeds HTTP_GEN_BUF_CAP (32768 B).
+; Verifies http_buf_token_cb returns 0 on overflow and http_handle_chat emits finish_reason="length".
+fixture_generate_overflow:
+    push rbx
+    push r12
+    push r13
+    push r14
+    mov r12,rdi                         ; req
+    mov r14,rsi                         ; stats
+    mov qword [r14+HSTAT_PROMPT_TOKS],1
+    mov qword [r14+HSTAT_COMP_TOKS],0
+    mov qword [r14+HSTAT_TPS10],0
+    mov qword [r14+HSTAT_FINISH],0
+    mov ebx,8191
+.ov_lp:
+    lea rdi,[fixture_tok4]
+    mov esi,4
+    mov rdx,[r12+HREQ_CB_CTX]
+    call [r12+HREQ_STREAM_CB]
+    test eax,eax
+    jz .ov_stop
+    inc qword [r14+HSTAT_COMP_TOKS]
+    dec ebx
+    jnz .ov_lp
+    ; Append 3 bytes ('ab' + 0xE2, lone lead byte of U+20AC) -> len=32767 (fits!)
+    lea rdi,[fixture_tok_split]
+    mov esi,3
+    mov rdx,[r12+HREQ_CB_CTX]
+    call [r12+HREQ_STREAM_CB]
+    test eax,eax
+    jz .ov_stop
+    inc qword [r14+HSTAT_COMP_TOKS]
+    ; Next 3-byte continuation piece (0x82 0xAC '.') overflows 32768 -> must return 0,
+    ; NOT be counted, and trim the incomplete trailing 0xE2 so output is valid UTF-8 (len=32766).
+    lea rdi,[fixture_tok_cont]
+    mov esi,3
+    mov rdx,[r12+HREQ_CB_CTX]
+    call [r12+HREQ_STREAM_CB]
+    test eax,eax
+    jz .ov_stop
+    inc qword [r14+HSTAT_COMP_TOKS]
+.ov_stop:
+    xor eax,eax
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+section .rodata
+fixture_tok4:      db 'abcd'
+fixture_tok_split: db 'ab', 0xe2
+fixture_tok_cont:  db 0x82, 0xac, '.'
+section .text
 
 tcp_send:
     mov eax,1

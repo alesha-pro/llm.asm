@@ -1153,22 +1153,77 @@ http_buf_token_cb:
     mov eax,[http_gen_len]
     mov ecx,HTTP_GEN_BUF_CAP
     sub ecx,eax
-    jbe .poll
-    cmp esi,ecx
-    cmova esi,ecx
+    jb .full
+    cmp esi,ecx                         ; require whole token piece to fit (no silent drop or UTF-8 split)
+    ja .full
     mov ecx,esi
     mov rsi,rdi
     lea rdi,[http_gen_buf]
     add rdi,rax
     add [http_gen_len],ecx
     rep movsb
-.poll:
     call net_poll_rx_only
     cmp byte [rbx+TCB_STATE],TCP_CLOSED
     je .abort
     mov eax,1
     pop rbx
     ret
+.full:
+    ; Trim any incomplete trailing UTF-8 codepoint left by an earlier BPE piece
+    ; so non-streaming JSON output always ends on a valid UTF-8 boundary.
+    mov ecx,[http_gen_len]
+    test ecx,ecx
+    jz .mark_trunc
+    lea rdi,[http_gen_buf]
+    mov eax,ecx
+    dec eax                             ; scan index from last byte backwards
+    xor edx,edx                         ; continuation bytes seen (max 3)
+.utf8_back:
+    movzx esi,byte [rdi+rax]
+    test sil,0x80
+    jz .mark_trunc                      ; ASCII byte -> already complete
+    mov r8d,esi
+    and r8d,0xc0
+    cmp r8d,0x80
+    jne .utf8_lead
+    inc edx
+    cmp edx,3
+    ja .utf8_trim                       ; >3 continuations without lead -> trim
+    test eax,eax
+    jz .utf8_trim                       ; leading continuation at index 0 -> trim
+    dec eax
+    jmp .utf8_back
+.utf8_lead:
+    ; Lead byte at [rdi+rax] with (edx + 1) bytes present in buffer.
+    mov r8d,esi
+    and r8d,0xe0
+    cmp r8d,0xc0
+    je .need2
+    mov r8d,esi
+    and r8d,0xf0
+    cmp r8d,0xe0
+    je .need3
+    mov r8d,esi
+    and r8d,0xf8
+    cmp r8d,0xf0
+    je .need4
+    jmp .utf8_trim                      ; invalid lead >= 0xF8
+.need2:
+    mov r9d,2
+    jmp .utf8_cmp
+.need3:
+    mov r9d,3
+    jmp .utf8_cmp
+.need4:
+    mov r9d,4
+.utf8_cmp:
+    inc edx                             ; have = continuations + lead
+    cmp edx,r9d
+    jae .mark_trunc                     ; complete codepoint
+.utf8_trim:
+    mov [http_gen_len],eax              ; drop incomplete trailing sequence
+.mark_trunc:
+    mov dword [http_gen_trunc],1
 .abort:
     xor eax,eax
     pop rbx
@@ -1340,12 +1395,17 @@ http_handle_chat:
 
 .do_nonstream:
     ; === NON-STREAMING JSON MODE ("stream": false) ===
+    mov dword [http_gen_trunc],0
     lea rax,[http_buf_token_cb]
     mov [r12+HREQ_STREAM_CB],rax
 
     mov rdi,r12
     lea rsi,[http_gen_stats]
     call [http_gen_fn]
+    cmp dword [http_gen_trunc],0
+    je .ns_finish_ok
+    mov qword [http_gen_stats+HSTAT_FINISH],1
+.ns_finish_ok:
 
     ; Build OpenAI chat.completion JSON in http_resp_buf
     lea rdi,[http_resp_buf]

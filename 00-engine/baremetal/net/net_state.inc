@@ -46,7 +46,7 @@ http_req_stream:    resb 1
 resb 3
 http_utf8_len:      resd 1
 http_gen_len:       resd 1
-resd 1
+http_gen_trunc:     resd 1
 http_gen_req:       resq 8
 http_gen_stats:     resq 4
 net_fmt_buf:        resb 64

@@ -348,9 +348,13 @@ mock_generate:
     pop rbx
     ret
 .token:
-    inc qword [r15+HSTAT_COMP_TOKS]
     mov rdx,[rbx+HREQ_CB_CTX]
-    jmp [rbx+HREQ_STREAM_CB]
+    call [rbx+HREQ_STREAM_CB]
+    test eax,eax
+    jz .token_rej
+    inc qword [r15+HSTAT_COMP_TOKS]
+.token_rej:
+    ret
 
 
 ; ----------------------------------------------------------------------------
