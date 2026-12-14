@@ -1796,17 +1796,17 @@ emit_fast_gemv:
     mov r15,r8                      ; scale_va
     mov eax,[rbx+tensor.type]
     mov ecx,[rbx+tensor.k]
+%ifdef SASS_SM120
     ; MTP verify must pick the token that single-token decode picks, so it runs
     ; the int8-activation kernels too. They read one shared quantized vector
-    ; (imma_q), so emit them once per token.
+    ; (imma_q), so emit them once per token. SM120 only: SM86 has no paired
+    ; kernels and keeps the batched verify (not measured there).
     cmp byte [mtp_verify_snap],0
     je .dispatch
     cmp qword [batch],1
     je .dispatch
-%ifdef SASS_SM120
     call try_pair_gemv
     jc .done
-%endif
     cmp eax,14
     jne .verify_q8
     cmp byte [use_imma],0
@@ -1849,6 +1849,7 @@ emit_fast_gemv:
     pop qword [batch]
     jmp .done
 .dispatch:
+%endif
     cmp eax,8
     je .try_q8
     cmp eax,12
@@ -2438,8 +2439,10 @@ emit_fast_gemv:
     mov dword [grid_z],1
     cmp dword [rbx+tensor.n],256
     jb .q5_1w
+%ifdef SASS_SM120
     cmp byte [mtp_verify_snap],0    ; same kernel as single-token decode
     jne .q5_1w
+%endif
     mov edi,k_gemv_q5k_b4
     cmp qword [batch],4
     je .q5_bn_go
@@ -2558,8 +2561,10 @@ emit_fast_gemv:
     mov dword [grid_z],1
     cmp dword [rbx+tensor.n],256
     jb .q6_1w
+%ifdef SASS_SM120
     cmp byte [mtp_verify_snap],0    ; same kernel as single-token decode
     jne .q6_1w
+%endif
     mov edi,k_gemv_q6k_b4
     cmp qword [batch],4
     je .q6_bn_go
@@ -2687,8 +2692,10 @@ emit_fast_gemv:
 .try_bf16:
     cmp qword [batch],2
     jb .fallback
+%ifdef SASS_SM120
     cmp byte [mtp_verify_snap],0    ; same kernel as single-token decode
     jne .fallback
+%endif
     mov eax,[rbx+tensor.n]
     test eax,63
     jnz .fallback
@@ -3645,6 +3652,7 @@ emit_one_layer:
     mov byte [d4_conv_folded],0
     mov rax,[snorm]
     mov [decode_q_input],rax
+    mov dword [decode_q_len],0      ; length unknown: batch>1 quantizes again
     jmp .dn_sn_done
 %endif
     ; D5 Cut 4: each warp convolves one q/k channel pair, shared through SMEM; 44 registers.
@@ -3714,6 +3722,7 @@ emit_one_layer:
     ARG64_AT 0x30,[imma_sc]
     mov rax,[snorm]
     mov [decode_q_input],rax
+    mov dword [decode_q_len],0      ; length unknown: batch>1 quantizes again
 %ifndef NO_D4_DELTA_CONV4
     cmp byte [d4_conv_folded],0
     je .dn_sn_q8_plain
@@ -4071,6 +4080,7 @@ emit_one_layer:
     ARG64_AT 0x50,[imma_sc]
     mov rax,[snorm]
     mov [decode_q_input],rax
+    mov dword [decode_q_len],0      ; length unknown: batch>1 quantizes again
     OP_EX k_attn_merge_stripes_q8_1,[nhead],256,34,1024
     jmp .fa_wo
 .fa_merge_std:
@@ -4093,6 +4103,7 @@ emit_one_layer:
     ARG64_AT 0x48,[imma_sc]
     mov rax,[snorm]
     mov [decode_q_input],rax
+    mov dword [decode_q_len],0      ; length unknown: batch>1 quantizes again
     mov dword [grid_y],1
     mov dword [grid_z],1
     mov dword [k_block_x],128
@@ -4202,6 +4213,7 @@ emit_one_layer:
     mov qword [imma_input],0
     mov rax,[sx_norm]
     mov [decode_q_input],rax
+    mov dword [decode_q_len],0      ; length unknown: batch>1 quantizes again
     jmp .ffn_norm_done
 .q35_ffn_norm_d4_no:
 %endif
@@ -4219,6 +4231,7 @@ emit_one_layer:
     mov qword [imma_input],0
     mov rax,[sx_norm]
     mov [decode_q_input],rax
+    mov dword [decode_q_len],0      ; length unknown: batch>1 quantizes again
     jmp .ffn_norm_done
 .q35_ffn_norm_run:
 %endif
@@ -4371,11 +4384,15 @@ emit_one_layer:
     cmp qword [dim],2048
     jne .router_gemv
     cmp qword [batch],1
+%ifdef SASS_SM120
     je .router_b1
     cmp byte [mtp_verify_snap],0
     je .router_gemv
     jmp .router_single              ; MTP verify: the per-token router below
 .router_b1:
+%else
+    jne .router_gemv
+%endif
 %ifdef SASS_SM120
 %ifndef NO_D4_ROUTER_NORM_BF16
     ; D4 Cut 1: BF16 router, two rows per CTA (129 CTAs), with the top-8 rank folded in
@@ -4510,6 +4527,7 @@ emit_one_layer:
 .router_d3_f32:
 %endif
 %endif
+%ifdef SASS_SM120
 .router_single:
     ; MTP verify repeats the decode kernel, which handles one token.
     mov rbx,[batch]
@@ -4518,7 +4536,9 @@ emit_one_layer:
     mov dword [grid_z],1
     mov rsi,[experts]
     inc rsi
+%endif
     OP_EX k_router_gemv2048,rsi,256,40,1024
+%ifdef SASS_SM120
     mov eax,[dim]
     shl rax,2
     add [args+0x08],rax
@@ -4528,6 +4548,7 @@ emit_one_layer:
     add qword [args+0x30],4
     dec rbx
     jnz .router_next
+%endif
     jmp .moe_topk
 .router_gemv:
     OP_EX k_gemv_f32_4w,rsi,128,48,1024
@@ -5671,7 +5692,7 @@ emit_argmax_from:
 
 ; Build a reusable single-submit graph for the current attention geometry.
 build_decode_graph:
-    cmp qword [position],STRIPE_POSITION
+    cmp qword [position],DECODE_LONG_POSITION
     setae byte [dec_long]
     mov rax,[dec_pool]
     mov [target_pool],rax
@@ -5922,9 +5943,8 @@ emit_decode_quant:
     cmp rdi,[decode_q_input]
     jne .quantize
     ; The length matters only for the two-token MTP verify. The SM120 inline-Q8
-    ; writers set decode_q_input without a length: D2's run at batch 1 only, and
-    ; D8's head norm quantizes every batch row, so a stale length there only costs
-    ; a redundant quantize of the same FP32 rows.
+    ; writers (D2, D4, D8) set decode_q_input with length 0. D2's run at batch 1
+    ; only; at batch>1 a zero length re-quantizes the same FP32 rows.
     cmp qword [batch],1
     jbe .done
     cmp ecx,[decode_q_len]
