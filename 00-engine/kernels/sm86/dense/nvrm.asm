@@ -999,9 +999,13 @@ gpu_qmd_to_v5:
 %endif
 
 ; alloc_gpfifo_channel(edi = hObjError, rsi = gpfifo_off, rdx = userd_off) -> eax = hChannel (0 on fail)
-; Tries R610+ 376-byte NV_CHANNEL_ALLOC_PARAMS first; if RM rejects with
-; NV_ERR_INVALID_ARGUMENT (0x1f) or NV_ERR_INVALID_PARAM_STRUCT (0x20),
-; retries with R595 368-byte layout and caches GPU_CHAN_R595 = 1.
+; Tries R580/R595 368-byte NV_CHANNEL_ALLOC_PARAMS first (hUserdMemory@32, userdOffset@64).
+; Trying 368B first avoids a silent mis-detection on R580 (580.x), which lacks the R595+
+; Bug 3874640 check ("Client must allocate USERD"): on R580, passing the 376B R610 layout
+; leaves hUserdMemory[0]@32 == 0, which RM silently accepts as an internal USERD and returns
+; NV_OK, causing GPU submission to hang. On R610+ (376-byte layout), 368B leaves
+; hUserdMemory[0]@36 == 0 and RM rejects it with NV_ERR_INVALID_ARGUMENT (0x1f) /
+; NV_ERR_INVALID_PARAM_STRUCT (0x20), falling back to 376B and caching GPU_CHAN_R595 = 2.
 alloc_gpfifo_channel:
     push    rbx
     push    r12
@@ -1013,40 +1017,9 @@ alloc_gpfifo_channel:
     mov     r14, rdx
     lea     rbx, [rel g_gpu]
 
-    cmp     dword [rbx + GPU_CHAN_R595], 0
-    jne     .try_r595
+    cmp     dword [rbx + GPU_CHAN_R595], 2
+    je      .try_r610
 
-    lea     rdi, [rel g_tmp_params]
-    mov     rcx, NVCHAN_SIZE
-    call    zero_mem
-    lea     rdx, [rel g_tmp_params]
-    mov     [rdx + NVCHAN_HOBJ_ERR], r12d
-    mov     eax, [rbx + GPU_GPFIFO_HMEM]
-    mov     [rdx + NVCHAN_HOBJ_BUF], eax
-    mov     [rdx + NVCHAN_HUSERD_MEM], eax
-    mov     rax, [rbx + GPU_GPFIFO_VA]
-    add     rax, r13
-    mov     [rdx + NVCHAN_GPFIFO_OFF], rax
-    mov     dword [rdx + NVCHAN_GPFIFO_ENT], GPFIFO_NUM_ENTRIES
-    mov     eax, [rbx + GPU_HCTXSHARE]
-    mov     [rdx + NVCHAN_HCTXSHARE], eax
-    mov     [rdx + NVCHAN_USERD_OFF], r14
-
-    mov     edi, [rbx + GPU_HCHGRP]
-    mov     esi, AMPERE_CHANNEL_GPFIFO_A
-    mov     ecx, NVCHAN_SIZE
-    mov     r8d, [rbx + GPU_HROOT]
-    call    rm_alloc
-    test    eax, eax
-    jnz     .done
-
-    mov     ecx, [rbx + GPU_LAST_ERR]
-    cmp     ecx, NV_ERR_INVALID_ARGUMENT
-    je      .try_r595
-    cmp     ecx, NV_ERR_INVALID_PARAM_STRUCT
-    jne     .done
-
-.try_r595:
     lea     rdi, [rel g_tmp_params]
     mov     rcx, NVCHAN_R595_SIZE
     call    zero_mem
@@ -1069,8 +1042,44 @@ alloc_gpfifo_channel:
     mov     r8d, [rbx + GPU_HROOT]
     call    rm_alloc
     test    eax, eax
-    jz      .done
+    jz      .maybe_r610
     mov     dword [rbx + GPU_CHAN_R595], 1
+    jmp     .done
+
+.maybe_r610:
+    cmp     dword [rbx + GPU_CHAN_R595], 1
+    je      .done
+    mov     ecx, [rbx + GPU_LAST_ERR]
+    cmp     ecx, NV_ERR_INVALID_ARGUMENT
+    je      .try_r610
+    cmp     ecx, NV_ERR_INVALID_PARAM_STRUCT
+    jne     .done
+
+.try_r610:
+    lea     rdi, [rel g_tmp_params]
+    mov     rcx, NVCHAN_SIZE
+    call    zero_mem
+    lea     rdx, [rel g_tmp_params]
+    mov     [rdx + NVCHAN_HOBJ_ERR], r12d
+    mov     eax, [rbx + GPU_GPFIFO_HMEM]
+    mov     [rdx + NVCHAN_HOBJ_BUF], eax
+    mov     [rdx + NVCHAN_HUSERD_MEM], eax
+    mov     rax, [rbx + GPU_GPFIFO_VA]
+    add     rax, r13
+    mov     [rdx + NVCHAN_GPFIFO_OFF], rax
+    mov     dword [rdx + NVCHAN_GPFIFO_ENT], GPFIFO_NUM_ENTRIES
+    mov     eax, [rbx + GPU_HCTXSHARE]
+    mov     [rdx + NVCHAN_HCTXSHARE], eax
+    mov     [rdx + NVCHAN_USERD_OFF], r14
+
+    mov     edi, [rbx + GPU_HCHGRP]
+    mov     esi, AMPERE_CHANNEL_GPFIFO_A
+    mov     ecx, NVCHAN_SIZE
+    mov     r8d, [rbx + GPU_HROOT]
+    call    rm_alloc
+    test    eax, eax
+    jz      .done
+    mov     dword [rbx + GPU_CHAN_R595], 2
 
 .done:
     add     rsp, 8
