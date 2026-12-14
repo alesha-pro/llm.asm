@@ -77,3 +77,13 @@ $(BUILD)/libpdl_test.so: tests/native_pdl_test.asm host_pdl.inc pdl_whitelist.in
 
 test-pdl: $(BUILD)/libpdl_test.so tests/test_pdl_bake.py
 	python3 -B tests/test_pdl_bake.py $(BUILD)/libpdl_test.so
+
+# GPU checks (need a GPU, so not in CI). Build with the same SASS_DEFINES as the target, e.g.
+#   make SASS_DEFINES=-DSASS_SM120 test-mtp MODEL=qwen4.gguf PLE=qwen4-ple.gguf GPU=0
+# test-mtp checks MTP against --no-mtp on Qwen4; its parity fixes are SM120 only.
+GPU ?= 0
+.PHONY: test-mtp test-long-prefill
+test-mtp: $(BUILD)/qwen35
+	python3 tests/test_mtp.py $(BUILD)/qwen35 "$(MODEL)" "$(PLE)" --gpu $(GPU)
+test-long-prefill: $(BUILD)/qwen35
+	python3 tests/test_long_prefill.py $(BUILD)/qwen35 "$(MODEL)" --gpu $(GPU) $(if $(PLE),--ple-gguf "$(PLE)")
