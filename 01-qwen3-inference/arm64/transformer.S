@@ -346,6 +346,10 @@ model_check:
     ldr     x10, [x28, #HDR_FILE_SIZE]
     cmp     x10, x8
     b.hi    .mc_fail_trunc
+    /* Trailing file padding must not extend the declared model. */
+    cmp     x10, #128
+    b.lo    .mc_fail_range
+    mov     x8, x10
     /* Tied models reuse the embedding rows. Untied heads have the
      * same row stride and must name a separate aligned tensor. */
     ldr     x11, [x28, #HDR_OFF_LM_HEAD]
@@ -517,6 +521,8 @@ model_check:
     b.hi    .mc_fail_range
     /* tokenizer section header */
     ldr     x12, [x28, #HDR_OFF_TOKENIZER]
+    cmp     x12, #128
+    b.lo    .mc_fail_tokhdr
     cmp     x12, x8
     b.hi    .mc_fail_tokhdr
     sub     x13, x8, x12                        /* room for the tokenizer section */
@@ -525,6 +531,8 @@ model_check:
     add     x14, x28, x12                        /* tok_base */
     /* b2t table lies inside the section */
     ldr     x15, [x14, #TOKH_OFF_B2T]
+    cmp     x15, #TOK_HEADER_BYTES
+    b.lo    .mc_fail_tok
     cmp     x15, x13
     b.hi    .mc_fail_tok
     sub     x16, x13, x15
@@ -532,6 +540,8 @@ model_check:
     b.lt    .mc_fail_tok
     /* merge table lies inside the section */
     ldr     x15, [x14, #TOKH_OFF_HT]
+    cmp     x15, #TOK_HEADER_BYTES
+    b.lo    .mc_fail_tok
     cmp     x15, x13
     b.hi    .mc_fail_tok
     sub     x16, x13, x15
@@ -540,6 +550,8 @@ model_check:
     b.lt    .mc_fail_tok
     /* offsets table (vocab+1 entries) lies inside the section */
     ldr     x15, [x14, #TOKH_OFF_OFFSETS]
+    cmp     x15, #TOK_HEADER_BYTES
+    b.lo    .mc_fail_tok
     cmp     x15, x13
     b.hi    .mc_fail_tok
     sub     x16, x13, x15
@@ -551,6 +563,8 @@ model_check:
     add     x7, x14, x15                        /* tok_offsets abs */
     /* bytes section pointer (checked only against the section) */
     ldr     x12, [x14, #TOKH_OFF_BYTES]
+    cmp     x12, #TOK_HEADER_BYTES
+    b.lo    .mc_fail_tok
     cmp     x12, x13
     b.hi    .mc_fail_tok
     sub     x15, x13, x12                         /* room for tok_bytes */
