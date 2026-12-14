@@ -1359,6 +1359,7 @@ mtp_run_block40:
     mov rdi,[token_ids_va]
     mov rsi,r13
     mov ecx,r14d
+%ifdef SASS_SM120
     movzx eax,byte [mtp_pad_last]
     sub ecx,eax
     rep movsd
@@ -1367,6 +1368,9 @@ mtp_run_block40:
     mov eax,[rsi-4]                 ; any valid token: repeat the previous one
     stosd
 .tokens_staged:
+%else
+    rep movsd
+%endif
     mov [position],r15
     mov [batch],r14
     mov rdx,[state_va]
@@ -1597,10 +1601,12 @@ mtp_after_forward:
     pop rdx
     add [mtp_pos],rdx
     add ebx,edx
+%ifdef SASS_SM120
     cmp byte [mtp_pad_last],0
     je .af_lp
     dec qword [mtp_pos]             ; the placeholder pair does not count
     mov byte [mtp_pad_last],0
+%endif
     jmp .af_lp
 
 .af_fin:
@@ -1748,6 +1754,9 @@ build_mtp_verify_graph:
     mov byte [mtp_verify_snap],1
     mov rdi,[token_ids_va]
     call emit_forward_layers
+%ifndef SASS_SM120
+    mov byte [mtp_verify_snap],0
+%endif
     mov rdi,[s_mtp_R_snap]
     mov rsi,[sR]
     mov edx,[hc_dim]
@@ -1768,7 +1777,9 @@ build_mtp_verify_graph:
     xor r8d,r8d
     xor r9d,r9d
     call emit_fast_gemv
-    mov byte [mtp_verify_snap],0
+%ifdef SASS_SM120
+    mov byte [mtp_verify_snap],0    ; after the head GEMV: it takes the verify path too
+%endif
     xor ebx,ebx
 .bmg_am:
     mov rsi,[vocab]
@@ -1910,6 +1921,7 @@ mtp_decode_step_and_head:
     add rax,MTP_K+2
     cmp rax,[max_seq]
     ja .mtp_single_fb
+%ifdef SASS_SM120
     ; One verify batch cannot mix the two attention kernels.
     mov rax,[position]
     cmp rax,STRIPE_POSITION
@@ -1918,6 +1930,7 @@ mtp_decode_step_and_head:
     cmp rax,STRIPE_POSITION
     jae .mtp_single_fb
 .mtp_round:
+%endif
 
     push rbx
     push rbp

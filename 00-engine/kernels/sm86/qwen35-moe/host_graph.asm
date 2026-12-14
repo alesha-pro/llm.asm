@@ -5941,15 +5941,19 @@ quant_multi_input:
 emit_decode_quant:
     ; RDI is the FP32 input and ECX is the number of elements.
     cmp rdi,[decode_q_input]
+%ifdef SASS_SM120
     jne .quantize
-    ; The length matters only for the two-token MTP verify. The SM120 inline-Q8
-    ; writers (D2, D4, D8) set decode_q_input with length 0. D2's run at batch 1
-    ; only; at batch>1 a zero length re-quantizes the same FP32 rows.
+    ; The length matters only for the two-token MTP verify (try_pair_gemv). The
+    ; inline-Q8 writers (D2, D4, D8) set decode_q_input with length 0. D2's run at
+    ; batch 1 only; at batch>1 a zero length re-quantizes the same FP32 rows.
     cmp qword [batch],1
     jbe .done
     cmp ecx,[decode_q_len]
     jbe .done
 .quantize:
+%else
+    je .done
+%endif
     mov [decode_q_input],rdi
     mov [decode_q_len],ecx
     ARG64_AT 0x00,[imma_q]
