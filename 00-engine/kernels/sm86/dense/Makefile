@@ -26,7 +26,7 @@ OBJS := \
 	$(BUILD)/pretok.o \
 	$(BUILD)/math.o
 
-.PHONY: all clean test-hello test-gguf-cpu test-sampling test-audit test-f16-sse2 test-sse2-parity test-sse2-westmere verify-sse2 test-prefill-repeat test-fusion test-splitk FORCE
+.PHONY: all clean test-hello test-gguf-cpu test-sampling test-prompt-file test-audit test-f16-sse2 test-sse2-parity test-sse2-westmere verify-sse2 test-prefill-repeat test-fusion test-splitk FORCE
 
 all: $(BUILD)/asm-llm-gpu
 
@@ -59,7 +59,7 @@ $(BUILD)/tokenizer_gguf.o: tokenizer_gguf.asm pretokenizer.inc unicode_categorie
 $(BUILD)/gpu_model.o: gpu_model.asm $(BUILD)/sass.flags $(BUILD)/isa.flags gguf_consts.inc nvrm_consts.inc $(SHARED)/constants.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
-$(BUILD)/main.o: main.asm $(BUILD)/sass.flags $(BUILD)/isa.flags chat_io.inc $(SHARED)/constants.inc | $(BUILD)
+$(BUILD)/main.o: main.asm $(BUILD)/sass.flags $(BUILD)/isa.flags prompt_file.inc chat_io.inc $(SHARED)/constants.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
 $(BUILD)/syscalls.o: $(SHARED)/syscalls.asm $(SHARED)/constants.inc $(BUILD)/isa.flags | $(BUILD)
@@ -90,6 +90,13 @@ test-gguf-cpu: $(BUILD)/test_gguf_loader
 test-sampling: $(BUILD)/sampling.o $(BUILD)/math.o $(BUILD)/syscalls.o
 	$(LD) -shared -Bsymbolic -z noexecstack -o $(BUILD)/test-sampling.so $^
 	python3 test_sampling.py $(BUILD)/test-sampling.so
+
+$(BUILD)/test_prompt_file.o: test_prompt_file.asm prompt_file.inc $(SHARED)/constants.inc $(BUILD)/isa.flags | $(BUILD)
+	$(NASM) $(NASMFLAGS) -o $@ $<
+
+test-prompt-file: $(BUILD)/test_prompt_file.o $(BUILD)/syscalls.o $(BUILD)/asm-llm-gpu
+	$(LD) -shared -Bsymbolic -z noexecstack -o $(BUILD)/test-prompt-file.so $(BUILD)/test_prompt_file.o $(BUILD)/syscalls.o
+	python3 test_prompt_file.py $(BUILD)/test-prompt-file.so $(BUILD)/asm-llm-gpu
 
 test-audit:
 	python3 test_audit_sass.py

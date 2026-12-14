@@ -73,7 +73,7 @@ clean:
 $(BUILD)/gpu_model.o: gpu_model.asm kfd_consts.inc rdna2.inc $(KERNELS) | $(BUILD)
 	$(NASM) $(ENGFLAGS) -o $@ $<
 
-$(BUILD)/main.o: $(DENSE)/main.asm | $(BUILD)
+$(BUILD)/main.o: $(DENSE)/main.asm $(DENSE)/prompt_file.inc | $(BUILD)
 	$(NASM) $(ENGFLAGS) -DRDNA2 -o $@ $<
 
 $(BUILD)/kquant_host.o: kquant_host.asm | $(BUILD)

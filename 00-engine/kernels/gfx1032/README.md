@@ -14,6 +14,7 @@ make bench-bw   # GPU read bandwidth: VRAM vs GTT vs USERPTR
 make verify-isa # hand-assembled bytes == llvm-mc -mcpu=gfx1032
 
 build/asm-llm-rdna2 -m Qwen3-0.6B-Q8_0.gguf -p "The capital of France is" -n 32
+build/asm-llm-rdna2 -m Qwen3-0.6B-Q8_0.gguf -f prompt.txt -n 32
 build/asm-llm-rdna2 -m Qwen3-8B-Q4_K_M.gguf --chat           # fits in VRAM
 ```
 

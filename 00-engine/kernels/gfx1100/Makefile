@@ -83,7 +83,7 @@ clean:
 $(BUILD)/gpu_model.o: $(GFX1032)/gpu_model.asm $(GFX1032)/kfd_consts.inc rdna3.inc $(KERNELS) | $(BUILD)
 	$(NASM) $(ENGFLAGS) -I$(GFX1032)/ -DGFX1100 -o $@ $<
 
-$(BUILD)/main.o: $(DENSE)/main.asm | $(BUILD)
+$(BUILD)/main.o: $(DENSE)/main.asm $(DENSE)/prompt_file.inc | $(BUILD)
 	$(NASM) $(ENGFLAGS) -DRDNA2 -DGFX1100 -o $@ $<
 
 $(BUILD)/kquant_host.o: $(GFX1032)/kquant_host.asm | $(BUILD)
