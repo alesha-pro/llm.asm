@@ -368,19 +368,19 @@ Each optimization group carries a compile-time bisect flag in `p20_flags.inc` (`
   - Decode attention from position 512 with eight query heads per KV head: `k_flash256_decode` takes one CTA per KV head and key stripe, so each key is read once instead of eight times (Qwen4 and Qwen3.5-35B). Stripes are fixed 64-key groups, so a query gives the same bits alone or next to another.
   - `k_moe_gate_up_swiglu_iq4xs_pairs` decodes IQ4_XS gate/up eight weights at a time; the hyper-connection down and inject GEMVs take four warps per row.
 
-  `--bench` median of three interleaved rounds, and decode after a long prompt (median of three; decode is the difference of two wall times, so those rows vary by about 5% between sessions), against `origin/main` with the default `P21_IMMA_MULTI` (`main`) and with it off (`main -P21`); Qwen4 with `--ple-gguf`:
+  `--bench` median of three interleaved rounds, and decode after a long prompt (median of three; decode is the difference of two wall times, so those rows vary by up to 10% between runs), against `origin/main` with the default `P21_IMMA_MULTI` (`main`, before the #316 fix) and with it off (`main -P21`); `this` includes the #316 fix; Qwen4 with `--ple-gguf`:
 
   | Case | `main` | `main -P21` | this |
   |---|---|---|---|
-  | Qwen4-35B-A3B UD-IQ4_XS pp512 / tg128, no MTP | 4,599 / 137.0 | 4,589 / 137.0 | 4,543 / 162.1 |
-  | Qwen4 pp512 / tg128, MTP | 4,209 / 83.2 | 4,192 / 83.1 | 4,415 / 103.9 |
-  | Qwen4 32K prompt, prefill s / decode tok/s, no MTP | wrong output | 13.9 / 83.9 | 14.0 / 146.7 |
-  | Qwen4 32K, MTP | segfault | 15.6 / 102.3 | 14.6 / 168.6 |
-  | Qwen4 60K, no MTP | wrong output | 28.9 / 62.7 | 28.9 / 121.0 |
-  | Qwen4 60K, MTP | segfault | 33.8 / 86.5 | 30.6 / 180.0 |
-  | Qwen3.5-35B-A3B Q4_K_M pp512 / tg128 | 8,323 / 245.9 | 8,100 / 245.8 | 8,106 / 246.1 |
-  | Qwen3.5-35B 32K (`--max-seq 40000`), prefill s / decode tok/s | 10.9 / 116.3 | | 11.0 / 206.2 |
-  | Qwen3.5-0.8B Q8_0 pp512 / tg128 | 57,479 / 792.1 | 53,490 / 791.5 | 53,200 / 791.8 |
+  | Qwen4-35B-A3B UD-IQ4_XS pp512 / tg128, no MTP | 4,599 / 137.0 | 4,589 / 137.0 | 4,849 / 162.2 |
+  | Qwen4 pp512 / tg128, MTP | 4,209 / 83.2 | 4,192 / 83.1 | 4,611 / 104.0 |
+  | Qwen4 32K prompt, prefill s / decode tok/s, no MTP | wrong output | 13.9 / 83.9 | 14.0 / 138.6 |
+  | Qwen4 32K, MTP | segfault | 15.6 / 102.3 | 14.6 / 188.8 |
+  | Qwen4 60K, no MTP | wrong output | 28.9 / 62.7 | 28.9 / 127.1 |
+  | Qwen4 60K, MTP | segfault | 33.8 / 86.5 | 30.5 / 175.3 |
+  | Qwen3.5-35B-A3B Q4_K_M pp512 / tg128 | 8,323 / 245.9 | 8,100 / 245.8 | 8,443 / 245.5 |
+  | Qwen3.5-35B 32K (`--max-seq 40000`), prefill s / decode tok/s | 10.9 / 116.3 | | 11.4 / 200.0 |
+  | Qwen3.5-0.8B Q8_0 pp512 / tg128 | 57,479 / 792.1 | 53,490 / 791.5 | 54,954 / 789.7 |
 
   Qwen3.5-35B with `--max-seq 65536` fails VRAM allocation on `main` and here.
 
