@@ -192,6 +192,9 @@ greater than one. In single-session builds `/new` is an alias for `/clear`.
 | `/stats`, `/ctx` | Context usage, sampling settings, system prompt, and the last reply's prefill/decode speed (`/ctx`: context usage only) |
 | `/clock` | Print TSC MHz vs effective frequency from APERF/MPERF (`0` / `n/a` when APERF does not increment, e.g. QEMU TCG) |
 | `/turbo on`, `/turbo off` | Apply or park the performance policy (EIST/HWP or `PERF_CTL`). Turbo is on at boot. Bare `/turbo` prints the current clock. |
+| `/keymap` | Show the current local keyboard layout |
+| `/keymap fr` | Select French AZERTY |
+| `/keymap us` | Select US QWERTY (default) |
 | `/new` | Multi-session builds: allocate a fresh isolated session and switch to it. Single-session builds: same as `/clear` |
 | `/sessions` | List active sessions with their position and KV blocks, plus pool usage (multi-session builds only) |
 | `/use N` | Switch to active session `N` (multi-session builds only) |
@@ -238,6 +241,38 @@ The command list follows the build configuration:
 Completion uses the existing input buffer without dynamic
 allocation or additional history entries. Backspace and Up/Down
 history navigation continue to work after completion.
+
+### Local keyboard layouts
+
+The local keyboard defaults to US QWERTY at boot.
+Use `/keymap fr` to select French AZERTY,
+`/keymap us` to restore US QWERTY, or
+`/keymap` to display the current layout.
+
+The traditional French AZERTY layout supports:
+
+- Lowercase and uppercase letters, digits and punctuation.
+- Accented characters and AltGr symbols, including the euro sign.
+- Circumflex and diaeresis dead-key composition.
+- UTF-8-aware backspace and line history navigation.
+
+Pending dead keys are cancelled by Backspace, Tab,
+Enter and Up/Down history navigation.
+Serial BS and DEL also cancel a pending dead key
+without deleting an existing character.
+
+The layout applies to the local keyboard scancode path,
+including USB keyboards using the USB-to-PS/2 driver.
+COM1 serial input remains raw UTF-8 and is not remapped.
+Keyboard layout verification has been performed under QEMU/KVM;
+physical PS/2 and USB keyboards have not yet been tested.
+
+The layout is shared by all chat sessions and resets
+to US QWERTY at boot.
+
+Display coverage depends on the console: the UEFI
+framebuffer supports additional Unicode glyphs, while
+VGA text mode is limited to its CP437 repertoire.
 
 ### Multiboot Kernel Cmdline Options
 
@@ -296,7 +331,7 @@ Phase 2 compiles the exact same `shared/math.asm`, `shared/matmul.asm`, `shared/
   - **COM1 Serial (`0x3F8`, 115200 8N1):** raw UTF-8 TX and RX.
   - **UEFI framebuffer console (`fbcon.asm`):** on UEFI boots, the 80x25 cells are kept in a shadow buffer and painted onto the GOP framebuffer passed by GRUB (Multiboot 1 video flag, 24/32 bpp). Only changed cells are repainted. The framebuffer font supports Latin-1 (U+00A0–U+00FF), the euro sign (U+20AC), OE ligatures (U+0152/U+0153), and capital Y with diaeresis (U+0178).
   - **80x25 Color VGA (`0xB8000`):** colored boot banner, hardware scrolling, batched CRTC cursor updates, and UTF-8 decoding with Latin-1-to-CP437 mapping and Cyrillic-to-ASCII transliteration while streaming raw UTF-8 to COM1.
-  - **PS/2 Keyboard (`0x60`/`0x64`):** scancode set 1 to ASCII (Shift, Backspace, Enter).
+  - **PS/2 Keyboard (`0x60`/`0x64`):** scancode set 1 to Unicode code points (US QWERTY and French AZERTY, Shift, AltGr, dead keys, Backspace, Enter and history arrows).
   - **PIT Channel 2 + RDTSC:** 20 ms hardware PIT calibration for accurate nanosecond boot/prefill/decode profiling.
   - **ACPI Poweroff:** QEMU/Bochs ACPI S5 ports (`0x604`, `0xB004`, `0x4004`) plus `isa-debug-exit` fallback.
 
@@ -439,6 +474,36 @@ The guest prefixes the JSON line with `LLM_STATUS `. Version 1 reports
 `context_used` from the live chat position, and `context_capacity` from the
 active model context. The probe strips the prefix. To run the integration
 test with synthetic weights, use `python3 scripts/test_os_status.py`.
+
+### Keyboard layout verification
+
+The keyboard regression test requires QEMU with KVM
+acceleration. It uses QMP to inject keyboard events
+and checks the exact UTF-8 serial echo.
+
+From the repository root:
+
+```bash
+make os FAST_Q8=1
+
+python3 scripts/verify_keyboard.py --kernel build/asm-llm-os.elf --model models/qwen3-0.6b-q8_0.asmbin --smp 4
+```
+
+The checks cover US and French layouts, Shift, AltGr,
+accented characters, dead-key composition and cancellation,
+UTF-8 backspace, input buffer boundaries, history recall,
+draft restoration, Tab completion and mixed serial/keyboard
+input, including dead-key cancellation via serial BS and DEL.
+
+The 120 keyboard checks have been verified on four
+kernel configurations:
+
+- Standard single-session kernel.
+- Single-session kernel with `KVM_IDLE=1`.
+- Combined `CHAT_SESSIONS=4 NET=1 TLOG=1` kernel.
+- Combined kernel with `KVM_IDLE=1`.
+
+All four configurations passed (480 checks in total).
 
 ### Unicode console verification
 

@@ -387,7 +387,7 @@ def run_session_test(cmd, timeout, single=False):
     t0 = time.time()
     if single:
         buf, (help_output, new_output), rc = run_repl(cmd, timeout, ["/help", "/new"])
-        expected = b"Interactive Bare-Metal Chat (/status, /tokens, /more, /clear, /new, /think, /nothink, /bench, /clock, /turbo, /halt, /reboot, /help)"
+        expected = b"Interactive Bare-Metal Chat (/status, /tokens, /more, /clear, /new, /think, /nothink, /bench, /clock, /turbo, /keymap, /halt, /reboot, /help)"
         if expected not in help_output:
             raise AssertionError(f"single-session help mismatch: {help_output!r}")
         if any(name in help_output for name in (b"/sessions", b"/use")):

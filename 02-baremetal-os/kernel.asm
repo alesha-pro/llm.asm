@@ -97,6 +97,7 @@ extern console_write_cstr
 extern console_readline
 global completion_commands
 global msg_repl_prompt
+extern ps2_keymap
 extern timer_init
 extern timer_ns
 extern qemu_shutdown
@@ -632,7 +633,7 @@ kernel_main:
     lea     rsi, [rel cmd_turbo]
     call    cmd_eq_or_args
     test    eax, eax
-    jz      .chk_help
+    jz      .chk_keymap
     mov     dil, VGA_ATTR_CYAN
     call    vga_set_color
     test    rdx, rdx
@@ -668,6 +669,53 @@ kernel_main:
     jmp     .repl_loop
 .turbo_status:
     call    cpu_pm_print_clock
+    jmp     .repl_loop
+
+; /keymap [us|fr] - select local keyboard layout
+.chk_keymap:
+    mov     rdi, r12
+    lea     rsi, [rel cmd_keymap]
+    call    str_eq
+    test    eax, eax
+    jnz     .keymap_status
+
+    mov     rdi, r12
+    lea     rsi, [rel cmd_keymap_fr]
+    call    str_eq
+    test    eax, eax
+    jnz     .keymap_fr
+
+    mov     rdi, r12
+    lea     rsi, [rel cmd_keymap_us]
+    call    str_eq
+    test    eax, eax
+    jnz     .keymap_us
+
+    mov     rdi, r12
+    lea     rsi, [rel cmd_keymap]
+    call    cmd_eq_or_args
+    test    eax, eax
+    jz      .chk_help
+
+    lea     rsi, [rel msg_keymap_usage]
+    jmp     .keymap_print
+
+.keymap_fr:
+    mov     byte [rel ps2_keymap], 1
+    jmp     .keymap_status
+
+.keymap_us:
+    mov     byte [rel ps2_keymap], 0
+
+.keymap_status:
+    lea     rsi, [rel msg_keymap_us]
+    cmp     byte [rel ps2_keymap], 1
+    jne     .keymap_print
+    lea     rsi, [rel msg_keymap_fr]
+
+.keymap_print:
+    mov     edi, 1
+    call    write_cstr
     jmp     .repl_loop
 
 .chk_help:
@@ -3257,7 +3305,7 @@ msg_repl_help:  db "Chat: /new /sessions /use N /status /tokens"
 %if NET
                 db " /net"
 %endif
-                db " /more /clear /think /nothink /bench /clock /turbo /halt /reboot /help", 10
+                db " /more /clear /think /nothink /bench /clock /turbo /keymap /halt /reboot /help", 10
 %else
 msg_repl_help:  db "Interactive Bare-Metal Chat (/status, /tokens"
 %if TLOG
@@ -3266,12 +3314,13 @@ msg_repl_help:  db "Interactive Bare-Metal Chat (/status, /tokens"
 %if NET
                 db ", /net"
 %endif
-                db ", /more, /clear, /new, /think, /nothink, /bench, /clock, /turbo, /halt, /reboot, /help)", 10
+                db ", /more, /clear, /new, /think, /nothink, /bench, /clock, /turbo, /keymap, /halt, /reboot, /help)", 10
 %endif
                 db "/clock reports TSC vs effective MHz;  /turbo on|off enables or parks turbo/HWP", 10
                 db "Sampling: /temp [F]  /greedy  /top_p [F]  /top_k [N]  /seed [N]  /max [N]", 10
                 db "/system [text|clear] (applied when a conversation starts)  /stats  /ctx", 10
                 db "/clear asks for confirmation; /reset clears at once. Up/Down recall previous lines.", 10
+                db "/keymap us|fr selects the local keyboard layout", 10
                 db "Ctrl-R or a serial BREAK reboots at any time, even mid-generation", 10
                 db "/pci lists the PCI devices (network controllers are marked)", 10, 0
 msg_repl_prompt: db 10, "asm-llm> ", 0
@@ -3362,6 +3411,9 @@ msg_mhz_nl:     db " MHz", 10, 0
 msg_turbo_usage:    db "[turbo] usage: /turbo on | /turbo off | /turbo", 10, 0
 msg_turbo_enabled:  db "[turbo] performance policy applied (EIST/HWP or PERF_CTL)", 10, 0
 msg_turbo_disabled: db "[turbo] turbo parked at the guaranteed/base P-state", 10, 0
+msg_keymap_usage: db "[keyboard] usage: /keymap [us|fr]", 10, 0
+msg_keymap_us:    db "[keyboard] Current layout: us (QWERTY)", 10, 0
+msg_keymap_fr:    db "[keyboard] Current layout: fr (AZERTY)", 10, 0
 msg_ttft_mid:   db " ms | boot->1st-tok ", 0
 msg_ms_nl:      db " ms", 10, 0
 
@@ -3395,6 +3447,9 @@ cmd_clock:      db "/clock", 0
 cmd_turbo:      db "/turbo", 0
 cmd_turbo_on:   db "on", 0
 cmd_turbo_off:  db "off", 0
+cmd_keymap:     db "/keymap", 0
+cmd_keymap_fr:  db "/keymap fr", 0
+cmd_keymap_us:  db "/keymap us", 0
 cmd_help:       db "/help", 0
 cmd_more:       db "/more", 0
 
@@ -3409,6 +3464,7 @@ completion_commands:
     dq cmd_greedy, 7
     dq cmd_halt, 5
     dq cmd_help, 5
+    dq cmd_keymap, 7
     dq cmd_max, 4
     dq cmd_more, 5
     dq cmd_new, 4
