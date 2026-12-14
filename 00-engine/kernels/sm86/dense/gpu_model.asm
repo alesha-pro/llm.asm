@@ -958,9 +958,19 @@ bake_decode_matvec:
     jmp     .do_alloc
 
 .sel_q4k:
+%ifdef Q4K_DISPATCH_BY_K
+    ; Opt-in (-DQ4K_DISPATCH_BY_K): split K across four warps only for long rows with
+    ; enough output rows, K >= 4096 and M >= 1536; otherwise one warp per row. Chosen on
+    ; a grid of both kernels timed interleaved on GA106 (RTX 3060); not measured elsewhere.
+    cmp     dword [rsp + 8], 4096       ; K
+    jb      .q4k_1w
+    cmp     r15d, 1536
+    jb      .q4k_1w
+%else
     ; Split K across four warps for projections with at most 5120 output rows.
     cmp     r15d, 5120
     ja      .q4k_1w
+%endif
     lea     rsi, [rel k_matvec_q4_k_q8_1_4w]
     mov     edx, r15d
     mov     r8d, 48
