@@ -813,11 +813,23 @@ kfd_enqueue:
 kfd_enqueue_barrier:
     mov     r10, [g_kfd + KFD_WPTR]
     mov     r11, [g_kfd + KFD_PTRS]
+.space:
     mov     rax, r10
     sub     rax, [r11 + AQLQ_RPTR]
     cmp     rax, (KFD_RING_BYTES / AQL_PKT_SIZE) - 1
     jb      .room
-    mov     rax, -11                        ; callers keep chains shorter than the ring
+    push    rdi
+    call    kfd_submit
+    mov     edi, 2000
+    call    kfd_wait_rptr
+    pop     rdi
+    test    rax, rax
+    js      .full
+    mov     r10, [g_kfd + KFD_WPTR]
+    mov     r11, [g_kfd + KFD_PTRS]
+    jmp     .space
+.full:
+    mov     rax, -11
     ret
 .room:
     mov     rax, r10

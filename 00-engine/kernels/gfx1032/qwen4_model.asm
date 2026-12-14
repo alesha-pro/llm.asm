@@ -152,20 +152,20 @@ endstruc
 %define L_OUT       96                  ; ssm_out or attn_output (Q8_0)
 %define L_QN        104
 %define L_KN        112
-%define L_ROUT      120                 ; router 256 rows + shared gate row, f32
+%define L_ROUT      120                 ; router 256 rows + shared gate row, f16
 %define L_SGU       128                 ; shared gate|up Q8_0 1024 x 2048
-%define L_SDN       136                 ; shared down f16 2048 x 512
+%define L_SDN       136                 ; shared down Q8_0 2048 x 512
 %define L_TAB       144                 ; host page: gate|up table [256], down table [256]
-%define L_CST       152                 ; GDN conv state / QSA K cache
-%define L_SST       160                 ; GDN recurrent state / QSA V cache
+%define L_CST       152                 ; GDN conv state / QSA K cache (Q8_0 SoA)
+%define L_SST       160                 ; GDN recurrent state / QSA V cache (Q8_0 SoA)
 %define L_RECR      168
 %define L_MIXTYPE   176
 %define L_CDESC     184                 ; CPU experts: gate, up, down GGUF data
-%define L_IDXW      208                 ; QSA indexer q_proj | k_proj f32 [640][2048]
+%define L_IDXW      208                 ; QSA indexer q_proj | k_proj bf16 [640][2048]
 %define L_IQN       216                 ; indexer q_norm f32 [128]
 %define L_IKN       224                 ; indexer k_norm f32 [128]
-%define L_IKR       232                 ; indexer raw key cache [max_seq][128] f32
-%define L_IKP       240                 ; indexer pooled keys [max_seq / 4][128] f32
+%define L_IKR       232                 ; indexer raw key ring [4][128] f32
+%define L_IKP       240                 ; indexer pooled keys [max_seq / 4][128] f16
 %define L_SIZE      248
 
 section .rodata progbits alloc noexec nowrite align=256
@@ -1485,7 +1485,7 @@ up_f32_as_f16:
     push    r14
     push    r15
     mov     r12, rdi
-    mov     rbx, [rsi + te.data]
+    mov     rbx, rsi                        ; te* (for q4_badt on error)
     mov     r13, rdx
     xor     r14d, r14d
 .chunk:
@@ -1495,7 +1495,8 @@ up_f32_as_f16:
     cmp     r15, r13
     cmova   r15, r13
     mov     rdi, [m_stage]
-    lea     rsi, [rbx + r14 * 4]
+    mov     rsi, [rbx + te.data]
+    lea     rsi, [rsi + r14 * 4]
     xor     ecx, ecx
 .cv:
     vmovups ymm0, [rsi + rcx * 4]
@@ -2310,7 +2311,7 @@ ple_addrs:
     imul    rdx, rdx, 72                    ; 4 IQ4_NL blocks of 18 bytes
     add     rdx, r14
     mov     [r12 + r13 * 8], rdx
-    ; non-blocking async readahead (SYS_madvise = 28, MADV_WILLNEED = 3)
+    ; non-blocking async readahead (MADV_WILLNEED = 3)
     mov     rdi, rdx
     and     rdi, -4096
     lea     rsi, [rdx + 71]
@@ -2318,7 +2319,7 @@ ple_addrs:
     sub     rsi, rdi
     add     rsi, 4096
     mov     edx, 3
-    mov     eax, 28
+    mov     eax, SYS_madvise
     syscall
     inc     r13d
     jmp     .head
@@ -3128,7 +3129,7 @@ gpu_model_init:
     add     rdi, 256 * Q_D * 2
     mov     edx, Q_D
     call    up_f32_as_f16
-    ; shared expert gate|up (Q8_0), down as f16
+    ; shared expert gate|up (Q8_0) and down (Q8_0)
     mov     edi, GGML_Q8_0
     mov     esi, 1024
     mov     edx, Q_D
@@ -3248,7 +3249,7 @@ gpu_model_init:
     mov     qword [hc_on], 1
     jmp     .expv
 .nohc:
-    mov     rax, [rsp + 168]
+    call    free_vram
     xor     ecx, ecx
     sub     rax, [m_reserve]
     sub     rax, 64 << 20
@@ -5110,7 +5111,9 @@ gpu_reset_state:
     mov     r9d, 9 * Q_HCD
     call    pk_ew
     call    q4_run
+    push    rax
     mov     qword [qsa_ilist_done], 0
+    pop     rax
     pop     qword [m_npk]
     pop     qword [m_pk0]
     pop     r13

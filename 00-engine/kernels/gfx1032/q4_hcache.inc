@@ -1,10 +1,10 @@
 ; q4_hcache.inc - VRAM expert cache for the CPU expert layers (decode).
 ;
-; Every expert layer from m_expv on keeps hc_C experts in VRAM slots (BAR-mapped,
+; Every expert layer from m_expv on keeps hc_Cl[l] experts in VRAM slots (BAR-mapped,
 ; so the CPU repacks them straight into place). The layer's GPU table points
-; cached experts at their slot and every other expert at hc_zero, a zero
-; expert whose output is 0, so the GPU's routed GEMVs cover the hits and the
-; CPU computes only the misses; A_OUT = GPU routed + CPU routed + shared.
+; cached experts at their slot and every other expert at NULL (skipped early on
+; the GPU), so the GPU's routed GEMVs cover the hits and the CPU computes only
+; the misses; A_OUT = GPU routed + CPU routed + shared.
 ;
 ; Picks follow the text: a decayed per-layer count picks what to keep. A miss
 ; whose count beats the coldest slot's replaces it, at most HC_U per token. The
@@ -36,7 +36,6 @@ hc_slot:    resb Q_NL * 256                 ; expert -> slot | HC_PEND | HC_NONE
 alignb 2
 hc_exp:     resw Q_NL * 256                 ; slot -> expert (0x7fff empty), bit 15: reserved
 alignb 8
-hc_base:    resq Q_NL                       ; unused (kept for layout compat)
 hc_Cl:      resq Q_NL                       ; slots owned by each layer
 hc_off:     resq Q_NL                       ; starting global slot index of each layer
 hc_newC:    resq Q_NL                       ; scratch for global partition
@@ -51,7 +50,6 @@ hc_budget:  resd 1                      ; uploads this layer may still start
 hc_tok:     resd 1                      ; tokens served
 hc_on:      resq 1
 hc_C:       resq 1
-hc_zero:    resq 1
 hc_ups:     resq 1                          ; uploads done
 hc_hits:    resq 1
 hc_picks:   resq 1
@@ -239,7 +237,17 @@ hc_pool_init:
     mov     esi, KA_PUBLIC
     call    kfd_alloc
     test    rax, rax
-    js      .out
+    jns     .got
+    ; partial OOM: keep whatever slots we already allocated if >= 8 per layer
+    mov     rcx, Q_NL
+    sub     rcx, [m_expv]
+    imul    rcx, rcx, 8
+    cmp     r12, rcx
+    jb      .out
+    mov     r13, r12
+    mov     [hc_Ntot], r13
+    jmp     .dist
+.got:
     lea     rcx, [hc_slot_va]
     xor     ebp, ebp
 .fill:
@@ -838,7 +846,7 @@ hc_repart:
     pop     rbx
     ret
 
-; hc_warm_worker(edi = tid): steal layers from hc_warm_nx, upload top-hc_C experts
+; hc_warm_worker(edi = tid): steal layers from hc_warm_nx, upload top-hc_Cl[l] experts
 hc_warm_worker:
     push    rbx
     push    rbp
@@ -952,7 +960,7 @@ hc_warm_worker:
     inc     r15d
     jmp     .p2
 .norm:
-    ; normalize hc_score[l] so max == 8.0 for smooth decode adaptation
+    ; normalize hc_score[l] so max == hc_warm_hi for smooth decode adaptation
     vmovss  xmm0, [hc_warm_hi]
     vdivss  xmm0, xmm0, [rsp + 1536]
     vbroadcastss ymm1, xmm0

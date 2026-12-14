@@ -81,7 +81,7 @@ clean:
 $(BUILD)/gpu_model.o: gpu_model.asm rdna2_common.inc kfd_consts.inc rdna2.inc $(KERNELS) | $(BUILD)
 	$(NASM) $(ENGFLAGS) -o $@ $<
 
-$(BUILD)/main.o: $(DENSE)/main.asm | $(BUILD)
+$(BUILD)/main.o: $(DENSE)/main.asm $(DENSE)/serve_abi.inc | $(BUILD)
 	$(NASM) $(ENGFLAGS) -DRDNA2 -o $@ $<
 
 # Q4DBG=1: every decode step appends res and the expert picks of each layer to ./q4dbg.bin
@@ -100,7 +100,7 @@ $(BUILD)/qwen4_model.o: qwen4_model.asm q4_hcache.inc rdna2_common.inc kfd_const
 $(BUILD)/cpu_moe.o: cpu_moe.asm cpu_q8_kernels.inc | $(BUILD)
 	$(NASM) $(ENGFLAGS) -o $@ $<
 
-$(BUILD)/main_q4.o: $(DENSE)/main.asm | $(BUILD)
+$(BUILD)/main_q4.o: $(DENSE)/main.asm $(DENSE)/serve_abi.inc | $(BUILD)
 	$(NASM) $(ENGFLAGS) -DRDNA2 -DQWEN4 -o $@ $<
 
 $(BUILD)/gguf_loader_q4.o: $(DENSE)/gguf_loader.asm | $(BUILD)

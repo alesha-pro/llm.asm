@@ -166,6 +166,8 @@ serve_abi_loop:
     call    gpu_reset_state
     pop     rbp
     pop     rcx
+    test    rax, rax
+    js      .send_err
     mov     qword [rel abi_kv_pos], 0
 .q4_pfx_zero:
     xor     ecx, ecx
