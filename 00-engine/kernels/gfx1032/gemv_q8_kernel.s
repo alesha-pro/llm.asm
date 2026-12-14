@@ -80,6 +80,10 @@
   s_lshl_b32 s26, s14, 2
   s_add_u32 s24, s10, s26
   s_addc_u32 s25, s11, 0
+  s_cmp_eq_u32 s12, 0
+  s_cbranch_scc0 .Lloop
+  s_mov_b32 s12, 1
+  s_mov_b32 exec_lo, 0xffff
 .Lloop:
   global_load_dwordx4 v[16:19], v3, s[8:9] offset:0
   global_load_dwordx4 v[20:23], v3, s[8:9] offset:16
@@ -440,6 +444,7 @@
   s_sub_u32 s12, s12, 1
   s_cmp_lg_u32 s12, 0
   s_cbranch_scc1 .Lloop
+  s_mov_b32 exec_lo, -1
   ds_swizzle_b32 v92, v88 offset:swizzle(SWAP,16)
   ds_swizzle_b32 v93, v89 offset:swizzle(SWAP,16)
   ds_swizzle_b32 v94, v90 offset:swizzle(SWAP,16)

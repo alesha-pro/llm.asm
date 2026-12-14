@@ -247,6 +247,22 @@ amd_rmsrows_code:
     G_STOREX    GLOBAL_STORE_DWORD, 8, 26, 4, 1024             ; global_store_dword v8, v26, s[4:5] offset:1024
     V_VOP2      VOP2_FMAC_F32, 27, V(9), 43                    ; v_fmac_f32_e32 v27, v9, v43
     G_STOREX    GLOBAL_STORE_DWORD, 8, 27, 4, 1536             ; global_store_dword v8, v27, s[4:5] offset:1536
+    G_LOADX     GLOBAL_LOAD_DWORD, 28, 1, 6, 0                 ; global_load_dword v28, v1, s[6:7]
+    G_LOADX     GLOBAL_LOAD_DWORD, 29, 1, 6, 512               ; global_load_dword v29, v1, s[6:7] offset:512
+    G_LOADX     GLOBAL_LOAD_DWORD, 30, 1, 6, 1024              ; global_load_dword v30, v1, s[6:7] offset:1024
+    G_LOADX     GLOBAL_LOAD_DWORD, 31, 1, 6, 1536              ; global_load_dword v31, v1, s[6:7] offset:1536
+    G_LOADX     GLOBAL_LOAD_DWORD, 32, 6, 6, 0                 ; global_load_dword v32, v6, s[6:7]
+    G_LOADX     GLOBAL_LOAD_DWORD, 33, 6, 6, 512               ; global_load_dword v33, v6, s[6:7] offset:512
+    G_LOADX     GLOBAL_LOAD_DWORD, 34, 6, 6, 1024              ; global_load_dword v34, v6, s[6:7] offset:1024
+    G_LOADX     GLOBAL_LOAD_DWORD, 35, 6, 6, 1536              ; global_load_dword v35, v6, s[6:7] offset:1536
+    G_LOADX     GLOBAL_LOAD_DWORD, 36, 7, 6, 0                 ; global_load_dword v36, v7, s[6:7]
+    G_LOADX     GLOBAL_LOAD_DWORD, 37, 7, 6, 512               ; global_load_dword v37, v7, s[6:7] offset:512
+    G_LOADX     GLOBAL_LOAD_DWORD, 38, 7, 6, 1024              ; global_load_dword v38, v7, s[6:7] offset:1024
+    G_LOADX     GLOBAL_LOAD_DWORD, 39, 7, 6, 1536              ; global_load_dword v39, v7, s[6:7] offset:1536
+    G_LOADX     GLOBAL_LOAD_DWORD, 40, 8, 6, 0                 ; global_load_dword v40, v8, s[6:7]
+    G_LOADX     GLOBAL_LOAD_DWORD, 41, 8, 6, 512               ; global_load_dword v41, v8, s[6:7] offset:512
+    G_LOADX     GLOBAL_LOAD_DWORD, 42, 8, 6, 1024              ; global_load_dword v42, v8, s[6:7] offset:1024
+    G_LOADX     GLOBAL_LOAD_DWORD, 43, 8, 6, 1536              ; global_load_dword v43, v8, s[6:7] offset:1536
     V_VOP2      VOP2_FMAC_F32, 2, V(12), 12                    ; v_fmac_f32_e32 v2, v12, v12
     V_VOP2      VOP2_FMAC_F32, 2, V(13), 13                    ; v_fmac_f32_e32 v2, v13, v13
     V_VOP2      VOP2_FMAC_F32, 2, V(14), 14                    ; v_fmac_f32_e32 v2, v14, v14
@@ -271,22 +287,6 @@ amd_rmsrows_code:
     dd          0x00001000
     V_VOP2      VOP2_ADD_NC_U32, 8, LIT, 1                     ; v_add_nc_u32_e32 v8, 0x1800, v1
     dd          0x00001800
-    G_LOADX     GLOBAL_LOAD_DWORD, 28, 1, 6, 0                 ; global_load_dword v28, v1, s[6:7]
-    G_LOADX     GLOBAL_LOAD_DWORD, 29, 1, 6, 512               ; global_load_dword v29, v1, s[6:7] offset:512
-    G_LOADX     GLOBAL_LOAD_DWORD, 30, 1, 6, 1024              ; global_load_dword v30, v1, s[6:7] offset:1024
-    G_LOADX     GLOBAL_LOAD_DWORD, 31, 1, 6, 1536              ; global_load_dword v31, v1, s[6:7] offset:1536
-    G_LOADX     GLOBAL_LOAD_DWORD, 32, 6, 6, 0                 ; global_load_dword v32, v6, s[6:7]
-    G_LOADX     GLOBAL_LOAD_DWORD, 33, 6, 6, 512               ; global_load_dword v33, v6, s[6:7] offset:512
-    G_LOADX     GLOBAL_LOAD_DWORD, 34, 6, 6, 1024              ; global_load_dword v34, v6, s[6:7] offset:1024
-    G_LOADX     GLOBAL_LOAD_DWORD, 35, 6, 6, 1536              ; global_load_dword v35, v6, s[6:7] offset:1536
-    G_LOADX     GLOBAL_LOAD_DWORD, 36, 7, 6, 0                 ; global_load_dword v36, v7, s[6:7]
-    G_LOADX     GLOBAL_LOAD_DWORD, 37, 7, 6, 512               ; global_load_dword v37, v7, s[6:7] offset:512
-    G_LOADX     GLOBAL_LOAD_DWORD, 38, 7, 6, 1024              ; global_load_dword v38, v7, s[6:7] offset:1024
-    G_LOADX     GLOBAL_LOAD_DWORD, 39, 7, 6, 1536              ; global_load_dword v39, v7, s[6:7] offset:1536
-    G_LOADX     GLOBAL_LOAD_DWORD, 40, 8, 6, 0                 ; global_load_dword v40, v8, s[6:7]
-    G_LOADX     GLOBAL_LOAD_DWORD, 41, 8, 6, 512               ; global_load_dword v41, v8, s[6:7] offset:512
-    G_LOADX     GLOBAL_LOAD_DWORD, 42, 8, 6, 1024              ; global_load_dword v42, v8, s[6:7] offset:1024
-    G_LOADX     GLOBAL_LOAD_DWORD, 43, 8, 6, 1536              ; global_load_dword v43, v8, s[6:7] offset:1536
     S_WAITCNT   0, 7, 63                                       ; s_waitcnt vmcnt(0)
     V_VOP2      VOP2_MUL_F32, 12, V(12), 5                     ; v_mul_f32_e32 v12, v12, v5
     V_VOP2      VOP2_MUL_F32, 12, V(12), 28                    ; v_mul_f32_e32 v12, v12, v28

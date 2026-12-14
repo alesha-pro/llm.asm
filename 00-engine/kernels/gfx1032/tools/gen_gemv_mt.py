@@ -115,6 +115,11 @@ def rb(r):
     return RB + per_row * r
 
 
+if kind == "q8":
+    e("  s_cmp_eq_u32 s18, 0")
+    e("  s_cbranch_scc0 .Lloop")
+    e("  s_mov_b32 s18, 1")
+    e("  s_mov_b32 exec_lo, 0xffff")
 e(".Lloop:")
 for t in range(NT):
     for i in range(8):
@@ -189,6 +194,8 @@ for name, *_r in regions:
 e("  s_sub_u32 s18, s18, 1")
 e("  s_cmp_lg_u32 s18, 0")
 e("  s_cbranch_scc1 .Lloop")
+if kind == "q8":
+    e("  s_mov_b32 exec_lo, -1")
 # reduce the 16 sums over the wave (temporaries: the x registers)
 for m in (16, 8, 4, 2, 1):
     for i in range(16):

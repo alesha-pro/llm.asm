@@ -43,7 +43,6 @@ hc_newC:    resq Q_NL                       ; scratch for global partition
 hc_slot_va: resq Q_NL * 256                 ; global slot index -> VRAM VA
 alignb 32
 hc_prob:    resd Q_NL * 256                 ; normalized per-layer expert probabilities
-hc_pf_tot:  resd Q_NL * 256                 ; undecayed prefill pick counts for global partition
 hc_Ntot:    resq 1                          ; total pooled VRAM slots
 hc_part_dn: resq 1                          ; 1 once global partition applied
 hc_q:       resq HC_QMAX                    ; uploads: l | e << 8 | slot << 16 | chunk << 32
@@ -564,8 +563,6 @@ hc_pf_learn:
     shl     rax, 8
     lea     rdx, [hc_score]
     lea     rdx, [rdx + rax * 4]
-    lea     r11, [hc_pf_tot]
-    lea     r11, [r11 + rax * 4]
     vbroadcastss ymm1, [hc_pf_dec]
     xor     ecx, ecx
 .dec:
@@ -585,10 +582,8 @@ hc_pf_learn:
     mov     eax, [r9 + rcx * 4]
     and     eax, 255
     vcvtsi2ss xmm0, xmm0, dword [r10 + rcx * 4]
-    vaddss  xmm1, xmm0, [rdx + rax * 4]
-    vmovss  [rdx + rax * 4], xmm1
-    vaddss  xmm1, xmm0, [r11 + rax * 4]
-    vmovss  [r11 + rax * 4], xmm1
+    vaddss  xmm0, xmm0, [rdx + rax * 4]
+    vmovss  [rdx + rax * 4], xmm0
     inc     ecx
     jmp     .add
 .done:
@@ -638,14 +633,14 @@ hc_repart:
     push    r13
     push    r14
     push    r15
-    ; 1. normalize undecayed full-context hc_pf_tot[l] -> hc_prob[l]
+    ; 1. normalize hc_score[l] -> hc_prob[l]
     mov     r12, [m_expv]
 .norml:
     cmp     r12, Q_NL
     jae     .normd
     mov     r14, r12
     shl     r14, 10                         ; l * 256 * 4
-    lea     rsi, [hc_pf_tot]
+    lea     rsi, [hc_score]
     add     rsi, r14
     lea     rdi, [hc_prob]
     add     rdi, r14
@@ -673,16 +668,13 @@ hc_repart:
     inc     r12
     jmp     .norml
 .normd:
-    ; 2. gentle bounds: min_C = max(8, hc_C * 3 / 4), max_C = min(hc_C + 40, HC_CMAX)
+    ; 2. min_C = min(20, hc_C), max_C = min(144, HC_CMAX)
+    mov     r13d, 20
+    cmp     r13, [hc_C]
+    jbe     .m1
     mov     r13, [hc_C]
-    imul    r13, r13, 3
-    shr     r13, 2
-    cmp     r13, 8
-    jae     .m1
-    mov     r13d, 8
 .m1:
-    mov     r14, [hc_C]
-    add     r14, 40
+    mov     r14d, 144
     cmp     r14, HC_CMAX
     jbe     .m2
     mov     r14d, HC_CMAX

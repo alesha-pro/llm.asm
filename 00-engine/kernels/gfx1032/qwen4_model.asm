@@ -516,36 +516,59 @@ ACT A_SHY, 2048                         ; per token: shared expert output
 ACT A_XN, 8192
 ACT A_X, 2048
 ACT A_OUT, 2048
-ACT A_QKVZ, 12288
-ACT A_BA, 256
-ACT A_ON, 4096
-ACT A_QKV, 9216
-ACT A_ATT, 4096
-ACT A_RL, 512
-ACT A_Y8, 16384
-ACT A_IQK, 640
-ACT A_PKEY, 8192
-ACT A_PVAL, 2048
-ACT A_PX, 2048
 ACT A_LO, 256
 ACT A_GATE, 8192
+ACT A_RL, 512
+ACT A_ILIST, (4 * QSA_NTOP + 8 + 256)   ; QSA cell list (kept across layers when max_seq <= QSA_TOPK)
+; Non-overlapping phase scratch union inside WK_BYTES (saves ~45 MiB in pf_wk):
+; GDN (28928), MoE (30208), PLE (77824), and QSA (89296; A_APART counters at +89280)
+%assign _u0 _o
+; Phase 1: GDN mixer
+ACT A_QKVZ, 12288
+ACT A_BA, 256
 ACT A_CO, 8192
 ACT A_O, 4096
-ACT A_Q, 4096
-ACT A_IQO, 512
+ACT A_ON, 4096
+%assign _u_max _o
+; Phase 2: MoE routed + shared
+%assign _o _u0
+ACT A_Y8, 16384
 ACT A_GU8, 8192
 ACT A_SGU, 1024                         ; right after A_GU8: one SWIGLU8 for 9 slots
 ACT A_H8, 4096
 ACT A_SH, 512                           ; right after A_H8
+%if _o > _u_max
+%assign _u_max _o
+%endif
+; Phase 3: PLE (layer 1 only, before mixer)
+%assign _o _u0
+ACT A_PKEY, 8192
+ACT A_PVAL, 2048
+ACT A_PX, 2048
 ACT A_PKN, 8192
 ACT A_PQN, 8192
 ACT A_PGATED, 8192
 ACT A_PNRM, 8192
 ACT A_PV, 16384
 ACT A_PI, 16384
-ACT A_ISC, (Q4_MAX_SEQ / 4 + 1024)    ; QSA indexer scores
-ACT A_ILIST, (4 * QSA_NTOP + 8 + 256)   ; QSA cell list
-ACT A_APART, (16 * 17 * 260 + 16)       ; attn256s parts + 16 head completion counters
+%if _o > _u_max
+%assign _u_max _o
+%endif
+; Phase 4: QSA mixer (A_ISC aliases lower half of A_APART; counters stay untouched at end)
+%assign _o _u0
+ACT A_QKV, 9216
+ACT A_Q, 4096
+ACT A_ATT, 4096
+ACT A_IQK, 640
+ACT A_IQO, 512
+%assign _u_qsa _o
+ACT A_ISC, (Q4_MAX_SEQ / 4 + 1024)      ; QSA indexer scores (live only qsascore -> qsasel)
+%assign _o _u_qsa
+ACT A_APART, (16 * 17 * 260 + 16)       ; attn256s parts + 16 head completion counters at end
+%if _o > _u_max
+%assign _u_max _o
+%endif
+%assign _o _u_max
 %assign WK_END ((_o * 4 + 255) & ~255)
 %assign WK_BYTES (WK_END - PT_BYTES)
 %assign _o WK_END / 4
@@ -1956,8 +1979,14 @@ pf_marker:
     jnz     .r
     jmp     .p
 .t:
+    cmp     ebx, GGML_Q8_0
+    jne     .t1024
+    cmp     r14d, 512
+    je      .tn
+.t1024:
     test    r14d, 1023
     jnz     .r
+.tn:
     test    r13d, 3
     jnz     .r
 .p:
@@ -2786,21 +2815,35 @@ gpu_model_init:
     mov     rdi, rax
     call    new_f16
     mov     [w_ohu], rax
-    ; PLE (layer 1)
+    ; PLE (layer 1): ple_key and ple_value stay in native GGUF BF16 (-40 MiB VRAM, 2x faster GEMV)
     mov     edi, Q_PLE_LAYER
     lea     rsi, [n_pk]
     call    q4_t
-    mov     rdi, rax
-    mov     esi, Q_HCD * Q_D
-    call    new_f32
+    cmp     dword [rax + te.type], GGML_BF16
+    jne     .badt
+    mov     r14, [rax + te.data]
+    mov     edi, Q_HCD * Q_D * 2 + 1024
+    mov     esi, KA_VRAM
+    call    vbytes
     mov     [w_pk], rax
+    mov     rdi, rax
+    mov     rsi, r14
+    mov     edx, Q_HCD * Q_D * 2
+    call    up_raw
     mov     edi, Q_PLE_LAYER
     lea     rsi, [n_pv]
     call    q4_t
-    mov     rdi, rax
-    mov     esi, Q_D * Q_D
-    call    new_f32
+    cmp     dword [rax + te.type], GGML_BF16
+    jne     .badt
+    mov     r14, [rax + te.data]
+    mov     edi, Q_D * Q_D * 2 + 1024
+    mov     esi, KA_VRAM
+    call    vbytes
     mov     [w_pv], rax
+    mov     rdi, rax
+    mov     rsi, r14
+    mov     edx, Q_D * Q_D * 2
+    call    up_raw
     mov     edi, Q_PLE_LAYER
     lea     rsi, [n_pnk]
     call    q4_t
@@ -3040,8 +3083,10 @@ gpu_model_init:
     mov     edx, 512
     call    up_cat
     LT      n_sd
+    cmp     dword [rax + te.type], GGML_Q8_0
+    jne     .badt
     mov     rdi, rax
-    call    new_f16
+    call    up_q
     mov     [r13 + L_SDN], rax
     ; expert pointer tables (host page)
     mov     edi, 4096
@@ -3533,14 +3578,14 @@ bake_ple:
     mov     [rax + 0], rcx
     ACTP    rcx, A_PX
     mov     [rax + 8], rcx
-    mov     edi, GGML_F32
+    mov     edi, GGML_BF16
     mov     rsi, [w_pk]
     mov     edx, Q_HCD
     mov     ecx, Q_D
     ACTP    r8, A_PX
     ACTP    r9, A_PKEY
     call    pk_gemv
-    mov     edi, GGML_F32
+    mov     edi, GGML_BF16
     mov     rsi, [w_pv]
     mov     edx, Q_D
     mov     ecx, Q_D
@@ -3952,7 +3997,7 @@ bake_moe_cpu:
     mov     rdi, rbx
     mov     esi, 9                          ; + the shared expert's L_SGU and swiglu
     call    bake_moe_routed                 ; the cached picks (the rest are zero)
-    mov     edi, GGML_F16
+    mov     edi, GGML_Q8_0
     mov     rsi, [rbx + L_SDN]
     mov     edx, Q_D
     mov     ecx, 512
@@ -3984,7 +4029,7 @@ bake_moe_cpu:
     mov     [rax + 8], rcx
     mov     dword [rax + 16], 512
 .sdn_only:
-    mov     edi, GGML_F16
+    mov     edi, GGML_Q8_0
     mov     rsi, [rbx + L_SDN]
     mov     edx, Q_D
     mov     ecx, 512
@@ -4368,7 +4413,7 @@ bake_moe.shared:
     ACTP    rcx, A_SH
     mov     [rax + 8], rcx
     mov     dword [rax + 16], 512
-    mov     edi, GGML_F16
+    mov     edi, GGML_Q8_0
     mov     rsi, [rbx + L_SDN]
     mov     edx, Q_D
     mov     ecx, 512
