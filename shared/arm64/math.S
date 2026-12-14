@@ -58,7 +58,7 @@ fast_expf:
     ret
 
 /* ===================================================================
- * (d0=sin, d1=cos) = fast_sincos_f64(d0) ? clobbers x0, d0-d5, x9
+ * (d0=sin, d1=cos) = fast_sincos_f64(d0) - clobbers x0, d0-d5, x9
  * =================================================================== */
 fast_sincos_f64:
     adrp    x9, mc_d
