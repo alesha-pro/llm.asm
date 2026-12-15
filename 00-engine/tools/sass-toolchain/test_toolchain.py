@@ -493,9 +493,9 @@ class KeplerTests(unittest.TestCase):
 
 class AuditTests(unittest.TestCase):
     def test_explicit_wait_fixes_xu_reuse(self):
-        start = "MUFU.EX2 R3, R2 | wr=0\n"
+        start = "MUFU.EX2 R3, R2 | wr=0 stall=2\n"
         self.assertIn("xu-barrier-reuse", findings(start + "MUFU.RCP R7, R8 | wr=0"))
-        self.assertFalse(findings(start + "MUFU.RCP R7, R3 | wr=0 wait=1\nEXIT | wait=1"))
+        self.assertFalse(findings(start + "MUFU.RCP R7, R3 | wr=0 wait=1 stall=2\nEXIT | wait=1"))
 
     def test_cfg_merge_and_backedge(self):
         body = "@P0 BRA join\nMUFU.RSQ R8, R4 | wr=1\njoin: MUFU.RSQ R9, R3 | wr=1"
@@ -506,7 +506,15 @@ class AuditTests(unittest.TestCase):
     def test_lsu_raw_war(self):
         self.assertIn("scoreboard-RAW", findings("LDG.E.128 R8, [R4.64] | wr=2\nMOV R16, R11"))
         self.assertIn("scoreboard-WAR", findings("STG.E [R4.64], R8 | rd=1\nMOV R5, RZ"))
-        self.assertFalse(findings("LDG.E R8, [R4.64] | wr=2\nMOV R10, R8 | wait=4"))
+        self.assertFalse(findings("LDG.E R8, [R4.64] | wr=2 stall=2\nMOV R10, R8 | wait=4"))
+
+    def test_wait_right_behind_the_barrier_it_waits_on(self):
+        # The barrier is set a cycle after issue: stall 1 lets the next wait pass early.
+        self.assertIn("scoreboard-early-wait", findings("LDG.E R8, [R4.64] | wr=2\nMOV R10, R8 | wait=4"))
+        self.assertIn("scoreboard-early-wait", findings("STG.E [R4.64], R8 | rd=1 stall=0\nMOV R5, RZ | wait=2"))
+        self.assertIn("scoreboard-early-wait", findings("MUFU.EX2 R3, R2 | wr=3\nMUFU.EX2 R5, R4 | wr=3 wait=8"))
+        self.assertNotIn("scoreboard-early-wait", findings("LDG.E R8, [R4.64] | wr=2\nNOP\nMOV R10, R8 | wait=4"))
+        self.assertNotIn("scoreboard-early-wait", findings("LDG.E R8, [R4.64] | wr=2\nMOV R10, R9 | wait=8"))
 
     def test_volta_sm70_wide_lsu_and_hmma_hazards(self):
         # SM70 global loads/stores carry .SYS after .64/.128; upper bundle regs and alignment must still be checked.
@@ -564,7 +572,7 @@ class AuditTests(unittest.TestCase):
                 self.assertNotIn("scoreboard-RAW", findings(
                     f"IADD3 R8, P1, R2, R3, R4 | wr=0\n{p2r.format(mask='0x200')}", arch="SM70"))
                 self.assertEqual(findings(
-                    f"IADD3 R8, P1, R2, R3, R4 | wr=0\n{p2r.format(mask='0x2')} | wait=1", arch="SM70"), set())
+                    f"IADD3 R8, P1, R2, R3, R4 | wr=0 stall=2\n{p2r.format(mask='0x2')} | wait=1", arch="SM70"), set())
         for r2p in ("R2P PR, R4, {mask}", "R2P PR, R4.B1, {mask}"):
             with self.subTest(r2p=r2p):
                 self.assertIn("scoreboard-RAW", findings(
@@ -572,7 +580,7 @@ class AuditTests(unittest.TestCase):
                 self.assertNotIn("scoreboard-RAW", findings(
                     f"{r2p.format(mask='0x4')} | wr=0\n@P1 MOV R8, R9", arch="SM70"))
                 self.assertEqual(findings(
-                    f"{r2p.format(mask='0x2')} | wr=0\n@P1 MOV R8, R9 | wait=1", arch="SM70"), set())
+                    f"{r2p.format(mask='0x2')} | wr=0 stall=2\n@P1 MOV R8, R9 | wait=1", arch="SM70"), set())
                 self.assertIn("scoreboard-WAW", findings(
                     f"IADD3 R8, P1, R2, R3, R4 | wr=0\n{r2p.format(mask='0x2')}", arch="SM70"))
                 self.assertNotIn("scoreboard-WAW", findings(

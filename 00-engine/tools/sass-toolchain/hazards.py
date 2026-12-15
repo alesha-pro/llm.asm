@@ -170,6 +170,19 @@ def audit(insns, all_entries=False):
             successors.append(idx+1)
         edges.append(successors)
 
+    # An instruction's scoreboards are set a cycle after it issues. A wait right
+    # behind a producer issued with stall 0 or 1 can find the scoreboard still
+    # clear and pass before the producer has read or written its registers.
+    for ins, successors in zip(insns, edges):
+        c = ins.control
+        if c.stall >= 2 or ins.guard == 15:
+            continue
+        for nxt in successors:
+            for b in (c.wr, c.rd):
+                if b < 6 and insns[nxt].control.wait >> b & 1:
+                    report(insns[nxt], "scoreboard-early-wait",
+                           f"B{b} set at {ins.pc:#x} with stall {c.stall}")
+
     incoming = [None] * len(insns)
     entries = range(len(insns)) if all_entries else (0,)
     queue = deque(entries)

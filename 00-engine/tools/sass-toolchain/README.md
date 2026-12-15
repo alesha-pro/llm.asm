@@ -46,7 +46,7 @@ The verifier follows direct branches, conditional fallthrough and loop backedges
 | Level | Checks |
 | --- | --- |
 | Error | Project stall/yield rule, reserved barrier index, invalid register bundle, branch crossing a kernel boundary, or XU/SFU write-barrier reassignment before a wait |
-| Warning | Possible reads or overwrites before scoreboard completion, untracked variable-latency results, simultaneous use of a read/write barrier, or early consumption of a tensor result |
+| Warning | Possible reads or overwrites before scoreboard completion, untracked variable-latency results, simultaneous use of a read/write barrier, early consumption of a tensor result, or a wait on a barrier that the previous instruction set with stall 0 or 1 (`scoreboard-early-wait`: the barrier may not be set yet when the wait is checked) |
 | Note | Potential register-bank contention when three distinct scalar ALU sources have the same parity |
 
 The latency check uses the project's 24-cycle tensor issue-window estimate, permits accumulator forwarding and accounts for explicit stalls. The bank check uses a two-bank, two-read-port estimate. Actual operand-cache hits, hardware stalls and correlations between predicates can reduce these advisory counts. A static finding identifies a scheduling site. Measuring its effect on numerical results or throughput requires execution.
