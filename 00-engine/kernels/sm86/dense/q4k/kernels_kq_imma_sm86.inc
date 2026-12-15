@@ -899,8 +899,11 @@ k_q8_sums_batch:
 %%out:
 %endmacro
 
-; The GEMM: %1 = 4 (Q4_K) or 6 (Q6_K).
-%macro EMIT_KQ_GEMM 1
+; The GEMM: %1 = 4 (Q4_K) or 6 (Q6_K) picks the compute (sub-steps, minimum
+; term); %2 names the A-tile loader: the macros %2_TILE_SETUP, _PREFETCH,
+; _STORE, _ADVANCE, _FLIP (KQ4 / KQ6: device rows as gguf_loader packs them;
+; KQ4G / KQ5G / KQ6G in kernels_kq_gguf_sm86.inc: raw GGUF blocks).
+%macro EMIT_KQ_GEMM 2
     S_S2R               R0, SR_TID_X, CTRL_WR(0, 1)
     S_S2R               R1, SR_CTAID_X, CTRL_WR(1, 1)
     S_S2R               R2, SR_CTAID_Y, CTRL_WR(2, 1)
@@ -983,11 +986,11 @@ k_q8_sums_batch:
         %assign _a (_a + 1)
     %endrep
     S_NOP               CTRL_WAIT(9, 4)                     ; tid, lane
-    KQ%1_TILE_SETUP
+    %{2}_TILE_SETUP
 
-    KQ%1_PREFETCH
-    KQ%1_STORE
-    KQ%1_ADVANCE
+    %{2}_PREFETCH
+    %{2}_STORE
+    %{2}_ADVANCE
     S_LOP3_I            R104, R104, KQ_STG, LOP3_XOR, CTRL_ALU(1)
     S_LOP3_I            R105, R105, KQ_STG, LOP3_XOR, CTRL_ALU(1)
     S_LOP3_I            R106, R106, KQ_STG, LOP3_XOR, CTRL_ALU(1)
@@ -1001,7 +1004,7 @@ k_q8_sums_batch:
     S_IADD3_I           R113, R113, 1, RZ, CTRL_ALU(6)
     S_ISETP_U32_R       CMP_LT, P4, R113, R114, CTRL_YLD(13)
     S_BRA               %%no_pf, PRED_NP4, CTRL_ALU(5)
-    KQ%1_PREFETCH
+    %{2}_PREFETCH
 %%no_pf:
     KQ%1_SUBSTEP 0
     KQ%1_SUBSTEP 1
@@ -1009,9 +1012,9 @@ k_q8_sums_batch:
     KQ4_MIN_TF32
 %endif
     S_BRA               %%k_done, PRED_NP4, CTRL_ALU(5)
-    KQ%1_STORE
-    KQ%1_ADVANCE
-    KQ%1_FLIP
+    %{2}_STORE
+    %{2}_ADVANCE
+    %{2}_FLIP
     S_BAR_SYNC          CTRL_ALU(6)
     S_BRA               %%k_lp, PRED_PT, CTRL_ALU(5)
 
@@ -1049,10 +1052,10 @@ k_q8_sums_batch:
 %define KQ6_SXOFF 0x3800
 align 256
 k_gemm_kq4_imma_64x128:
-    EMIT_KQ_GEMM 4
+    EMIT_KQ_GEMM 4, KQ4
 align 256
 k_gemm_kq6_imma_64x128:
-    EMIT_KQ_GEMM 6
+    EMIT_KQ_GEMM 6, KQ6
 
 ; ---------------------------------------------------------------------------
 ; k_kq_fixup: after a stream-K GEMM. CTA c that finished tile t, which earlier
