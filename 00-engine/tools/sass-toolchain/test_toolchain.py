@@ -32,6 +32,12 @@ class CodecTests(unittest.TestCase):
             ("@P0 BRA 0x60 | stall=5", 0x0000005000000947, 0x000fea0003800000),
             ("BRA 0x0 | stall=0 yield=1", 0xfffffff000007947, 0x000fc0000383ffff),
             ("IDP.4A.S8.S8 R7, R0, R5, R4 | stall=1", 0x0000000500077226, 0x000fe20000000604),
+            ("IMMA.16816.S8.S8 R16, R0.ROW, R8.COL, RZ | stall=4",
+             0x0000000800107237, 0x000fe800004054ff),
+            ("HMMA.1684.F32.TF32 R64, R0, R4, R64 | stall=2 wait=0x8",
+             0x000000040040723c, 0x008fe40000085040),
+            ("IMMA.16816.S8.S8 R20, R2.ROW, R9.COL, RZ | stall=4",
+             0x0000000902147237, 0x000fe800004054ff),
         ]:
             with self.subTest(op=op):
                 binary = lo.to_bytes(8,"little") + hi.to_bytes(8,"little")

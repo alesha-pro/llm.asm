@@ -41,6 +41,8 @@ def operands(ins):
     if tensor:
         if name.startswith("HMMA.884."):
             widths.update(D=2, A=2, B=2, C=2)
+        elif name.startswith(("IMMA.16816.", "HMMA.1684.")):
+            widths.update(D=4, A=2, B=1, C=4)
         else:
             widths.update(D=4, A=4, B=2, C=4)
     if name.startswith(("IMAD.WIDE", "LDG.", "STG.", "ATOMG.")):
@@ -219,9 +221,10 @@ def audit(insns, all_entries=False):
             # or a non-MMA instruction still need the complete result.
             ordinary = effect.reads
             if effect.pipe in ("HMMA", "IMMA", "QMMA"):
-                w_a = 2 if name.startswith("HMMA.884.") else 4
+                small = name.startswith(("HMMA.884.", "IMMA.16816.", "HMMA.1684."))
+                w_b = 1 if name.startswith(("IMMA.16816.", "HMMA.1684.")) else 2
                 ordinary = (ordinary & ~effect.accumulator |
-                            registers(ins.values["A"],w_a) | registers(ins.values["B"],2))
+                            registers(ins.values["A"],2 if small else 4) | registers(ins.values["B"],w_b))
             for regs in state[13:]:
                 if regs & ordinary:
                     report(ins, "tensor-latency",
