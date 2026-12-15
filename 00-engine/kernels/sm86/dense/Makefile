@@ -7,6 +7,14 @@ SHARED    := ../../../../shared
 BUILD     := build
 NASMFLAGS := -Werror -f elf64 -I. -I../../../runtime/http-server -I$(SHARED)
 NASMFLAGS += $(SASS_DEFINES)
+# SM86 decode GEMVs with 128-bit loads and the Q4_K header plane (A10G: faster
+# than llama.cpp CUDA decode). Q4K_VEC=0 builds the previous kernels.
+Q4K_VEC ?= 1
+ifeq ($(Q4K_VEC),1)
+ifeq ($(findstring SASS_SM120,$(SASS_DEFINES)),)
+NASMFLAGS += -DQ4K_VEC -DQ4K_COMPACT
+endif
+endif
 # SSE2=1: x86-64 baseline host code (no AVX, AVX2, FMA, F16C or BMI), for hosts
 # such as Westmere-EP. The GPU kernels are the same; `make verify-sse2` builds
 # with SSE2=1 and fails on any instruction newer than SSE2.
@@ -47,7 +55,7 @@ $(BUILD)/sass.flags: FORCE | $(BUILD)
 $(BUILD)/isa.flags: FORCE | $(BUILD)
 	@echo 'SSE2=$(SSE2)' | cmp -s - $@ || echo 'SSE2=$(SSE2)' > $@
 
-$(BUILD)/kernels_sm86.o: kernels_sm86.asm $(BUILD)/sass.flags kernels_sample_sm86.inc kernels_prefill_sm86.asm matvec_128.inc sass_sm86.inc q4k/sass_q4k_ext.inc q4k/kernels_q4k_sm86.asm q4k/kernels_q4k_prefill_sm86.asm q4k/kernels_q4k_dp4a_sm86.asm | $(BUILD)
+$(BUILD)/kernels_sm86.o: kernels_sm86.asm $(BUILD)/sass.flags kernels_sample_sm86.inc kernels_prefill_sm86.asm matvec_128.inc sass_sm86.inc q4k/sass_q4k_ext.inc q4k/kernels_q4k_sm86.asm q4k/kernels_q4k_prefill_sm86.asm q4k/kernels_q4k_dp4a_sm86.asm q4k/kernels_q4k_vec_sm86.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
 $(BUILD)/gguf_loader.o: gguf_loader.asm gguf_consts.inc $(SHARED)/constants.inc $(SHARED)/sse2_compat.inc $(SHARED)/f16_sse2.inc $(BUILD)/isa.flags | $(BUILD)
