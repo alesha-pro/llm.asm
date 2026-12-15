@@ -15,7 +15,7 @@
 ;                edx = grid_x, ecx = workgroup_x, r8d = dynamic LDS bytes)
 ;   kfd_wait(rdi = timeout ms)                   -> rax = 0 | -1 on timeout
 ;   kfd_puts(rdi = cstr), kfd_putu(rdi), kfd_puthex(rdi)   -> stdout
-;   kfd_eputs(rdi = cstr), kfd_eputu(rdi)                  -> stderr
+;   kfd_eputs(rdi = cstr), kfd_eputu(rdi), kfd_eputhex(rdi) -> stderr
 ; ============================================================================
 
 bits 64
@@ -35,6 +35,10 @@ global kfd_puts
 global kfd_putu
 global kfd_eputs
 global kfd_eputu
+%ifdef QWEN4
+global kfd_eputhex
+global kfd_csig, kfd_enqueue_barrier
+%endif
 global kfd_puthex
 global kfd_now_ns
 
@@ -54,6 +58,10 @@ key_simd_cu:    db "simd_per_cu", 0
 key_memsize:    db "size_in_bytes", 0
 
 section .bss
+%ifdef QWEN4
+alignb 8
+kfd_csig:   resq 1                  ; completion signal for KQ_CSIG dispatches
+%endif
 alignb 64
 g_kfd:          resb KFD_STATE_SIZE
 alignb 64
@@ -815,6 +823,12 @@ kfd_enqueue:
     mov     [rax + 40], rsi                 ; kernarg_address
     mov     qword [rax + 48], 0
     xor     ecx, ecx
+%ifdef QWEN4
+    test    r9d, KQ_CSIG
+    jz      .nocsig
+    mov     rcx, [kfd_csig]
+.nocsig:
+%endif
     test    r9d, KQ_SIGNAL
     jz      .nosig
     mov     rcx, [g_kfd + KFD_SIGNAL]
@@ -826,12 +840,66 @@ kfd_enqueue:
     jz      .hdr
     mov     ecx, AQL_DISPATCH_HDR | (1 << 16)
 .hdr:
+%ifdef QWEN4
+    test    r9d, KQ_NOBAR
+    jz      .bar
+    and     ecx, ~AQL_BARRIER               ; may start before the previous packet ends
+.bar:
+%endif
     sfence
     mov     [rax], ecx                      ; publish header + setup(dims = 1) in one store
     inc     r10
     mov     [g_kfd + KFD_WPTR], r10
     xor     eax, eax
     ret
+
+%ifdef QWEN4
+; kfd_enqueue_barrier(rdi = signal VA): BARRIER_AND packet; the CP holds the
+; queue until the signal's value is 0 (the host sets it), then continues with
+; system-scope acquire. Same ring handling as kfd_enqueue.
+kfd_enqueue_barrier:
+    mov     r10, [g_kfd + KFD_WPTR]
+    mov     r11, [g_kfd + KFD_PTRS]
+.space:
+    mov     rax, r10
+    sub     rax, [r11 + AQLQ_RPTR]
+    cmp     rax, (KFD_RING_BYTES / AQL_PKT_SIZE) - 1
+    jb      .room
+    push    rdi
+    call    kfd_submit
+    mov     edi, 2000
+    call    kfd_wait_rptr
+    pop     rdi
+    test    rax, rax
+    js      .full
+    mov     r10, [g_kfd + KFD_WPTR]
+    mov     r11, [g_kfd + KFD_PTRS]
+    jmp     .space
+.full:
+    mov     rax, -11
+    ret
+.room:
+    mov     rax, r10
+    and     eax, (KFD_RING_BYTES / AQL_PKT_SIZE) - 1
+    shl     eax, 6
+    add     rax, [g_kfd + KFD_RING]
+    mov     dword [rax + 4], 0
+    mov     [rax + 8], rdi                  ; dep_signal[0]
+    xor     ecx, ecx
+    mov     [rax + 16], rcx
+    mov     [rax + 24], rcx
+    mov     [rax + 32], rcx
+    mov     [rax + 40], rcx
+    mov     [rax + 48], rcx
+    mov     [rax + 56], rcx                 ; no completion signal
+    mov     ecx, AQL_TYPE_BARRIER_AND | AQL_BARRIER | AQL_ACQ_SYSTEM | AQL_REL_SYSTEM
+    sfence
+    mov     [rax], ecx
+    inc     r10
+    mov     [g_kfd + KFD_WPTR], r10
+    xor     eax, eax
+    ret
+%endif
 
 ; kfd_avail_vram() -> rax = VRAM bytes KFD will still let this process
 ; allocate (AVAILABLE_MEMORY), or negative errno
@@ -943,11 +1011,28 @@ now_ns:
 ; kfd_puts/kfd_putu write to stdout (probe programs); kfd_eputs/kfd_eputu
 ; write to stderr, for anything linked into the engine: under --serve-abi
 ; stdout carries binary Engine ABI frames only.
+%ifdef QWEN4
+; They keep r8 (the fd travels in it internally) and, like any call, clobber
+; rax, rcx, rdx, rsi, rdi and r11.
+kfd_eputs:
+    push    r8
+    mov     r8d, 2
+    call    put_fd
+    pop     r8
+    ret
+kfd_puts:
+    push    r8
+    mov     r8d, 1
+    call    put_fd
+    pop     r8
+    ret
+%else
 kfd_eputs:
     mov     r8d, 2
     jmp     put_fd
 kfd_puts:
     mov     r8d, 1
+%endif
 put_fd:                                     ; rdi = cstr, r8d = fd
     mov     rsi, rdi
     xor     edx, edx
@@ -961,11 +1046,26 @@ put_fd:                                     ; rdi = cstr, r8d = fd
     syscall
     ret
 
+%ifdef QWEN4
+kfd_eputu:
+    push    r8
+    mov     r8d, 2
+    call    putu_fd
+    pop     r8
+    ret
+kfd_putu:
+    push    r8
+    mov     r8d, 1
+    call    putu_fd
+    pop     r8
+    ret
+%else
 kfd_eputu:
     mov     r8d, 2
     jmp     putu_fd
 kfd_putu:
     mov     r8d, 1
+%endif
 putu_fd:                                    ; rdi = value, r8d = fd
     mov     rax, rdi
     lea     rsi, [numbuf + 31]
@@ -981,7 +1081,23 @@ putu_fd:                                    ; rdi = value, r8d = fd
     mov     rdi, rsi
     jmp     put_fd
 
+%ifdef QWEN4
+kfd_eputhex:
+    push    r8
+    mov     r8d, 2
+    call    puthex_fd
+    pop     r8
+    ret
 kfd_puthex:
+    push    r8
+    mov     r8d, 1
+    call    puthex_fd
+    pop     r8
+    ret
+puthex_fd:                                  ; rdi = value, r8d = fd
+%else
+kfd_puthex:
+%endif
     lea     rsi, [numbuf + 31]
     mov     byte [rsi], 0
     mov     rax, rdi
@@ -997,7 +1113,11 @@ kfd_puthex:
     dec     rsi
     mov     byte [rsi], '0'
     mov     rdi, rsi
+%ifdef QWEN4
+    jmp     put_fd
+%else
     jmp     kfd_puts
+%endif
 
 section .rodata
 hexdig: db "0123456789abcdef"

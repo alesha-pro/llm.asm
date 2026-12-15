@@ -298,14 +298,14 @@ jobs:
       - name: Install toolchain
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends nasm binutils llvm python3
+          sudo apt-get install -y --no-install-recommends nasm binutils llvm python3 python3-numpy
           llvm-mc --version
       - name: Build the gfx1032 engine and test programs
         run: make -C 00-engine/kernels/gfx1032
-      - name: Check the RDNA2 kernel encodings against llvm-mc
+      - name: Check the RDNA2 kernel encodings and CPU-side tests
         run: |
-          make -C 00-engine/kernels/gfx1032 verify-isa
-          python3 00-engine/kernels/sm86/dense/test_prompt_file.py - 00-engine/kernels/gfx1032/build/asm-llm-rdna2
+          make -C 00-engine/kernels/gfx1032 verify-isa test-cpu
+          python3 00-engine/kernels/sm86/dense/test_prompt_file.py - 00-engine/kernels/gfx1032/build/asm-llm-rdna2 00-engine/kernels/gfx1032/build/asm-llm-qwen4
 
   # Build the RX 7900 XTX (gfx1100) amdkfd engine and its test programs, and check
   # every hand-encoded RDNA3 kernel byte for byte against llvm-mc. No GPU needed:

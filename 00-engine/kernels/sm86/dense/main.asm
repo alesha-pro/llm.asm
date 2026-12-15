@@ -82,6 +82,8 @@ def_prompt:     db "Explain in 2 short sentences what x86-64 assembly is.", 0
 msg_usage: db "Usage: asm-llm-rdna4 -m MODEL.gguf [-p TEXT | -f FILE] [-n N] [--gpu N] [--max-seq N]",10
 %elifdef GFX1100
 msg_usage: db "Usage: asm-llm-rdna3 -m MODEL.gguf [-p TEXT | -f FILE] [-n N] [--gpu N] [--max-seq N]",10
+%elifdef QWEN4
+msg_usage: db "Usage: asm-llm-qwen4 -m MODEL.gguf [-p TEXT | -f FILE] [-n N] [--gpu N] [--max-seq N]",10
 %elifdef RDNA2
 msg_usage: db "Usage: asm-llm-rdna2 -m MODEL.gguf [-p TEXT | -f FILE] [-n N] [--gpu N] [--max-seq N]",10
 %else

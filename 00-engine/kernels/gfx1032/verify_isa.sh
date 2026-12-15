@@ -2,10 +2,10 @@
 # Check every hand-assembled RDNA kernel against llvm-mc: the code bytes that
 # follow each kernel descriptor must equal llvm-mc's encoding of the .s source.
 #
-# One field is exempt: src2 (bits 18-26 of the second dword) of a VOPC opcode
-# in VOP3 form (v_cmp*_e64 / v_cmpx*_e64). VOPC has no third operand, so the
-# hardware ignores it, and llvm-mc has changed what it writes there: LLVM 23
-# writes 0x80 (inline 0, what rdna2.inc's V_CMP_E64 emits), LLVM 21 writes 0.
+# One field is exempt: src2 (bits 18-26 of the second dword) of two-source VOP3
+# opcodes (v_cmp*_e64 / v_cmpx*_e64, v_mul_f32_e64, v_readlane_b32). They have no
+# third operand, so the hardware ignores it, and llvm-mc has changed what it writes
+# there: LLVM 23 writes 0x80 (inline 0, what rdna2.inc emits), LLVM 18/21 write 0.
 # Every other bit must match exactly, whatever the llvm-mc version.
 set -euo pipefail
 # Also used for gfx1100 and gfx1201 (see ../gfx1100/Makefile): KDIR = the directory with the .s references and the
@@ -29,7 +29,7 @@ got, ref = bytearray.fromhex(sys.argv[1]), bytearray.fromhex(sys.argv[2])
 if len(got) != len(ref):
     sys.exit(1)
 for line in sys.stdin:
-    m = re.match(r"\s*(v_cmpx?_\w+_e64)\b.*//\s*([0-9A-Fa-f]+):", line)
+    m = re.match(r"\s*(v_cmpx?_\w+_e64|v_mul_f32_e64|v_readlane_b32)\b.*//\s*([0-9A-Fa-f]+):", line)
     if m:
         o = int(m.group(2), 16) + 4
         for b in (got, ref):
