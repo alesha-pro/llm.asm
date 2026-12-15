@@ -98,6 +98,11 @@ k_sec_cpu: db `SEC2_CPUCTL=`,0
 k_sec_mb0: db ` SEC2_MB0=`,0
 k_sec_hw: db ` SEC2_HWCFG=`,0
 k_prom0: db `PROM[0]=`,0
+%ifdef GPU_TARGET_AD10X
+k_erot: db `EROT_GRANT=`,0
+k_erot_granted: db ` granted, now=`,0
+k_erot_timeout: db ` not granted, now=`,0
+%endif
 k_rom_off: db ` 55AA_OFF=`,0
 k_rom_none: db ` 55AA/PCIR not found in PROM\r\n`,0
 k_fwsec_ok: db `VBIOS FWSEC PARSED OK:`,0
