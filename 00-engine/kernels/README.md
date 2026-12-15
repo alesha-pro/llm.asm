@@ -10,5 +10,6 @@ All hand-assembled GPU machine-code backends live here, organized by target GPU 
 | `sm89/` | NVIDIA Ada Lovelace (`RTX 4070`–`4090`, `L40S`) | — | **Help Wanted** (encoding base already in `tools/sass-toolchain/`) |
 | `sm120/` | NVIDIA Blackwell (`RTX 5080`–`5090`) | — | **Help Wanted** |
 | `rdna3/` | AMD RDNA 3 (`RX 7900 XTX` / `gfx1100`) | — | **Help Wanted** |
+| [`gfx1201/`](gfx1201/README.md) | AMD RDNA 4 (Radeon AI PRO R9700) | `asm-llm-rdna4` (dense Qwen3 GGUF) | **Linux-static verified** on one R9700 |
 
 See [`../PORTING_GPU.md`](../PORTING_GPU.md) for how to contribute a new ISA kernel pack.

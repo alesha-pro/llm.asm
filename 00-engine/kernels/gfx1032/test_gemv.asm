@@ -12,11 +12,7 @@ bits 64
 default rel
 
 %include "kfd_consts.inc"
-%ifdef GFX1100
-%include "rdna3.inc"
-%else
-%include "rdna2.inc"
-%endif
+%include "rdna_target.inc"
 
 extern g_kfd
 extern kfd_init
@@ -31,11 +27,7 @@ extern kfd_now_ns
 %define CHECK_EDGE  256
 
 section .rodata
-%ifdef GFX1100
-msg_banner: db "=== llm.asm RDNA3 GEMV Q8_0 (hand-assembled gemv_q8_kernel) ===", 10, 0
-%else
-msg_banner: db "=== llm.asm RDNA2 GEMV Q8_0 (hand-assembled gemv_q8_kernel) ===", 10, 0
-%endif
+msg_banner: db "=== llm.asm ", RDNA_NAME, " GEMV Q8_0 (hand-assembled gemv_q8_kernel) ===", 10, 0
 msg_fail:   db "[FAIL] step ", 0
 msg_bad:    db "[FAIL] mismatch row=", 0
 msg_got:    db " gpu*1e3=", 0
@@ -328,6 +320,9 @@ check_rows:
     mulss   xmm6, [tol_rel]
     addss   xmm6, [tol_abs]
     comiss  xmm5, xmm6
+%ifdef GFX1201
+    jp      .bad                       ; unordered (NaN)
+%endif
     ja      .bad
     inc     r12
     cmp     r12, r13
@@ -377,7 +372,7 @@ _start:
     call    kfd_puts
     mov     rax, 0x9E3779B97F4A7C15
     mov     [rng], rax
-    xor     edi, edi
+    KFD_TEST_GPU
     call    kfd_init
     mov     ebx, 1
     test    rax, rax

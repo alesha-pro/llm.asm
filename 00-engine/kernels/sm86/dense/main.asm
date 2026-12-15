@@ -78,16 +78,25 @@ opt_help2:      db "--help", 0
 
 def_prompt:     db "Explain in 2 short sentences what x86-64 assembly is.", 0
 
-%ifdef GFX1100
+%ifdef GFX1201
+msg_usage: db "Usage: asm-llm-rdna4 -m MODEL.gguf [-p TEXT | -f FILE] [-n N] [--gpu N] [--max-seq N]",10
+%elifdef GFX1100
 msg_usage: db "Usage: asm-llm-rdna3 -m MODEL.gguf [-p TEXT | -f FILE] [-n N] [--gpu N] [--max-seq N]",10
 %elifdef RDNA2
 msg_usage: db "Usage: asm-llm-rdna2 -m MODEL.gguf [-p TEXT | -f FILE] [-n N] [--gpu N] [--max-seq N]",10
 %else
 msg_usage: db "Usage: asm-llm-gpu -m MODEL.gguf|MODEL.asmbin [-p TEXT | -f FILE] [-n N] [--gpu N] [--max-seq N]",10
 %endif
+%ifdef GFX1201
+           db "       [--chat] [--raw] [--think] [--tokens] [--bench-pp N] [--bench-tg N]",10,0
+%else
            db "       [--chat] [--raw] [--think] [--tokens] [--kv-fp16|--kv-fp32] [--pp-serial] [--bench-pp N] [--bench-tg N]",10
            db "       [--temp T] [--top-k K] [--top-p P] [--seed S] [--repeat-penalty R]",10,0
-%ifdef GFX1100
+%endif
+%ifdef GFX1201
+msg_banner:     db "=== llm.asm: Pure x86-64 NASM + Hand-Assembled AMD RDNA4 (gfx1201) ===", 10
+                db "    Zero ROCm | Zero libc | Zero LLVM at build time | Direct amdkfd AQL queue", 10, 0
+%elifdef GFX1100
 msg_banner:     db "=== llm.asm: Pure x86-64 NASM + Hand-Assembled AMD RDNA3 (gfx1100) ===", 10
                 db "    Zero ROCm | Zero libc | Zero LLVM at build time | Direct amdkfd AQL queue", 10, 0
 %elifdef RDNA2
@@ -98,14 +107,24 @@ msg_banner:     db "=== llm.asm Phase 07: Pure x86-64 NASM + Hand-Assembled Ampe
                 db "    Zero libcuda.so | Zero libc | Zero nvcc/ptxas | Direct NVRM+GPFIFO+QMDv03_00", 10, 0
 %endif
 msg_load_ok:    db "[OK] Loaded model into VRAM + baked ", 0
+%ifdef GFX1201
+msg_load_qmds:  db "-packet AQL graph (", 0
+%else
 msg_load_qmds:  db "-QMD chained GPU graph (", 0
+%endif
 msg_ms_end:     db " ms)", 10, 0
 msg_load_err:   db "[FAIL] gpu_model_init failed: err=", 0
 msg_file_err:   db "[FAIL] Cannot read prompt file: ", 0
+%ifdef GFX1201
+msg_rm_err:     db " kfdStep=", 0
+%else
 msg_rm_err:     db " rmStatus=", 0
+%endif
 msg_prompt_tok: db "[..] Prompt tokens: ", 0
 msg_sep:        db 10, "--- Output ---", 10, 0
-%ifdef GFX1100
+%ifdef GFX1201
+msg_stats1:     db 10, "--- Perf (RDNA4 gfx1201, hand-assembled, 0 ROCm) ---", 10, "Prefill: ", 0
+%elifdef GFX1100
 msg_stats1:     db 10, "--- Perf (RDNA3 gfx1100, hand-assembled, 0 ROCm) ---", 10, "Prefill: ", 0
 %elifdef RDNA2
 msg_stats1:     db 10, "--- Perf (RDNA2 gfx1032, hand-assembled, 0 ROCm) ---", 10, "Prefill: ", 0
@@ -371,7 +390,13 @@ _start:
     cmp     rbx, r12
     jae     .show_usage
     mov     rdi, [r13 + rbx*8]
+%ifdef GFX1201
+    extern  kfd_parse_gpu
+    call    kfd_parse_gpu
+    jc      .show_usage
+%else
     call    parse_u64
+%endif
     mov     [rel cfg_gpu_idx], rax
     inc     rbx
     jmp     .arg_lp

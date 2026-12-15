@@ -311,6 +311,23 @@ jobs:
           make -C 00-engine/kernels/gfx1100 verify-isa
           python3 00-engine/kernels/sm86/dense/test_prompt_file.py - 00-engine/kernels/gfx1100/build/asm-llm-rdna3
 
+  # CPU-only build and ISA checks. Ubuntu 24.04's default LLVM predates gfx1201.
+  engine-gfx1201:
+    name: 00-engine gfx1201 (Radeon AI PRO R9700) build and llvm-mc ISA check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends nasm binutils llvm-20 python3
+      - name: Check the RDNA4 engine, kernel descriptors and encodings
+        run: |
+          export PATH="/usr/lib/llvm-20/bin:$PATH"
+          make -C 00-engine/kernels/gfx1201 verify-static verify-isa
+          python3 00-engine/kernels/sm86/dense/test_prompt_file.py - 00-engine/kernels/gfx1201/build/asm-llm-rdna4
+
   # Fuzz the untrusted on-wire parsers (HTTP headers, chat JSON, DHCP options, and the 02 network
   # stack's frames and DHCP messages) with a
   # guard-page oracle: replay the committed corpus, then a short bounded libFuzzer run.

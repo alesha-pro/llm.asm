@@ -10,8 +10,14 @@
 AMD_KD amd_bw_kd, amd_bw_code, 32, 0, RSRC1_GFX10(40), RSRC2_KARG_TGIDX
 amd_bw_code:
     S_LOAD      SMEM_LOAD_DWORDX8, 4, 0, 0          ; s4:5 src, s6:7 dst, s8 iters, s9 stride
-    S_SOP2      SOP2_LSHL_B32, 10, 2, IK(8)
-    V_VOP2      VOP2_ADD_NC_U32, 0, 10, 0           ; v0 = gid
+%ifdef RDNA4_INC
+    %define BW_BASE 12                              ; outside the pending s[4:11] load
+%else
+    %define BW_BASE 10
+%endif
+    S_SOP2      SOP2_LSHL_B32, BW_BASE, 2, IK(8)
+    V_VOP2      VOP2_ADD_NC_U32, 0, BW_BASE, 0      ; v0 = gid
+    %undef BW_BASE
     V_VOP2      VOP2_LSHLREV_B32, 2, IK(4), 0       ; v2 = gid * 16
     V_VOP1      VOP1_MOV_B32, 1, IK(0)
     S_WAIT_LGKM0

@@ -28,25 +28,25 @@ $(BUILD):
 $(BUILD)/kfd.o: kfd.asm kfd_consts.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
-$(BUILD)/test_hello.o: test_hello.asm kfd_consts.inc rdna2.inc hello_kernel.inc copy_kernel.inc | $(BUILD)
+$(BUILD)/test_hello.o: test_hello.asm kfd_consts.inc rdna_target.inc rdna2.inc hello_kernel.inc copy_kernel.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
 $(BUILD)/test_hello: $(BUILD)/kfd.o $(BUILD)/test_hello.o
 	$(LD) $(LDFLAGS) -o $@ $^
 
-$(BUILD)/test_bw.o: test_bw.asm kfd_consts.inc rdna2.inc bw_kernel.inc | $(BUILD)
+$(BUILD)/test_bw.o: test_bw.asm kfd_consts.inc rdna_target.inc rdna2.inc bw_kernel.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
 $(BUILD)/test_bw: $(BUILD)/kfd.o $(BUILD)/test_bw.o
 	$(LD) $(LDFLAGS) -o $@ $^
 
-$(BUILD)/test_gemv.o: test_gemv.asm kfd_consts.inc rdna2.inc gemv_q8_kernel.inc copy_kernel.inc | $(BUILD)
+$(BUILD)/test_gemv.o: test_gemv.asm kfd_consts.inc rdna_target.inc rdna2.inc gemv_q8_kernel.inc copy_kernel.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
 $(BUILD)/test_gemv: $(BUILD)/kfd.o $(BUILD)/test_gemv.o
 	$(LD) $(LDFLAGS) -o $@ $^
 
-$(BUILD)/test_gemv_k.o: test_gemv_k.asm kfd_consts.inc rdna2.inc gemv_q4k_kernel.inc gemv_q5k_kernel.inc gemv_q6k_kernel.inc gemv_iq4xs_kernel.inc copy_kernel.inc | $(BUILD)
+$(BUILD)/test_gemv_k.o: test_gemv_k.asm kfd_consts.inc rdna_target.inc rdna2.inc gemv_q4k_kernel.inc gemv_q5k_kernel.inc gemv_q6k_kernel.inc gemv_iq4xs_kernel.inc copy_kernel.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
 $(BUILD)/test_gemv_k: $(BUILD)/kfd.o $(BUILD)/test_gemv_k.o
@@ -70,7 +70,7 @@ verify-isa:
 clean:
 	rm -rf $(BUILD)
 
-$(BUILD)/gpu_model.o: gpu_model.asm rdna2_common.inc kfd_consts.inc rdna2.inc $(KERNELS) | $(BUILD)
+$(BUILD)/gpu_model.o: gpu_model.asm rdna2_common.inc kfd_consts.inc rdna_target.inc rdna2.inc $(KERNELS) | $(BUILD)
 	$(NASM) $(ENGFLAGS) -o $@ $<
 
 $(BUILD)/main.o: $(DENSE)/main.asm $(DENSE)/prompt_file.inc | $(BUILD)

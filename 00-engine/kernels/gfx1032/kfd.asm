@@ -2,7 +2,7 @@
 ; kfd.asm - Linux-static AMD GPU driver layer over raw amdkfd ioctls
 ;           Zero libc, zero libhsakmt, zero ROCr: x86-64 NASM + syscalls only.
 ;
-; Brings up one AQL compute queue on an RDNA2 GPU (RX 6600 / gfx1032 verified):
+; Brings up one AQL compute queue on a single RDNA GPU:
 ;   /dev/kfd + /dev/dri/renderD<n> -> ACQUIRE_VM -> shared CPU/GPU VA window
 ;   -> GTT/VRAM BOs mapped at identical CPU and GPU addresses
 ;   -> CREATE_QUEUE(COMPUTE_AQL) with ring, rptr/wptr page, EOP and CWSR area
@@ -207,6 +207,32 @@ prop_get:
     mov     rax, -1
     ret
 
+%ifdef GFX1201
+; KFD ignores HIP_VISIBLE_DEVICES. Parse --gpu and the test index strictly
+; so a typo or overflow cannot silently select GPU 0.
+; kfd_parse_gpu(rdi = decimal string) -> eax = index, CF set on error
+global kfd_parse_gpu
+kfd_parse_gpu:
+    xor     eax, eax
+.digit:
+    movzx   ecx, byte [rdi]
+    sub     ecx, '0'
+    cmp     ecx, 9
+    ja      .bad
+    imul    eax, eax, 10
+    add     eax, ecx
+    cmp     eax, 64                 ; kfd_init scans at most 64 nodes
+    jae     .bad
+    inc     rdi
+    cmp     byte [rdi], 0
+    jne     .digit
+    clc
+    ret
+.bad:
+    stc
+    ret
+%endif
+
 ; ------------------------------------------------------------------ init ---
 ; kfd_init(edi = gpu index) -> rax = 0 | -step
 kfd_init:
@@ -274,12 +300,13 @@ kfd_init:
     xor     edx, edx
     div     rcx
     mov     [g_kfd + KFD_CU_NUM], eax
-    ; Accept RDNA2 (gfx1030..gfx1036, 100300..100399) and, when built with
-    ; -DGFX1100, RDNA3 (gfx1100, 110000..110099). Callers upload encodings
-    ; with RSRC1_GFX10 (RDNA2) or RSRC1_GFX11 (RDNA3) descriptors respectively.
+    ; Select only the ISA for which the embedded kernels were assembled.
     mov     r13d, 3
     mov     eax, [g_kfd + KFD_GFXV]
-%ifdef GFX1100
+%ifdef GFX1201
+    cmp     eax, 120001             ; gfx1201 (Radeon AI PRO R9700)
+    jne     .fail
+%elifdef GFX1100
     ; RDNA3: check 110000..110099
     sub     eax, 110000
     cmp     eax, 100
@@ -348,6 +375,11 @@ kfd_init:
     syscall
     test    rax, rax
     js      .fail_errno
+%ifdef GFX1201
+    call    gfx1201_sync_vm
+    test    rax, rax
+    js      .fail_errno
+%endif
     mov     eax, [g_kfd + KFD_DRM_FD]
 
     ; 4. ACQUIRE_VM: bind the render node's GPUVM to this KFD process
@@ -578,6 +610,10 @@ kfd_init:
     pop     rbp
     pop     rbx
     ret
+
+%ifdef GFX1201
+%include "vm_sync.inc"
+%endif
 
 ; ----------------------------------------------------------------- alloc ---
 ; kfd_alloc(rdi = bytes, esi = KA_* flags) -> rax = VA | -errno

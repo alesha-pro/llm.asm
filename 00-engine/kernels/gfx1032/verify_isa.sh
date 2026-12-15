@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Check every hand-assembled RDNA2 kernel against llvm-mc: the code bytes that
+# Check every hand-assembled RDNA kernel against llvm-mc: the code bytes that
 # follow each kernel descriptor must equal llvm-mc's encoding of the .s source.
 #
 # One field is exempt: src2 (bits 18-26 of the second dword) of a VOPC opcode
@@ -8,7 +8,7 @@
 # writes 0x80 (inline 0, what rdna2.inc's V_CMP_E64 emits), LLVM 21 writes 0.
 # Every other bit must match exactly, whatever the llvm-mc version.
 set -euo pipefail
-# Also used for gfx1100 (see ../gfx1100/Makefile): KDIR = the directory with the .s references and the
+# Also used for gfx1100 and gfx1201 (see ../gfx1100/Makefile): KDIR = the directory with the .s references and the
 # target's own .inc files, INC_DIR = where the .inc of kernels it shares with gfx1032 live, MACROS = the
 # ISA macro file. The defaults check gfx1032 exactly as before. Tool names can be overridden (e.g. llvm-mc-18).
 cd "${KDIR:-$(dirname "$0")}"
@@ -46,13 +46,26 @@ for inc in "${incs[@]}"; do
     [ -f "$base.s" ] || { echo "[SKIP] $inc (no $base.s)"; continue; }
     printf 'bits 64\n%%include "%s"\n%%include "%s"\n' "$MACROS" "$inc" > "$tmp/w.asm"
     "$NASM" -f bin -I. -o "$tmp/w.bin" "$tmp/w.asm"
+    ref="$base.s"
+    if [ "$MCPU" = gfx1201 ]; then
+        awk -f ../gfx1201/reference.awk "$ref" > "$tmp/gfx1201.s"
+        ref="$tmp/gfx1201.s"
+    fi
     "$LLVM_MC" -triple amdgcn-amd-amdhsa -mcpu="$MCPU" -mattr=+wavefrontsize32 \
-        -filetype=obj -o "$tmp/ref.o" "$base.s"
+        -filetype=obj -o "$tmp/ref.o" "$ref"
     "$LLVM_OBJCOPY" -O binary --only-section=.text "$tmp/ref.o" "$tmp/ref.bin"
     od -An -v -tx1 "$tmp/ref.bin" | tr -d ' \n' > "$tmp/ref.hex"
     n=$(( $(wc -c < "$tmp/ref.hex") / 2 ))
-    # code starts after the 256-byte-aligned 64-byte descriptor
-    got=$(tail -c +257 "$tmp/w.bin" | head -c "$n" | od -An -v -tx1 | tr -d ' \n')
+    if [ "$MCPU" = gfx1201 ]; then
+        "$LLVM_OBJCOPY" -O binary --only-section=.rodata "$tmp/ref.o" "$tmp/kd.bin"
+        # Resolve kernel_code_entry_byte_offset for our fixed layout.
+        printf '\x00\x01\x00\x00\x00\x00\x00\x00' | dd of="$tmp/kd.bin" bs=1 seek=16 conv=notrunc status=none
+        cmp -n 64 "$tmp/kd.bin" "$tmp/w.bin" || { echo "[FAIL] $inc descriptor"; exit 1; }
+        # 256 B up to entry, then the instructions and 64 s_code_end words.
+        [ "$(wc -c < "$tmp/w.bin")" -eq $((n + 512)) ] || { echo "[FAIL] $inc length"; exit 1; }
+    fi
+    # Read just the code. A tail | head pipeline can hit SIGPIPE on large kernels.
+    got=$(od -An -v -tx1 -j 256 -N "$n" "$tmp/w.bin" | tr -d ' \n')
     if [ "$got" = "$(cat "$tmp/ref.hex")" ]; then
         echo "[PASS] $inc: $n bytes match llvm-mc -mcpu=$MCPU"
     elif "$LLVM_OBJDUMP" -d --mcpu="$MCPU" "$tmp/ref.o" \

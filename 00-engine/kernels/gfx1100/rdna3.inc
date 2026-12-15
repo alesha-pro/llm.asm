@@ -360,7 +360,8 @@
 ; rsrc2: USER_SGPR_COUNT=2 (kernarg ptr in s[0:1]), TGID_X_EN (wg id x in s2)
 %define RSRC2_KARG_TGIDX    0x00000084
 
-%macro AMD_KD 6
+%define AMD_KD RDNA_KD
+%macro RDNA_KD 6
 align 256
 %1:
     dd %4                   ; group_segment_fixed_size (LDS)

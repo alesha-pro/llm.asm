@@ -24,11 +24,7 @@ default rel
 %include "constants.inc"
 %include "gguf_consts.inc"
 %include "kfd_consts.inc"
-%ifdef GFX1100
-%include "rdna3.inc"
-%else
-%include "rdna2.inc"
-%endif
+%include "rdna_target.inc"
 
 extern g_kfd, kfd_init, kfd_alloc, kfd_enqueue, kfd_submit, kfd_wait
 extern kfd_dispatch, kfd_eputs, kfd_eputu, kfd_avail_vram
@@ -92,38 +88,20 @@ rk_start:
 %include "copy_kernel.inc"
 rk_end:
 
-%ifdef GFX1100
-msg_rdna2:   db "[rdna3] ", 0
-%else
-msg_rdna2:   db "[rdna2] ", 0
-%endif
+msg_rdna2:   db RDNA_TAG, 0
 msg_seq:     db "max_seq ", 0
 msg_wmb:     db " | weights in VRAM MiB ", 0
 msg_kvmb:    db " | KV cache MiB ", 0
 msg_layers:  db " | layers GPU ", 0
-%ifdef GFX1100
-msg_nofit:   db "[rdna3] model does not fit in free VRAM (1 GiB kept free)", 10, 0
-msg_clamp:   db "[rdna3] --gpu-layers capped to what fits in free VRAM (1 GiB kept free)", 10, 0
-msg_free:    db "[rdna3] free VRAM MiB ", 0
-%else
-msg_nofit:   db "[rdna2] model does not fit in free VRAM (1 GiB kept free)", 10, 0
-msg_clamp:   db "[rdna2] --gpu-layers capped to what fits in free VRAM (1 GiB kept free)", 10, 0
-msg_free:    db "[rdna2] free VRAM MiB ", 0
-%endif
+msg_nofit:   db RDNA_TAG, "model does not fit in free VRAM (1 GiB kept free)", 10, 0
+msg_clamp:   db RDNA_TAG, "--gpu-layers capped to what fits in free VRAM (1 GiB kept free)", 10, 0
+msg_free:    db RDNA_TAG, "free VRAM MiB ", 0
 path_used_a: db "/sys/class/drm/renderD", 0
 path_used_b: db "/device/mem_info_vram_used", 0
 msg_cpu:     db " CPU ", 0
-%ifdef GFX1100
-msg_hyq8:    db "[rdna3] CPU layers need Q8_0 weights for now; this model must fit in VRAM", 10, 0
-%else
-msg_hyq8:    db "[rdna2] CPU layers need Q8_0 weights for now; this model must fit in VRAM", 10, 0
-%endif
+msg_hyq8:    db RDNA_TAG, "CPU layers need Q8_0 weights for now; this model must fit in VRAM", 10, 0
 msg_nl:      db 10, 0
-%ifdef GFX1100
-msg_timeout: db "[rdna3] GPU step timed out", 10, 0
-%else
-msg_timeout: db "[rdna2] GPU step timed out", 10, 0
-%endif
+msg_timeout: db RDNA_TAG, "GPU step timed out", 10, 0
 align 4
 f_scale128:  dd 0x3DB504F3              ; 1/sqrt(128)
 
