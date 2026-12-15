@@ -237,7 +237,7 @@ k_rmsnorm:
     S_BRA               .rms_done, PRED_P0, CTRL_ALU(5)
     S_IMAD_WIDE_U32_I   R14, R3, 4, R6, CTRL_ALU(2)
     S_IMAD_WIDE_U32_I   R24, R3, 4, R8, CTRL_ALU(2)
-    S_IMAD_WIDE_U32_I   R26, R3, 4, R4, CTRL_WAIT(WB120(8), 6)
+    S_IMAD_WIDE_U32_I   R26, R3, 4, R4, CTRL_WAIT(8, 6)        ; last trip's STG read R26, R16..R19
     S_LDG_E_128         R16, R14, 0, CTRL_WR(1, 2)
     S_LDG_E_128         R20, R24, 0, CTRL_WR(2, 4)
     S_IADD3_I           R3, R3, 1024, RZ, CTRL_ALU(2)
@@ -249,7 +249,7 @@ k_rmsnorm:
     S_FMUL_R            R17, R17, R21, CTRL_ALU(1)
     S_FMUL_R            R18, R18, R22, CTRL_ALU(1)
     S_FMUL_R            R19, R19, R23, CTRL_ALU(6)
-    S_STG_E_128         R26, 0, R16, CTRL_RD(RB120(3), 6)
+    S_STG_E_128         R26, 0, R16, CTRL_RD(3, 6)
     S_BRA               .rms_wr_lp, PRED_PT, CTRL_ALU(5)
 
 .rms_done:
