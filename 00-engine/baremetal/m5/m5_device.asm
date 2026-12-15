@@ -902,7 +902,7 @@ run_decode_pool:
     push r12
     push r13
     mov r12d,edi
-    cmp qword [position],1024
+    cmp qword [position],DECODE_LONG_POSITION
     setae al
     cmp al,[dec_long]
     je .geometry_ready

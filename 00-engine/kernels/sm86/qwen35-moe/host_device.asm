@@ -1,13 +1,3 @@
-; Decode attention switches to split-K stripes at this position.
-%define STRIPE_POSITION 512
-; The decode graph is rebuilt for long context at this position. SM120 rebuilds where
-; the stripes start, so MTP verify and single-token decode pick the same attention
-; kernel; SM86 keeps 1024 (not measured there).
-%ifdef SASS_SM120
-%define DECODE_LONG_POSITION STRIPE_POSITION
-%else
-%define DECODE_LONG_POSITION 1024
-%endif
 section .rodata
 bad_gpu: db 'GPU selection, initialization or VRAM allocation failed',10,0
 section .bss
