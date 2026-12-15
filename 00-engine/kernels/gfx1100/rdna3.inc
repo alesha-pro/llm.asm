@@ -135,6 +135,7 @@
 ; RDNA3 SOPC opcodes (bits 16-23 of dword0, base 0xBF000000).
 %define SOPC_CMP_EQ_U32 0x06
 %define SOPC_CMP_LG_U32 0x07
+%define SOPC_CMP_GT_U32 0x08
 %define SOPC_CMP_LT_U32 0x0A
 %define SOPC_CMP_LG_U64 0x11
 
@@ -267,6 +268,7 @@
 %define GLOBAL_LOAD_B64     0x15            ; was GLOBAL_LOAD_DWORDX2 0x0D
 %define GLOBAL_LOAD_B128    0x17            ; was GLOBAL_LOAD_DWORDX4 0x0E
 %define GLOBAL_STORE_B32    0x1A            ; was GLOBAL_STORE_DWORD 0x1C
+%define GLOBAL_STORE_B64    0x1B            ; was GLOBAL_STORE_DWORDX2 0x1D
 %define GLOBAL_STORE_B128   0x1D            ; was GLOBAL_STORE_DWORDX4 0x1E
 ; Backward-compatible aliases (old gfx1100 names)
 %define GLOBAL_LOAD_SBYTE   GLOBAL_LOAD_I8
@@ -275,6 +277,7 @@
 %define GLOBAL_LOAD_DWORDX2 GLOBAL_LOAD_B64
 %define GLOBAL_LOAD_DWORDX4 GLOBAL_LOAD_B128
 %define GLOBAL_STORE_DWORD  GLOBAL_STORE_B32
+%define GLOBAL_STORE_DWORDX2 GLOBAL_STORE_B64
 %define GLOBAL_STORE_DWORDX4 GLOBAL_STORE_B128
 
 ; G_LOADX op, vdst, vaddr(32-bit offset), saddr(even sgpr pair), imm_offset (-2048..2047)
@@ -309,6 +312,7 @@
 %define DS_SWIZZLE_B32      0x35
 %define DS_READ_B32         0x36
 %define DS_WRITE_B64        0x4D
+%define DS_WRITE_B128       0xDF
 %define DS_READ_B128        0xFF
 ; bit-mask swizzle within 32 lanes: lane' = lane ^ xor_mask
 %define SWZ_XOR(m)          (0x1F | ((m) << 10))

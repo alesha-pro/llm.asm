@@ -115,6 +115,7 @@
 ; ---------------------------------------------------------------- SOPC ------
 %define SOPC_CMP_EQ_U32 0x06
 %define SOPC_CMP_LG_U32 0x07
+%define SOPC_CMP_GT_U32 0x08
 %define SOPC_CMP_LT_U32 0x0A
 %define SOPC_CMP_LG_U64 0x13
 
@@ -214,6 +215,7 @@
 %define GLOBAL_LOAD_DWORDX2 0x0D
 %define GLOBAL_LOAD_DWORDX4 0x0E
 %define GLOBAL_STORE_DWORD  0x1C
+%define GLOBAL_STORE_DWORDX2 0x1D
 %define GLOBAL_STORE_DWORDX4 0x1E
 
 ; G_LOADX op, vdst, vaddr(32-bit offset), saddr(even sgpr pair), imm_offset (-2048..2047)
@@ -243,6 +245,7 @@
 %define DS_SWIZZLE_B32      0x35
 %define DS_READ_B32         0x36
 %define DS_WRITE_B64        0x4D
+%define DS_WRITE_B128       0xDF
 %define DS_READ_B128        0xFF
 ; bit-mask swizzle within 32 lanes: lane' = lane ^ xor_mask
 %define SWZ_XOR(m)          (0x1F | ((m) << 10))
