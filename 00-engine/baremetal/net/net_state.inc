@@ -11,6 +11,7 @@ net_rx_cur:         resd 1
 net_tx_cur:         resd 1
 net_rx_cur_len:     resd 1
 net_up:             resb 1
+net_pci_flags:      resb 1              ; NET_PCI_FLAGS of the selected NIC
 net_dhcp_ok:        resb 1
 net_in_infer:       resb 1
 dhcp_state:         resb 1
