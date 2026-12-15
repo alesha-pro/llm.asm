@@ -991,6 +991,20 @@ compute_requirements:
     add     r10, rax                    ; xs (scales)
     add     r10, 2 * 8192 * 4 + 24 * 64 ; prompt/gen token buffers + alignment
 
+    ; Batched-prefill activation block. Keep this formula in sync with
+    ; model_init's CTX_BB_X allocation (transformer.asm).
+    mov     eax, [rbx + HDR_DIM]
+    lea     r11, [rax * 2]              ; X, XB
+    lea     r11, [r11 + r8 * 2]         ; Q and attention output
+    lea     r11, [r11 + r9 * 2]         ; K, V
+    mov     eax, [rbx + HDR_HIDDEN_DIM]
+    lea     r11, [r11 + rax * 2]        ; gate, up
+    mov     eax, [rbx + HDR_HEAD_DIM]
+    add     r11, rax                    ; RoPE cos, sin
+    shl     r11, 2                      ; float32 bytes per token
+    imul    r11, r11, PREFILL_BATCH_MAX
+    add     r10, r11
+
     mov     rax, [rel g_kv_bytes]
     add     rax, r10
     mov     [rel g_arena_bytes], rax
