@@ -15,6 +15,7 @@
 ;   void xhci_poll(void) drain xHCI events and call the drivers' callbacks;
 ;                        safe from a timer ISR (re-entrancy guard inside)
 ;   plus the driver calls listed in xhci.inc
+;   void xhci_udelay(uint32 us)   busy wait, for a driver that waits on its own transfer
 ;
 ; Consumer must export pml4_table: the kernel's identity-mapped, writable PML4.
 ; Slot 3 must be free; the module uses it for an uncached window onto the xHCI
@@ -79,6 +80,7 @@ global xhci_ctrl
 global xhci_configure
 global xhci_submit
 global xhci_kick
+global xhci_udelay
 global xhci_cfgdesc
 extern pml4_table
 extern xhci_drivers
@@ -113,6 +115,10 @@ usb_udelay:                             ; ecx = us (>0); clobbers eax, ecx
     dec     ecx
     jnz     .io
     ret
+
+xhci_udelay:                            ; edi = us (>0): usb_udelay for a class driver
+    mov     ecx, edi
+    jmp     usb_udelay
 
 usb_mdelay:                             ; ecx = ms (>0); clobbers eax, ecx, edx
     mov     edx, ecx
