@@ -216,7 +216,7 @@ KERNEL k_hc_norm4
 .hcn_gen_lp:
     S_ISETP_U32_R       CMP_GE, P0, R15, R10, CTRL_YLD(13)
     S_BRA               .hcn_done, PRED_P0, CTRL_ALU(5)
-    S_IMAD_WIDE_U32_I   R32, R15, 4, R4, CTRL_WAIT(WB120(8), 1) ; SM120: STG read R16/R36 (3.7)
+    S_IMAD_WIDE_U32_I   R32, R15, 4, R4, CTRL_WAIT(8, 1) ; last trip's STG read R16/R36
     S_IMAD_WIDE_U32_I   R34, R15, 4, R6, CTRL_ALU(1)
     S_IMAD_WIDE_U32_I   R36, R15, 4, R8, CTRL_ALU(6)
     S_LDG_E_128         R16, R32, 0, CTRL_WR(1, 1)
@@ -230,7 +230,7 @@ KERNEL k_hc_norm4
     S_FMUL_R            R17, R17, R25, CTRL_ALU(1)
     S_FMUL_R            R18, R18, R26, CTRL_ALU(1)
     S_FMUL_R            R19, R19, R27, CTRL_ALU(4)
-    S_STG_E_128         R36, 0, R16, CTRL_RD(RB120(3), 6)
+    S_STG_E_128         R36, 0, R16, CTRL_RD(3, 6)
     S_BRA               .hcn_gen_lp, PRED_PT, CTRL_ALU(5)
 .hcn_done:
     FINISH
@@ -486,7 +486,7 @@ KERNEL k_ple_gate_bcast
 .pg_wr_lp:
     S_ISETP_U32_R       CMP_GE, P0, R15, R10, CTRL_YLD(13)
     S_BRA               .pg_done, PRED_P0, CTRL_ALU(5)
-    S_IMAD_WIDE_U32_I   R32, R15, 4, R8,  CTRL_WAIT(WB120(8), 1) ; val (SM120: STG read R16/R34, 3.7)
+    S_IMAD_WIDE_U32_I   R32, R15, 4, R8,  CTRL_WAIT(8, 1) ; val (last trip's STG read R16/R34)
     S_IMAD_WIDE_U32_I   R34, R15, 4, R24, CTRL_ALU(6)   ; gated
     S_LDG_E_128         R16, R32, 0, CTRL_WR(1, 2)
     S_IADD3_I           R15, R15, 1024, RZ, CTRL_ALU(2)
@@ -494,7 +494,7 @@ KERNEL k_ple_gate_bcast
     S_FMUL_R            R17, R17, R28, CTRL_ALU(1)
     S_FMUL_R            R18, R18, R28, CTRL_ALU(1)
     S_FMUL_R            R19, R19, R28, CTRL_ALU(4)
-    S_STG_E_128         R34, 0, R16, CTRL_RD(RB120(3), 6)
+    S_STG_E_128         R34, 0, R16, CTRL_RD(3, 6)
     S_BRA               .pg_wr_lp, PRED_PT, CTRL_ALU(5)
 .pg_done:
     FINISH
