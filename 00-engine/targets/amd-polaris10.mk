@@ -15,4 +15,5 @@ GPU_DRIVER        := amd_polaris10
 GSP_FIRMWARE      ?=
 AMD_FW_DIR        ?= /lib/firmware/amdgpu
 BAREMETAL_DEFINES := -DGPU_TARGET_POLARIS
+BAREMETAL_EFI     := 1
 UNPORTED_BINS     := asm-llm-gpu qwen35 multi-arch asm-llm-server llm-asm asm-llm-gpu-os

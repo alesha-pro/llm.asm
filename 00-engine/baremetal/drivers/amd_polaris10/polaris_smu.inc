@@ -177,16 +177,30 @@ pol_smc_setbit:
     pop rbx
     ret
 
-; Upload the SMC image (rsi = amdgpu smc .bin) to SMC SRAM 0x20000 with
-; auto-increment, as smu7_upload_smc_firmware_data. -> eax = 1 / 0
+; Upload the SMC image (rsi = amdgpu smc .bin, edx = its file bytes) to SMC
+; SRAM 0x20000 with auto-increment, as smu7_upload_smc_firmware_data.
+; The header must describe the file: size_bytes == file bytes, a nonzero
+; dword-aligned ucode no larger than the SRAM, inside the file. -> eax = 1 / 0
 pol_smc_upload:
+    cmp edx,FW_HDR_MIN
+    jb .bad
+    cmp [rsi+FW_HDR_SIZE_BYTES],edx
+    jne .bad
     mov ecx,[rsi+FW_HDR_UCODE_SIZE_BYTES]
+    test ecx,ecx
+    jz .bad
     test ecx,3
     jnz .bad
     cmp ecx,SMU7_SMC_SIZE
     ja .bad
-    mov edx,[rsi+FW_HDR_UCODE_ARRAY_OFFSET]
-    add rsi,rdx
+    mov eax,[rsi+FW_HDR_UCODE_ARRAY_OFFSET]
+    cmp eax,FW_HDR_MIN
+    jb .bad
+    add rax,rcx                         ; 64-bit: no wrap
+    cmp rax,rdx
+    ja .bad
+    mov eax,[rsi+FW_HDR_UCODE_ARRAY_OFFSET]
+    add rsi,rax
     shr ecx,2
     PWR mmSMC_IND_INDEX_11,0x20000
     PRD mmSMC_IND_ACCESS_CNTL
@@ -209,7 +223,7 @@ pol_smc_upload:
 
 ; Pick the SMC image like amdgpu_cgs_get_firmware_info (CHIP_POLARIS10):
 ; SMU_SEL=1 -> k_smc (P20 kicker) / k2_smc (P30) / smc, SMU_SEL=0 -> smc_sk.
-; edi = SMU_FIRMWARE value -> rsi = image, rdi = name string
+; edi = SMU_FIRMWARE value -> rsi = image, edx = its bytes, rdi = name string
 pol_smc_pick:
     test edi,SMU_FIRMWARE_SMU_SEL
     jz .sk
@@ -249,18 +263,22 @@ pol_smc_pick:
     je .k
 .plain:
     lea rsi,[pol_fw_smc]
+    mov edx,POL_FW_SMC_SIZE
     lea rdi,[k_pol_fw_smc]
     ret
 .k:
     lea rsi,[pol_fw_k_smc]
+    mov edx,POL_FW_K_SMC_SIZE
     lea rdi,[k_pol_fw_ksmc]
     ret
 .k2:
     lea rsi,[pol_fw_k2_smc]
+    mov edx,POL_FW_K2_SMC_SIZE
     lea rdi,[k_pol_fw_k2smc]
     ret
 .sk:
     lea rsi,[pol_fw_smc_sk]
+    mov edx,POL_FW_SMC_SK_SIZE
     lea rdi,[k_pol_fw_smcsk]
     ret
 
@@ -304,6 +322,7 @@ pol_smu_start:
     mov edi,[pol_smu_fw]
     call pol_smc_pick
     mov [pol_smc_img],rsi
+    mov [pol_smc_img_len],edx
     call puts                           ; rdi = firmware name
     call nl
     test dword [pol_smu_fw],SMU_FIRMWARE_SMU_MODE
@@ -323,6 +342,7 @@ pol_smu_start:
     mov edx,1
     call pol_smc_setbit
     mov rsi,[pol_smc_img]
+    mov edx,[pol_smc_img_len]
     call pol_smc_upload
     test eax,eax
     jz .fail
@@ -346,6 +366,7 @@ pol_smu_start:
     mov edx,1
     call pol_smc_setbit
     mov rsi,[pol_smc_img]
+    mov edx,[pol_smc_img_len]
     call pol_smc_upload
     test eax,eax
     jz .fail
@@ -431,6 +452,7 @@ pol_fw_place:
     cmp rax,rdx
     jne .bad
     mov ecx,[rsi+FW_HDR_UCODE_SIZE_BYTES]
+    jecxz .bad
     mov r8d,[rsi+FW_HDR_UCODE_ARRAY_OFFSET]
     lea rax,[r8+rcx]
     cmp rax,rdx

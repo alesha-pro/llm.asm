@@ -28,8 +28,9 @@ LINUX_BINS :=
 endif
 
 # Only targets backed by the loader.asm/r610_rpc.asm bare-metal driver build bin/BOOTX64.EFI
-# (GB20x uses its separate bmb/m3hw/m5hw targets in baremetal/Makefile).
-HAS_BAREMETAL := $(wildcard baremetal/drivers/$(or $(GPU_DRIVER_SRC),$(GPU_DRIVER))/r610_rpc.asm)
+# (GB20x uses its separate bmb/m3hw/m5hw targets in baremetal/Makefile). A target whose
+# own driver builds loader.asm without r610_rpc.asm sets BAREMETAL_EFI := 1 (amd-polaris10).
+HAS_BAREMETAL := $(or $(BAREMETAL_EFI),$(wildcard baremetal/drivers/$(or $(GPU_DRIVER_SRC),$(GPU_DRIVER))/r610_rpc.asm))
 CORE_BINS := $(LINUX_BINS) $(if $(HAS_BAREMETAL),$(BIN)/BOOTX64.EFI)
 
 # The SASS that verify-sass checks. A target whose kernel pack has its own

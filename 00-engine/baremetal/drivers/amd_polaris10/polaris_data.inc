@@ -129,6 +129,7 @@ k_pol_mis:     db `M2 GCN MISMATCH tid=`,0
 k_pol_got:     db ` got=`,0
 k_pol_exp:     db ` exp=`,0
 k_pol_tmo:     db `M2 fence TIMEOUT (2 s)`,0
+k_pol_rerun:   db `GPU: the Polaris bring-up already ran on this boot; reset the machine to run it again`,0
 k_pol_act:     db `HQD_ACTIVE=`,0
 k_pol_rptr:    db ` PQ_RPTR=`,0
 k_pol_wptr:    db ` PQ_WPTR=`,0
@@ -236,6 +237,9 @@ pol_smu_fw:       dd 0
 pol_mec_jt_off:   dd 0
 align 8, db 0
 pol_smc_img:      dq 0
+pol_smc_img_len:  dd 0                  ; its file bytes (pol_smc_pick)
+pol_engines_up:   db 0                  ; M2 started the SMU/MEC/SDMA: no rerun
+align 8, db 0
 pol_fw_cur:       dq 0
 pol_toc_ptr:      dq 0
 pol_mec_mc:       dq 0

@@ -487,6 +487,7 @@ pol_run_m3:
     mov r15,[pol_mmio]
     call pol_cp_dump
 .err:
+    mov qword [pol_m3_code],0           ; M3b needs a blob that passed M3a
     lea rdi,[k_pol_err]
     mov esi,[pol_step]
     call pol_field
@@ -645,12 +646,14 @@ pol_run_m3b:
     call pol_hal_alloc
     test rax,rax
     jz .oom
-    mov [pol_m3b_va+r15*8],rax
+    lea rdi,[pol_m3b_va]                ; RIP-relative base, then index
+    mov [rdi+r15*8],rax
     mov rdi,rax
     call pol_hal_cpu_ptr
     test rax,rax
     jz .oom
-    mov [pol_m3b_cpu+r15*8],rax
+    lea rsi,[pol_m3b_cpu]
+    mov [rsi+r15*8],rax
     mov esi,[rbp+4]
     cmp esi,G8TP_NONE
     je .anext
@@ -674,7 +677,8 @@ pol_run_m3b:
     jae .launch
     imul ebp,r15d,G8TP_BUF
     add rbp,r14
-    mov rax,[pol_m3b_va+r15*8]
+    lea rcx,[pol_m3b_va]
+    mov rax,[rcx+r15*8]
     mov ecx,[rbp+12]
     cmp ecx,G8TP_NONE
     je .p2
@@ -711,7 +715,8 @@ pol_run_m3b:
     cmp esi,G8TP_NONE
     je .cnext
     add rsi,rbx
-    mov rdi,[pol_m3b_cpu+r15*8]
+    lea rdi,[pol_m3b_cpu]
+    mov rdi,[rdi+r15*8]
     mov edx,[rbp+20]
     shr edx,4
     and edx,3

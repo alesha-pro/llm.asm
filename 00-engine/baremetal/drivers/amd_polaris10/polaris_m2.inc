@@ -157,6 +157,14 @@ pol_fixup_bar_lengths:
 ; gpu_probe - shell `gpu` command and boot-time entry for the Polaris target
 ; ----------------------------------------------------------------------------
 gpu_probe:
+    cmp byte [pol_engines_up],0
+    je .first
+    ; The SMU, MEC and SDMA run from the work window that M2 rewrites; after a
+    ; run (or a timeout) they may still read it. Only a reset makes it safe.
+    lea rdi,[k_pol_rerun]
+    call puts
+    jmp nl
+.first:
     push rbx
     push rbp
     push r12
@@ -282,8 +290,8 @@ gpu_probe:
     test eax,eax
     jz .done
     call pol_run_m3
-    cmp qword [pol_m3_code],0
-    je .done
+    test eax,eax
+    jz .done
     call pol_run_m3b
     jmp .done
 .no_mmio:
@@ -407,6 +415,34 @@ pol_submit_compute:
     jz .bad
     cmp ecx,POL_RING_DW-8
     ja .bad
+    ; One submission in flight: wait (2 s at most) until the CP has read
+    ; everything up to pol_wptr, so the ring is empty and the copy below can
+    ; never overwrite packets it has not fetched yet.
+    push rsi
+    push rcx
+    call net_now_ms
+    mov rdi,rax
+.drain:
+    PWR mmSRBM_GFX_CNTL,SRBM_SEL(1,0,0,0)
+    PRD mmCP_HQD_PQ_RPTR
+    mov edx,eax
+    PWR mmSRBM_GFX_CNTL,0
+    and edx,POL_RING_DW-1
+    cmp edx,[pol_wptr]
+    je .drained
+    pause
+    push rdi
+    call net_now_ms
+    pop rdi
+    sub rax,rdi
+    cmp rax,2000
+    jb .drain
+    pop rcx
+    pop rsi
+    jmp .bad
+.drained:
+    pop rcx
+    pop rsi
     mov edx,[pol_wptr]
     lea eax,[edx+ecx]
     cmp eax,POL_RING_DW
@@ -596,7 +632,9 @@ pol_run_m2:
 
     ; ---- step 4: SMC RAM firmware (polaris10_start_smu) -------------------
     ; Polaris microcode RAMs are not host-writable: the SMU loads them.
+    ; From here on the engines may reference the work window: no second run.
     mov dword [pol_step],4
+    mov byte [pol_engines_up],1
     PWR mmGRBM_GFX_INDEX,GRBM_GFX_INDEX_BROADCAST
     call pol_smu_start
     test eax,eax

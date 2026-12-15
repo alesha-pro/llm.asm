@@ -41,8 +41,11 @@ build/polaris10_%.bin: | build
 
 # gfx803 kernel pack (llvm-mc with the AMDGPU target)
 GFX803_SRC := ../kernels/gfx803/decode_base.s ../kernels/gfx803/decode_qwen35.s
-build/gfx803_kernels.bin build/gfx803_kernels.inc: $(GFX803_SRC) ../tools/build_gfx803.py | build
+# One run writes both files: the .bin owns the recipe and the .inc follows it,
+# so make -j never starts build_gfx803.py twice.
+build/gfx803_kernels.bin: $(GFX803_SRC) ../tools/build_gfx803.py | build
 	python3 ../tools/build_gfx803.py $(GFX803_SRC) build/
+build/gfx803_kernels.inc: build/gfx803_kernels.bin ;
 
 build/gfx803_tests.bin: build/gfx803_kernels.inc ../tools/gfx803_testpack.py
 	python3 ../tools/gfx803_testpack.py build/gfx803_kernels.inc $@

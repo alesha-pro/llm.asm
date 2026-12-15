@@ -69,13 +69,18 @@ class Pack:
     def u(self, n, lo=-1.0, hi=1.0):
         return [f32(self.rng.uniform(lo, hi)) for _ in range(n)]
 
-    def q8_rows(self, rows, k):
-        """Q8_0 matrix: (bytes, dequantised rows)."""
+    def q8_rows(self, rows, k, subnormal=False):
+        """Q8_0 matrix: (bytes, dequantised rows). subnormal: every block
+        scale is a nonzero f16 subnormal (|d| < 2^-14)."""
         raw, deq = bytearray(), []
         for _ in range(rows):
             row = []
             for _ in range(k // 32):
-                d = f16(self.rng.uniform(-0.02, 0.02))
+                if subnormal:
+                    d = f16(self.rng.choice((-1, 1)) * self.rng.uniform(1e-6, 6e-5))
+                    assert 0 < abs(d) < 2.0 ** -14
+                else:
+                    d = f16(self.rng.uniform(-0.02, 0.02))
                 q = [self.rng.randint(-127, 127) for _ in range(32)]
                 raw += struct.pack("<e", d) + struct.pack("<32b", *q)
                 row += [d * v for v in q]
@@ -146,6 +151,19 @@ def t_gemv_single(p):
            [(0x18, "I", m), (0x1c, "I", k), (0x20, "I", k // 32 * 34), (0x24, "I", 3)],
            [dict(init=raw, arg=0x0, flags=VRAM), dict(init=pf(x), arg=0x8),
             dict(init=pf(y0), expect=pf(exp), arg=0x10), dict(init=pf(sc), arg=0x28)])
+
+
+def t_gemv_denorm(p):
+    """Q8_0 scales that are f16 subnormals: v_cvt_f32_f16 keeps them only
+    with FLOAT_MODE's f16/f64 denormals on (fill_launch sets 0xC0); with
+    FLOAT_MODE 0 every row of this case comes out 0."""
+    m, k = 8, 512
+    raw, w = p.q8_rows(m, k, subnormal=True)
+    x = p.u(k)
+    p.case("k_gemv_q8_1w f16 denorm", "k_gemv_q8_1w", ((m + 3) // 4, 1),
+           [(0x18, "I", m), (0x1c, "I", k), (0x20, "I", k // 32 * 34), (0x24, "I", 0)],
+           [dict(init=raw, arg=0x0, flags=VRAM), dict(init=pf(x), arg=0x8),
+            dict(expect=pf(gemv_ref(w, x)), arg=0x10)])
 
 
 def t_gemv_multi(p):
@@ -356,6 +374,7 @@ def main():
     t_qk(p, False, 2, 1, 128, 32, 1, 3)
     t_attn(p, True, 4, 2, 256, 2, 300)
     t_attn(p, False, 2, 2, 128, 1, 2)
+    t_gemv_denorm(p)                    # last: earlier cases keep their RNG draws
     size = p.write(sys.argv[2])
     print(f"{sys.argv[2]}: {size} bytes, {len(p.cases)} cases")
 

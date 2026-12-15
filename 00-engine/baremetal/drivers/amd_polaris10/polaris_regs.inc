@@ -188,3 +188,4 @@
 %define FW_HDR_UCODE_VERSION            16
 %define FW_HDR_UCODE_SIZE_BYTES         20
 %define FW_HDR_UCODE_ARRAY_OFFSET       24
+%define FW_HDR_MIN                      32      ; common_firmware_header bytes
