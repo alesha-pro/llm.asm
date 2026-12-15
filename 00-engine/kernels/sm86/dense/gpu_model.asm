@@ -2230,7 +2230,7 @@ gpu_model_init:
     cmp     eax, QCLASS_Q6K
     jne     .dec_emb_alloc
     lea     rsi, [rel k_embed_q6_k]
-    mov     r8d, 32
+    mov     r8d, 40                     ; max R30 -> >=33 regs for SM89/SM120 top-2 reserve
 .dec_emb_alloc:
     mov     rdx, [rbx + CTX_DIM]
     add     rdx, 255
@@ -2967,7 +2967,7 @@ gpu_model_init:
     cmp     eax, QCLASS_Q6K
     jne     .bp_emb_alloc
     lea     rsi, [rel k_embed_batch_q6_k]
-    mov     r8d, 32
+    mov     r8d, 40                     ; max R30 -> >=33 regs for SM89/SM120 top-2 reserve
 .bp_emb_alloc:
     mov     rdx, [rbx + CTX_DIM]
     add     rdx, 255
@@ -3169,6 +3169,10 @@ gpu_model_init:
     add     rdx, [rbx + CTX_N_KV_HEADS]
     mov     rcx, 32
     mov     r8d, 40
+    cmp     dword [gg_has_bias], 0
+    je      .k_qk_norm_rope_kv_batch_selected_regs
+    add     r8d, 8                      ; bias variants use R39 -> >=42 regs for SM89/SM120
+.k_qk_norm_rope_kv_batch_selected_regs:
     mov     r9d, 0x400
     call    alloc_qmd_slot
     mov     rax, [rbp + GMOD_VA_PQKV]
