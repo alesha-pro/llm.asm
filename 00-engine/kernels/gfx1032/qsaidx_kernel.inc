@@ -5,7 +5,7 @@
 ;   pooled: mean of the 4 raw keys, RMSNorm (k_norm), RoPE at pos - 3 -> pooled[pos / 4].
 ;   kernarg +0 qk in (q [4][128] | k [128] at +2048), +8 q_norm, +16 k_norm,
 ;           +24 P (u32 pos at +4, cos/sin at +64/+192, of pos - 3 at +320/+448),
-;           +32 raw key ring [4][128] (cell pos at pos % 4), +40 pooled keys [max_seq / 4][128],
+;           +32 raw key ring [4][128] (cell pos at pos % 4), +40 pooled keys [max_seq / 4][128] f16,
 ;           +48 q out [4][128], +56 f32 eps
 ; Generated from qsaidx_kernel.s by tools/s2inc.py; verify_isa.sh checks the bytes.
 
@@ -59,7 +59,7 @@ amd_qsaidx_code:
     S_SOP1      SOP1_MOV_B32, 25, 9                            ; s_mov_b32 s25, s9
     S_SOPK      SOPK_MOVK_I32, 26, 0x140                       ; s_movk_i32 s26, 0x140
     S_SOP2      SOP2_LSHR_B32, 21, 20, IK(2)                   ; s_lshr_b32 s21, s20, 2
-    S_SOP2      SOP2_LSHL_B32, 21, 21, IK(9)                   ; s_lshl_b32 s21, s21, 9
+    S_SOP2      SOP2_LSHL_B32, 21, 21, IK(8)                   ; s_lshl_b32 s21, s21, 8
     S_SOP2      SOP2_ADD_U32, 28, 14, 21                       ; s_add_u32 s28, s14, s21
     S_SOP2      SOP2_ADDC_U32, 29, 15, IK(0)                   ; s_addc_u32 s29, s15, 0
 .norm:
@@ -119,7 +119,14 @@ amd_qsaidx_code:
     V_VOP2      VOP2_MUL_F32, 2, V(2), 6                       ; v_mul_f32_e32 v2, v2, v6
     V_VOP2      VOP2_FMAC_F32, 2, V(4), 7                      ; v_fmac_f32_e32 v2, v4, v7
     S_SOP1      SOP1_MOV_B32, R_EXEC_LO, 30                    ; s_mov_b32 exec_lo, s30
+    S_SOPC      SOPC_CMP_LT_U32, 2, IK(4)                      ; s_cmp_lt_u32 s2, 4
+    S_CBRANCH   SOPP_CBRANCH_SCC0, .store_kp                   ; s_cbranch_scc0 .Lstore_kp
     G_STOREX    GLOBAL_STORE_DWORD, 1, 2, 28, 0                ; global_store_dword v1, v2, s[28:29]
+    S_ENDPGM                                                   ; s_endpgm
+.store_kp:
+    V_VOP1      VOP1_CVT_F16_F32, 2, V(2)                      ; v_cvt_f16_f32_e32 v2, v2
+    V_VOP2      VOP2_LSHRREV_B32, 1, IK(1), 1                  ; v_lshrrev_b32_e32 v1, 1, v1
+    G_STOREX    GLOBAL_STORE_SHORT, 1, 2, 28, 0                ; global_store_short v1, v2, s[28:29]
 .end:
     S_ENDPGM                                                   ; s_endpgm
 amd_qsaidx_code_end:

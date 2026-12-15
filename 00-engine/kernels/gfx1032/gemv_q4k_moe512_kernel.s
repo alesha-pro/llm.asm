@@ -49,7 +49,12 @@
   s_lshl_b32 s20, s20, 3
   s_load_dwordx2 s[4:5], s[4:5], s20
   s_mul_i32 s21, s42, s13
+  s_lshl_b32 s26, s14, 2
+  s_add_u32 s24, s10, s26
+  s_addc_u32 s25, s11, 0
   s_waitcnt lgkmcnt(0)
+  s_cmp_eq_u64 s[4:5], 0
+  s_cbranch_scc1 .Lzero_out
   s_lshr_b32 s22, s21, 1
   s_add_u32 s6, s4, s22
   s_addc_u32 s7, s5, 0
@@ -95,9 +100,6 @@
   s_lshr_b32 s26, s13, 4
   v_mul_u32_u24 v12, s26, v7
   v_add_nc_u32 v5, v5, v12
-  s_lshl_b32 s26, s14, 2
-  s_add_u32 s24, s10, s26
-  s_addc_u32 s25, s11, 0
 .Lloop:
   global_load_dwordx4 v[16:19], v2, s[8:9] offset:0
   global_load_dwordx4 v[20:23], v2, s[8:9] offset:16
@@ -506,54 +508,43 @@
   s_sub_u32 s12, s12, 1
   s_cmp_lg_u32 s12, 0
   s_cbranch_scc1 .Lloop
-  ds_swizzle_b32 v86, v88 offset:swizzle(SWAP,8)
+  ds_swizzle_b32 v92, v88 offset:swizzle(SWAP,8)
+  ds_swizzle_b32 v93, v89 offset:swizzle(SWAP,8)
+  ds_swizzle_b32 v94, v90 offset:swizzle(SWAP,8)
+  ds_swizzle_b32 v95, v91 offset:swizzle(SWAP,8)
   s_waitcnt lgkmcnt(0)
-  v_add_f32 v88, v88, v86
-  ds_swizzle_b32 v86, v88 offset:swizzle(SWAP,4)
+  v_add_f32 v88, v88, v92
+  v_add_f32 v89, v89, v93
+  v_add_f32 v90, v90, v94
+  v_add_f32 v91, v91, v95
+  ds_swizzle_b32 v92, v88 offset:swizzle(SWAP,4)
+  ds_swizzle_b32 v93, v89 offset:swizzle(SWAP,4)
+  ds_swizzle_b32 v94, v90 offset:swizzle(SWAP,4)
+  ds_swizzle_b32 v95, v91 offset:swizzle(SWAP,4)
   s_waitcnt lgkmcnt(0)
-  v_add_f32 v88, v88, v86
-  ds_swizzle_b32 v86, v88 offset:swizzle(SWAP,2)
+  v_add_f32 v88, v88, v92
+  v_add_f32 v89, v89, v93
+  v_add_f32 v90, v90, v94
+  v_add_f32 v91, v91, v95
+  ds_swizzle_b32 v92, v88 offset:swizzle(SWAP,2)
+  ds_swizzle_b32 v93, v89 offset:swizzle(SWAP,2)
+  ds_swizzle_b32 v94, v90 offset:swizzle(SWAP,2)
+  ds_swizzle_b32 v95, v91 offset:swizzle(SWAP,2)
   s_waitcnt lgkmcnt(0)
-  v_add_f32 v88, v88, v86
-  ds_swizzle_b32 v86, v88 offset:swizzle(SWAP,1)
+  v_add_f32 v88, v88, v92
+  v_add_f32 v89, v89, v93
+  v_add_f32 v90, v90, v94
+  v_add_f32 v91, v91, v95
+  ds_swizzle_b32 v92, v88 offset:swizzle(SWAP,1)
+  ds_swizzle_b32 v93, v89 offset:swizzle(SWAP,1)
+  ds_swizzle_b32 v94, v90 offset:swizzle(SWAP,1)
+  ds_swizzle_b32 v95, v91 offset:swizzle(SWAP,1)
   s_waitcnt lgkmcnt(0)
-  v_add_f32 v88, v88, v86
-  ds_swizzle_b32 v86, v89 offset:swizzle(SWAP,8)
-  s_waitcnt lgkmcnt(0)
-  v_add_f32 v89, v89, v86
-  ds_swizzle_b32 v86, v89 offset:swizzle(SWAP,4)
-  s_waitcnt lgkmcnt(0)
-  v_add_f32 v89, v89, v86
-  ds_swizzle_b32 v86, v89 offset:swizzle(SWAP,2)
-  s_waitcnt lgkmcnt(0)
-  v_add_f32 v89, v89, v86
-  ds_swizzle_b32 v86, v89 offset:swizzle(SWAP,1)
-  s_waitcnt lgkmcnt(0)
-  v_add_f32 v89, v89, v86
-  ds_swizzle_b32 v86, v90 offset:swizzle(SWAP,8)
-  s_waitcnt lgkmcnt(0)
-  v_add_f32 v90, v90, v86
-  ds_swizzle_b32 v86, v90 offset:swizzle(SWAP,4)
-  s_waitcnt lgkmcnt(0)
-  v_add_f32 v90, v90, v86
-  ds_swizzle_b32 v86, v90 offset:swizzle(SWAP,2)
-  s_waitcnt lgkmcnt(0)
-  v_add_f32 v90, v90, v86
-  ds_swizzle_b32 v86, v90 offset:swizzle(SWAP,1)
-  s_waitcnt lgkmcnt(0)
-  v_add_f32 v90, v90, v86
-  ds_swizzle_b32 v86, v91 offset:swizzle(SWAP,8)
-  s_waitcnt lgkmcnt(0)
-  v_add_f32 v91, v91, v86
-  ds_swizzle_b32 v86, v91 offset:swizzle(SWAP,4)
-  s_waitcnt lgkmcnt(0)
-  v_add_f32 v91, v91, v86
-  ds_swizzle_b32 v86, v91 offset:swizzle(SWAP,2)
-  s_waitcnt lgkmcnt(0)
-  v_add_f32 v91, v91, v86
-  ds_swizzle_b32 v86, v91 offset:swizzle(SWAP,1)
-  s_waitcnt lgkmcnt(0)
-  v_add_f32 v91, v91, v86
+  v_add_f32 v88, v88, v92
+  v_add_f32 v89, v89, v93
+  v_add_f32 v90, v90, v94
+  v_add_f32 v91, v91, v95
+.Lzero_out:
   s_mov_b32 exec_lo, 0x10001
   v_lshlrev_b32 v2, 4, v7
   s_cmp_eq_u32 s39, 0

@@ -229,6 +229,11 @@
     dd ((%2) << 24) | ((%4) << 16) | (%3)
 %endmacro
 
+%macro G_LOADX_GLC 5
+    dd 0xDC000000 | ((%1) << 18) | (1 << 16) | (2 << 14) | ((%5) & 0xFFF)
+    dd ((%2) << 24) | ((%4) << 16) | (%3)
+%endmacro
+
 ; G_LOAD vdst, vaddr, saddr, imm_offset   (one dword)
 %macro G_LOAD 4
     G_LOADX GLOBAL_LOAD_DWORD, %1, %2, %3, %4
@@ -238,6 +243,17 @@
 %macro G_STOREX 5
     dd 0xDC000000 | ((%1) << 18) | (2 << 14) | ((%5) & 0xFFF)
     dd ((%4) << 16) | ((%3) << 8) | (%2)
+%endmacro
+
+%macro G_STOREX_GLC 5
+    dd 0xDC000000 | ((%1) << 18) | (1 << 16) | (2 << 14) | ((%5) & 0xFFF)
+    dd ((%4) << 16) | ((%3) << 8) | (%2)
+%endmacro
+
+; G_ATOMIC_GLC op, vdst, vaddr, vdata, saddr(even sgpr pair), imm_offset
+%macro G_ATOMIC_GLC 6
+    dd 0xDC000000 | ((%1) << 18) | (1 << 16) | (2 << 14) | ((%6) & 0xFFF)
+    dd ((%2) << 24) | ((%5) << 16) | ((%4) << 8) | (%3)
 %endmacro
 
 ; G_STORE vaddr, vdata, saddr, imm_offset   (one dword)
@@ -361,3 +377,9 @@ align 256
 %define VOP1_CVT_F16_F32         0x0a
 %define SOPC_CMP_EQ_U64          0x12
 %define SOP1_MOV_B64             0x04
+%define GLOBAL_ATOMIC_ADD        0x32
+%define SOPK_WAITCNT_VSCNT       0x17
+%define GLOBAL_STORE_BYTE        0x18
+%define VOP1_CVT_I32_F32         0x08
+%define VOP1_RNDNE_F32           0x23
+%define VOP2_MIN_F32             0x0f

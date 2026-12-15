@@ -683,6 +683,13 @@ kfd_alloc:
     mov     eax, KFD_ALLOC_USERPTR | KFD_ALLOC_WRITABLE | KFD_ALLOC_NO_SUBSTITUTE | KFD_ALLOC_COHERENT | KFD_ALLOC_UNCACHED
     jmp     .flags_mem
 .not_userptr:
+%ifdef QWEN4
+    test    r13d, KA_PUBLIC
+    jz      .not_public
+    or      eax, KFD_ALLOC_PUBLIC
+    jmp     .flags_mem
+.not_public:
+%endif
     test    r13d, KA_HOST
     jz      .flags_mem
     mov     eax, KFD_ALLOC_GTT | KFD_ALLOC_WRITABLE | KFD_ALLOC_NO_SUBSTITUTE | KFD_ALLOC_COHERENT | KFD_ALLOC_UNCACHED
@@ -700,7 +707,11 @@ kfd_alloc:
 
     test    r13d, KA_USERPTR
     jnz     .map_gpu
+%ifdef QWEN4
+    test    r13d, KA_HOST | KA_PUBLIC
+%else
     test    r13d, KA_HOST
+%endif
     jz      .map_gpu
     ; CPU view: map the BO over our reserved window through the render node
     mov     eax, SYS_mmap

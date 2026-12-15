@@ -248,13 +248,15 @@ _start:
     test    rax, rax
     js      .fail3
     mov     r15, rax                        ; out_buf
+    mov     dword [r15 + 8192], 0x55AA55AA  ; sentinel overwritten by cm_layer
     lea     rdi, [r14 + IN_OFF]
     mov     rsi, r15
     lea     rdx, [t_desc]
+    mov     ecx, ebx
     call    cm_layer
     mov     rdi, [r13 + 32]                 ; out_bin
     mov     rsi, r15
-    mov     edx, 8192
+    mov     edx, 8196
     call    write_file
     test    rax, rax
     js      .fail3
