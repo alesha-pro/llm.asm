@@ -25,8 +25,9 @@
 %define XK_INTR         0x07000         ; 4 KiB: Interrupt IN Transfer Ring
 %define XK_BUF          0x08000         ; 4 KiB: Descriptor / HID Report DMA buffer (+0 desc, +0x800 rpt)
 %define XK_RPT_OFF      0x08800         ; 8-byte HID Boot Keyboard Report buffer
-%define XK_SPAD         0x10000         ; 128 KiB: 32 * 4 KiB Scratchpad pages
-%define XK_ST           0x30000         ; 4 KiB: Controller runtime state
+%define XK_SPAD         0x10000         ; 188 KiB: up to 47 * 4 KiB Scratchpad pages
+%define XK_ST           0x3F000         ; 4 KiB: Controller runtime state (last page)
+%define XK_SPAD_MAX     ((XK_ST - XK_SPAD) / 4096)
 
 ; State offsets relative to DMA base + XK_ST
 %define XS_MMIO         0x00            ; qword MMIO base
@@ -488,7 +489,7 @@ xhci_kbd_init:
 .ms_ok:
     mov [rbx+0x38],eax                  ; CONFIG
 
-    ; Scratchpad buffers from HCSPARAMS2 (up to 32 pages)
+    ; Scratchpad buffers from HCSPARAMS2 (up to XK_SPAD_MAX pages)
     mov eax,[r13+8]
     mov ecx,eax
     shr ecx,21
@@ -496,7 +497,7 @@ xhci_kbd_init:
     shl ecx,5
     shr eax,27
     or ecx,eax
-    cmp ecx,32
+    cmp ecx,XK_SPAD_MAX                 ; Intel 100-series (8086:a12f) asks for 34
     ja .ctrl_skip
     test ecx,ecx
     jz .no_spad
