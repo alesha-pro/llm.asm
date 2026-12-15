@@ -479,12 +479,20 @@ m_rpc:
     mov eax,[rx_wire+16+16]
     test eax,eax
     jnz .rpc_err
+%if BMB_STEP >= 9
+    ; m_rpc_anylen (set by the caller for an RPC with no output, M2 step 10
+    ; SET_PAGE_DIRECTORY): rpc_result 0 is the answer. GSP-RM 610.43.02 on a
+    ; GB203 (RTX PRO 4500 Blackwell) replied with the 32-byte RPC header only.
+    cmp byte [m_rpc_anylen],0
+    jne .len_ok
+%endif
     lea eax,[r12+32]
     cmp dword [rx_wire+16+8],eax        ; RPC header + body length
     jb .bad
     lea eax,[r12+48]
     cmp dword [last_event_len],eax      ; actual wire bytes copied by queue_pop
     jb .bad
+.len_ok:
     mov eax,1
     jmp .out
 .not_sent:
