@@ -3232,7 +3232,7 @@ KERNEL %1
     S_LDS               R21, R17, 0x400, CTRL_WR(1, 1)
     S_LDS               R22, R17, 0x800, CTRL_WR(1, 1)
     S_LDS               R23, R17, 0xc00, CTRL_WR(1, 1)
-    S_LDG_E             R24, R4,  0,     CTRL_WR(2, 1)  ; gate_lo
+    S_LDG_E             R24, R4,  0,     CTRL_WR(2, 1 + (%2 == 128))  ; gate_lo
 %if %2 == 256
     S_LDG_E             R25, R4,  512,   CTRL_WR(3, 4)  ; gate_hi
 %endif
