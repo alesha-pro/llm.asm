@@ -338,6 +338,81 @@ bm_gpu_alloc:
     ret
 
 ; ----------------------------------------------------------------------------
+; bm_gpu_alloc_weights(rdi=host_ptr, rsi=bytes, rdx=chunk_map) -> rax=gpu_va (0 on failure)
+;   Maps a fresh 2 MiB-aligned VA window: chunk k covers host chunk
+;   (host_ptr & ~(2 MiB-1)) + k * 2 MiB. Map bit k = 1 backs it with a new 2 MiB
+;   GDDR6X page (the caller uploads it); 0 maps the host pages in place
+;   (aperture 2 COH_SYS, vol=0: weights are read-only, so GPU L2 may cache them).
+;   rax keeps host_ptr's offset inside chunk 0.
+; ----------------------------------------------------------------------------
+bm_gpu_alloc_weights:
+    push rbx
+    push rbp
+    push r12
+    push r13
+    push r14
+    push r15
+    mov r14,rdx
+    mov rbp,rdi
+    and ebp,0x1fffff                    ; offset inside chunk 0
+    mov r12,rdi
+    and r12,-0x200000                   ; host PA of chunk 0
+    lea r15,[rbp+rsi+0x1fffff]
+    shr r15,21                          ; chunk count
+    mov rbx,[bm_vram_va_mapped]         ; always 2 MiB aligned
+    xor r13d,r13d
+.lp:
+    cmp r13,r15
+    jae .ok
+    mov rdi,r13
+    shl rdi,21
+    add rdi,rbx
+    mov edx,1
+    xor r8d,r8d                         ; vol=0
+    bt [r14],r13
+    jc .vram
+    mov rsi,r13
+    shl rsi,21
+    add rsi,r12
+    mov ecx,2                           ; aperture=2 (COH_SYS host RAM)
+    call m2_map_pages_2m
+    test eax,eax
+    jz .oom
+    jmp .nx
+.vram:
+    mov rax,[m2_vram_cur]
+    add rax,0x200000
+    cmp rax,[m2_vram_limit]
+    ja .oom
+    mov rsi,[m2_vram_cur]
+    xor ecx,ecx                         ; aperture=0 (GDDR6X VIDMEM)
+    call m2_map_pages_2m
+    test eax,eax
+    jz .oom
+    add qword [m2_vram_cur],0x200000
+.nx:
+    inc r13
+    jmp .lp
+.ok:
+    call m2_tlb_invalidate
+    shl r15,21
+    add r15,rbx
+    mov [bm_vram_va_mapped],r15
+    mov [bm_vram_va_cur],r15
+    lea rax,[rbx+rbp]
+    jmp .out
+.oom:
+    xor eax,eax
+.out:
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbp
+    pop rbx
+    ret
+
+; ----------------------------------------------------------------------------
 ; ga102_run_qwen35() -> copies 337 KB qwen35_bm.bin to mapped VA 0x400000,
 ;                       initializes bm_env, and launches Qwen3.5 bare-metal!
 ; ----------------------------------------------------------------------------
@@ -444,6 +519,8 @@ ga102_run_qwen35:
     mov [rbx+224],rax                   ; ENV_PLE_BASE (0 if no PLE shard)
     mov rax,[q35_ple_size]
     mov [rbx+232],rax                   ; ENV_PLE_SIZE
+    lea rax,[bm_gpu_alloc_weights]
+    mov [rbx+240],rax                   ; ENV_GPU_ALLOC_WEIGHTS
 
     ; Jump into Qwen3.5 bare-metal engine at VA 0x400000!
     mov rdi,rbx
