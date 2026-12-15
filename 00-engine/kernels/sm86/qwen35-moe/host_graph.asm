@@ -2154,7 +2154,6 @@ emit_fast_gemv:
     jmp .done
 
 .try_q4k:
-%ifdef SASS_SM120
     cmp qword [batch],16
     jb .try_q4k_gemv
     mov eax,[rbx+tensor.n]
@@ -2182,13 +2181,18 @@ emit_fast_gemv:
     mov [grid_y],r8d
     mov dword [grid_z],1
     mov dword [k_block_x],128
+%ifdef SASS_SM120
     mov dword [k_regs],122          ; max R119 -> 122+2=124 <= 128 (4 CTAs/SM)
+%else
+    mov dword [k_regs],128          ; max R119 -> 128 regs/thread (4 CTAs/SM on SM86/SM89)
+%endif
     mov dword [k_shmem],0x4000
     mov dword [k_smem_cfg],17
     mov dword [k_prefetch],4096
     mov esi,eax
     shr esi,6
     mov edi,k_gemm_q4k_hmma_sm86
+%ifdef SASS_SM120
     cmp qword [batch],512
     ja .q4k_hmma_go
     cmp eax,2048
@@ -2204,10 +2208,10 @@ emit_fast_gemv:
     mov dword [grid_z],2
     mov edi,k_gemm_q4k_hmma_sk
 .q4k_hmma_go:
+%endif
     call launch_ex
     jmp .done
 .try_q4k_gemv:
-%endif
     test r14d,2
     jnz .fallback
     mov rax,[rbx+tensor.offset]
