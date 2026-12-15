@@ -129,6 +129,7 @@ extern k_gemm_imma_64x128_sk_q8_0
 %endif
 extern k_gemm_imma_16x16_sk4_q8_0
 extern pack_prefill_gemm_tab, pack_prefill_gemm_n
+extern gpu_sm_count
 extern k_qk_norm_rope_kv_batch_bias, k_qk_norm_rope_kv_batch_bias_f16
 extern k_qk_norm_rope_kv_batch, k_qk_norm_rope_kv_batch_f16
 extern k_causal_gqa_batch, k_causal_gqa_batch_f16
@@ -4543,7 +4544,17 @@ gpu_prefill_batch:
     mov     r13d, r8d
     imul    r13d, edx                   ; tiles
     xor     r9d, r9d                    ; stream-K CTAs (0: whole tiles)
-    mov     r10d, [r12 + PFE_SK]
+    mov     r10d, [r12 + PFE_SK]        ; CTAs per SM x the GPU's SMs
+    mov     eax, [rel gpu_sm_count]
+    test    eax, eax
+    jnz     .pk_sms
+    mov     eax, 80
+.pk_sms:
+    imul    r10d, eax
+    cmp     r10d, 256
+    jbe     .pk_ctas
+    mov     r10d, 256
+.pk_ctas:
     test    r10d, r10d
     jz      .pk_grid
     lea     eax, [r13d + r10d - 1]

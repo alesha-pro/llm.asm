@@ -2010,11 +2010,11 @@ sass_kernels_end:
 ;       {sx_2s, sx_2s+1, sx_2s * sum q_2s, sx_2s+1 * sum q_2s+1} at (s T + t) 16)
 ;       passed to the GEMM at c0[0x198]
 ;   +56 dq stream-K fixup kernel or 0 (grid n_ctas, block 256, regs 56)
-;   +64 dd stream-K CTAs (SMs x CTAs per SM; 0: never), +68 dd 0
+;   +64 dd stream-K CTAs per SM (0: never); the engine multiplies it by the
+;       GPU's SM count (gpu_sm_count, from GR_GET_INFO at start-up; 80 if unknown),
+;       at most 256 CTAs (the FX buffer), +68 dd 0
 ; ----------------------------------------------------------------------------
-%ifndef SM86_SK_CTAS
-%define SM86_SK_CTAS 160                ; A10G: 80 SMs x 2 CTAs
-%endif
+%define SM86_SK_PER_SM 2               ; 64x128 tiles: 2 CTAs per SM
 global pack_prefill_gemm_tab, pack_prefill_gemm_n
 section .data
 align 8
@@ -2024,11 +2024,11 @@ pack_prefill_gemm_tab:
     dq k_gemm_kq4_imma_64x128
     dd 0x34447C00, 0x01000030, 0x00228001, 6, 7, 256, 128, 0x7C00
     dq k_q8_sums_batch, k_kq_fixup
-    dd SM86_SK_CTAS, 0
+    dd SM86_SK_PER_SM, 0
     dd 2, 0
     dq k_gemm_kq6_imma_64x128
     dd 0x34447C00, 0x01000030, 0x00228001, 6, 7, 256, 128, 0x7C00
     dq k_q8_sums_batch, k_kq_fixup
-    dd SM86_SK_CTAS, 0
+    dd SM86_SK_PER_SM, 0
 %endif
 pack_prefill_gemm_n: dd ($ - pack_prefill_gemm_tab) / 72
