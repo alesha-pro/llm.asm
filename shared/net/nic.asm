@@ -113,6 +113,7 @@ NIC e1000, 1, 2
 NIC rtl8139, 1, 3
 NIC vnet, 1, 4
 NIC i219, 1, 6                          ; Intel I217 / I218 / I219 (drivers/i219.asm)
+NIC usbnic, 0, 5
 nic_drivers_end:
 
 section .bss

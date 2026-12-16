@@ -80,6 +80,7 @@ global xhci_ctrl
 global xhci_configure
 global xhci_submit
 global xhci_kick
+global xhci_abort
 global xhci_udelay
 global xhci_cfgdesc
 extern pml4_table
@@ -1313,6 +1314,7 @@ handle_xfer:                            ; rbx = controller, event in S_ETRB
     push    r12
     push    r13
     push    r14
+    push    r15
     mov     eax, [rbx + S_ETRB + 12]
     mov     edx, eax
     shr     edx, 24                     ; slot
@@ -1346,6 +1348,16 @@ handle_xfer:                            ; rbx = controller, event in S_ETRB
     jmp     .fe
 .gotep:
     mov     r13d, ecx                   ; completion code for the callback
+    xor     r15d, r15d                  ; r15 = buffer of the TRB the event is for, 0 if the
+    mov     rax, [rbx + S_ETRB]         ; event does not point into this endpoint's ring
+    mov     rdx, rax
+    sub     rdx, [r9 + EP_RING + R_BASE]
+    cmp     rdx, 255 * 16
+    jae     .nobuf
+    test    edx, 15
+    jnz     .nobuf
+    mov     r15, [rax]                  ; read before a recovery can queue anything
+.nobuf:
     cmp     ecx, 1
     je      .okc
     cmp     ecx, 13
@@ -1370,8 +1382,10 @@ handle_xfer:                            ; rbx = controller, event in S_ETRB
     mov     rdi, r14
     mov     esi, r12d
     mov     edx, r13d
+    mov     r8, r15
     call    rax
 .out:
+    pop     r15
     pop     r14
     pop     r13
     pop     r12
@@ -1383,11 +1397,14 @@ handle_xfer:                            ; rbx = controller, event in S_ETRB
 ; Endpoint (Stop Endpoint if it was not halted), Set TR Dequeue Pointer past
 ; the failed TRB; the class driver then re-arms. edi = ring state, ecx = dci,
 ; r14 = dev state, rbx = controller, r11d = completion code.
+; -> eax 0 if the endpoint is usable again (Set TR Dequeue Pointer only succeeds on a
+; stopped endpoint, so nothing queued before is still owned by the controller), else -1.
 ep_recover:
     push    rdi
     push    rsi
     push    rdx
     push    rcx
+    xor     eax, eax
     cmp     r11d, 2
     je      .arm
     mov     ecx, [r14 + D_SLOT]
@@ -1401,7 +1418,7 @@ ep_recover:
     xor     edx, edx
     call    cmd_submit
     cmp     eax, 0xFF
-    je      .arm                        ; controller not answering
+    je      .bad                        ; controller not answering
     cmp     eax, 1
     je      .dq
     mov     ecx, r11d
@@ -1421,6 +1438,12 @@ ep_recover:
     mov     ecx, r11d
     or      ecx, 16 << 10               ; Set TR Dequeue Pointer
     call    cmd_submit
+    cmp     eax, 1
+    jne     .bad
+    xor     eax, eax
+    jmp     .arm
+.bad:
+    mov     eax, -1
 .arm:
     pop     rcx
     pop     rdx
@@ -1457,6 +1480,31 @@ xhci_ctrl:                              ; rdi = dev, rsi = setup, rdx = buf, ecx
     pop     rax
 .r: pop     r14
     pop     rbx
+    ret
+
+; xhci_abort: rdi = dev, esi = ep index. Stop the endpoint and drop every transfer queued
+; on it, for a class driver whose transfer never completed. -> eax 0 done, -1 xhci is busy.
+xhci_abort:
+    mov     al, 1
+    xchg    [rel g_busy], al
+    test    al, al
+    jnz     .busy
+    push    rbx
+    push    r14
+    mov     r14, rdi
+    mov     rbx, [rdi + D_CTRL]
+    imul    eax, esi, EPSZ
+    lea     rdi, [r14 + D_EP + rax]
+    mov     ecx, [rdi + EP_DCI]
+    lea     rdi, [rdi + EP_RING]
+    mov     r11d, 0xFF                  ; anything but Data Buffer Error: reset or stop
+    call    ep_recover
+    pop     r14
+    pop     rbx
+    mov     byte [rel g_busy], 0
+    ret
+.busy:
+    mov     eax, -1
     ret
 
 ; xhci_kick: rdi = dev, esi = ep index. Ring the endpoint's doorbell again without queuing
