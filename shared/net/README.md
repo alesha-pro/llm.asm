@@ -42,6 +42,7 @@ The rules a driver follows:
 
 | File | Cards | Verified |
 |---|---|---|
+| `r8169.asm` | Realtek RTL8168 / RTL8111 (PCI 10ec:8168), MMIO. Written from Realtek's public RTL8111B/8168B registers datasheet and the MIT-licensed Redox `rtl8168d` driver; no Linux or BSD code | One RTL8168G (10ec:8168, hardware revision bits 4c0) on real hardware: 1000 Mb/s full duplex, DHCP, `make nettest`, token log over UDP. No other revision has run; QEMU has no RTL8168 model |
 | `e1000.asm` | Intel 8254x family (QEMU's `-device e1000`), 82574L IDs | QEMU only |
 | `rtl8139.asm` | Realtek RTL8139 (10/100, port I/O only) | QEMU only |
 | `virtio_net.asm` | virtio-net, legacy (1af4:1000) and modern (1af4:1041) interfaces | QEMU only (both interfaces) |
