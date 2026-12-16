@@ -333,6 +333,10 @@ jobs:
         # Pure Python, no llvm-mc: it round-trips its own golden records, so it
         # checks the codec rather than the installed toolchain.
         run: python3 -B -m unittest discover -s 00-engine/tools/rdna-toolchain
+      - name: Build and check the amd-rdna3 target profile
+        run: |
+          make -C 00-engine TARGET=amd-rdna3
+          make -C 00-engine TARGET=amd-rdna3 verify-static verify-isa
 
   # CPU-only build and ISA checks. Ubuntu 24.04's default LLVM predates gfx1201.
   engine-gfx1201:

@@ -8,7 +8,9 @@
 
 - **Adding another NVIDIA Ampere (`SM86`) SKU** (e.g., mobile/OEM GA102/GA104/GA106/GA107):
   - Append a single `GPU_SKU` row to [`baremetal/drivers/nvidia_ga10x/pci_ids.inc`](baremetal/drivers/nvidia_ga10x/pci_ids.inc). Done!
-- **Adding a new GPU generation or vendor** (e.g., Ada `SM89` RTX 4090, Blackwell `SM120` RTX 5090, AMD RDNA3 `gfx1100`, Intel Arc):
+- **Adding another AMD RDNA 3 (`gfx1100`) SKU** (e.g. RX 7900 GRE, RX 7800 XT, RX 7600):
+  - The Linux-static path needs no work at all: `kernels/gfx1100/` accepts any `gfx_target_version` in 110000..110099. Only a bare-metal SKU table would need a row.
+- **Adding a new GPU generation or vendor** (e.g., Ada `SM89` RTX 4090, Blackwell `SM120` RTX 5090, Intel Arc):
   - Follow the 4-step checklist below.
 
 ---
@@ -84,6 +86,12 @@ make iso MODEL=/path/to/Qwen3.5-0.8B-Q8_0.gguf TARGET=<your-target>
 ### AMD Polaris (`gfx803` — RX 470/480/570/580/590) — Bare-Metal M2 Bring-Up
 - `make TARGET=amd-polaris10` builds `BOOTX64.EFI` with [`baremetal/drivers/amd_polaris10/`](baremetal/drivers/amd_polaris10/): SMC firmware start + SMU `LoadUcodes` (RLC/CE/PFP/ME/MEC/SDMA via a VRAM TOC), one MEC HQD programmed through `SRBM_GFX_CNTL` with a BAR2 doorbell, PM4 `DISPATCH_DIRECT` of a hand-encoded GCN3 smoke kernel. **M2 PASS on a real RX 580**, plus M2b (SDMA0 sysmem↔VRAM, compute writes to system RAM through the AGP aperture, pool mapped WC) and M2c (the `hal/gpu_ops.inc` entry points, verified by a 1024-thread dispatch). See [`PORTING_POLARIS.md`](PORTING_POLARIS.md).
 
-### AMD RDNA 3 / CDNA (`gfx1100` / `gfx942`)
-- **Boot:** Load AMD firmware blobs (`psp`, `me`, `mec`, `sdma`, `rlc`) from ESP, initialize GART/GPUVM page tables, and dispatch AQL/PM4 compute packets directly to MEC ring + SDMA for weight uploads.
+### AMD RDNA 3 (`gfx1100` — RX 7900 XTX / XT)
+- **Linux-static: done.** `TARGET=amd-rdna3` builds the `kernels/gfx1100/` pack, which drives the GPU over raw `amdkfd` ioctls and runs dense Qwen3 as `asm-llm-rdna3`. It is verified on an RX 7900 XTX; see [`kernels/gfx1100/README.md`](kernels/gfx1100/README.md). `make verify-isa TARGET=amd-rdna3` checks every hand-encoded kernel byte against `llvm-mc -mcpu=gfx1100` (there is no SASS, so `verify-sass` refuses for this target).
+- **ISA:** RDNA3 keeps the RDNA1/2 instruction *formats* but renumbers several opcodes and moves `m0`/`null` to VGPR-file slots 124/125, so `kernels/gfx1100/rdna3.inc` is a separate macro file while the kernel sources stay shared with `gfx1032` through `-DGFX1100`. One gfx11-only field: `v_cvt_f32_f16` reads its f16 half selector from bit 7 of the Src0 field, which RDNA2 has no equivalent of. Do **not** put the `.l`/`.h` text suffix in a shared `.s` source: llvm-mc 18 and 20 accept the bare form and reject `.l`, llvm-mc 23 wants the suffix and rejects the bare form, and both spellings encode the same bytes - so a suffix in the source breaks the `gfx1201` job while a bare source breaks llvm-mc 23. `kernels/gfx1032/verify_isa.sh` probes the installed llvm-mc and adds the selector to the *reference* only; `gfx1100/reference.awk` owns it. Pass `V(n)` for the low half and `V(n+128)` for the high half in macros.
+- **Codec:** [`tools/rdna-toolchain/`](tools/rdna-toolchain/) is a pure-Python gfx1100 assembler/disassembler with a golden corpus captured from `llvm-mc`, run in CI independently of `TARGET`. Use it to check an encoding before adding a macro to `rdna3.inc`.
+- **Bare-metal (Help Wanted):** no `baremetal/drivers/amd_rdna3/` yet. Boot order is PSP + SMU firmware load, then GART/GPUVM page tables, then ME/MEC/RLC microcode and HQD queues, then AQL/PM4 compute packets on the MEC ring with SDMA for weight uploads. Register ground truth is the shipped `gc_11_0_0`/`gmc_v11_0`/`mp_13_0_0`/`smu_v13_0_0` headers: a BAR0 byte offset is `(block_base + reg_index) * 4`. Do not guess an offset — return the documented failure value until it is verified.
 - **Telemetry:** Direct MMIO reads from SMU/THM registers for die temperature and GRBM_STATUS for the live `nvtop` HUD sparkline.
+
+### AMD CDNA (`gfx942` — MI300X)
+No driver package and no kernel pack yet. The bring-up order mirrors RDNA3 (PSP → SMU → GPUVM → MEC → SDMA → AQL) with the MI300 register blocks substituted; the ISA differences are the CDNA matrix cores and the 64-wide wavefront.

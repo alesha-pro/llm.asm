@@ -10,6 +10,10 @@ no fork-copies). The `gfx1100/Makefile` compiles `../gfx1032/kfd.asm` and
 `../gfx1032/gpu_model.asm` with `-DGFX1100` to select RDNA3 acceptance and
 RSRC1_GFX11 descriptors.
 
+This pack is the `amd-rdna3` build target: `make -C 00-engine TARGET=amd-rdna3`
+builds it together with the host programs, and `make TARGET=amd-rdna3 verify-isa`
+runs the `llvm-mc` check below (there is no SASS, so `verify-sass` refuses).
+
 ```sh
 make            # tests + build/asm-llm-rdna3 and build/asm-llm-qwen4 (static)
 

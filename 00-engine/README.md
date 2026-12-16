@@ -107,7 +107,8 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
 │   ├── nvidia-ga10x.mk         # Production: NVIDIA Ampere SM86 (RTX 3060–3090 Ti, A40, A4000–A6000)
 │   ├── nvidia-ad10x.mk         # Contributor scaffold: NVIDIA Ada Lovelace SM89 (RTX 4070–4090, L40S)
 │   ├── nvidia-gk210.mk         # In progress: NVIDIA Kepler SM37 (Tesla K80); kernel pack only (kernels/sm37/)
-│   └── template.mk             # Blank manifest template for Blackwell / AMD RDNA3 / Intel Arc
+│   ├── amd-rdna3.mk            # AMD RDNA3 gfx1100 (RX 7900 XTX/XT); Linux-static pack only (kernels/gfx1100/)
+│   └── template.mk             # Blank manifest template for Blackwell / Intel Arc
 ├── baremetal/                  # Zero-Linux UEFI Bootable Inference OS (llm.asm)
 │   ├── hal/
 │   │   ├── gpu_ops.inc         # Stable 8-function bare-metal GPU driver HAL contract
@@ -139,7 +140,8 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
 │   ├── http-server/            # Zero-libc epoll OpenAI HTTP/1.1 + SSE server (`bin/asm-llm-server`, ~49 KB)
 │   └── scheduler/              # Paged KV-cache, Radix Prefix-Cache, Continuous Batching, Speculative Decoding
 ├── tools/
-│   └── sass-toolchain/         # Standalone SM86/SM89 SASS assembler, disassembler & scoreboard verifier
+│   ├── sass-toolchain/         # Standalone SM86/SM89 SASS assembler, disassembler & scoreboard verifier
+│   └── rdna-toolchain/         # Standalone gfx1100 (RDNA3) ISA assembler/disassembler, golden-checked vs llvm-mc
 └── tests/                      # End-to-end integration tests
 ```
 
@@ -153,7 +155,7 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
 | `nvidia-ad10x` | **RTX 4090 / 4080 / 4070 / L40S** | `sm89` | Verified (RTX 4090) | SM86 pack (binary-compatible) | **Bare-metal verified on RTX 4090; other SKUs help wanted** |
 | `nvidia-gk210` | **Tesla K80** | `sm37` | — | — (kernel pack and host programs build; no driver path yet) | **In progress** ([`kernels/sm37/`](kernels/sm37/README.md)) |
 | `nvidia-gb20x` | **RTX 5090 / 5080** | `sm120` | — | Verified (RTX 5090, `asm-llm-gpu`) | **Bare-metal Help Wanted** |
-| `amd-rdna3` | **RX 7900 XTX / XT (`gfx1100`)** | `rdna3` | — | Verified (RX 7900 XTX: dense Qwen3 and Qwen4-35B-A3B, [`kernels/gfx1100/`](kernels/gfx1100/README.md)) | **Bare-metal Help Wanted** |
+| `amd-rdna3` | **RX 7900 XTX / XT (`gfx1100`)** | `gfx1100` | — | Verified (RX 7900 XTX: dense Qwen3 and Qwen4-35B-A3B, [`kernels/gfx1100/`](kernels/gfx1100/README.md)) | **Linux-static verified; bare-metal Help Wanted** ([`kernels/gfx1100/`](kernels/gfx1100/README.md)) |
 | `intel-xe` | **Intel Arc (`Xe-HPG`)** | `xe` | — | — | **Help Wanted** |
 
 For **AMD Radeon AI PRO R9700** on Linux, build the standalone [`gfx1201` dense Qwen3 engine](kernels/gfx1201/README.md) with `make -C kernels/gfx1201` from this directory. It runs on one GPU through KFD.
