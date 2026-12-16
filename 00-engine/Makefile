@@ -30,7 +30,7 @@ else
 LINUX_BINS :=
 endif
 
-# Only targets backed by the loader.asm/r610_rpc.asm bare-metal driver build bin/BOOTX64.EFI
+# Only targets backed by the loader.asm bare-metal driver build bin/BOOTX64.EFI
 # (GB20x uses its separate bmb/m3hw/m5hw targets in baremetal/Makefile).
 # The NVIDIA families are recognised by their shared r610_rpc.asm. A driver
 # package that does not use that file opts in either by setting BAREMETAL_EFI

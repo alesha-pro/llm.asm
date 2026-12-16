@@ -635,6 +635,9 @@ check_model:
 ; Polaris M2 needs no ESP payloads: RLC/MEC microcode is linked into the image.
 %include "drivers/amd_polaris10/polaris_m2.inc"
 %endif
+%ifdef GPU_TARGET_RDNA3
+%include "drivers/amd_rdna3/driver.inc"
+%endif
 %endif
 %ifdef GPU_HAS_GA10X_HELPERS
 %include "tests/shared.inc"
@@ -665,6 +668,8 @@ manifest:
 %include "data.inc"
 %ifdef GPU_HAS_NVIDIA_DRIVER
 %include "build/ga102_blobs.inc"
+%elifdef GPU_TARGET_RDNA3
+%include "build/gfx1100_blobs.inc"
 %endif
 align 512, db 0
 data_end:

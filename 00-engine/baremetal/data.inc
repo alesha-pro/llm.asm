@@ -58,7 +58,7 @@ k_xcr: db ` XCR0=`,0
 k_high: db `Synthetic 32 GiB BAR final 2 MiB PDE=`,0
 k_glyph: db `GOP high-alias glyph and identity readback OK\r\n`,0
 k_frame: db `Conventional frame write/read PA=`,0
-pass_msg: db `R610 / GMMUv2 / Radix3 selftest PASS\r\n`,0
+pass_msg: db GPU_SELFTEST,0
 fail_test: db `selftest FAIL\r\n`,0
 console_ready: db `COM1 RX/TX and GOP console online\r\n`,0
 xhci_ready_msg: db `USB: xHCI HID input ready\r\n`,0
@@ -236,7 +236,7 @@ gsp_reg_s2: db 'RMDevidCheckIgnore',0
 gsp_reg_tbl_default_end:
 GSP_REG_TBL_BYTES equ gsp_reg_tbl_default_end - gsp_reg_tbl_default
 k_model: db 'Loaded ASML v2 MODEL.DAT',0
-k_firmware: db 'Loaded R610 ELF GSP.DAT',0
+k_firmware: db GPU_FW_NAME,0
 align 8, db 0
 pci_io_guid: dd 0x4cf5b200
     dw 0x68b8,0x4ca5
@@ -290,6 +290,8 @@ k_m2_exp:   db ` exp=`,0
 %include "drivers/amd_polaris10/polaris_data.inc"
 %elifdef GPU_TARGET_AD10X
 %include "drivers/nvidia_ad10x/pci_ids.inc"
+%elifdef GPU_TARGET_RDNA3
+%include "drivers/amd_rdna3/pci_ids.inc"
 %elifdef GPU_HAS_NVIDIA_DRIVER
 %include "drivers/nvidia_ga10x/pci_ids.inc"
 %else
