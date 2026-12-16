@@ -819,11 +819,11 @@ json_parse_string:
     pop rbx
     ret
 
-; json_skip_value(rsi=ptr, r15=end) -> rsi = after value
+; json_skip_value(rsi=ptr, r15=end) -> eax = 1 skipped / 0 invalid, rsi = after value
 json_skip_value:
     call json_skip_ws
     cmp rsi,r15
-    jae .done
+    jae .bad
     mov al,[rsi]
     cmp al,'"'
     je .str
@@ -832,37 +832,46 @@ json_skip_value:
     cmp al,'['
     je .nest
     ; Primitive (number / true / false / null): advance until delimiter
+    mov rdx,rsi
 .prim:
     cmp rsi,r15
-    jae .done
+    jae .prim_done
     mov al,[rsi]
     cmp al,','
-    je .done
+    je .prim_done
     cmp al,'}'
-    je .done
+    je .prim_done
     cmp al,']'
-    je .done
+    je .prim_done
     cmp al,' '
-    je .done
+    je .prim_done
     cmp al,9
-    je .done
+    je .prim_done
     cmp al,10
-    je .done
+    je .prim_done
     cmp al,13
-    je .done
+    je .prim_done
     inc rsi
     jmp .prim
+.prim_done:
+    cmp rsi,rdx
+    je .bad
+    mov eax,1
+    ret
 .str:
     xor edi,edi
     xor edx,edx
     call json_parse_string
+    cmp rax,-1
+    je .bad
+    mov eax,1
     ret
 .nest:
     push rbx
     xor ebx,ebx                         ; nesting depth
 .nlp:
     cmp rsi,r15
-    jae .ndone
+    jae .nbad
     mov al,[rsi]
     cmp al,'"'
     jne .not_q
@@ -870,7 +879,7 @@ json_skip_value:
     xor edx,edx
     call json_parse_string
     cmp rax,-1
-    je .ndone
+    je .nbad
     jmp .nlp
 .not_q:
     inc rsi
@@ -889,9 +898,13 @@ json_skip_value:
 .dec:
     dec ebx
     jnz .nlp
-.ndone:
     pop rbx
-.done:
+    mov eax,1
+    ret
+.nbad:
+    pop rbx
+.bad:
+    xor eax,eax
     ret
 
 ; json_parse_int(rsi=ptr, r15=end) -> rax=val, rsi=after_digits
@@ -995,6 +1008,8 @@ http_parse_chat_json:
     mov byte [http_req_stream],1
 .st_false:
     call json_skip_value
+    test eax,eax
+    jz .fail
     jmp .top_lp
 
 .chk_maxtok:
@@ -1202,6 +1217,8 @@ http_parse_chat_json:
     sete byte [http_req_usage]
 .so_val:
     call json_skip_value
+    test eax,eax
+    jz .fail
     jmp .so_lp
 .so_end:
     inc rsi
@@ -1410,12 +1427,16 @@ http_parse_chat_json:
     jmp .cpart_f
 .cpart_sv:
     call json_skip_value
+    test eax,eax
+    jz .fail
     jmp .cpart_f
 .cpart_done:
     inc rsi
     jmp .carr_lp
 .cpart_skip:
     call json_skip_value
+    test eax,eax
+    jz .fail
     jmp .carr_lp
 .carr_end:
     inc rsi
@@ -1423,6 +1444,8 @@ http_parse_chat_json:
 
 .skip_mval:
     call json_skip_value
+    test eax,eax
+    jz .fail
     jmp .mfield_lp
 
 .mobj_end:
@@ -1445,6 +1468,8 @@ http_parse_chat_json:
 
 .skip_top_val:
     call json_skip_value
+    test eax,eax
+    jz .fail
     jmp .top_lp
 
 .done_top:

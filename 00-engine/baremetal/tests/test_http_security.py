@@ -264,6 +264,30 @@ class HttpSecurity(unittest.TestCase):
             )
             self.assertEqual(got, pixels, f"mode {mode}")
 
+    def test_malformed_json_skip_returns_400(self):
+        # Malformed bodies where json_skip_value meets a delimiter or EOF must
+        # fail fast with HTTP 400 rather than looping forever in .cpart_skip.
+        cases = (
+            b'{"messages":[{"content":[}',
+            b'{"messages":[{"content":[   }',
+            b'{"messages":[{"content":[}]}}',
+            b'{"messages":[{"content":[1,}]}}',
+            b'{"messages":[{"content":[{"type":}]}]}',
+            b'{"messages":[{"role":"user","content":}]}',
+            b'{"messages":[{"role":"user","content":"hi"}],"extra":}',
+            b'{"messages":[{"role":"user","content":"hi"}],"stream":}',
+            b'{"messages":[{"role":"user","content":"hi"}],"stream_options":{"x":}}',
+            b'{"messages":[{"role":"user","content":"hi"}],"extra":"unterminated',
+            b'{"messages":[{"role":"user","content":"hi"}],"extra":[1,2',
+        )
+        for body in cases:
+            field = b"Content-Length: " + str(len(body)).encode()
+            self.exchange(request(CHAT, HOST, AUTH, CT, field, body=body), 400)
+        # Valid non-object items in a multi-part content array still skip cleanly.
+        ok_body = b'{"messages":[{"role":"user","content":[{"type":"text","text":"hi"},123,null,"x"]}]}'
+        field = b"Content-Length: " + str(len(ok_body)).encode()
+        self.exchange(request(CHAT, HOST, AUTH, CT, field, body=ok_body), 200)
+
 
 if __name__ == "__main__":
     unittest.main()
