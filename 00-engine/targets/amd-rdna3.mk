@@ -6,9 +6,11 @@
 #         for the measured GEMV bandwidth and tok/s, and the greedy-token parity
 #         against gfx1032/tools/qwen3_ref.py). Every hand-encoded RDNA3 kernel
 #         byte matches `llvm-mc -mcpu=gfx1100`.
-#         BARE-METAL M1 PROBE ONLY: the UEFI image boots, finds the card, sizes
-#         VRAM and pins its firmware, but has no compute path yet. It has never
-#         run on real RDNA3 silicon - see the caveats below.
+#         BARE-METAL COMPUTE PATH WRITTEN BUT NEVER RUN ON SILICON: the UEFI
+#         image boots, finds the card, sizes VRAM, pins its firmware, programs
+#         the VMID 0 aperture, loads a compute HQD queue and dispatches an AQL
+#         smoke kernel. None of that has ever executed on real RDNA3 hardware -
+#         see the caveats below.
 # Notes:
 #   - The kernel pack is kernels/gfx1100/, which builds the dense Qwen3 engine
 #     `asm-llm-rdna3` plus the bring-up tests. It shares its host sources with
@@ -18,22 +20,36 @@
 #   - The pure-Python gfx1100 ISA codec lives in tools/rdna-toolchain and is
 #     exercised by CI independently of TARGET.
 #   - Bare-metal: baremetal/drivers/amd_rdna3/ is selected by -DGPU_TARGET_RDNA3
-#     (see baremetal/gpu_profile.inc). It is an M1 probe only: probe, VRAM
-#     sizing and a 2 MiB-aligned VRAM bump allocator are real; PSP/SMU load,
-#     GPUVM, MEC/HQD, SDMA and AQL dispatch are documented failures, not stubs
-#     that pretend to work. Only BAR0 registers whose offsets were derived from
-#     the shipped gc_11_0_0 / gmc_v11_0 / smu_v13_0_0 headers are touched.
+#     (see baremetal/gpu_profile.inc). Implemented: probe, VRAM sizing and a
+#     2 MiB-aligned VRAM bump allocator that hands out GPU VAs
+#     (rd_vram_start + offset, the amdgpu_bo_gpu_offset_no_check contract), the
+#     VMID 0 gfxhub+mmhub system aperture (rdna3_gmc.inc), an MEC HQD compute
+#     queue built from a v11_compute_mqd image exactly as hqd_load_v11 writes it
+#     plus the NBIO doorbell aperture and CP_MEC_DOORBELL_RANGE window
+#     (rdna3_queue.inc), and a 64-byte AQL dispatch of a 256-byte
+#     amd_kernel_code_t smoke kernel (rdna3_smoke.inc). Not implemented: PSP /
+#     SMU / ME-MEC-RLC microcode load and SDMA - both return the documented
+#     failure value rather than touching an unverified register. The copy path
+#     is CPU-side over the BAR0 aperture with an HDP flush. Only registers whose
+#     offsets were derived from the shipped gc_11_0_0 / gmc_v11_0 / mmhub_v5_0 /
+#     nbio_7_7_0 / smu_v13_0_0 headers are touched; a BAR0 byte offset is
+#     (ip_base[BASE_IDX] + reg_index) * 4, per SOC15_REG_OFFSET in soc15_common.h.
 #   - The 9 gfx1100 firmware blobs are embedded in the image (2 155 812 bytes)
 #     rather than loaded from media, so this target needs no MODEL and no
 #     GSP_FIRMWARE and ships an empty FAT manifest. tests/extract_amd_rdna3_blobs.py
 #     pins each blob by decompressed SHA-256 against linux-firmware.
 #   - Verified on this host under QEMU 11.1.4 q35/KVM + OVMF with no AMD card:
-#     the image boots, reports `no RDNA3 (1002:744c) found` and drops to m0>.
-#     The positive path was only ever exercised by spoofing a non-GPU BAR0, so
-#     the register values it prints are meaningless and no RDNA3-specific
-#     behaviour is confirmed. Treat the probe as unverified on real silicon.
-#   - Bring-up order (PSP/SMU -> GPUVM -> MEC/HQD -> SDMA -> AQL) is in
-#     PORTING_GPU.md. See kernels/gfx1100/README.md for the Linux-static path.
+#     the image boots, reports `no RDNA3 (1002:744c) found` and drops to m0>,
+#     so the negative path is confirmed. The positive path (aperture, HQD,
+#     doorbell, dispatch) has never executed anywhere: it needs an RDNA3 card,
+#     and this host has none. Treat every RDNA3-specific behaviour as unverified
+#     until it is seen on silicon.
+#   - Bring-up order for this driver is probe -> VMID 0 aperture -> MEC/HQD ->
+#     AQL, with PSP/SMU microcode load and SDMA still outstanding. Note that
+#     mainline routes gfx11 user queues through MES (mes_v11_0 add_hw_queue);
+#     this driver programs the HQD directly instead, which is the open question
+#     for the first real-silicon run. See PORTING_GPU.md and
+#     kernels/gfx1100/README.md for the Linux-static path.
 
 TARGET_NAME       := amd-rdna3
 GPU_VENDOR        := amd

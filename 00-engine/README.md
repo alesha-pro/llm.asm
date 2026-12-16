@@ -155,7 +155,7 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
 | `nvidia-ad10x` | **RTX 4090 / 4080 / 4070 / L40S** | `sm89` | Verified (RTX 4090) | SM86 pack (binary-compatible) | **Bare-metal verified on RTX 4090; other SKUs help wanted** |
 | `nvidia-gk210` | **Tesla K80** | `sm37` | — | — (kernel pack and host programs build; no driver path yet) | **In progress** ([`kernels/sm37/`](kernels/sm37/README.md)) |
 | `nvidia-gb20x` | **RTX 5090 / 5080** | `sm120` | — | Verified (RTX 5090, `asm-llm-gpu`) | **Bare-metal Help Wanted** |
-| `amd-rdna3` | **RX 7900 XTX / XT (`gfx1100`)** | `gfx1100` | M1 probe only (never run on silicon) | Verified (RX 7900 XTX: dense Qwen3 and Qwen4-35B-A3B, [`kernels/gfx1100/`](kernels/gfx1100/README.md)) | **Linux-static verified; bare-metal probe + VRAM allocator, no compute path yet** ([`kernels/gfx1100/`](kernels/gfx1100/README.md)) |
+| `amd-rdna3` | **RX 7900 XTX / XT (`gfx1100`)** | `gfx1100` | Compute path written, never run on silicon | Verified (RX 7900 XTX: dense Qwen3 and Qwen4-35B-A3B, [`kernels/gfx1100/`](kernels/gfx1100/README.md)) | **Linux-static verified; bare-metal VMID 0 aperture + HQD queue + AQL dispatch, unverified on hardware** ([`kernels/gfx1100/`](kernels/gfx1100/README.md)) |
 | `intel-xe` | **Intel Arc (`Xe-HPG`)** | `xe` | — | — | **Help Wanted** |
 
 For **AMD Radeon AI PRO R9700** on Linux, build the standalone [`gfx1201` dense Qwen3 engine](kernels/gfx1201/README.md) with `make -C kernels/gfx1201` from this directory. It runs on one GPU through KFD.

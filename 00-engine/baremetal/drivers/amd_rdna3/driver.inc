@@ -33,5 +33,19 @@ fw_sections:
 ; same build flag; including it here too would define the table twice.
 %include "drivers/amd_rdna3/rdna3_regs.inc"
 %include "drivers/amd_rdna3/rdna3_strings.inc"
+; The access layer before anything that addresses a register: it defines the
+; rd_reg_read/rd_reg_write resolvers and the RLOAD/RSTORE macros every other
+; file in this package uses.
+%include "drivers/amd_rdna3/rdna3_access.inc"
+%include "drivers/amd_rdna3/rdna3_discovery.inc"
+; The VMID 0 aperture before anything that names a GPU VA: rdna3_probe sizes
+; VRAM, rdna3_gmc turns that into the depth-0 system-aperture domain both hubs
+; need, and only then can a queue or a buffer be addressed.
+%include "drivers/amd_rdna3/rdna3_gmc.inc"
 %include "drivers/amd_rdna3/rdna3_probe.inc"
+; The queue before the HAL, because driver_submit_compute enqueues into the
+; ring rdna3_queue allocates, and the smoke kernel before the probe tail that
+; calls it.
+%include "drivers/amd_rdna3/rdna3_queue.inc"
+%include "drivers/amd_rdna3/rdna3_smoke.inc"
 %include "drivers/amd_rdna3/rdna3_hal.inc"

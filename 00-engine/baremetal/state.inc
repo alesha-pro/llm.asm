@@ -474,3 +474,49 @@ ag_arg_find:        resb 4096
 reserve_align 4096
 ag_tmp_val:         resb 16384
 %endif
+
+; --- AMD RDNA3 (gfx1100) driver state ---------------------------------------
+; Vendor-local, so an NVIDIA build does not grow by a single byte. Everything
+; here is derived from the Linux amdgpu bring-up path; see
+; drivers/amd_rdna3/rdna3_regs.inc for where each value comes from.
+%ifdef GPU_TARGET_RDNA3
+rd_mmio:            resq 1                  ; PCI BAR5, the MMIO window (gpu_bar0)
+rd_mmio_len:        resq 1                  ; BAR5 length, the direct/indirect cut
+rd_vram:            resq 1                  ; PCI BAR0, the VRAM aperture (gpu_bar1)
+rd_vram_len:        resq 1                  ; BAR0 aperture length
+rd_vram_size:       resq 1                  ; mc_vram_size  = MEMSIZE_MiB << 20
+rd_vram_visible:    resq 1                  ; visible_vram_size = min(aper, size)
+rd_vram_start:      resq 1                  ; gmc.vram_start  (FB_LOCATION_BASE<<24)
+rd_vram_end:        resq 1                  ; gmc.vram_end
+rd_vram_mc_off:     resq 1                  ; vm_manager.vram_base_offset (mc2pa bias)
+rd_doorbell:        resq 1                  ; PCI BAR2, the doorbell aperture
+rd_doorbell_len:    resq 1
+rd_memsize_mib:     resq 1                  ; RCC_CONFIG_MEMSIZE, in MiB
+rd_ip_base:         resb 3*IP_SEG_COUNT*4   ; [IP slot][BASE_IDX], dwords
+rd_disc_ok:         resb 1                  ; IP discovery table validated
+rd_disc_off:        resq 1                  ; TMR offset inside VRAM
+rd_disc_size:       resq 1                  ; TMR size in bytes
+rd_disc_buf:        resb DISCOVERY_TMR_SIZE
+rd_sig_tmp:         resq 1                  ; signature read probe
+rd_pt_cpu:          resq 1                  ; GPUVM page table, CPU side
+rd_pt_va:           resq 1                  ; GPUVM page table, GPU VA
+rd_mqd_cpu:         resq 1                  ; HQD/MQD image, CPU side
+rd_mqd_va:          resq 1                  ; MQD image, GPU VA (CP_MQD_BASE_ADDR)
+rd_ring_cpu:        resq 1                  ; AQL ring, CPU side
+rd_ring_va:         resq 1                  ; AQL ring, GPU VA (CP_HQD_PQ_BASE)
+rd_wb_cpu:          resq 1                  ; RPTR_REPORT / WPTR_POLL scratch
+rd_wb_va:           resq 1
+rd_eop_cpu:         resq 1                  ; EOP (HPD) buffer
+rd_eop_va:          resq 1
+rd_prog_cpu:        resq 1                  ; kernel object (amd_kernel_code_t + ISA)
+rd_prog_va:         resq 1
+rd_cbuf_cpu:        resq 1                  ; kernarg segment (cbuf0)
+rd_cbuf_va:         resq 1
+rd_wptr_dwords:     resq 1                  ; AQL write_dispatch_id, in packets
+rd_mqd_img:         resb 776                ; v11_compute_mqd, 194 dwords
+rd_aql_pkt:         resb 64                 ; scratch AQL dispatch packet
+rd_gpuvm_ready:     resb 1
+rd_queue_ready:     resb 1
+rd_bringup_done:    resb 1                  ; bring-up ran once; gpu_probe is re-callable
+rd_smoke_result:    resq 1                  ; cbuf0[0] read back after the smoke test
+%endif

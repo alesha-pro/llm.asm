@@ -4,31 +4,46 @@
 ; Implements the 8 functions of hal/gpu_ops.inc + drivers/template/driver.inc.
 ; Bring-up order for this driver is:
 ;
-;   1. probe + VRAM sizing + allocator        <- implemented (rdna3_probe.inc)
-;   2. PSP / SMU firmware load                <- TODO (needs mp_13_0_0 impl)
-;   3. GPUVM page tables (GART + GMC)         <- TODO (needs gmc_v11_0 impl)
-;   4. MEC/ME/CE microcode + HQD queue bring-up<- TODO (needs gc_11_0_0 impl)
-;   5. SDMA copy + AQL kernel dispatch        <- TODO (needs kern.h AQL layout)
+;   1. probe + VRAM sizing + allocator        (rdna3_probe.inc)
+;   2. GPUVM / VMID 0 aperture                (rdna3_gmc.inc)
+;   3. MEC HQD compute queue + doorbell       (rdna3_queue.inc)
+;   4. AQL kernel dispatch                    (this file + rdna3_smoke.inc)
+;   5. PSP / SMU firmware load                (TODO: needs mp_13_0_0 impl)
+;   6. SDMA copy                              (TODO: needs sdma_v7_0 impl)
 ;
-; Every TODO below returns the documented failure value rather than touching a
-; register whose offset has not been verified against the shipped gfx1100
-; headers. See rdna3_regs.inc for what *is* verified.
+; Steps 1-4 are implemented.  Steps 5-6 return the documented failure value
+; rather than touching a register whose offset has not been verified against
+; the shipped gfx1100 headers; see rdna3_regs.inc for what *is* verified.
+;
+; THE ADDRESS CONTRACT.  driver_alloc hands out GPU virtual addresses, and a
+; VRAM buffer's GPU VA is rd_vram_start + vram_offset, not the bare offset:
+; amdgpu_bo_gpu_offset_no_check() is
+;     (resource->start << PAGE_SHIFT) + amdgpu_ttm_domain_start(...)
+; with amdgpu_ttm_domain_start(TTM_PL_VRAM) == gmc.vram_start (amdgpu_ttm.c:729)
+; and vram_start = mmhub.get_fb_location() (gmc_v11_0_vram_gtt_location reads
+; the *mmhub* FB location).  rd_gfxhub_identity / rd_mmhub_identity program
+; VMID 0 as the depth-0 system-aperture domain, so a VA inside
+; [rd_vram_start .. rd_vram_end] passes through as the MC address unchanged.
+; driver_dma_copy subtracts rd_vram_start back out to reach the BAR0 aperture.
 ; ============================================================================
 
 ; ----------------------------------------------------------------------------
 ; driver_init_hw() -> eax = 1 ok / 0 fail
 ;
-; Publishes the allocator contract. rdna3_probe already sized VRAM and wrote
+; Publishes the allocator contract.  rdna3_probe already sized VRAM and wrote
 ; m1_usable_fb / m2_vram_base / m2_vram_cur / m2_vram_limit, so init_hw only
 ; has to confirm the GPU was found and the size is sane.
 ; ----------------------------------------------------------------------------
 driver_init_hw:
-    mov rax,[gpu_bar0]
+    mov rax,[rd_mmio]
     test rax,rax
     jz .fail
-    mov rax,[m1_usable_fb]
+    mov rax,[rd_vram_visible]
     test rax,rax
     jz .fail
+    mov rax,[rd_vram_start]
+    test rax,rax
+    jz .fail                        ; FB_LOCATION_BASE unprogrammed: no aperture
     mov eax,1
     ret
 .fail:
@@ -39,9 +54,10 @@ driver_init_hw:
 ; driver_alloc(rdi = size_bytes, rsi = flags) -> rax = GPU VA (0 on failure)
 ;   bit 1 of flags = CPU+GPU coherent / identity-mapped
 ;
-; Bump allocator over the visible VRAM aperture. m2_vram_cur is the cursor and
-; m2_vram_limit the top, both published by rdna3_probe. All allocations are
-; 2 MiB aligned so a single large page can back them once GPUVM is wired up.
+; Bump allocator over [m2_vram_base, m2_vram_limit), which rdna3_probe
+; publishes as GPU virtual addresses.  All allocations are 2 MiB aligned so a
+; single large page can back them, and every returned VA is inside the VMID 0
+; system aperture, so it is CPU-readable through BAR0 with no page tables.
 ; ----------------------------------------------------------------------------
 driver_alloc:
     push rbx
@@ -49,7 +65,7 @@ driver_alloc:
     test rax,rax
     jz .fail
     add rax,0x1fffff
-    and rax,-0x200000           ; round up to 2 MiB
+    and rax,-0x200000               ; round up to 2 MiB
     mov rbx,[m2_vram_cur]
     mov rdx,rbx
     add rdx,rax
@@ -68,39 +84,115 @@ driver_alloc:
 ; ----------------------------------------------------------------------------
 ; driver_dma_copy(rdi = dst_gpu_va, rsi = src_gpu_va, rdx = size_bytes) -> eax
 ;
-; TODO: needs the SDMA v7 RB/doorbell registers (sdma_v4_0.c + nbif_7_0_0
-; headers unavailable on this machine). Until then this is a CPU-side copy over
-; the UC-mapped BAR1 aperture, which is correct but slow.
+; CPU-side copy through the BAR0 aperture, which is what
+; amdgpu_device_aper_access() does: memcpy_toio, mb(), flush_hdp.  SDMA v7_0
+; has no shipped header set on this machine, so the DMA engine itself is not
+; used; the copy is correct, just not offloaded.
+;
+; dst must be a GPU VA inside the VRAM window.  src is resolved as a GPU VA
+; first (so a GPU-to-GPU copy reads through the aperture) and falls back to
+; being a plain host pointer, which is what a host-to-VRAM upload needs.
 ; ----------------------------------------------------------------------------
 driver_dma_copy:
     test rdx,rdx
-    jz .fail
-    mov rdi,rdi
-    mov rsi,rsi
-    mov rcx,rdx
-    shr rcx,3
-    jz .tail
-    rep movsq
-.tail:
-    and rdx,7
-    jz .done
-    mov rcx,rdx
-    rep movsb
-.done:
+    jz .fail0
+    push rbx
+    push r12
+    push r13
+    mov r12,rsi                             ; src, unresolved
+    mov r13,rdx                             ; size
+    call rd_vram_off                        ; rdi = dst gpu va
+    cmp rax,-1
+    je .fail_pop
+    mov rbx,rax                             ; dst vram offset
+
+    mov rdi,r12
+    call rd_cpu_of
+    test rax,rax
+    jnz .src_resolved
+    mov rax,r12                             ; not a GPU VA: host pointer
+.src_resolved:
+    mov rdi,rbx
+    mov rsi,rax
+    mov rdx,r13
+    call rd_vram_write
+    test rax,rax
+    jz .fail_pop
     mov eax,1
+    jmp .out
+.fail_pop:
+    xor eax,eax
+.out:
+    pop r13
+    pop r12
+    pop rbx
     ret
-.fail:
+.fail0:
     xor eax,eax
     ret
 
 ; ----------------------------------------------------------------------------
-; driver_submit_compute(rdi = cmdbuf_va, rsi = num_dwords)
+; driver_submit_compute(rdi = aql_packet_cpu, rsi = num_dwords)
 ;
-; TODO: writes the IB into a MEC HQD indirect buffer and rings the doorbell.
-; Requires CP_HQD_IB_CONTROL programming plus the MEC/RLC microcode sequence,
-; neither of which is verified here yet. Fails loudly instead of hanging.
+; The "command buffer" for an AQL queue *is* the dispatch packet, so this
+; enqueues the 64-byte packet the caller filled in with driver_fill_launch into
+; the next ring slot and rings the MEC doorbell.
+;
+; The header dword is copied LAST, which is what preserves the publish-last
+; invariant: the CP polls each slot's header, so a half-written slot must never
+; look valid.  The doorbell then carries wptr - 1, the index of the last packet
+; enqueued, exactly as kernels/gfx1032/kfd.asm:818-830 does on gfx10.3.
 ; ----------------------------------------------------------------------------
 driver_submit_compute:
+    cmp byte [rd_queue_ready],0
+    je .fail
+    cmp esi,AQL_PACKET_DWORDS
+    jb .fail
+    push rbx
+    push r12
+    push r13
+    mov r12,rdi                             ; source packet
+
+    ; Slot address = ((index & (slots - 1)) << 6) + ring.
+    mov rbx,[rd_wptr_dwords]
+    mov r13,rbx
+    and r13,RING_BYTES / AQL_PACKET_BYTES - 1
+    shl r13,6
+    add r13,[rd_ring_cpu]
+
+    ; dwords 1..15 first, header last.
+    mov rsi,r12
+    add rsi,4
+    mov rdi,r13
+    add rdi,4
+    mov ecx,AQL_PACKET_DWORDS - 1
+    rep movsd
+    mov eax,[r12]
+    mov [r13],eax
+    sfence
+
+    inc rbx
+    mov [rd_wptr_dwords],rbx
+    mov r13,[rd_wb_cpu]
+    test r13,r13
+    jz .fail_pop
+    mov [r13+QUEUE_WB_WPTR],rbx
+    mfence
+
+    mov rdi,QUEUE0_DOORBELL_BYTE
+    lea rsi,[rbx-1]
+    call rd_doorbell_write
+    mov eax,1
+    jmp .out
+.fail_pop:
+    xor eax,eax
+.out:
+    pop r13
+    pop r12
+    pop rbx
+    ret
+.fail:
+    xor eax,eax
     ret
 
 ; ----------------------------------------------------------------------------
@@ -122,32 +214,84 @@ driver_wait_u64:
 ; driver_fill_launch(rdi = aql_desc, rsi = prog_va, rdx = prog_sz,
 ;                    rcx = cbuf0_va, r8d = num_regs, r9d = shmem, r10 = cbuf0_cpu)
 ;
-; TODO: AMD uses AQL (Architected Queueing Language) packets rather than
-; NVIDIA's QMD. The kern.h packet layout could not be fetched, so the
-; descriptor is left zeroed and the caller sees an empty launch.
+; Fills a 64-byte AQL kernel-dispatch packet.  Layout derived by compiling the
+; real HSA header (hsa_kernel_dispatch_packet_t) with -DHSA_LARGE_MODEL, which
+; is what every AMDGPU producer defines; with it there is no reserved1 hole and
+; sizeof is exactly 64.  The same offsets are what this project already uses on
+; gfx10.3 in kernels/gfx1032/kfd_consts.inc.
+;
+; Field mapping from the vendor-neutral contract:
+;   prog_va   -> kernel_object      (CP reads amd_kernel_code_t here)
+;   cbuf0_va  -> kernarg_address    (AMD has no constant buffer; the kernarg
+;                                    segment *is* cbuf0)
+;   shmem     -> group_segment_size (LDS bytes per workgroup)
+;   num_regs  -> unused here: the kernarg size lives in amd_kernel_code_t at
+;                +0x48, which rd_smoke_build() writes, not in the packet.
+;   cbuf0_cpu -> unused here: it is the CPU-side alias of kernarg_address, and
+;                the caller already has it from driver_alloc + rd_cpu_of.
+;
+; The grid is one workgroup of one Wave32 wave, because the contract carries no
+; grid size.  A caller that needs a real grid patches AQL_OFF_GRID_X before
+; calling driver_submit_compute, which is what rd_smoke_run() does.
+;
+; The header dword is written last, in a single 32-bit store together with
+; setup, so the slot can never be seen half-built.
 ; ----------------------------------------------------------------------------
 driver_fill_launch:
+    test rdi,rdi
+    jz .fail
+    push rbx
+    mov rbx,rdi
+
+    ; Zero the slot, then fill it.  reserved0 / reserved2 must be 0.
+    xor eax,eax
+    mov ecx,AQL_PACKET_BYTES / 8
+    mov rdi,rbx
+    rep stosq
+
+    mov word [rbx + AQL_OFF_WG_X],32        ; Wave32
+    mov word [rbx + AQL_OFF_WG_Y],1
+    mov word [rbx + AQL_OFF_WG_Z],1
+    mov word [rbx + AQL_OFF_RESV0],0
+    mov dword [rbx + AQL_OFF_GRID_X],32
+    mov dword [rbx + AQL_OFF_GRID_Y],1
+    mov dword [rbx + AQL_OFF_GRID_Z],1
+    mov dword [rbx + AQL_OFF_PRIVATE_SEG],0
+    mov [rbx + AQL_OFF_GROUP_SEG],r9d
+    mov [rbx + AQL_OFF_KERNEL_OBJECT],rsi
+    mov [rbx + AQL_OFF_KERNARG_ADDRESS],rcx
+    mov qword [rbx + AQL_OFF_RESV2],0
+    mov qword [rbx + AQL_OFF_COMPLETION_SIGNAL],0
+    sfence
+    mov eax,AQL_DISPATCH_HDR | AQL_SETUP_1D
+    mov [rbx + AQL_OFF_HEADER],eax          ; publish
+    mov eax,1
+    pop rbx
+    ret
+.fail:
+    xor eax,eax
     ret
 
 ; ----------------------------------------------------------------------------
 ; driver_query_telemetry(rdi = flags) -> updates [hud_temp_c], [hud_pstate_num]
 ;
 ; Reads the IMU telemetry temperature register, whose offset and field are both
-; verified against the shipped gfx1100 headers.
+; verified against the shipped gfx1100 headers, and reports CP busy/idle from
+; GRBM_STATUS as the HUD's activity indicator.
+;
+; The power-state *index* needs the SMU 13.0.0 GetMetricsTable mailbox, whose
+; implementation header is unavailable here, so no index is claimed.
 ; ----------------------------------------------------------------------------
 driver_query_telemetry:
-    mov rax,[gpu_bar0]
+    mov rax,[rd_mmio]
     test rax,rax
     jz .done
-    mov ecx,[rax+R_GFX_IMU_TELEMETRY_TEMPERATURE]
-    and ecx,0xffff
-    mov [hud_temp_c],ecx
-    ; Power-state index requires the SMU 13.0.0 GetMetricsTable mailbox, whose
-    ; implementation header is unavailable; report the raw gfx clock domain as
-    ; busy/idle so the HUD has something honest to show.
-    mov edx,[rax+R_GRBM_STATUS]
-    shr edx,F_GRBM_CP_BUSY_SHIFT
-    and edx,1
-    mov [hud_pstate_num],edx
+    RLOAD R_GFX_IMU_TELEMETRY_TEMPERATURE
+    and eax,M_IMU_TELEMETRY_TEMPERATURE
+    mov [hud_temp_c],eax
+    RLOAD R_GRBM_STATUS
+    shr eax,F_GRBM_STATUS_CP_BUSY
+    and eax,1
+    mov [hud_pstate_num],eax
 .done:
     ret
