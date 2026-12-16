@@ -22,7 +22,7 @@ default rel
 extern sys_mmap_anon
 extern silu_mul_avx2
 
-global cm_init, cm_check_isa, cm_layer, cm_prof, cm_batch, cb_prof
+global cm_init, cm_check_isa, cm_layer, cm_prof, cm_batch, cb_prof, cm_run_parallel
 
 %ifndef CM_T
 %define CM_T        8                   ; threads (caller + workers)
@@ -82,7 +82,8 @@ alignb 64
 cm_tbuf:    resb 8 * PRIV            ; per thread: h[8][512] | hsum[8][16]
 ; cm_batch state. Pairs q are sorted by expert; G/H/HS/Y are indexed by q.
 alignb 64
-cm_job:     resd 16                     ; 0: cm_layer, 1: cm_batch
+cm_job:     resd 16                     ; 0: cm_layer, 1: cm_batch, 2: cm_run_parallel
+cm_pfn:     resq 1                      ; function ptr for cm_run_parallel
 cb_n:       resd 1
 cb_nue:     resd 1
 cb_next:    resd 16 * 4                 ; work counters: gate|up, h, down, sum
@@ -216,8 +217,14 @@ cm_worker:
 .go:
     mov     r13d, eax
     mov     edi, r12d
-    cmp     dword [cm_job], 0
-    jne     .batch
+    mov     eax, [cm_job]
+    test    eax, eax
+    jz      .dec
+    cmp     eax, 1
+    je      .batch
+    call    [cm_pfn]
+    jmp     .fin
+.dec:
     call    cm_work
     jmp     .fin
 .batch:
@@ -825,6 +832,50 @@ cb_sync:
 .r:
     ret
 
+; cm_run_parallel(rdi = fn(edi = tid)): run fn across all CM_T threads
+cm_run_parallel:
+    push    rbx
+    push    r12
+    push    r13
+    mov     [cm_pfn], rdi
+    mov     dword [cm_job], 2
+    mov     ebx, [cm_gen]
+    inc     ebx
+    mov     [cm_gen], ebx
+    mfence
+    cmp     dword [cm_waiters], 0
+    je      .run
+    lea     rdi, [cm_gen]
+    mov     esi, FUTEX_WAKE_PRIVATE
+    mov     edx, 0x7fffffff
+    mov     eax, SYS_futex
+    syscall
+.run:
+    xor     edi, edi
+    call    [cm_pfn]
+    mov     r13d, 1
+.join:
+    cmp     r13d, CM_T
+    jae     .done
+    mov     rax, r13
+    shl     rax, 6
+    lea     rcx, [cm_done]
+.jw:
+    cmp     [rcx + rax], ebx
+    je      .jn
+    pause
+    jmp     .jw
+.jn:
+    inc     r13d
+    jmp     .join
+.done:
+    mov     dword [cm_job], 0
+    sfence
+    vzeroupper
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
 
 cb_work:
     push    rbx
