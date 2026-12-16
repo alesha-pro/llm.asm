@@ -194,7 +194,8 @@ token_ids_va: resq 1
 kq_ss: resq 1                       ; Q4_K block sums of the Q8 rows (pack prefill GEMMs)
 kq_ss_input: resq 1                 ; x whose sums kq_ss holds (0: none)
 kq_fx: resq 1                       ; stream-K partial tiles of the pack prefill GEMMs
-kq_gemm_off: resb 1                 ; 1: no pack prefill GEMMs (--no-kq-gemm)
+kq_gemm_off: resb 1                 ; 1 (--no-kq-gemm): none of the pack GEMMs and GEMVs,
+                                    ; the alpha | beta GEMV or the general-width norm's Q8_1
 kq_probe: resb 1                    ; 1: kq_pack_gemm only answers whether it would run
 alignb 8
 kq_m: resd 1                        ; GEMM rows for kq_pack_gemm (0: the tensor's n)
@@ -1237,6 +1238,8 @@ emit_rmsnorm:
     cmp dword [dim],1024
 %ifndef SASS_SM120
     je .packed
+    cmp byte [kq_gemm_off],0
+    jne .float
     test dword [dim],127            ; k_norm_quant256's generic loop packs too
     jnz .float
 %else
@@ -2517,6 +2520,8 @@ ab_multi_mv:
     push r9
     push r10
     xor eax,eax
+    cmp byte [kq_gemm_off],0
+    jne .no
     cmp qword [batch],1
     jne .no
     cmp byte [use_imma],0

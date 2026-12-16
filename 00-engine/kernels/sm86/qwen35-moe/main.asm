@@ -256,7 +256,7 @@ _start:
     mov byte [use_imma],0
     jmp .options
 .nokq:
-    mov byte [kq_gemm_off],1        ; prompts: no pack prefill GEMMs (per-token GEMVs)
+    mov byte [kq_gemm_off],1        ; K-quant projections on the previous kernels
     jmp .options
 .imma:
     mov byte [use_imma],1
