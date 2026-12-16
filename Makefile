@@ -178,6 +178,7 @@ TEST_Q8R_OBJS := \
 
 # --- Phase 2: Bare-Metal Bootable LLM OS (22 KB Multiboot 1 kernel) ---
 P2_DIR     := 02-baremetal-os
+UEFI_TP_SELFTEST ?= 0
 ifeq ($(TLOG),1)
 OS_SUFFIX := $(OS_SUFFIX)-tlog
 endif
@@ -191,11 +192,17 @@ ifeq ($(KVM_IDLE),1)
 IDLE_SUFFIX := -idle
 OS_SUFFIX := $(OS_SUFFIX)$(IDLE_SUFFIX)
 endif
+ifeq ($(UEFI_TP_SELFTEST),1)
+OS_SUFFIX := $(OS_SUFFIX)-tp-run-selftest
+endif
 OS_BUILD   := $(BUILD)/os$(OS_SUFFIX)
 OS_ELF64   := $(OS_BUILD)/asm-llm-os.elf64
 OS_ELF     := $(BUILD)/asm-llm-os$(OS_SUFFIX).elf
 OS_ISO     := $(BUILD)/asm-llm-os$(OS_SUFFIX).iso
 OS_AFLAGS  := -f elf64 -DBARE_METAL -DFAST_Q8=$(FAST_Q8) -DAVX1=$(AVX1) -DSSE2=$(SSE2) -DMAX_CHAT_SESSIONS=$(CHAT_SESSIONS) -DTLOG=$(TLOG) -DNET=$(NET) -I$(SHARED_DIR)/ -I$(P2_DIR)/
+ifeq ($(UEFI_TP_SELFTEST),1)
+OS_AFLAGS += -DTP_RUN_SELFTEST=1
+endif
 ifeq ($(MODEL_ARCH),qwen35)
 OS_AFLAGS  += -DQWEN35=1
 endif
@@ -224,6 +231,9 @@ OS_OBJS := \
 	$(OS_BUILD)/xhci.o \
 	$(OS_BUILD)/xhci_drivers_hid.o \
 	$(OS_BUILD)/pci.o
+ifeq ($(UEFI_TP_SELFTEST),1)
+OS_OBJS += $(OS_BUILD)/tp_run_selftest.o
+endif
 ifeq ($(TLOG),1)
 OS_OBJS += $(OS_BUILD)/tlog.o $(OS_BUILD)/tlogcmd.o
 ifeq ($(NET),1)
@@ -261,6 +271,20 @@ all: inference $(TEST) os train
 inference: $(TARGET)
 
 test-math: $(TEST)
+
+# Exercise callback coverage, per-thread IDs, pool reuse and empty ranges.
+.PHONY: test-tp-run
+test-tp-run: $(BUILD)/test_tp_run
+	$(BUILD)/test_tp_run
+
+$(BUILD)/threads_tp_run_test.o: $(SHARED_DIR)/threads.asm $(SHARED_DIR)/constants.inc $(SHARED_DIR)/isa.inc $(SHARED_DIR)/sse2_compat.inc $(FAST_Q8_STAMP) | $(BUILD)
+	$(NASM) $(AFLAGS) $< -o $@
+
+$(BUILD)/test_tp_run.o: scripts/test_tp_run.asm $(SHARED_DIR)/constants.inc | $(BUILD)
+	$(NASM) -f elf64 -I$(SHARED_DIR)/ $< -o $@
+
+$(BUILD)/test_tp_run: $(BUILD)/threads_tp_run_test.o $(BUILD)/test_tp_run.o
+	$(LD) $(LDFLAGS) $^ -o $@
 
 $(BUILD):
 	mkdir -p $(BUILD)
@@ -384,6 +408,9 @@ $(foreach m,$(NET_DRIVERS),$(OS_BUILD)/$(m).o): $(OS_BUILD)/%.o: $(SHARED_DIR)/n
 
 $(foreach m,usb2ps2 xhci xhci_drivers_hid,$(OS_BUILD)/$(m).o): $(OS_BUILD)/%.o: $(SHARED_DIR)/usb/%.asm $(SHARED_DIR)/usb/xhci.inc | $(OS_BUILD)
 	$(NASM) $(OS_AFLAGS) -I$(SHARED_DIR)/usb/ $< -o $@
+
+$(OS_BUILD)/tp_run_selftest.o: $(P2_DIR)/tp_run_selftest.asm | $(OS_BUILD)
+	$(NASM) $(OS_AFLAGS) $< -o $@
 
 $(OS_BUILD)/transformer.o: $(SHARED_DIR)/transformer.asm $(SHARED_DIR)/constants.inc $(SHARED_DIR)/isa.inc $(SHARED_DIR)/sse2_compat.inc $(FAST_Q8_STAMP) | $(OS_BUILD)
 	$(NASM) $(OS_AFLAGS) $< -o $@
