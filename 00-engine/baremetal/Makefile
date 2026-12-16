@@ -359,8 +359,13 @@ build/test_rtl8168h: tests/native_rtl8168h.asm $(NET_DEPS) | build
 	nasm -Werror -f elf64 $< -o build/native_rtl8168h.o
 	ld -z noexecstack -o $@ build/native_rtl8168h.o
 
-test-net: build/test_rtl8168h
-	$<
+build/test_arp: tests/native_arp.asm $(NET_DEPS) | build
+	nasm -Werror -f elf64 $< -o build/native_arp.o
+	ld -z noexecstack -o $@ build/native_arp.o
+
+test-net: build/test_rtl8168h build/test_arp
+	build/test_rtl8168h
+	build/test_arp
 
 verify: build/libgpu.so build/native build/test_tiny_c build/native_http_sec test-net
 	build/native "$(FIRMWARE)"

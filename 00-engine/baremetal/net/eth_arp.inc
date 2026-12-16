@@ -264,6 +264,7 @@ net_fmt_mac:
 
 ; ----------------------------------------------------------------------------
 ; net_arp_update(edi=ip_nbo, rsi=mac6_ptr)
+; Clobbers only rax: net_ipv4_rx keeps its unicast flag in r8d across it.
 ; Updates or inserts (ip, mac) in the 16-entry ARP table.
 ; ----------------------------------------------------------------------------
 net_arp_update:
@@ -279,6 +280,7 @@ net_arp_update:
     push r12
     push r13
     push r14
+    push r8                             ; scratch: best victim age
     mov r12d,edi                        ; ip
     mov r13,rsi                         ; mac6
     call net_now_ms
@@ -324,6 +326,7 @@ net_arp_update:
     mov word [rbx+10],1
     mov [rbx+12],r14d
 .out:
+    pop r8
     pop r14
     pop r13
     pop r12
