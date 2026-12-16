@@ -337,6 +337,46 @@ net_arp_update:
     ret
 
 ; ----------------------------------------------------------------------------
+; net_arp_refresh(edi=ip_nbo, rsi=mac6_ptr)
+; RFC 826 merge: if ip is in the table, store the new MAC and reset the
+; entry's age. Never inserts. Clobbers only rax.
+; ----------------------------------------------------------------------------
+net_arp_refresh:
+    test edi,edi
+    jz .ret
+    cmp edi,0xffffffff
+    je .ret
+    test byte [rsi],1                   ; ignore multicast/broadcast source MAC
+    jnz .ret
+    push rbx
+    push rcx
+    lea rbx,[net_arp_table]
+    xor ecx,ecx
+.lp:
+    cmp word [rbx+10],0
+    je .nxt
+    cmp [rbx+0],edi
+    je .hit
+.nxt:
+    add rbx,ARP_ENTRY_SIZE
+    inc ecx
+    cmp ecx,ARP_TABLE_SIZE
+    jb .lp
+    jmp .out
+.hit:
+    mov eax,[rsi+0]
+    mov [rbx+4],eax
+    mov ax,[rsi+4]
+    mov [rbx+8],ax
+    call net_now_ms
+    mov [rbx+12],eax
+.out:
+    pop rcx
+    pop rbx
+.ret:
+    ret
+
+; ----------------------------------------------------------------------------
 ; net_arp_lookup(edi=ip_nbo, rsi=out_mac6) -> eax = 1 found / 0 miss
 ; ----------------------------------------------------------------------------
 net_arp_lookup:
@@ -560,22 +600,30 @@ net_arp_rx:
 
     push rbx
     mov rbx,rdi
-    ; Always learn sender (SPA, SHA) if SPA != 0
-    mov edi,[rbx+14]
+    ; RFC 826 reception: a sender already in the table gets its MAC
+    ; refreshed; a new sender is added only when the packet targets us.
+    ; Learning every ARP on the LAN churned the 16 entries in seconds and
+    ; evicted quiet clients.
+    mov eax,[net_ip]
+    test eax,eax
+    jz .refresh
+    cmp eax,[rbx+24]
+    jne .refresh
+    mov edi,[rbx+14]                    ; for us: update or insert
     lea rsi,[rbx+8]
     call net_arp_update
 
-    ; If Request (OPER == 1) and TPA == our IP (and our IP != 0) -> reply!
+    ; If Request (OPER == 1) -> reply
     cmp word [rbx+6],0x0100
-    jne .done
-    mov eax,[net_ip]
-    test eax,eax
-    jz .done
-    cmp eax,[rbx+24]
     jne .done
     lea rdi,[rbx+8]                     ; target_mac = requester SHA
     mov esi,[rbx+14]                    ; target_ip  = requester SPA
     call net_arp_send_reply
+    jmp .done
+.refresh:
+    mov edi,[rbx+14]                    ; not for us: update only
+    lea rsi,[rbx+8]
+    call net_arp_refresh
 .done:
     pop rbx
 .ret:
