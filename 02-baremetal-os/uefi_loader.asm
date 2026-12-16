@@ -473,11 +473,11 @@ cleanup_allocations:
 .free_pool:
     cmp     dword [rel g_kbuf_allocated], 0
     je      .free_model
+    mov     dword [rel g_kbuf_allocated], 0
     mov     rcx, [rel g_kbuf]
     test    rcx, rcx
     jz      .pool_done
     mov     qword [rel g_kbuf], 0
-    mov     dword [rel g_kbuf_allocated], 0
     mov     rax, [rel g_bs]
     call    [rax + BS_FREE_POOL]
 .pool_done:
