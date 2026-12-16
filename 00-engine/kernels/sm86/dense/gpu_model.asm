@@ -332,6 +332,25 @@ px_fx_va: resq 1           ; stream-K partial tiles of the pack GEMMs
 bp_patches: resb MAX_BP_PATCHES * bp_patch_size
 %define QMD_SLOT_BYTES      1024    ; 256B QMD + 768B cbuf0 (aligned 256B)
 %define STAGE_CHUNK_BYTES   (16 << 20)
+qmd_slot_end: resq 1       ; QMD slots gpu_model_init reserved
+qmd_overflow: resd 1       ; alloc_qmd_slot was asked for a slot past them
+alignb 256
+qmd_spill: resb QMD_SLOT_BYTES ; where it bakes that QMD instead
+
+; QMD slots per layer. Decode: at most 13 (split Q/K/V + Q8_1 quant + mixed
+; Gate/Up). Batched prefill, worst case with pack GEMMs (block sums, GEMM and
+; stream-K fixup; the block sums only once per Q8 input): Q8 and FP16 input
+; norms with Q/K/V as three GEMMs 8, QK norm/RoPE and attention 2, O 3, FFN
+; post norm, Gate and Up as two GEMMs (3 + 2), SwiGLU, its Q8 quantizer and
+; Down (3) 11. SM120 has no pack GEMMs: one QMD per projection, at most 15.
+; Each graph adds at most 6 (embedding, logits tail).
+%define DEC_SLOTS_LAYER     14
+%ifdef SASS_SM120
+%define BP_SLOTS_LAYER      18
+%else
+%define BP_SLOTS_LAYER      24
+%endif
+%define GRAPH_SLOTS_FIXED   8
 
 ; Helper macro: align reg up to 64 / 256 bytes
 %macro ALIGN64 1
@@ -478,11 +497,19 @@ alloc_qmd_slot:
     mov     r14d, r8d                   ; regs
     mov     r15d, r9d                   ; shmem
 
-    ; Compute qmd_ptr = g_gmod.qmds_va + slot_idx * 1024
+    ; Compute qmd_ptr = g_gmod.qmds_va + slot_idx * 1024. A slot past the
+    ; reserved ones is baked into qmd_spill instead, and gpu_model_init fails
+    ; (qmd_overflow) before any chain is built from the slots.
     shl     rdi, 10
     lea     rax, [rel g_gmod]
     add     rdi, [rax + GMOD_QMDS_VA]
     mov     rbx, rdi                    ; rbx = qmd_ptr
+    mov     rax, [rsp]
+    cmp     rax, [rel qmd_slot_end]
+    jb      .slot_in_range
+    mov     dword [rel qmd_overflow], 1
+    lea     rbx, [rel qmd_spill]
+.slot_in_range:
 
     ; Resolve kernel VRAM VA
     mov     rdi, rsi
@@ -2342,14 +2369,16 @@ gpu_model_init:
     jz      .err_alloc
     mov     [rel packed_f16_va], rax
 .packed_scratch_ready:
-    ; Slot budgets handle up to 13 decode QMDs/layer (split Q/K/V + Q8_1 quant + mixed Gate/Up)
-    ; Reserve batched slots for mixed input and output quantizers.
-    imul    r12, [rbx + CTX_N_LAYERS], 14
-    add     r12, 8
+    ; Slot budgets: DEC_SLOTS_LAYER / BP_SLOTS_LAYER per layer (see their
+    ; definitions), GRAPH_SLOTS_FIXED per graph.
+    imul    r12, [rbx + CTX_N_LAYERS], DEC_SLOTS_LAYER
+    add     r12, GRAPH_SLOTS_FIXED
     mov     [bp_slot_base], r12
-    imul    r13, [rbx + CTX_N_LAYERS], 18
-    add     r13, 8
+    imul    r13, [rbx + CTX_N_LAYERS], BP_SLOTS_LAYER
+    add     r13, GRAPH_SLOTS_FIXED
     lea     rdi,[r12+r13]
+    mov     [rel qmd_slot_end], rdi
+    mov     dword [rel qmd_overflow], 0
 %ifdef SASS_SM120
     mov     eax,1024                    ; slot only: chains and shadows are separate below
 %else
@@ -3224,6 +3253,11 @@ gpu_model_init:
 
     mov     eax, [rsp + 168]
     mov     [rbp + GMOD_NUM_QMDS_DEC], eax
+    ; The decode graphs must end at the batched slots (which the bake below
+    ; rewrites, so an overflow into them has not been used yet).
+    mov     rax, [rsp + 168]
+    cmp     rax, [bp_slot_base]
+    ja      .err_slots
 
     ; ========================================================================
     ; 10b. BAKE BATCHED TENSOR CORE (IMMA/HMMA) PREFILL QMD GRAPH
@@ -3900,6 +3934,8 @@ gpu_model_init:
     mov     eax, [rsp + 168]
     sub     eax,[bp_slot_base]
     mov     [rbp + GMOD_NUM_QMDS_BPL], eax
+    cmp     dword [rel qmd_overflow], 0
+    jne     .err_slots
 
     ; 11. Bake packed DEPENDENT_QMD0 hardware chains + single-root-PCAS pushbuffers!
     mov     rdi, [rbp + GMOD_CHAIN_PREF_VA]
@@ -4026,8 +4062,7 @@ gpu_model_init:
     ; Every cbuf is final: copy the slots into the VRAM mirror the chains use.
     mov     rsi, [rbp + GMOD_QMDS_VA]
     mov     rdi, [rel slot_mirror]
-    imul    ecx, [rbx + CTX_N_LAYERS], 32
-    add     ecx, 16                     ; slots, as allocated in gpu_model_init
+    mov     rcx, [rel qmd_slot_end]     ; slots, as allocated in gpu_model_init
     shl     ecx, 5                      ; 32-byte moves per 1024 B slot
 .slot_mirror_lp:
 %if SSE2
@@ -4102,6 +4137,8 @@ gpu_model_init:
 .err_arena: mov rax, -5
             jmp .ret
 .err_gpu:   sub rax, 100                ; -101..-134 = gpu_init stage error
+            jmp .ret
+.err_slots: mov rax, -201               ; a graph needs more QMD slots than reserved
             jmp .ret
 .err_alloc: mov rax, -200
 
