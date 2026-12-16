@@ -20,6 +20,7 @@ default rel
 ; long inputs such as the ~1K-token system prompt after /clear.
 %define BM_PREFILL_STEP 128
 %define BAREMETAL_BRIDGE 1
+%include "p20_flags.inc"
 %include "nvrm_consts.inc"
 
 extern exp_f64

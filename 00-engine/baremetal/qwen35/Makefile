@@ -41,7 +41,7 @@ $(BUILD)/target.flags: $(BUILD)/target.flags.force | $(BUILD)
 	@printf '%s\n' '$(TARGET_DEFINES)' > $@.tmp
 	@cmp -s $@ $@.tmp 2>/dev/null && rm -f $@.tmp || mv -f $@.tmp $@
 
-$(BUILD)/bm_qwen35_main.o: bm_qwen35_main.asm ../gpu_strings.inc $(BUILD)/target.flags $(wildcard $(QWEN35)/host_*.asm $(QWEN35)/gguf_*.asm) | $(BUILD)
+$(BUILD)/bm_qwen35_main.o: bm_qwen35_main.asm ../gpu_strings.inc $(BUILD)/target.flags $(wildcard $(QWEN35)/host_*.asm $(QWEN35)/gguf_*.asm $(QWEN35)/*.inc) $(BASE)/nvrm_consts.inc | $(BUILD)
 	$(ASM) $(TARGET_DEFINES) -o $@ $<
 
 $(BUILD)/qwen35_bm.elf: bm_qwen35.ld $(BUILD)/bm_qwen35_main.o $(BUILD)/kernels.o $(BUILD)/math.o $(BUILD)/tokenizer.o $(BUILD)/pretok.o
