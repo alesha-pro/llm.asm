@@ -169,6 +169,7 @@ rk_start:
 %include "gemv_bf16_kernel.inc"
 %include "gemv_iq4xs_moe_kernel.inc"
 %include "gemv_q4k_moe512_kernel.inc"
+%include "gemv_q5k_gdn_kernel.inc"
 %include "q4ew_kernel.inc"
 %include "tstamp_kernel.inc"
 %include "hcup_kernel.inc"
@@ -187,7 +188,9 @@ rk_start:
 %include "attn256_kernel.inc"
 %include "attn256s_kernel.inc"
 %include "attncomb_kernel.inc"
+%include "prefetch_kernel.inc"
 %include "moe_topk_kernel.inc"
+%include "moe_router_topk_kernel.inc"
 %include "plegate_kernel.inc"
 rk_end:
 
@@ -463,6 +466,7 @@ hcc_fold:   resq 1
 hcc_pend:   resq 1                      ; a decode HCCOMB waits for the next RMSNorm
 ew_pos:     resq 1
 rms_z:      resq 1
+gemv_acc:   resd 1                      ; gemv_q8 +40: 0 store, 1 acc, >1 SwiGLU pair half
 qsa_ilist_done: resq 1                  ; decode: A_ILIST already filled (when max_seq <= QSA_TOPK)
 q4_namebuf: resb 128
 q4_path2:   resb 4096
@@ -488,6 +492,9 @@ ACT A_RES, 8192                         ; per token (kept across layers)
 ACT A_LI, 512                           ; per token: hc lo | inject (inject read after the CPU)
 ACT A_IDS, 64                           ; per token: picks | weights -> host
 ACT A_WTS, 64
+%if (A_WTS - A_IDS) != 256
+%error "moe_router_topk_kernel assumes A_WTS == A_IDS + 256"
+%endif
 ACT A_SHY, 2048                         ; per token: shared expert output
 %assign PT_BYTES ((_o * 4 + 255) & ~255)
 %assign _o PT_BYTES / 4
@@ -1450,6 +1457,59 @@ up_f32:
     mov     rdi, rbx
     jmp     q4_badt
 
+; up_f32_as_f16(rdi = VRAM dst, rsi = GGML_F32 entry, rdx = elements (mult of 8))
+up_f32_as_f16:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    mov     r12, rdi
+    mov     rbx, rsi                        ; te* (for q4_badt on error)
+    cmp     dword [rbx + te.type], GGML_F32
+    jne     .fail
+    mov     r13, rdx
+    xor     r14d, r14d
+.chunk:
+    test    r13, r13
+    jz      .done
+    mov     r15, STAGE_HALF / 2
+    cmp     r15, r13
+    cmova   r15, r13
+    mov     rdi, [m_stage]
+    mov     rsi, [rbx + te.data]
+    lea     rsi, [rsi + r14 * 4]
+    xor     ecx, ecx
+.cv:
+    vmovups ymm0, [rsi + rcx * 4]
+    vcvtps2ph [rdi + rcx * 2], ymm0, 0
+    add     rcx, 8
+    cmp     rcx, r15
+    jb      .cv
+    vzeroupper
+    sfence
+    mov     rdi, r12
+    xor     esi, esi
+    lea     rdx, [r15 * 2 + 1023]
+    and     rdx, -1024
+    call    stage_copy
+    test    rax, rax
+    js      .fail
+    lea     r12, [r12 + r15 * 2]
+    add     r14, r15
+    sub     r13, r15
+    jmp     .chunk
+.done:
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+.fail:
+    mov     rdi, rbx
+    jmp     q4_badt
+
 ; new_f32(rdi = entry, rsi = elements) -> rax = VRAM copy as f32
 new_f32:
     push    rbx
@@ -1810,7 +1870,7 @@ pk_gemv:
     mov     r10d, r13d
     shr     r10d, 2
     shlx    r10d, r10d, r11d
-    cmp     r10d, 1024                      ; enough waves already
+    cmp     r10d, 512                       ; enough waves already (avoids LDS split on L_OUT)
     jae     .ks_done
     inc     r11d
     jmp     .ks
@@ -1820,6 +1880,8 @@ pk_gemv:
     shlx    esi, esi, r11d
     mov     edx, 256
     call    pk_add
+    mov     ecx, [gemv_acc]
+    mov     [rax + 40], ecx
     mov     [rax + 44], r11d
     mov     [rax + 0], r12
     mov     [rax + 16], r15
@@ -2962,8 +3024,8 @@ gpu_model_init:
     call    vbytes
     mov     [r13 + L_SST], rax
 .ffn_w:
-    ; router: 256 rows + the shared-expert gate row, f32
-    mov     edi, 257 * Q_D * 4 + 1024
+    ; router: 256 rows + the shared-expert gate row, f16
+    mov     edi, 257 * Q_D * 2 + 1024
     mov     esi, KA_VRAM
     call    vbytes
     mov     [r13 + L_ROUT], rax
@@ -2973,17 +3035,15 @@ gpu_model_init:
     mov     rsi, rax
     mov     rdi, [r13 + L_ROUT]
     mov     edx, 256 * Q_D
-    xor     ecx, ecx
-    call    up_f32
+    call    up_f32_as_f16
     LT      n_rsh
     cmp     dword [rax + te.type], GGML_F32
     jne     .badt
     mov     rsi, rax
     mov     rdi, [r13 + L_ROUT]
-    add     rdi, 256 * Q_D * 4
+    add     rdi, 256 * Q_D * 2
     mov     edx, Q_D
-    xor     ecx, ecx
-    call    up_f32
+    call    up_f32_as_f16
     ; shared expert gate|up (Q8_0), down as f16
     mov     edi, GGML_Q8_0
     mov     esi, 1024
@@ -3235,6 +3295,13 @@ gpu_model_init:
     xor     ecx, ecx
     mov     r8, [m_ple_ring]
     mov     r9d, 9 * Q_HCD
+    call    pk_ew
+    mov     edi, EW_ZERO                    ; clear A_RL atomic completion counter (+1028)
+    xor     esi, esi
+    xor     edx, edx
+    xor     ecx, ecx
+    ACTP    r8, A_RL
+    mov     r9d, 512
     call    pk_ew
     mov     edi, EW_ZERO                    ; clear decode A_APART head counters
     xor     esi, esi
@@ -3503,6 +3570,38 @@ bake_ple:
 bake_gdn:
     push    rbx
     mov     rbx, rdi
+    cmp     qword [pf_mode], 0
+    jne     .pf_gdn
+    cmp     dword [rbx + L_MIXTYPE], GGML_Q5_K
+    jne     .pf_gdn
+    ; decode: fused Q5_K 12288x2048 + EW_GDNCONV on rows 0..8191 -> A_CO, rows 8192..12287 -> z
+    KD      rdi, gemv_q5k_gdn
+    mov     esi, 12288 * 8
+    mov     edx, 256
+    xor     ecx, ecx
+    call    pk_add
+    mov     rcx, [rbx + L_MIX]
+    mov     [rax + 0], rcx
+    ACTP    rcx, A_X
+    mov     [rax + 8], rcx
+    ACTP    rcx, A_QKVZ + 8192 * 4
+    mov     [rax + 16], rcx
+    ACTP    rcx, A_CO
+    mov     [rax + 24], rcx
+    mov     rcx, [rbx + L_CST]
+    mov     [rax + 32], rcx
+    mov     rcx, [rbx + L_CONV]
+    mov     [rax + 40], rcx
+    mov     edi, GGML_Q8_0
+    mov     rsi, [rbx + L_BA]
+    mov     edx, 64
+    mov     ecx, Q_D
+    ACTP    r8, A_X
+    ACTP    r9, A_BA
+    call    pk_gemv
+    NOBAR                                   ; beside qkvz+conv: both read A_X only
+    jmp     .gdn_rec
+.pf_gdn:
     mov     edi, [rbx + L_MIXTYPE]
     mov     rsi, [rbx + L_MIX]
     mov     edx, 12288
@@ -3527,6 +3626,7 @@ bake_gdn:
     vxorps  xmm0, xmm0, xmm0
     call    pk_ew
     SERIAL
+.gdn_rec:
     KD      rdi, gdn_rec
     mov     esi, 32 * 128
     mov     edx, 128
@@ -3542,21 +3642,14 @@ bake_gdn:
     mov     [rax + 24], rcx
     mov     rcx, [rbx + L_SST]
     mov     [rax + 32], rcx
-    ACTP    rcx, A_O
+    ACTP    rcx, A_QKVZ + 8192 * 4
     mov     [rax + 40], rcx
+    mov     rcx, [rbx + L_SSMN]
+    mov     [rax + 48], rcx
     mov     ecx, [q4_eps]
-    mov     [rax + 48], ecx
+    mov     [rax + 56], ecx
+    mov     dword [rax + 60], A_ON - (A_QKVZ + 8192 * 4)
     SERIAL
-    ACTP    rax, A_QKVZ + 8192 * 4
-    mov     [rms_z], rax
-    ACTP    rdi, A_O
-    mov     rsi, [rbx + L_SSMN]
-    ACTP    rdx, A_ON
-    mov     ecx, 32
-    mov     r8d, 128
-    xor     r9d, r9d
-    call    pk_rms
-    mov     qword [rms_z], 0
     mov     edi, GGML_Q8_0
     mov     rsi, [rbx + L_OUT]
     mov     edx, Q_D
@@ -3753,14 +3846,36 @@ bake_moe_cpu:
     imul    r12d, esi, 128
     add     r12, [m_sigs]                   ; GPU -> CPU at +0, CPU -> GPU at +64
     mov     r13d, esi
-    mov     edi, GGML_F32
+    cmp     qword [pf_mode], 0
+    jne     .pf_router
+    ; decode: fused router GEMV (257x2048) + A_X->m_hx copy + top-8 + signal CPU
+    KD      rdi, moe_router_topk
+    mov     esi, 65 * 128
+    mov     edx, 128
+    xor     ecx, ecx
+    call    pk_add
+    mov     rcx, [rbx + L_ROUT]
+    mov     [rax + 0], rcx
+    ACTP    rcx, A_X
+    mov     [rax + 8], rcx
+    ACTP    rcx, A_RL
+    mov     [rax + 16], rcx
+    ACTP    rcx, A_IDS
+    mov     [rax + 24], rcx
+    mov     rcx, [m_hx]
+    mov     [rax + 32], rcx
+    mov     dword [r9 + 32], KQ_SYSTEM | KQ_CSIG
+    mov     [r9 + 40], r12
+    jmp     .dec_nohc
+.pf_router:
+    mov     edi, GGML_F16
     mov     rsi, [rbx + L_ROUT]
     mov     edx, 257
     mov     ecx, Q_D
     ACTP    r8, A_X
     ACTP    r9, A_RL
     call    pk_gemv
-    ; shared gate|up and the x copy need only A_X: they overlap the router
+    ; prefill: shared gate|up overlaps the router
     mov     edi, GGML_Q8_0
     mov     rsi, [rbx + L_SGU]
     mov     edx, 1024
@@ -3769,7 +3884,7 @@ bake_moe_cpu:
     ACTP    r9, A_SGU
     call    pk_gemv
     NOBAR
-    KD      rdi, copy                       ; x -> host
+    KD      rdi, copy                       ; x -> host (coalesced, beside router)
     mov     esi, Q_D
     mov     edx, 256
     xor     ecx, ecx
@@ -3795,10 +3910,18 @@ bake_moe_cpu:
     mov     [rax + 24], rcx
     add     rcx, 256
     mov     [rax + 32], rcx
-    cmp     qword [pf_mode], 0
-    jne     .nosig
-    mov     dword [r9 + 32], KQ_SYSTEM | KQ_CSIG
-    mov     [r9 + 40], r12
+    jmp     .nosig
+.dec_nohc:
+    mov     dword [gemv_acc], 512           ; fused SwiGLU -> A_SH[512]
+    mov     edi, GGML_Q8_0
+    mov     rsi, [rbx + L_SGU]
+    mov     edx, 1024
+    mov     ecx, Q_D
+    ACTP    r8, A_X
+    ACTP    r9, A_SH
+    call    pk_gemv
+    mov     dword [gemv_acc], 0
+    jmp     .sdn_only
 .nosig:
     KD      rdi, swiglu
     mov     esi, 512
@@ -3810,6 +3933,7 @@ bake_moe_cpu:
     ACTP    rcx, A_SH
     mov     [rax + 8], rcx
     mov     dword [rax + 16], 512
+.sdn_only:
     mov     edi, GGML_F16
     mov     rsi, [rbx + L_SDN]
     mov     edx, Q_D
@@ -3819,6 +3943,111 @@ bake_moe_cpu:
     call    pk_gemv
     cmp     qword [pf_mode], 0
     jne     .pre_only
+    ; while the CPU runs the experts: the next layer's mixer weights into the
+    ; Infinity Cache (32 MB), so its first GEMV reads them from there
+    cmp     r13d, Q_NL - 1
+    jb      .pf_next
+    ; last layer: prefetch tail HC + first 24 MiB of lm_head into Infinity Cache while CPU finishes layer 39
+    KD      rdi, prefetch
+    mov     esi, 112 * 256
+    mov     edx, 256
+    mov     ecx, 4
+    call    pk_add
+    mov     rcx, [w_ohd]
+    mov     [rax + 0], rcx
+    mov     rcx, [w_ohu]
+    mov     [rax + 8], rcx
+    mov     rcx, [w_out]
+    mov     [rax + 16], rcx
+    mov     qword [rax + 24], 0
+    mov     ecx, (256 * Q_HCD * 17 / 16 + 16383) >> 14
+    mov     edx, ecx
+    add     edx, (Q_HCD * 224 + 16383) >> 14
+    mov     esi, edx
+    add     esi, (24 << 20) >> 14
+    shl     edx, 16
+    or      ecx, edx
+    mov     [rax + 32], ecx                 ; g0 | (g1 << 16)
+    mov     edx, esi
+    shl     esi, 16
+    or      edx, esi
+    mov     [rax + 36], edx                 ; g2 | (g_tot << 16)
+    lea     rcx, [r12 + 64 + 8]
+    mov     [rax + 40], rcx
+    mov     dword [rax + 48], 256 * Q_HCD * 17 / 16
+    mov     dword [rax + 52], Q_HCD * 224
+    mov     dword [rax + 56], 24 << 20
+    mov     dword [rax + 60], 0
+    NOBAR
+    jmp     .nopf
+.pf_next:
+    lea     rdx, [rbx + L_SIZE]
+    mov     r8d, 9216 * Q_D
+    cmp     qword [rdx + L_RECR], 0
+    je      .pfq8
+    mov     r8d, 12288 * Q_D
+    cmp     qword [rdx + L_MIXTYPE], GGML_Q5_K
+    jne     .pfq8
+    imul    r8, r8, 45
+    shr     r8, 6                           ; Q5_K repacked: 45 / 64 bytes per weight
+    jmp     .pfgo
+.pfq8:
+    imul    r8, r8, 17
+    shr     r8, 4                           ; Q8_0 SoA: 17 / 16
+.pfgo:
+    push    r14
+    push    r15
+    lea     r14, [rbx + L_SIZE]
+    mov     r15d, r8d                       ; n2 = L_MIX bytes
+    ; combine up to 4 prefetch buffers into one dispatch (16 KB per group)
+    mov     eax, (Q_DINJ * Q_HCD * 17 / 16 + 16383) >> 14
+    mov     ecx, (Q_HCD * 224 + 16383) >> 14
+    add     ecx, eax                        ; g1
+    lea     edx, [r15d + 16383]
+    shr     edx, 14
+    add     edx, ecx                        ; g2
+    mov     esi, edx                        ; total groups
+    xor     r8d, r8d                        ; n3
+    cmp     qword [r14 + L_RECR], 0
+    je      .pfadd                          ; QSA: 21 MB of mixer already
+    mov     r8d, Q_D * 4096 * 17 / 16
+    add     esi, (Q_D * 4096 * 17 / 16 + 16383) >> 14
+.pfadd:
+    shl     ecx, 16
+    or      eax, ecx                        ; g0 | (g1 << 16)
+    shl     esi, 16
+    or      edx, esi                        ; g2 | (g_tot << 16)
+    push    rax                             ; g01
+    push    rdx                             ; g2t
+    push    r8                              ; n3
+    KD      rdi, prefetch
+    mov     esi, 112 * 256
+    mov     edx, 256
+    mov     ecx, 4
+    call    pk_add
+    mov     rcx, [r14 + L_HCA_DI]
+    mov     [rax + 0], rcx
+    mov     rcx, [r14 + L_HCA_UP]
+    mov     [rax + 8], rcx
+    mov     rcx, [r14 + L_MIX]
+    mov     [rax + 16], rcx
+    mov     rcx, [r14 + L_OUT]
+    mov     [rax + 24], rcx
+    pop     r8                              ; n3
+    pop     rdx                             ; g2t
+    pop     rsi                             ; g01
+    mov     [rax + 32], esi
+    mov     [rax + 36], edx
+    lea     rcx, [r12 + 64 + 8]             ; CPU->GPU barrier signal value
+    mov     [rax + 40], rcx
+    mov     dword [rax + 48], Q_DINJ * Q_HCD * 17 / 16
+    mov     dword [rax + 52], Q_HCD * 224
+    mov     [rax + 56], r15d
+    mov     [rax + 60], r8d
+    NOBAR
+    pop     r15
+    pop     r14
+.nopf:
     ; wait for the CPU (a packet record with no kernel)
     xor     edi, edi
     xor     esi, esi
@@ -3995,7 +4224,7 @@ bake_moe_add:
 bake_moe:
     push    rbx
     mov     rbx, rdi
-    mov     edi, GGML_F32
+    mov     edi, GGML_F16
     mov     rsi, [rbx + L_ROUT]
     mov     edx, 257
     mov     ecx, Q_D

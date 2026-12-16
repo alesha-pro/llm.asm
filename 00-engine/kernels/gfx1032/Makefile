@@ -21,9 +21,9 @@ ENG_OBJS  := $(BUILD)/kfd.o $(BUILD)/gpu_model.o $(BUILD)/kquant_host.o $(BUILD)
              $(BUILD)/tokenizer.o $(BUILD)/pretok.o $(BUILD)/math.o
 
 # Qwen4-35B-A3B (qwen4exp): same host, qwen4_model.asm backend + CPU MoE
-Q4_KERNELS := gemv_f32_kernel.inc gemv_f16_kernel.inc gemv_bf16_kernel.inc gemv_iq4xs_moe_kernel.inc gemv_q4k_moe512_kernel.inc \
-             q4ew_kernel.inc hcup_kernel.inc gemv_q8_mt_kernel.inc gemv_q5k_mt_kernel.inc gemv_f32_mt_kernel.inc gemv_f16_mt_kernel.inc gemv_bf16_mt_kernel.inc hcup_mt_kernel.inc tstamp_kernel.inc rmsrows_kernel.inc gdn_rec_kernel.inc qsaprep_kernel.inc qsaidx_kernel.inc qsascore_kernel.inc qsasel_kernel.inc attn256_kernel.inc attn256s_kernel.inc attncomb_kernel.inc \
-             moe_topk_kernel.inc plegate_kernel.inc
+Q4_KERNELS := gemv_f32_kernel.inc gemv_f16_kernel.inc gemv_bf16_kernel.inc gemv_iq4xs_moe_kernel.inc gemv_q4k_moe512_kernel.inc gemv_q5k_gdn_kernel.inc \
+             q4ew_kernel.inc hcup_kernel.inc gemv_q8_mt_kernel.inc gemv_q5k_mt_kernel.inc gemv_f32_mt_kernel.inc gemv_f16_mt_kernel.inc gemv_bf16_mt_kernel.inc hcup_mt_kernel.inc tstamp_kernel.inc rmsrows_kernel.inc gdn_rec_kernel.inc qsaprep_kernel.inc qsaidx_kernel.inc qsascore_kernel.inc qsasel_kernel.inc attn256_kernel.inc attn256s_kernel.inc attncomb_kernel.inc prefetch_kernel.inc \
+             moe_topk_kernel.inc moe_router_topk_kernel.inc plegate_kernel.inc
 Q4_OBJS   := $(BUILD)/kfd_q4.o $(BUILD)/qwen4_model.o $(BUILD)/cpu_moe.o $(BUILD)/kquant_host.o $(BUILD)/main_q4.o $(BUILD)/gguf_loader_q4.o \
              $(BUILD)/tokenizer_gguf.o $(BUILD)/sampling.o $(BUILD)/syscalls.o \
              $(BUILD)/tokenizer.o $(BUILD)/pretok.o $(BUILD)/math.o
