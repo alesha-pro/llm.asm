@@ -102,7 +102,9 @@ CHAT_SESSIONS ?= 1
 #   NET=1   network drivers (PCI cards) and /net (ip= gw=)
 #   NIC_LOG=1  with NET=1: the Intel driver's step-by-step [i219] log on COM1 (off by default)
 #   KVM_IDLE=1  halt idle vCPUs at the console on KVM with xAPIC
+#   FB=1    ask GRUB for a framebuffer on BIOS boots too (instead of VGA text mode), for a console font
 TLOG ?= 0
+FB ?= 0
 NET ?= 0
 NIC_LOG ?= 0
 KVM_IDLE ?= 0
@@ -118,6 +120,12 @@ $(error NET must be 0 or 1)
 endif
 ifeq ($(filter 0 1,$(NET)),)
 $(error NET must be 0 or 1)
+endif
+ifneq ($(words $(FB)),1)
+$(error FB must be 0 or 1)
+endif
+ifeq ($(filter 0 1,$(FB)),)
+$(error FB must be 0 or 1)
 endif
 ifneq ($(words $(TLOG)),1)
 $(error TLOG must be 0 or 1)
@@ -191,6 +199,9 @@ ifeq ($(NIC_LOG),1)
 OS_SUFFIX := $(OS_SUFFIX)-niclog
 endif
 endif
+ifeq ($(FB),1)
+OS_SUFFIX := $(OS_SUFFIX)-fb
+endif
 ifeq ($(KVM_IDLE),1)
 IDLE_SUFFIX := -idle
 OS_SUFFIX := $(OS_SUFFIX)$(IDLE_SUFFIX)
@@ -202,7 +213,7 @@ OS_BUILD   := $(BUILD)/os$(OS_SUFFIX)
 OS_ELF64   := $(OS_BUILD)/asm-llm-os.elf64
 OS_ELF     := $(BUILD)/asm-llm-os$(OS_SUFFIX).elf
 OS_ISO     := $(BUILD)/asm-llm-os$(OS_SUFFIX).iso
-OS_AFLAGS  := -f elf64 -DBARE_METAL -DFAST_Q8=$(FAST_Q8) -DAVX1=$(AVX1) -DAVX_VNNI=$(AVX_VNNI) -DSSE2=$(SSE2) -DMAX_CHAT_SESSIONS=$(CHAT_SESSIONS) -DTLOG=$(TLOG) -DNET=$(NET) -I$(SHARED_DIR)/ -I$(P2_DIR)/
+OS_AFLAGS  := -f elf64 -DBARE_METAL -DFAST_Q8=$(FAST_Q8) -DAVX1=$(AVX1) -DAVX_VNNI=$(AVX_VNNI) -DSSE2=$(SSE2) -DMAX_CHAT_SESSIONS=$(CHAT_SESSIONS) -DTLOG=$(TLOG) -DNET=$(NET) -DFB=$(FB) -I$(SHARED_DIR)/ -I$(P2_DIR)/
 ifeq ($(UEFI_TP_SELFTEST),1)
 OS_AFLAGS += -DTP_RUN_SELFTEST=1
 endif
@@ -221,6 +232,7 @@ OS_OBJS := \
 	$(OS_BUILD)/boot.o \
 	$(OS_BUILD)/drivers.o \
 	$(OS_BUILD)/fbcon.o \
+	$(OS_BUILD)/font.o \
 	$(OS_BUILD)/runtime.o \
 	$(OS_BUILD)/smp.o \
 	$(OS_BUILD)/cpupm.o \
@@ -382,7 +394,11 @@ $(OS_BUILD):
 $(OS_BUILD)/%.o: $(P2_DIR)/%.asm $(P2_DIR)/os_constants.inc $(SHARED_DIR)/constants.inc $(SHARED_DIR)/isa.inc $(SHARED_DIR)/sse2_compat.inc $(FAST_Q8_STAMP) | $(OS_BUILD)
 	$(NASM) $(OS_AFLAGS) $< -o $@
 
-$(OS_BUILD)/fbcon.o: $(P2_DIR)/font8x8.inc
+$(OS_BUILD)/fbcon.o: $(P2_DIR)/font8x8.inc $(SHARED_DIR)/font/font.inc
+$(OS_BUILD)/fbcon.o: OS_AFLAGS += -I$(SHARED_DIR)/font/
+
+$(OS_BUILD)/font.o: $(SHARED_DIR)/font/font.asm $(SHARED_DIR)/font/font.inc | $(OS_BUILD)
+	$(NASM) $(OS_AFLAGS) -I$(SHARED_DIR)/font/ $< -o $@
 
 $(OS_BUILD)/boot.o $(OS_BUILD)/kernel.o: $(P2_DIR)/uefi_handoff.inc
 $(OS_BUILD)/kernel.o: $(P2_DIR)/pcicmd.inc
@@ -479,8 +495,8 @@ MODEL2  ?= models/qwen35-2b-q8_0-v3.asmbin
 os-iso-dual:
 	$(MAKE) os
 	$(MAKE) os-qwen35
-	KERNEL2=$(BUILD)/asm-llm-os-qwen35$(IDLE_SUFFIX).elf MODEL2="$(MODEL2)" \
-	  bash scripts/mkiso.sh $(BUILD)/asm-llm-os$(IDLE_SUFFIX).elf "$(MODEL)" $(BUILD)/asm-llm-os-dual$(IDLE_SUFFIX).iso '$(CMDLINE)'
+	KERNEL2=$(BUILD)/asm-llm-os-qwen35$(OS_SUFFIX).elf MODEL2="$(MODEL2)" \
+	  bash scripts/mkiso.sh $(BUILD)/asm-llm-os$(OS_SUFFIX).elf "$(MODEL)" $(BUILD)/asm-llm-os-dual$(OS_SUFFIX).iso '$(CMDLINE)'
 
 os-run: $(OS_ELF)
 	qemu-system-x86_64 $(QEMU_ACCEL) -m $(RAM) -smp $(SMP) \
