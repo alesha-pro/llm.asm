@@ -610,6 +610,111 @@ section .text
     add r12,rax
 %endmacro
 
+; alloc_state(rdi = bytes) -> rax = VRAM VA. Allocates one per-layer state buffer (attention
+; KV or DeltaNet conv/SSM state) in graph_alloc's .layer loop, which runs last and keeps the
+; layer index in r12. On failure the host build reports the largest --max-seq that fits.
+alloc_state:
+    xor esi,esi
+    call gpu_alloc
+    test rax,rax
+%ifdef BAREMETAL_BRIDGE
+    jz fail_gpu                     ; bare metal has no --max-seq and must not leak probe allocations
+%else
+    jz fail_state
+%endif
+    ret
+
+%ifndef BAREMETAL_BRIDGE
+STATE_PROBE_BYTES equ 2<<20         ; granule used to measure the VRAM still free
+STATE_PROBE_MAX equ 65536           ; probe at most 128 GiB
+STATE_MARGIN equ 64<<20             ; page rounding of the 2 MiB-paged state buffers
+STATE_SEQ_ALIGN equ 256             ; suggested --max-seq is a multiple of this
+
+; Per-layer state did not fit. Every other buffer is already allocated, so measure the free
+; VRAM and solve for the attention cache length that fits:
+;   free + KV already allocated - DeltaNet state still to allocate - margin
+;   >= 2 * attention layers * bytes per position * max_seq
+; The process exits through fatal, which releases the probe allocations.
+fail_state:
+    xor ebx,ebx                     ; attention layers in total
+    xor r13d,r13d                   ; attention layers already allocated (index < r12)
+    xor r15d,r15d                   ; DeltaNet state bytes still needed (index >= r12)
+    mov r10,[nlayer]
+    movzx eax,byte [mtp_ready]
+    add r10,rax
+    xor ecx,ecx
+    lea rdx,[layers]
+.walk:
+    cmp qword [rdx+QKV],0
+    jne .deltanet
+    inc rbx
+    cmp rcx,r12
+    jae .walk_next
+    inc r13
+    jmp .walk_next
+.deltanet:
+    cmp rcx,r12
+    jb .walk_next
+    add r15,[conv_bytes]
+    add r15,[ssm_bytes]
+.walk_next:
+    add rdx,320
+    inc rcx
+    cmp rcx,r10
+    jb .walk
+    xor r14d,r14d                   ; free VRAM found by the probe
+.probe:
+    mov rax,STATE_PROBE_MAX*STATE_PROBE_BYTES
+    cmp r14,rax
+    jae .probed
+    mov edi,STATE_PROBE_BYTES
+    xor esi,esi
+    call gpu_alloc
+    test rax,rax
+    jz .probed
+    add r14,STATE_PROBE_BYTES
+    jmp .probe
+.probed:
+    test rbx,rbx
+    jz .no_fit
+    mov rax,[kv_bytes]
+    imul rax,r13
+    shl rax,1                       ; K and V of the attention layers already allocated
+    add rax,r14
+    sub rax,r15
+    sub rax,STATE_MARGIN
+    jle .no_fit
+    mov r8,rax                      ; budget for the whole attention cache
+    mov rax,[kv_bytes]
+    xor edx,edx
+    div qword [max_seq]             ; exact: kv_bytes = max_seq * bytes per position
+    imul rax,rbx
+    shl rax,1                       ; cache bytes per position over all attention layers
+    mov rcx,rax
+    mov rax,r8
+    xor edx,edx
+    div rcx
+    and rax,~(STATE_SEQ_ALIGN-1)
+    cmp rax,STATE_SEQ_ALIGN
+    jb .no_fit
+    cmp rax,[max_seq]
+    jae .no_fit                     ; the shortfall is not the cache: keep the generic message
+    mov r12,rax
+    lea rdi,[bad_seq_head]
+    call sys_write_str
+    mov rdi,[max_seq]
+    call sys_print_u64
+    lea rdi,[bad_seq_mid]
+    call sys_write_str
+    mov rdi,r12
+    call sys_print_u64
+    lea rdi,[bad_seq_tail]
+    jmp fatal
+.no_fit:
+    lea rdi,[bad_gpu]
+    jmp fatal
+%endif
+
 graph_alloc:
     push r12
     push r13
@@ -853,12 +958,10 @@ graph_alloc:
     mov rdi,[conv_bytes]
     mov r15,[ssm_bytes]
 .alloc:
-    xor esi,esi
-    call alloc_checked
+    call alloc_state
     mov [r14],rax
     mov rdi,r15
-    xor esi,esi
-    call alloc_checked
+    call alloc_state
     mov [r14+8],rax
     inc r12
     add r13,320
