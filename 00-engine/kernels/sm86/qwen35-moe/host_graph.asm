@@ -645,6 +645,21 @@ section .text
     and rax,~255
     mov [%1],r12
     add r12,rax
+%xdefine ACT_SLOT_PREV %1
+%xdefine ACT_SLOT_PREV_N %2
+%endmacro
+
+; ACT_SLOT_NEXT slot, prev, n: ACT_SLOT_BYTES for a buffer that a kernel may
+; run into from the slot before it; the build fails unless that slot is prev,
+; of the same size.
+%macro ACT_SLOT_NEXT 3
+%ifnidn ACT_SLOT_PREV,%2
+%error activation slot %1 must come right after %2
+%endif
+%ifnidn ACT_SLOT_PREV_N,%3
+%error activation slot %1 must be as large as %2
+%endif
+    ACT_SLOT_BYTES %1,%3
 %endmacro
 
 ; alloc_state(rdi = bytes) -> rax = VRAM VA. Allocates one per-layer state buffer (attention
@@ -825,7 +840,9 @@ graph_alloc:
     ACT_SLOT_BYTES sa,rsi
     ACT_SLOT_BYTES sb,rsi
     ACT_SLOT_BYTES sgate,rcx
-    ACT_SLOT_BYTES sup,rcx
+    ; kq_ffn_pack writes Gate | Up as [B, 2 H] rows (H <= w_ff) from sgate on
+    ; into sup.
+    ACT_SLOT_NEXT sup,sgate,rcx
     ACT_SLOT_BYTES sroute,rdx
     ACT_SLOT_BYTES ssroute,1
     ACT_SLOT_BYTES sids,r11
@@ -2225,10 +2242,10 @@ kq_pack_ok:
 ; kq_ffn_pack: R13 = layer. The dense FFN of a prompt chunk on the pack's GEMMs:
 ; Gate | Up into sgate as [B, 2H] (one M = 2H GEMM when the two tensors are
 ; adjacent in the file, as GGUF writers lay them out; else two GEMMs with row
-; stride 2H; the [B, 2H] rows span the sgate and sup slots), then
-; k_swiglu_quant_q8_xs_batch packs silu(gate) * up straight into the Q8 input of
-; the down projection and its XS (imma_input = kq_ss_input = sup, which stays
-; unwritten). Only when the down
+; stride 2H; the [B, 2H] rows span the sgate and sup slots, which graph_alloc
+; lays out back to back (ACT_SLOT_NEXT)), then k_swiglu_quant_q8_xs_batch packs
+; silu(gate) * up straight into the Q8 input of the down projection and its XS
+; (imma_input = kq_ss_input = sup, which stays unwritten). Only when the down
 ; projection takes the pack's GEMM too. EAX = 1 when emitted, else 0 and nothing
 ; is emitted. Keeps every register but RAX.
 kq_ffn_pack:
@@ -2241,7 +2258,8 @@ kq_ffn_pack:
     push r14
     push r15
     mov r15,r13
-    xor eax,eax
+    xor r14d,r14d                   ; flags of the probes and GEMMs below: none
+    xor eax,eax                     ; (the down GEMM adds the residual, no mul_sigmoid)
     mov rbx,[r15+DDW]
     call kq_pack_ok
     test eax,eax
@@ -2275,7 +2293,6 @@ kq_ffn_pack:
     mov [kq_ldy],eax
     mov r12,[sx_norm]
     mov r13,[sgate]
-    xor r14d,r14d
     mov eax,[rbx+tensor.n]
     imul rax,[rbx+tensor.row]
     add rax,[rbx+tensor.offset]
@@ -2612,6 +2629,8 @@ ab_pack_gemm:
     jne .no
     cmp edx,[hvalue]
     jne .no
+    cmp edx,128                     ; [B, 2 Hv] rows within sgate (w_ff >= 256)
+    ja .no
     lea eax,[rdx-1]
     test eax,edx                    ; Hv a power of two (the precompute's mask)
     mov eax,0
