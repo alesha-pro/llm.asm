@@ -10,11 +10,15 @@ NASMFLAGS += $(SASS_DEFINES)
 # SM86 decode GEMVs with 128-bit loads and the Q4_K header plane (A10G: faster
 # than llama.cpp CUDA decode). Q4K_VEC=0 builds the previous kernels.
 Q4K_VEC ?= 1
+Q4K_DEFINES :=
 ifeq ($(Q4K_VEC),1)
 ifeq ($(findstring SASS_SM120,$(SASS_DEFINES)),)
-NASMFLAGS += -DQ4K_VEC -DQ4K_COMPACT
+Q4K_DEFINES := -DQ4K_VEC -DQ4K_COMPACT
 endif
 endif
+NASMFLAGS += $(Q4K_DEFINES)
+# test_gguf_loader.py checks the Q4_K row layout the loader was built with.
+Q4K_TEST_FLAGS := $(if $(findstring Q4K_COMPACT,$(Q4K_DEFINES)),--q4k-compact)
 # SSE2=1: x86-64 baseline host code (no AVX, AVX2, FMA, F16C or BMI), for hosts
 # such as Westmere-EP. The GPU kernels are the same; `make verify-sse2` builds
 # with SSE2=1 and fails on any instruction newer than SSE2.
@@ -93,7 +97,7 @@ $(BUILD)/test_gguf_loader: $(BUILD)/test_gguf_loader.o $(BUILD)/math.o $(BUILD)/
 	$(LD) $(LDFLAGS) -o $@ $^
 
 test-gguf-cpu: $(BUILD)/test_gguf_loader
-	python3 test_gguf_loader.py $<
+	python3 test_gguf_loader.py $< $(Q4K_TEST_FLAGS)
 
 test-sampling: $(BUILD)/sampling.o $(BUILD)/math.o $(BUILD)/syscalls.o
 	$(LD) -shared -Bsymbolic -z noexecstack -o $(BUILD)/test-sampling.so $^
@@ -143,7 +147,7 @@ test-sse2-westmere:
 	$(MAKE) BUILD=$(WESTMERE_BUILD) SSE2=1 test-gguf-cpu test-sampling test-f16-sse2
 	printf '#!/bin/sh\nexec $(QEMU) %s "$$@"\n' "$(abspath $(WESTMERE_BUILD))/test_gguf_loader" > $(WESTMERE_BUILD)/test_gguf_loader.westmere
 	chmod +x $(WESTMERE_BUILD)/test_gguf_loader.westmere
-	python3 test_gguf_loader.py $(WESTMERE_BUILD)/test_gguf_loader.westmere
+	python3 test_gguf_loader.py $(WESTMERE_BUILD)/test_gguf_loader.westmere $(Q4K_TEST_FLAGS)
 	$(QEMU) $$(command -v python3) test_sampling.py $(WESTMERE_BUILD)/test-sampling.so
 	$(QEMU) $$(command -v python3) test_f16_sse2.py $(WESTMERE_BUILD)/test-f16-sse2.so
 
