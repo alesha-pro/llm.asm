@@ -1085,8 +1085,11 @@ bm_model_name:  resb 64
 bm_model_arch:  resb 32
 bm_model_short: resb 24
 
-; The GPU's enabled SMs for the pack's stream-K GEMMs (host_graph.asm): the
-; loader writes it before the entry (0: unknown, the host assumes 80).
+; The GPU's enabled SMs for the pack's stream-K GEMMs (host_graph.asm). Nothing
+; on bare metal asks GSP-RM for the count yet, so it stays 0 and the host sizes
+; stream-K for 80 SMs (the A10G's). That only sets how the work is split: the
+; GEMMs and their fixup kernel need no CTA to wait on another, so they are
+; correct on any SM count.
 section .data
 global gpu_sm_count
 align 4
