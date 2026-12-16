@@ -649,10 +649,15 @@ class Cta:
 
     def op_F2I(self, w, m, o, g, mask, ins):
         x = self.src(w, o[1], "f")
-        if "NTZ" in m or "TRUNC" in m:
+        # The rounding mode is TRUNC, FLOOR, CEIL or none (nearest even);
+        # .NTZ is not one: F2I.NTZ (S_F2I_S32_RN) rounds to nearest and
+        # F2I.TRUNC.NTZ differs from it only in the rounding field.
+        if "TRUNC" in m:
             v = np.trunc(x)
         elif "FLOOR" in m:
             v = np.floor(x)
+        elif "CEIL" in m:
+            v = np.ceil(x)
         else:
             v = np.rint(x)
         if "U32" in m:

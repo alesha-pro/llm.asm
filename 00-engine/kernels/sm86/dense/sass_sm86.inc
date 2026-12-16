@@ -591,7 +591,8 @@
     dq (0x0000000000201400 | (%3))
 %endmacro
 
-; S_F2I_S32_RN Rd, Ra, ctrl [, pred]  (F2I.NTZ / round-to-nearest int32 -> variable latency, set wr_bar!)
+; S_F2I_S32_RN Rd, Ra, ctrl [, pred]  (F2I.NTZ: round to nearest even int32; .NTZ is not a
+; rounding mode, F2I.TRUNC.NTZ sets the rounding field to 3 -> variable latency, set wr_bar!)
 ; Verified: F2I.NTZ R17, R15 => lo=0x0000000f00117305, hi=0x000e220000203100
 %macro S_F2I_S32_RN 3-4 PRED_PT
     dq (0x0305 | (((%4) & 15) << 12) | (((%1) & 255) << 16) | (((%2) & 255) << 32))
