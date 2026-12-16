@@ -409,6 +409,10 @@ r8169_recv:
     jbe     .drop
     cmp     r10d, r11d
     cmova   r10d, r11d
+    cmp     r10d, BUFSZ                 ; a bogus length must not read past the slot
+    jbe     .len_ok
+    mov     r10d, BUFSZ
+.len_ok:
     mov     edx, r9d
     imul    edx, BUFSZ
     lea     rsi, [rel rx_buf]
