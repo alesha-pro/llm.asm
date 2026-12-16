@@ -470,21 +470,9 @@ cleanup_allocations:
     mov     qword [rel g_root], 0
     call    [rcx + FILE_CLOSE]
 
-.free_pool:
-    cmp     dword [rel g_kbuf_allocated], 0
-    je      .free_model
-    mov     dword [rel g_kbuf_allocated], 0
-    mov     rcx, [rel g_kbuf]
-    test    rcx, rcx
-    jz      .pool_done
-    mov     qword [rel g_kbuf], 0
-    mov     rax, [rel g_bs]
-    call    [rax + BS_FREE_POOL]
-.pool_done:
-
 .free_model:
     cmp     dword [rel g_model_allocated], 0
-    je      .free_kernel
+    je      .free_tramp
     mov     rcx, [rel g_model_base]
     mov     rdx, [rel g_model_pages]
     mov     qword [rel g_model_base], 0
@@ -492,9 +480,18 @@ cleanup_allocations:
     mov     rax, [rel g_bs]
     call    [rax + BS_FREE_PAGES]
 
+.free_tramp:
+    cmp     dword [rel g_tramp_allocated], 0
+    je      .free_kernel
+    mov     rcx, TRAMP_BASE
+    mov     edx, 1
+    mov     dword [rel g_tramp_allocated], 0
+    mov     rax, [rel g_bs]
+    call    [rax + BS_FREE_PAGES]
+
 .free_kernel:
     cmp     dword [rel g_kernel_allocated], 0
-    je      .free_tramp
+    je      .free_pool
     mov     rcx, [rel g_kmin]
     mov     rax, [rel g_kmax]
     sub     rax, rcx
@@ -504,14 +501,17 @@ cleanup_allocations:
     mov     rax, [rel g_bs]
     call    [rax + BS_FREE_PAGES]
 
-.free_tramp:
-    cmp     dword [rel g_tramp_allocated], 0
+.free_pool:
+    cmp     dword [rel g_kbuf_allocated], 0
     je      .free_handoff
-    mov     rcx, TRAMP_BASE
-    mov     edx, 1
-    mov     dword [rel g_tramp_allocated], 0
+    mov     dword [rel g_kbuf_allocated], 0
+    mov     rcx, [rel g_kbuf]
+    test    rcx, rcx
+    jz      .pool_done
+    mov     qword [rel g_kbuf], 0
     mov     rax, [rel g_bs]
-    call    [rax + BS_FREE_PAGES]
+    call    [rax + BS_FREE_POOL]
+.pool_done:
 
 .free_handoff:
     cmp     dword [rel g_handoff_allocated], 0
