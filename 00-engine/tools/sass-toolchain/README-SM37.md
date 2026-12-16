@@ -13,7 +13,7 @@ Nothing here has run on a physical K80.
 | CPU reference emulator | [`kepler_emu.py`](kepler_emu.py), [`test_kepler_emu.py`](test_kepler_emu.py) | Matches NumPy's evaluation of [`sm37_semantics.ptx`](sm37_semantics.ptx). Functional only: it does not model timing or shared-memory races. |
 | `TARGET=nvidia-gk210` build profile | [`targets/nvidia-gk210.mk`](../../targets/nvidia-gk210.mk) | Builds the kernel pack and the SSE2 host programs; the GPU engines are not ported. |
 | SSE2 host support | [`shared/f16_sse2.inc`](../../../shared/f16_sse2.inc) | CI runs the SSE2 build on an emulated Westmere CPU. |
-| Kernel pack | [`kernels/sm37/`](../../kernels/sm37/README.md) | `k_smoke`, `k_embed_dequant`, `k_rmsnorm`, `k_matvec_q8_0`, `k_argmax_p1`, `k_argmax_p2`. Byte-checked against CUDA 11.4 `ptxas` and checked in the emulator against NumPy. |
+| Kernel pack | [`kernels/sm37/`](../../kernels/sm37/README.md) | `k_smoke`, `k_embed_dequant`, `k_rmsnorm`, `k_matvec_q8_0`, `k_argmax_p1`, `k_argmax_p2`, `k_matvec_swiglu_q8_0`, `k_matvec_q8_0_4w`, `k_fused_qk_rope_gqa`. Byte-checked against CUDA 11.4 `ptxas` and checked in the emulator against NumPy. |
 
 The kernel table in [`kernels/sm37/README.md`](../../kernels/sm37/README.md)
 is the inventory of record; this page does not repeat it.
@@ -24,10 +24,8 @@ Not in `main`; no implementation or hardware result is claimed for any item.
 Each kernel lands as its own PR with the same `ptxas` byte checks and emulator
 parity tests as the existing pack, and is then added to the kernel table.
 
-1. **Remaining decode kernels:** fused SwiGLU mat-vec, a four-warp Q8_0
-   mat-vec, and fused QK/RoPE/GQA attention over an FP32 cache; then Q4_K
-   mat-vec, the FP16-cache and bias attention variants, prefill GEMM, and a
-   standalone SwiGLU fallback.
+1. **Remaining kernels:** Q4_K mat-vec, the FP16-cache and bias attention
+   variants, prefill GEMM, and a standalone SwiGLU fallback.
 2. **Emulated forward pass:** run a small model through the emulator in the
    host's launch order, compare each layer against the CPU reference within a
    documented tolerance, and compare the next tokens.
