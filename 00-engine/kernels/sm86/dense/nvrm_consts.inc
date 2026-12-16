@@ -68,12 +68,14 @@
 %define AMPERE_COMPUTE_B            0x0000c7c0
 %define ADA_COMPUTE_A               0x0000c9c0
 %define AMPERE_DMA_COPY_B           0x0000c7b5
+%define BLACKWELL_COMPUTE_A         0x0000cdc0  ; GB10 (DGX Spark), SM121, QMD v05_00 only
 %define BLACKWELL_COMPUTE_B         0x0000cec0  ; GB20x (RTX 50xx), SM120, QMD v05_00 only
 %define BLACKWELL_DMA_COPY_B        0x0000cab5  ; GB20x copy engine; method offsets match 0xC7B5
 
 ; --- NVRM Status Codes (subset used for runtime ABI/class fallback) ---
 %define NV_ERR_INVALID_ARGUMENT     0x0000001f
 %define NV_ERR_INVALID_PARAM_STRUCT 0x00000020
+%define NV_ERR_NOT_SUPPORTED        0x00000056
 
 ; --- NVRM Control Command IDs ---
 %define NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2          0x00000205
