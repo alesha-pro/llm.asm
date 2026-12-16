@@ -23,6 +23,7 @@ default rel
 %include "constants.inc"
 
 extern q4_index, cm_init, cm_layer, cm_batch
+extern hc_pick, hc_learn, hc_repart, hc_slot, hc_exp, hc_score, hc_Cl, hc_Ntot, hc_qn, m_expv, m_hx, m_lw
 extern sys_openat_ro, sys_fstat, sys_mmap_file, sys_mmap_anon, sys_close, sys_exit_group
 
 %define TE_SIZE     72
@@ -152,12 +153,14 @@ global _start
 _start:
     mov     r12, [rsp]                      ; argc
     lea     r13, [rsp + 8]                  ; argv
-    cmp     r12, 5
+    cmp     r12, 3
     jb      .usage
     mov     rax, [r13 + 8]                  ; argv[1]
     movzx   ecx, byte [rax]
     cmp     cl, 'g'
     je      .do_gguf
+    cmp     cl, 'h'
+    je      .do_hcache
     cmp     cl, 'm'
     jne     .usage
     movzx   ecx, byte [rax + 4]             ; 'l' in moe-layer, 'b' in moe-batch
@@ -248,13 +251,15 @@ _start:
     test    rax, rax
     js      .fail3
     mov     r15, rax                        ; out_buf
+    mov     dword [r15 + 8192], 0x55AA55AA  ; sentinel overwritten by cm_layer
     lea     rdi, [r14 + IN_OFF]
     mov     rsi, r15
     lea     rdx, [t_desc]
+    mov     ecx, ebx
     call    cm_layer
     mov     rdi, [r13 + 32]                 ; out_bin
     mov     rsi, r15
-    mov     edx, 8192
+    mov     edx, 8196
     call    write_file
     test    rax, rax
     js      .fail3
@@ -294,6 +299,121 @@ _start:
     mov     rsi, r15
     mov     rdx, rbx
     shl     rdx, 13
+    call    write_file
+    test    rax, rax
+    js      .fail3
+    xor     edi, edi
+    call    sys_exit_group
+
+.do_hcache:
+    cmp     r12, 3
+    jb      .usage
+    mov     edi, 12288
+    call    sys_mmap_anon
+    test    rax, rax
+    js      .fail3
+    mov     [m_hx], rax
+    mov     edi, 4096
+    call    sys_mmap_anon
+    test    rax, rax
+    js      .fail3
+    lea     rdi, [m_lw]
+    xor     ecx, ecx
+.ltab:
+    mov     [rdi + 144], rax
+    add     rdi, 248
+    inc     ecx
+    cmp     ecx, 40
+    jb      .ltab
+    mov     qword [m_expv], 0
+    mov     qword [hc_Ntot], 400
+    lea     rdi, [hc_Cl]
+    mov     qword [rdi], 4
+    lea     rdi, [hc_slot]
+    mov     eax, 0xffffffff
+    mov     ecx, 64
+    rep stosd
+    lea     rdi, [hc_exp]
+    mov     eax, 0x7fff7fff
+    mov     ecx, 128
+    rep stosd
+    lea     rdi, [hc_score]
+    xor     eax, eax
+    mov     ecx, 40 * 256
+    rep stosd
+    lea     rdi, [hc_slot]
+    mov     byte [rdi + 1], 0
+    mov     byte [rdi + 3], 1
+    mov     byte [rdi + 5], 2
+    mov     byte [rdi + 7], 3
+    lea     rdi, [hc_exp]
+    mov     word [rdi + 0], 1
+    mov     word [rdi + 2], 3
+    mov     word [rdi + 4], 5
+    mov     word [rdi + 6], 7
+    mov     rsi, [m_hx]
+    xor     ecx, ecx
+.hp:
+    mov     [rsi + 8192 + rcx * 4], ecx
+    inc     ecx
+    cmp     ecx, 8
+    jb      .hp
+    xor     edi, edi
+    call    hc_pick
+    mov     ebx, eax                        ; mask (expect 0xAA)
+    lea     rdi, [hc_score]
+    mov     dword [rdi], 0x40a00000         ; 5.0f on expert 0 so it beats coldest slot (1.0f)
+    xor     edi, edi
+    mov     esi, ebx
+    call    hc_learn
+    mov     r14d, [hc_qn]
+    lea     rdi, [hc_slot]
+    movzx   r15d, byte [rdi + 0]            ; expect HC_PEND (254)
+    ; set skewed scores on layers 0..19 (experts 0..7 only) vs flat on layers 20..39 (all 256)
+    lea     rdi, [hc_score]
+    xor     eax, eax
+    mov     ecx, 40 * 256
+    rep stosd
+    lea     rdi, [hc_score]
+    xor     ecx, ecx
+.hs_l:
+    cmp     ecx, 20
+    jae     .hs_flat
+    mov     eax, 0x41200000                 ; 10.0f on 0..7 (peaked)
+    mov     r9d, 8
+    jmp     .hs_e0
+.hs_flat:
+    mov     eax, 0x3f800000                 ; 1.0f on 0..255 (flat)
+    mov     r9d, 256
+.hs_e0:
+    xor     edx, edx
+.hs_e:
+    mov     r8, rcx
+    shl     r8, 8
+    add     r8, rdx
+    mov     [rdi + r8 * 4], eax
+    inc     edx
+    cmp     edx, r9d
+    jb      .hs_e
+    inc     ecx
+    cmp     ecx, 40
+    jb      .hs_l
+    call    hc_repart
+    ; write [mask(u32), hc_qn(u32), slot0(u32), hc_Cl[0..39](40*u64)] = 332 bytes
+    mov     edi, 4096
+    call    sys_mmap_anon
+    test    rax, rax
+    js      .fail3
+    mov     [rax + 0], ebx
+    mov     [rax + 4], r14d
+    mov     [rax + 8], r15d
+    lea     rsi, [hc_Cl]
+    lea     rdi, [rax + 12]
+    mov     ecx, 40 * 2
+    rep movsd
+    mov     rdi, [r13 + 16]                 ; out_bin
+    mov     rsi, rax
+    mov     edx, 332
     call    write_file
     test    rax, rax
     js      .fail3

@@ -19,6 +19,10 @@ build/asm-llm-rdna2 -m Qwen3-0.6B-Q8_0.gguf -p "The capital of France is" -n 32
 build/asm-llm-rdna2 -m Qwen3-8B-Q4_K_M.gguf --chat           # fits in VRAM
 # Qwen4-35B-A3B: give the first split; the PLE shard (-00002-of-00002) is found next to it
 build/asm-llm-qwen4 -m Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf -p "The capital of France is" -n 32
+# Note: the VRAM expert cache (`KA_PUBLIC`) requires Resizable BAR (CPU-visible VRAM);
+# without it, Qwen4 logs a note and falls back to CPU MoE.
+# The first long prefill (>= 128 tokens) incurs a one-time ~600 ms cache warmup
+# (`hc_repart` + expert upload) before decode runs from VRAM.
 ```
 
 ## Engine

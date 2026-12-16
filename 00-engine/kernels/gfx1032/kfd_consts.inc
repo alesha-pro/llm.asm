@@ -34,6 +34,7 @@
 %define AMDKFD_IOC_ALLOC_MEMORY_OF_GPU      0xC0284B16
 %define AMDKFD_IOC_FREE_MEMORY_OF_GPU       0x40084B17
 %define AMDKFD_IOC_MAP_MEMORY_TO_GPU        0xC0184B18
+%define AMDKFD_IOC_UNMAP_MEMORY_FROM_GPU    0xC0184B19
 %define AMDKFD_IOC_SET_MEMORY_POLICY        0x40204B04
 %define AMDKFD_IOC_SET_XNACK_MODE           0xC0044B21
 %define AMDKFD_IOC_RUNTIME_ENABLE           0xC0104B25
@@ -174,5 +175,6 @@
 %define KA_HOST             1       ; GTT, CPU-mapped at the same VA
 %define KA_EXEC             2
 %define KA_USERPTR          4       ; anonymous host pages, CPU VA == GPU VA
+%define KA_PUBLIC           8       ; VRAM, also CPU-mapped (BAR) at the same VA
 
 %endif

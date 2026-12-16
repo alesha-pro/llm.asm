@@ -96,7 +96,7 @@ $(BUILD)/.q4dbg-%: | $(BUILD)
 	rm -f $(BUILD)/.q4dbg-*
 	touch $@
 
-$(BUILD)/qwen4_model.o: qwen4_model.asm rdna2_common.inc kfd_consts.inc rdna2.inc $(KERNELS) $(Q4_KERNELS) $(Q4_STAMP) | $(BUILD)
+$(BUILD)/qwen4_model.o: qwen4_model.asm q4_hcache.inc rdna2_common.inc kfd_consts.inc rdna2.inc $(KERNELS) $(Q4_KERNELS) $(Q4_STAMP) | $(BUILD)
 	$(NASM) $(ENGFLAGS) -DQWEN4 $(Q4_DEFS) -o $@ $<
 
 $(BUILD)/cpu_moe.o: cpu_moe.asm cpu_q8_kernels.inc | $(BUILD)

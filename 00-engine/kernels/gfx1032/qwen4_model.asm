@@ -33,10 +33,11 @@ extern gg_parse
 extern sys_openat_ro, sys_fstat, sys_mmap_file, sys_close, sys_mmap_anon
 extern init_rope_freqs, compute_rope_cs
 extern sample_temp
-extern cm_init, cm_check_isa, cm_layer, cm_batch, cm_prof, cb_prof, cm_run_parallel, kfd_csig, kfd_enqueue_barrier, kfd_now_ns
+extern cm_init, cm_check_isa, cm_layer, cm_batch, cm_prof, cb_prof, cb_nue, cb_ue, cb_ucnt, cm_run_parallel, kfd_csig, kfd_enqueue_barrier, kfd_now_ns, kfd_free_bo, kfd_last_handle
 
 global g_ctx, g_gmod, g_gpu, kv_fp16, pp_serial
 global gpu_model_init, gpu_forward, gpu_prefill_batch, gpu_dma_copy, gpu_reset_state, q4_index
+global hc_pick, hc_learn, hc_repart, hc_slot, hc_exp, hc_score, hc_Cl, hc_Ntot, hc_qn, hc_q, m_expv, m_hx, m_lw
 
 %define GGML_Q5_K       13
 %define GGML_IQ4_XS     23
@@ -52,6 +53,19 @@ global gpu_model_init, gpu_forward, gpu_prefill_batch, gpu_dma_copy, gpu_reset_s
 %define Q_PLE_LAYER     1
 %define GU_BLK          1130496         ; IQ4_XS 1024 x 2048, repacked
 %define DN_BLK          606208          ; Q4_K 2048 x 512, repacked
+; VRAM expert cache (q4_hcache.inc)
+%define HC_SLOT     (GU_BLK + DN_BLK)       ; one expert: gate|up block, down block
+%define HC_CMAX     253                     ; slot ids 0..252; 254 pending, 255 none
+%define HC_PEND     254
+%define HC_NONE     255
+%ifndef HC_FULL
+%define HC_FULL     0                       ; whole expert layers kept in VRAM first
+%endif
+%ifndef HC_EVERY
+%define HC_EVERY    1                       ; tokens between a layer's uploads
+%endif
+%define HC_QMAX     32                      ; uploads in flight
+%define HC_CHUNKS   128                     ; 64 x 16 gate|up rows, 64 x 32 down rows
 %define EXP_LAYER       (Q_NE * (GU_BLK + DN_BLK))
 %define Q4_DEF_SEQ      4096
 %define Q4_MAX_SEQ      131072          ; qsasel keeps max_seq / 4 scores in VGPRs (128 per thread)
@@ -141,20 +155,20 @@ endstruc
 %define L_OUT       96                  ; ssm_out or attn_output (Q8_0)
 %define L_QN        104
 %define L_KN        112
-%define L_ROUT      120                 ; router 256 rows + shared gate row, f32
+%define L_ROUT      120                 ; router 256 rows + shared gate row, f16
 %define L_SGU       128                 ; shared gate|up Q8_0 1024 x 2048
 %define L_SDN       136                 ; shared down Q8_0 2048 x 512
 %define L_TAB       144                 ; host page: gate|up table [256], down table [256]
-%define L_CST       152                 ; GDN conv state / QSA K cache
-%define L_SST       160                 ; GDN recurrent state / QSA V cache
+%define L_CST       152                 ; GDN conv state / QSA K cache (Q8_0 SoA)
+%define L_SST       160                 ; GDN recurrent state / QSA V cache (Q8_0 SoA)
 %define L_RECR      168
 %define L_MIXTYPE   176
 %define L_CDESC     184                 ; CPU experts: gate, up, down GGUF data
-%define L_IDXW      208                 ; QSA indexer q_proj | k_proj f32 [640][2048]
+%define L_IDXW      208                 ; QSA indexer q_proj | k_proj bf16 [640][2048]
 %define L_IQN       216                 ; indexer q_norm f32 [128]
 %define L_IKN       224                 ; indexer k_norm f32 [128]
-%define L_IKR       232                 ; indexer raw key cache [max_seq][128] f32
-%define L_IKP       240                 ; indexer pooled keys [max_seq / 4][128] f32
+%define L_IKR       232                 ; indexer raw key ring [4][128] f32
+%define L_IKP       240                 ; indexer pooled keys [max_seq / 4][128] f16
 %define L_SIZE      248
 
 section .rodata progbits alloc noexec nowrite align=256
@@ -164,13 +178,13 @@ rk_start:
 %include "swiglu_kernel.inc"
 %include "gemv_q8_kernel.inc"
 %include "gemv_q5k_kernel.inc"
+%include "gemv_q5k_gdn_kernel.inc"
 %include "gemv_q6k_kernel.inc"
 %include "gemv_f32_kernel.inc"
 %include "gemv_f16_kernel.inc"
 %include "gemv_bf16_kernel.inc"
 %include "gemv_iq4xs_moe_kernel.inc"
 %include "gemv_q4k_moe512_kernel.inc"
-%include "gemv_q5k_gdn_kernel.inc"
 %include "q4ew_kernel.inc"
 %include "tstamp_kernel.inc"
 %include "hcup_kernel.inc"
@@ -210,6 +224,8 @@ msg_resv:    db " | kept free MiB ", 0
 msg_wmb:     db " | VRAM weights MiB ", 0
 msg_expv:    db " | expert layers in VRAM ", 0
 msg_exph:    db " on the CPU from RAM ", 0
+msg_hcs:     db " | VRAM expert cache: experts per layer ", 0
+msg_hcst:    db "[qwen4] expert cache: GPU served picks / picks / uploads ", 0
 msg_sl:      db " / ", 0
 msg_free:    db "[qwen4] free VRAM MiB ", 0
 msg_nl:      db 10, 0
@@ -388,6 +404,7 @@ pf_hx:      resq 1
 pf_hy:      resq 1
 pf_sv:      resq 5                      ; decode m_slot, m_P, m_xfer, m_hx, m_hy
 pf_n:       resq 1
+pf_totn:    resq 1                      ; total tokens in gpu_prefill_batch call
 m_wslot:    resq 1                      ; work block of the token being baked, - PT_BYTES
 pf_wk:      resq 1                      ; VRAM [PF_W][WK_BYTES]
 pf_collect: resq 1                      ; staging: big Q8_0 / Q5_K GEMVs become markers
@@ -2251,7 +2268,6 @@ pk_hccomb:
     mov     qword [hcc_pend], 1             ; decode: the next RMSNorm of A_RES does it
     ret
 pk_hccomb_now:
-pk_hccomb_now:
     mov     edi, EW_HCCOMB
     ACTP    rsi, A_OUT
     xor     edx, edx
@@ -3132,7 +3148,7 @@ gpu_model_init:
     call    vbytes
     mov     [r13 + L_IKR], rax
     mov     rdi, [rbx + CTX_MAX_SEQ]
-    shl     rdi, 7
+    shl     rdi, 6                          ; [max_seq / 4][128] f16 = max_seq * 64 B
     add     rdi, 1024
     mov     esi, KA_VRAM
     call    vbytes
@@ -3252,6 +3268,49 @@ gpu_model_init:
     call    kfd_eputs
     mov     rax, [rsp + 168]
     xor     ecx, ecx
+    sub     rax, [m_reserve]
+    jbe     .expv
+    ; whole layers (HC_FULL), then an expert cache over the others
+    mov     r8, rax
+    sub     r8, 64 << 20
+    jbe     .nohc
+    mov     rax, r8
+    xor     edx, edx
+    mov     r9, EXP_LAYER
+    div     r9
+    mov     ecx, HC_FULL
+    cmp     rax, rcx
+    cmovb   rcx, rax                        ; whole layers that fit
+    imul    rax, rcx, EXP_LAYER
+    sub     r8, rax
+    mov     rax, r8
+    xor     edx, edx
+    mov     r9, HC_SLOT
+    div     r9                              ; total slots (no wasted remainder!)
+    mov     r9d, Q_NL
+    sub     r9, rcx
+    jz      .nohc
+    mov     r10, rax                        ; total slots
+    imul    r11, r9, 8                      ; need at least 8 slots/layer
+    cmp     r10, r11
+    jb      .nohc
+    imul    r11, r9, HC_CMAX
+    cmp     r10, r11
+    cmova   r10, r11
+    mov     [hc_Ntot], r10
+    mov     [m_expv], rcx
+    push    rcx
+    push    rcx
+    call    hc_pool_init
+    pop     rcx
+    pop     rcx
+    test    rax, rax
+    js      .nohc
+    mov     qword [hc_on], 1
+    jmp     .expv
+.nohc:
+    call    free_vram
+    xor     ecx, ecx
     mov     rdx, [m_reserve]
     add     rdx, 64 << 20
     sub     rax, rdx
@@ -3298,6 +3357,13 @@ gpu_model_init:
     jne     .badt
     lea     rdi, [r13 + L_CDESC]
     call    cm_collapse
+    cmp     qword [hc_on], 0
+    je      .exp_done
+    mov     edi, r12d
+    call    hc_layer_init
+    mov     ecx, -36
+    test    rax, rax
+    js      .fail_ecx
     jmp     .exp_done
 .ealloc:
     mov     rdi, EXP_LAYER
@@ -3441,6 +3507,13 @@ gpu_model_init:
     ACTP    r8, A_APART + 16 * 17 * 260 * 4
     mov     r9d, 16
     call    pk_ew
+    mov     edi, EW_ZERO                    ; clear prefill work buffers (A_APART counters)
+    xor     esi, esi
+    xor     edx, edx
+    xor     ecx, ecx
+    mov     r8, [pf_wk]
+    mov     r9d, (PF_W * WK_BYTES) / 4
+    call    pk_ew
     call    q4_run
     test    rax, rax
     mov     ecx, -37
@@ -3528,6 +3601,13 @@ gpu_model_init:
     mov     edi, Q_NL
     sub     rdi, [m_expv]
     call    kfd_eputu
+    cmp     qword [hc_on], 0
+    je      .nohcr
+    lea     rdi, [msg_hcs]
+    call    kfd_eputs
+    mov     rdi, [hc_C]
+    call    kfd_eputu
+.nohcr:
     lea     rdi, [msg_nl]
     call    kfd_eputs
     xor     eax, eax
@@ -4003,7 +4083,7 @@ bake_moe_cpu:
     mov     [rax + 32], rcx
     mov     dword [r9 + 32], KQ_SYSTEM | KQ_CSIG
     mov     [r9 + 40], r12
-    jmp     .dec_nohc
+    jmp     .after_topk
 .pf_router:
     mov     edi, GGML_F16
     mov     rsi, [rbx + L_ROUT]
@@ -4048,6 +4128,21 @@ bake_moe_cpu:
     add     rcx, 256
     mov     [rax + 32], rcx
     jmp     .nosig
+.after_topk:
+    cmp     qword [hc_on], 0
+    je      .dec_nohc
+    mov     rdi, rbx
+    mov     esi, 9                          ; + the shared expert's L_SGU and swiglu
+    call    bake_moe_routed                 ; the cached picks (the rest are zero)
+    mov     edi, GGML_Q8_0
+    mov     rsi, [rbx + L_SDN]
+    mov     edx, Q_D
+    mov     ecx, 512
+    ACTP    r8, A_SH
+    ACTP    r9, A_SHY
+    call    pk_gemv
+    NOBAR                                   ; beside the routed down: A_SH is ready
+    jmp     .shared_done
 .dec_nohc:
     mov     dword [gemv_acc], 512           ; fused SwiGLU -> A_SH[512]
     mov     edi, GGML_Q8_0
@@ -4078,6 +4173,7 @@ bake_moe_cpu:
     ACTP    r8, A_SH
     ACTP    r9, A_SHY
     call    pk_gemv
+.shared_done:
     cmp     qword [pf_mode], 0
     jne     .pre_only
     ; while the CPU runs the experts: the next layer's mixer weights into the
@@ -4195,6 +4291,21 @@ bake_moe_cpu:
     mov     [r9 + 36], r13d
     lea     rcx, [r12 + 64]
     mov     [r9 + 40], rcx
+    cmp     qword [hc_on], 0
+    je      .plainadd
+    mov     rax, [m_hy]
+    mov     [ew_d], rax                     ; + the CPU's misses
+    mov     edi, EW_MOECOMB                 ; GPU routed + shared
+    ACTP    rsi, A_Y8
+    ACTP    rdx, A_SHY
+    ACTP    rcx, A_WTS
+    ACTP    r8, A_OUT
+    mov     r9d, Q_D
+    vxorps  xmm0, xmm0, xmm0
+    call    pk_ew
+    mov     qword [ew_d], 0
+    jmp     .pre_only
+.plainadd:
     call    bake_moe_add
 .pre_only:
     pop     r13
@@ -4409,21 +4520,26 @@ bake_moe_routed:
     mov     [rax + 8], rcx
     ACTP    rcx, A_X
     mov     [rax + 16], rcx
-    ACTP    rcx, A_GU8
+    ACTP    rcx, A_H8                       ; fused SwiGLU -> A_H8[8][512]
     mov     [rax + 24], rcx
     mov     dword [rax + 32], 2
     mov     dword [rax + 36], Q_D
     mov     dword [rax + 40], 0
     mov     dword [rax + 44], 1024
     mov     dword [rax + 48], 0
-    mov     edi, EW_SWIGLU8
-    ACTP    rsi, A_GU8
-    xor     edx, edx
-    xor     ecx, ecx
-    ACTP    r8, A_H8
-    mov     r9d, r12d
-    vxorps  xmm0, xmm0, xmm0
-    call    pk_ew
+    cmp     r12d, 9 * 512
+    jne     .no_sgu
+    mov     dword [gemv_acc], 512           ; shared gate|up + SwiGLU -> A_SH[512]
+    mov     edi, GGML_Q8_0
+    mov     rsi, [rbx + L_SGU]
+    mov     edx, 1024
+    mov     ecx, Q_D
+    ACTP    r8, A_X
+    ACTP    r9, A_SH
+    call    pk_gemv
+    mov     dword [gemv_acc], 0
+    NOBAR
+.no_sgu:
     ; routed down: 8 slots x 2048 rows, K = 512
     KD      rdi, gemv_q4k_moe512
     mov     esi, 8 * 2048 * 4
@@ -4860,6 +4976,17 @@ q4_service:
 .in:
     cmp     qword [rbx + 8], 0
     je      .run
+    cmp     qword [hc_on], 0
+    je      .nohw
+    push    rcx
+    push    rcx
+    mov     edi, r12d
+    call    hc_work                         ; uploads while the GPU works
+    pop     rcx
+    pop     rcx
+    test    eax, eax
+    jnz     .in
+.nohw:
     pause
     dec     ecx
     jnz     .in
@@ -4937,13 +5064,58 @@ q4_service:
     syscall
 .nost:
 %endif
+    xor     r13d, r13d                      ; picks served by the GPU cache
+    cmp     qword [hc_on], 0
+    je      .nopick
+    mov     edi, r12d
+    call    hc_pick
+    mov     r13d, eax
+.nopick:
     mov     rdi, [m_hx]
     mov     rsi, [m_hy]
     imul    edx, r12d, L_SIZE
     lea     rax, [m_lw]
     lea     rdx, [rax + rdx + L_CDESC]
+    mov     ecx, r13d
     call    cm_layer
     mov     qword [rbx + 64 + 8], 0         ; CPU -> GPU
+    cmp     qword [hc_on], 0
+    je      .nolearn
+    mov     edi, r12d
+    mov     esi, r13d
+    call    hc_learn
+%ifdef HCSTAT
+    cmp     r12d, Q_NL - 1
+    jne     .nolearn
+    lea     rdi, [msg_hcst]
+    call    kfd_eputs
+    mov     rdi, [hc_hits]
+    call    kfd_eputu
+    lea     rdi, [msg_sl]
+    call    kfd_eputs
+    mov     rdi, [hc_picks]
+    call    kfd_eputu
+    lea     rdi, [msg_sl]
+    call    kfd_eputs
+    mov     rdi, [hc_ups]
+    call    kfd_eputu
+    lea     rdi, [msg_sl]
+    call    kfd_eputs
+    mov     rax, [hc_tsc]
+    xor     edx, edx
+    mov     rcx, [hc_ups]
+    test    rcx, rcx
+    jnz     .ups
+    inc     ecx
+.ups:
+    div     rcx
+    mov     rdi, rax
+    shr     rdi, 10
+    call    kfd_eputu                        ; kcycles per upload
+    lea     rdi, [msg_nl]
+    call    kfd_eputs
+%endif
+.nolearn:
 %ifdef Q4PROF
     call    kfd_now_ns
     sub     rax, [prof_t0]
@@ -4956,10 +5128,8 @@ q4_service:
     pop     rbx
     ret
 
-; ------------------------------------------------------------ decode step ---
-; gpu_forward(edi = token, rsi = pos, edx = compute_logits) -> eax = argmax token
 ; gpu_reset_state(): zero GDN recurrent/conv states and PLE ring for a new conversation
-; (preserves baked decode chain [0..DEC_PKTS)).
+; (preserves baked decode chain [0..DEC_PKTS) and VRAM expert cache).
 gpu_reset_state:
     push    rbx
     push    r12
@@ -5016,6 +5186,8 @@ gpu_reset_state:
     pop     rbx
     ret
 
+; ------------------------------------------------------------ decode step ---
+; gpu_forward(edi = token, rsi = pos, edx = compute_logits) -> eax = argmax token
 gpu_forward:
     push    rbx
     push    r12
@@ -5225,6 +5397,7 @@ gpu_prefill_batch:
     mov     qword [m_pk0], DEC_PKTS
     mov     qword [pf_mode], 1
     mov     qword [m_service], 0
+    mov     [pf_totn], r12
     xor     r15d, r15d
 .chunk:
     test    r12, r12
@@ -5286,6 +5459,12 @@ gpu_prefill_batch:
     mov     [m_hx], rax
     mov     rax, [pf_sv + 32]
     mov     [m_hy], rax
+    cmp     qword [hc_on], 0
+    je      .nowarm
+    cmp     qword [pf_totn], 64
+    jb      .nowarm
+    call    hc_pf_warm
+.nowarm:
     mov     eax, r15d
     jmp     .out
 .serial:
@@ -5428,6 +5607,8 @@ pf_cpu_pend:
     pop     rdi
 %endif
     call    cm_batch
+    mov     edi, [pf_pend]
+    call    hc_pf_learn
 %ifdef Q4PROF
     call    kfd_now_ns
     add     [pf_tc], rax
@@ -5992,4 +6173,4 @@ pf_chunk:
     pop     rbx
     ret
 
-
+%include "q4_hcache.inc"

@@ -22,7 +22,7 @@ default rel
 extern sys_mmap_anon
 extern silu_mul_avx2
 
-global cm_init, cm_check_isa, cm_layer, cm_prof, cm_batch, cb_prof, cm_run_parallel
+global cm_init, cm_check_isa, cm_layer, cm_prof, cm_batch, cb_prof, cb_nue, cb_ue, cb_ucnt, cm_run_parallel
 
 %ifndef CM_T
 %define CM_T        8                   ; threads (caller + workers)
@@ -37,7 +37,7 @@ global cm_init, cm_check_isa, cm_layer, cm_prof, cm_batch, cb_prof, cm_run_paral
 %define PRIV        20480               ; per-thread buffer
 %define HSUM        16384               ; hsum offset in it
 %ifndef PF_T
-%define PF_T        256                 ; tokens per cm_batch call (qwen4_model.asm)
+%define PF_T        512                 ; tokens per cm_batch call (as in qwen4_model.asm)
 %endif
 %define CB_HX       16384               ; cm_batch slot strides
 %define CB_HY       8192
@@ -70,16 +70,19 @@ cm_t:       resq 1
 alignb 32
 cm_x:       resd 2048
 cm_ids:     resd 8
+cm_nk:      resd 1                      ; experts this call (misses of the VRAM cache)
+cm_nu:      resd 1                      ; their units: 16 per expert
 cm_wts:     resd 8
 alignb 64
 cm_next1:   resd 16                     ; next phase-1 unit (64 gate|up rows)
 cm_next2:   resd 16                     ; next phase-2 unit (128 down rows)
 cm_bar1:    resd 16                     ; threads done with phase 1
+cm_bar2:    resd 16                     ; threads done with phase H
 alignb 32
-cm_G:       resd 8 * 1024               ; gate | up outputs per slot
+cm_G:       resd 8 * 1024               ; gate | up outputs per slot (gate becomes h in-place)
 cm_Y:       resd 8 * 2048               ; down outputs per slot
 alignb 64
-cm_tbuf:    resb 8 * PRIV            ; per thread: h[8][512] | hsum[8][16]
+cm_hsum:    resd 8 * 16                 ; per-32 sums of h per slot
 ; cm_batch state. Pairs q are sorted by expert; G/H/HS/Y are indexed by q.
 alignb 64
 cm_job:     resd 16                     ; 0: cm_layer, 1: cm_batch, 2: cm_run_parallel
@@ -236,12 +239,52 @@ cm_worker:
     mov     [rcx + rax], r13d
     jmp     .wait
 
-; cm_layer(rdi = in, rsi = out, rdx = desc)
+; cm_layer(rdi = in, rsi = out, rdx = desc, ecx = mask of the picks the GPU
+; serves from its VRAM expert cache): out = sum of the other picks' wts * Y
 cm_layer:
     push    rbx
     push    r12
     push    r13
     mov     r12, rsi
+    ; the picks left to the CPU, packed
+    xor     r8d, r8d
+    xor     r9d, r9d
+.pk:
+    bt      ecx, r9d
+    jc      .pkn
+    mov     eax, [rdi + 8192 + r9 * 4]
+    and     eax, 255
+    lea     r10, [cm_ids]
+    mov     [r10 + r8 * 4], eax
+    mov     eax, [rdi + 8448 + r9 * 4]
+    lea     r10, [cm_wts]
+    mov     [r10 + r8 * 4], eax
+    inc     r8d
+.pkn:
+    inc     r9d
+    cmp     r9d, 8
+    jb      .pk
+    mov     [cm_nk], r8d
+    mov     eax, r8d
+    shl     eax, 4
+    mov     [cm_nu], eax
+    lea     r10, [cm_wts]
+.wz:
+    cmp     r8d, 8
+    jae     .wzd
+    mov     dword [r10 + r8 * 4], 0         ; the unrolled sum skips them
+    inc     r8d
+    jmp     .wz
+.wzd:
+    cmp     dword [cm_nk], 0
+    jne     .work
+    mov     dword [r12 + 8192], 0           ; signal GPU EW_MOECOMB to skip m_hy PCIe read
+    sfence
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+.work:
     push    rdx
     push    rdi
     rdtsc
@@ -267,14 +310,11 @@ cm_layer:
     add     ecx, 64
     cmp     ecx, 8192
     jb      .cp
-    vmovntdqa ymm0, [rdi + 8192]
-    vmovdqa [cm_ids], ymm0
-    vmovntdqa ymm0, [rdi + 8448]
-    vmovdqa [cm_wts], ymm0
     ; start the workers
     mov     dword [cm_next1], 0
     mov     dword [cm_next2], 0
     mov     dword [cm_bar1], 0
+    mov     dword [cm_bar2], 0
     mov     ebx, [cm_gen]
     inc     ebx
     mov     [cm_gen], ebx
@@ -327,20 +367,53 @@ cm_layer:
     sub     rax, [cm_t]
     add     [cm_prof + 16], rax
     mov     [cm_t], rcx
-    ; out = sum_k wts[k] * Y[k]
+    ; out = sum_{k < cm_nk} wts[k] * Y[k]
+    mov     eax, [cm_nk]
     xor     ecx, ecx
-.sl:
-    vxorps  ymm0, ymm0, ymm0
-%assign k 0
-%rep 8
-    vbroadcastss ymm1, [cm_wts + 4 * k]
-    vfmadd231ps ymm0, ymm1, [cm_Y + k * 8192 + rcx]
-%assign k k + 1
-%endrep
+    cmp     eax, 1
+    jne     .sum2
+    vbroadcastss ymm1, [cm_wts]
+.sl1:
+    vmulps  ymm0, ymm1, [cm_Y + rcx]
     vmovups [r12 + rcx], ymm0
     add     ecx, 32
     cmp     ecx, 8192
-    jb      .sl
+    jb      .sl1
+    jmp     .sum_done
+.sum2:
+    cmp     eax, 2
+    jne     .sumN
+    vbroadcastss ymm1, [cm_wts]
+    vbroadcastss ymm2, [cm_wts + 4]
+.sl2:
+    vmulps  ymm0, ymm1, [cm_Y + rcx]
+    vfmadd231ps ymm0, ymm2, [cm_Y + 8192 + rcx]
+    vmovups [r12 + rcx], ymm0
+    add     ecx, 32
+    cmp     ecx, 8192
+    jb      .sl2
+    jmp     .sum_done
+.sumN:
+    lea     r8, [cm_Y]
+    lea     r9, [cm_wts]
+.slN:
+    vbroadcastss ymm1, [r9]
+    vmulps  ymm0, ymm1, [r8 + rcx]
+    mov     edx, 1
+    lea     r10, [r8 + 8192]
+.slNk:
+    vbroadcastss ymm1, [r9 + rdx * 4]
+    vfmadd231ps ymm0, ymm1, [r10 + rcx]
+    add     r10, 8192
+    inc     edx
+    cmp     edx, eax
+    jb      .slNk
+    vmovups [r12 + rcx], ymm0
+    add     ecx, 32
+    cmp     ecx, 8192
+    jb      .slN
+.sum_done:
+    mov     dword [r12 + 8192], 1           ; signal GPU EW_MOECOMB that m_hy is valid
     sfence
     rdtsc
     shl     rdx, 32
@@ -367,13 +440,11 @@ cm_work:
     push    r14
     push    r15
     sub     rsp, 8
-    imul    r15d, edi, PRIV
-    lea     rax, [cm_tbuf]
-    add     r15, rax
+    mov     r15d, edi                       ; tid
 .p1:
     mov     eax, 1
     lock xadd [cm_next1], eax
-    cmp     eax, 128
+    cmp     eax, [cm_nu]
     jae     .p1_done
     mov     ebx, eax
     shr     ebx, 4                          ; slot
@@ -414,38 +485,30 @@ cm_work:
     pause
     jmp     .b1
 .h:
-    xor     ebx, ebx
-.hk:
-    mov     r12d, ebx
+    mov     ebp, r15d
+.h_loop:
+    cmp     ebp, [cm_nk]
+    jae     .h_done
+    mov     r12, rbp
     shl     r12, 12
     lea     rax, [cm_G]
-    add     r12, rax                        ; G[k]
-    mov     r13d, ebx
-    shl     r13, 11
-    add     r13, r15                        ; h[k]
-    xor     ecx, ecx
-.hc:
-    vmovaps ymm0, [r12 + rcx]
-    vmovaps [r13 + rcx], ymm0
-    add     ecx, 32
-    cmp     ecx, 2048
-    jb      .hc
-    mov     rdi, r13
+    add     r12, rax                        ; G[slot] (gate at +0 -> h in-place, up at +2048)
+    mov     rdi, r12
     lea     rsi, [r12 + 2048]
     mov     edx, 512
     call    silu_mul_avx2
-    lea     r14, [r15 + HSUM]
-    mov     eax, ebx
-    shl     eax, 6
-    add     r14, rax                        ; hsum[k]
+    mov     rax, rbp
+    shl     rax, 6
+    lea     r14, [cm_hsum]
+    add     r14, rax                        ; cm_hsum[slot]
     xor     ecx, ecx
 .hs:
     mov     rax, rcx
     shl     rax, 7
-    vmovaps ymm0, [r13 + rax]
-    vaddps  ymm0, ymm0, [r13 + rax + 32]
-    vaddps  ymm0, ymm0, [r13 + rax + 64]
-    vaddps  ymm0, ymm0, [r13 + rax + 96]
+    vmovaps ymm0, [r12 + rax]
+    vaddps  ymm0, ymm0, [r12 + rax + 32]
+    vaddps  ymm0, ymm0, [r12 + rax + 64]
+    vaddps  ymm0, ymm0, [r12 + rax + 96]
     vextractf128 xmm1, ymm0, 1
     vaddps  xmm0, xmm0, xmm1
     vhaddps xmm0, xmm0, xmm0
@@ -454,13 +517,19 @@ cm_work:
     inc     ecx
     cmp     ecx, 16
     jb      .hs
-    inc     ebx
-    cmp     ebx, 8
-    jb      .hk
+    add     ebp, CM_T
+    jmp     .h_loop
+.h_done:
+    lock inc dword [cm_bar2]
+.b2:
+    cmp     dword [cm_bar2], CM_T
+    je      .p2
+    pause
+    jmp     .b2
 .p2:
     mov     eax, 1
     lock xadd [cm_next2], eax
-    cmp     eax, 128
+    cmp     eax, [cm_nu]
     jae     .p2_done
     mov     ebx, eax
     shr     ebx, 4                          ; slot
@@ -477,10 +546,12 @@ cm_work:
     shl     eax, 9                          ; part * 128 floats
     add     r12, rax
     mov     r13d, ebx
-    shl     r13, 11
-    add     r13, r15                        ; h[k]
+    shl     r13, 12
+    lea     rcx, [cm_G]
+    add     r13, rcx                        ; h[slot] in-place at cm_G[slot]
     shl     ebx, 6
-    lea     rbx, [r15 + rbx + HSUM]         ; hsum[k]
+    lea     rcx, [cm_hsum]
+    add     rbx, rcx                        ; hsum[slot]
     mov     ebp, 128
 .r2:
     mov     rsi, r14
@@ -821,18 +892,7 @@ cm_batch:
     pop     rbx
     ret
 
-; cb_sync(rdi = barrier counter): wait for all CM_T threads
-cb_sync:
-    lock inc dword [rdi]
-.w:
-    cmp     dword [rdi], CM_T
-    je      .r
-    pause
-    jmp     .w
-.r:
-    ret
-
-; cm_run_parallel(rdi = fn(edi = tid)): run fn across all CM_T threads
+; cm_run_parallel(rdi = void fn(edi = tid)): run fn on all CM_T threads and join
 cm_run_parallel:
     push    rbx
     push    r12
@@ -876,6 +936,18 @@ cm_run_parallel:
     pop     r12
     pop     rbx
     ret
+
+; cb_sync(rdi = barrier counter): wait for all CM_T threads
+cb_sync:
+    lock inc dword [rdi]
+.w:
+    cmp     dword [rdi], CM_T
+    je      .r
+    pause
+    jmp     .w
+.r:
+    ret
+
 
 cb_work:
     push    rbx

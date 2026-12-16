@@ -203,7 +203,7 @@ def test_cpu_moe(bin_path, weights):
         in_p = os.path.join(td, "moe_in.bin")
         out_p = os.path.join(td, "moe_out.bin")
 
-        # 1. cm_layer (decode): all 8 routed experts against qwen4_ref
+        # 1. cm_layer (decode): test 8 misses (mask=0x00), 4 misses (mask=0xAA), 1 miss (mask=0xFE), 0 misses (mask=0xFF)
         x = rng.normal(0.0, 0.5, size=D_IN).astype(np.float32)
         ids = np.arange(8, dtype=np.uint32)
         wts = rng.uniform(0.05, 0.25, size=8).astype(np.float32)
@@ -215,15 +215,21 @@ def test_cpu_moe(bin_path, weights):
             f.write(down_b)
             f.write(pack_slot(x, ids, wts))
 
-        r = subprocess.run([bin_path, "moe-layer", in_p, "0", out_p],
-                           capture_output=True, timeout=30)
-        assert r.returncode == 0, (bin_path, r.returncode, r.stderr)
-        raw = open(out_p, "rb").read()
-        assert len(raw) == 8192
-        got = np.frombuffer(raw[:8192], dtype=np.float32).astype(np.float64)
-        ref = ref_moe_token(x, ids, wts, 0, gate_f, up_f, down_f)
-        rel = np.linalg.norm(got - ref) / (np.linalg.norm(ref) + 1e-12)
-        assert rel < 1e-3, f"cm_layer mismatch ({os.path.basename(bin_path)}): rel={rel:.3e}"
+        for mask in (0x00, 0xAA, 0xFE, 0xFF):
+            r = subprocess.run([bin_path, "moe-layer", in_p, str(mask), out_p],
+                               capture_output=True, timeout=30)
+            assert r.returncode == 0, (bin_path, mask, r.returncode, r.stderr)
+            raw = open(out_p, "rb").read()
+            assert len(raw) == 8196
+            got = np.frombuffer(raw[:8192], dtype=np.float32).astype(np.float64)
+            flag = struct.unpack_from("<I", raw, 8192)[0]
+            if mask == 0xFF:
+                assert flag == 0, f"expected skip flag 0 for mask=0xFF, got {flag:#x}"
+            else:
+                assert flag == 1, f"expected active flag 1 for mask={mask:#x}, got {flag:#x}"
+                ref = ref_moe_token(x, ids, wts, mask, gate_f, up_f, down_f)
+                rel = np.linalg.norm(got - ref) / (np.linalg.norm(ref) + 1e-12)
+                assert rel < 1e-3, f"cm_layer mismatch ({os.path.basename(bin_path)}, mask={mask:#x}): rel={rel:.3e}"
 
         # 2. cm_batch (prefill + cpu_q8_kernels.inc): exercise M=1, 3, 4, 5, 9 tokens
         for n_tok in (1, 3, 4, 5, 9):
@@ -256,13 +262,31 @@ def test_cpu_moe(bin_path, weights):
                     f"cm_batch mismatch ({os.path.basename(bin_path)}, n={n_tok}, t={t}): cos={cos:.6f} rel={rel:.3e}"
                 )
 
-    print(f"[PASS] cpu_moe ({os.path.basename(bin_path)}): cm_layer (8 experts) + cm_batch (n=1,3,4,5,9) match qwen4_ref")
+    print(f"[PASS] cpu_moe ({os.path.basename(bin_path)}): cm_layer (masks 0x00/0xAA/0xFE/0xFF) + cm_batch (n=1,3,4,5,9) match qwen4_ref")
+
+
+def test_hcache(bin_path):
+    with tempfile.TemporaryDirectory(prefix="llm_q4_hc_") as td:
+        out_p = os.path.join(td, "hc_out.bin")
+        r = subprocess.run([bin_path, "hcache", out_p], capture_output=True, timeout=15)
+        assert r.returncode == 0, (bin_path, r.returncode, r.stderr)
+        raw = open(out_p, "rb").read()
+        assert len(raw) == 332
+        mask, qn, slot0 = struct.unpack_from("<III", raw, 0)
+        cl = struct.unpack_from("<40Q", raw, 12)
+        assert mask == 0xAA, f"expected hit mask 0xAA, got {mask:#x}"
+        assert qn == 1, f"expected 1 queued upload, got {qn}"
+        assert slot0 == 254, f"expected HC_PEND (254) for expert 0, got {slot0}"
+        assert sum(cl) == 400, f"expected sum(hc_Cl) == 400, got {sum(cl)}"
+        assert cl[0] > cl[20], f"expected hot layer cl[0]={cl[0]} > cold cl[20]={cl[20]}"
+    print(f"[PASS] hcache ({os.path.basename(bin_path)}): hc_pick (0xAA), hc_learn (1 queued), hc_repart (sum=400, {cl[0]} > {cl[20]})")
 
 
 def main():
     if len(sys.argv) < 2:
         sys.exit(f"usage: {sys.argv[0]} <test_q4_cpu> [test_q4_cpu_t4 ...]")
     test_q4_index(sys.argv[1])
+    test_hcache(sys.argv[1])
     weights = make_synthetic_experts(np.random.default_rng(2026))
     for bin_path in sys.argv[1:]:
         test_cpu_moe(bin_path, weights)
