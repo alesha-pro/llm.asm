@@ -379,7 +379,7 @@ jobs:
       - name: Install toolchain
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends nasm binutils file qemu-system-x86
+          sudo apt-get install -y --no-install-recommends nasm binutils file qemu-system-x86 ovmf mtools
       - name: make all
         run: make all
       - name: Assemble UEFI loader (BOOTX64.EFI)
@@ -388,6 +388,8 @@ jobs:
           nasm -f bin -w+all -I02-baremetal-os/ -Ishared/ 02-baremetal-os/uefi_loader.asm -o build/uefi/BOOTX64.EFI
           file build/uefi/BOOTX64.EFI
           test -s build/uefi/BOOTX64.EFI
+      - name: Exercise UEFI cleanup across an OVMF firmware retry
+        run: python3 scripts/test_uefi_retry.py --timeout 45
       - name: make check-all
         run: make check-all
       - name: Compare the BPE tree to the scan on hosted and OS tokenizer objects
