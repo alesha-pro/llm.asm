@@ -619,6 +619,17 @@ jobs:
             --model "$MODEL" --ram "$RAM" \
             --log "build/ci-logs/hist-$SIZE.log"
 
+      - name: Console regression tests (keyboard and completion, no generation)
+        if: matrix.size == '0.6b' && matrix.quant == 'q8_0'
+        timeout-minutes: 10
+        run: |
+          set -o pipefail
+          mkdir -p build/ci-logs/console
+          make console-check CONSOLE_ACCEL=tcg \
+            MODEL="$MODEL" \
+            CONSOLE_LOG_DIR=build/ci-logs/console \
+            2>&1 | tee build/ci-logs/console/console-check.log
+
       - name: Generation test (batch prompt, 8 tokens)
         run: |
           python3 scripts/test_qemu_boot.py gen --accel kvm \

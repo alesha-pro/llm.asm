@@ -440,6 +440,42 @@ os-run: $(OS_ELF)
 		-kernel $(OS_ELF) -initrd "$(MODEL)" \
 		-append '$(CMDLINE)' -nographic
 
+# Bare-metal console regression tests (no generation).
+# KVM by default; CONSOLE_ACCEL=tcg works without /dev/kvm.
+CONSOLE_ACCEL ?= kvm
+CONSOLE_LOG_DIR ?= $(BUILD)/console-logs
+
+.PHONY: keyboard-check completion-check console-check
+
+keyboard-check: $(OS_ELF)
+	@test "$(MODEL_ARCH)" = qwen3
+	mkdir -p "$(CONSOLE_LOG_DIR)"
+	python3 scripts/verify_keyboard.py --accel $(CONSOLE_ACCEL) \
+	    --kernel "$(OS_ELF)" --model "$(MODEL)" \
+	    --log "$(CONSOLE_LOG_DIR)/keyboard.raw"
+
+completion-check: $(OS_ELF)
+	@test "$(MODEL_ARCH)" = qwen3
+	mkdir -p "$(CONSOLE_LOG_DIR)"
+	python3 scripts/verify_completion.py --accel $(CONSOLE_ACCEL) \
+	    --kernel "$(OS_ELF)" --model "$(MODEL)" \
+	    --sessions $(CHAT_SESSIONS) \
+	    $(if $(filter 1,$(NET)),--net) \
+	    $(if $(filter 1,$(TLOG)),--tlog) \
+	    --input serial --vga-colors \
+	    --log "$(CONSOLE_LOG_DIR)/completion-serial.raw"
+	python3 scripts/verify_completion.py --accel $(CONSOLE_ACCEL) \
+	    --kernel "$(OS_ELF)" --model "$(MODEL)" \
+	    --sessions $(CHAT_SESSIONS) \
+	    $(if $(filter 1,$(NET)),--net) \
+	    $(if $(filter 1,$(TLOG)),--tlog) \
+	    --input ps2 --vga-colors \
+	    --log "$(CONSOLE_LOG_DIR)/completion-ps2.raw"
+
+console-check:
+	$(MAKE) keyboard-check
+	$(MAKE) completion-check
+
 # --- Phase 3 Targets ---
 $(TRAIN_BUILD):
 	mkdir -p $(TRAIN_BUILD)

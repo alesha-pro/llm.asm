@@ -475,10 +475,60 @@ The guest prefixes the JSON line with `LLM_STATUS `. Version 1 reports
 active model context. The probe strips the prefix. To run the integration
 test with synthetic weights, use `python3 scripts/test_os_status.py`.
 
+### Console regression tests
+
+From the repository root, run the keyboard and REPL tab completion
+regression suites without generating tokens:
+
+~~~bash
+make keyboard-check
+make completion-check
+make console-check
+~~~
+
+The combined target runs both suites sequentially, including
+BIOS VGA completion checks with serial and PS/2 input.
+
+The targets require Python 3, QEMU and a compatible Qwen3
+`.asmbin` model. KVM is the default accelerator.
+To run without access to `/dev/kvm`, use TCG:
+
+~~~bash
+make console-check CONSOLE_ACCEL=tcg
+~~~
+
+Override `MODEL` to select the model file and `CONSOLE_LOG_DIR`
+to select the raw serial log directory:
+
+~~~bash
+make console-check CONSOLE_ACCEL=tcg \
+    MODEL=models/qwen3-0.6b-q8_0.asmbin \
+    CONSOLE_LOG_DIR=build/console-logs
+~~~
+
+By default, logs are written to `$(BUILD)/console-logs`:
+
+- `keyboard.raw`
+- `completion-serial.raw`
+- `completion-ps2.raw`
+
+A failed test causes the corresponding Makefile target to fail.
+The combined target stops if the keyboard suite fails.
+
+The Makefile targets currently support `MODEL_ARCH=qwen3`.
+For additional test configurations, including UEFI framebuffer
+checks, use the individual scripts described below.
+
+Both scripts accept `--accel kvm` (default) or `--accel tcg`.
+
+GitHub Actions runs `console-check` with TCG in the Qwen3-0.6B
+Q8_0 smoke job, with a 10-minute step timeout.
+The console logs are included in the CI log artifacts.
+
 ### Keyboard layout verification
 
-The keyboard regression test requires QEMU with KVM
-acceleration. It uses QMP to inject keyboard events
+The keyboard regression test supports QEMU with KVM
+or TCG acceleration. It uses QMP to inject keyboard events
 and checks the exact UTF-8 serial echo.
 
 From the repository root:
@@ -550,7 +600,8 @@ make os FAST_Q8=1
 python3 scripts/verify_completion.py --model "$MODEL"
 ~~~
 
-Expected result: `RESULT: 35 checks passed`.
+A successful run reports the number of passed checks
+and exits with status 0.
 
 To test BIOS VGA with serial and PS/2 input:
 
@@ -574,8 +625,8 @@ python3 scripts/verify_completion.py --model "$MODEL" \
     --boot uefi --input ps2 --fb-colors
 ~~~
 
-Each graphical run expects 44 checks: 35 functional checks
-and 9 graphical checks.
+Each graphical run includes the functional checks
+and additional display-specific checks.
 
 The suite covers unique and ambiguous prefixes, exact and unknown
 commands, conditional commands, ordinary chat input, arguments,
@@ -585,7 +636,8 @@ input buffer.
 Graphical checks verify proposal placement, prompt colour,
 restored input and continued typing.
 
-The suite uses Python's standard library and QEMU/KVM.
+The suite uses Python's standard library and QEMU
+with KVM or TCG acceleration.
 UEFI tests require OVMF (default: `/usr/share/ovmf/OVMF.fd`).
 Pillow is not required.
 
