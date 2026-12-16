@@ -466,7 +466,7 @@ cleanup_allocations:
 .close_root:
     mov     rcx, [rel g_root]
     test    rcx, rcx
-    jz      .free_pool
+    jz      .free_model
     mov     qword [rel g_root], 0
     call    [rcx + FILE_CLOSE]
 
