@@ -463,6 +463,7 @@ hcc_fold:   resq 1
 hcc_pend:   resq 1                      ; a decode HCCOMB waits for the next RMSNorm
 ew_pos:     resq 1
 rms_z:      resq 1
+qsa_ilist_done: resq 1                  ; decode: A_ILIST already filled (when max_seq <= QSA_TOPK)
 q4_namebuf: resb 128
 q4_path2:   resb 4096
 alignb 8
@@ -520,9 +521,9 @@ ACT A_PGATED, 8192
 ACT A_PNRM, 8192
 ACT A_PV, 16384
 ACT A_PI, 16384
-ACT A_ISC, (Q4_MAX_SEQ / 4 + 1024)    ; QSA indexer scores
-ACT A_ILIST, (4 * QSA_NTOP + 8 + 256)   ; QSA cell list
-ACT A_APART, (16 * 17 * 260)            ; attn256s parts
+ACT A_ILIST, (4 * QSA_NTOP + 8 + 256)   ; QSA cell list (kept across layers when max_seq <= QSA_TOPK)
+ACT A_ISC, (Q4_MAX_SEQ / 4 + 1024)      ; QSA indexer scores
+ACT A_APART, (16 * 17 * 260 + 16)       ; attn256s parts + 16 head completion counters at end
 %assign WK_END ((_o * 4 + 255) & ~255)
 %assign WK_BYTES (WK_END - PT_BYTES)
 %assign _o WK_END / 4
@@ -2951,14 +2952,12 @@ gpu_model_init:
     mov     rdi, rax
     call    up_q
     mov     [r13 + L_OUT], rax
-    ; KV cache: [2][max_seq][256] f16 each
-    mov     rdi, [rbx + CTX_MAX_SEQ]
-    shl     rdi, 10
+    ; KV cache: [2][max_seq] Q8_0 cells (272 B = 256 i8 + 8 f16 scales each)
+    imul    rdi, [rbx + CTX_MAX_SEQ], 2 * 272
     mov     esi, KA_VRAM
     call    vbytes
     mov     [r13 + L_CST], rax
-    mov     rdi, [rbx + CTX_MAX_SEQ]
-    shl     rdi, 10
+    imul    rdi, [rbx + CTX_MAX_SEQ], 2 * 272
     mov     esi, KA_VRAM
     call    vbytes
     mov     [r13 + L_SST], rax
@@ -3211,8 +3210,7 @@ gpu_model_init:
     mov     r14d, 32 * 128 * 128
     cmp     qword [r13 + L_RECR], 0
     jne     .zst
-    mov     r9, [rbx + CTX_MAX_SEQ]
-    shl     r9, 8                           ; f16 K / V: 256 floats' worth per cell
+    imul    r9, [rbx + CTX_MAX_SEQ], (2 * 272) / 4 ; Q8_0 K / V: 136 dwords per cell-pair
     mov     r14, r9
 .zst:
     mov     edi, EW_ZERO
@@ -3238,6 +3236,13 @@ gpu_model_init:
     mov     r8, [m_ple_ring]
     mov     r9d, 9 * Q_HCD
     call    pk_ew
+    mov     edi, EW_ZERO                    ; clear decode A_APART head counters
+    xor     esi, esi
+    xor     edx, edx
+    xor     ecx, ecx
+    ACTP    r8, A_APART + 16 * 17 * 260 * 4
+    mov     r9d, 16
+    call    pk_ew
     call    q4_run
     test    rax, rax
     mov     ecx, -37
@@ -3245,6 +3250,7 @@ gpu_model_init:
 
     ; ---- bake the decode chain
     mov     qword [m_npk], 0
+    mov     qword [qsa_ilist_done], 0
     mov     edi, EW_BCAST4                  ; res = 4 copies of the embedding
     mov     rsi, [m_xfer]
     xor     edx, edx
@@ -3572,6 +3578,55 @@ bake_qsa:
     ACTP    r8, A_X
     ACTP    r9, A_QKV
     call    pk_gemv
+    ; When max_seq <= QSA_TOPK (2048), nv = (pos+1)/4 <= QSA_NTOP always:
+    ; every block is attended, so L_IDXW/qsaidx/qsascore are dead and qsasel
+    ; writes [pos+1, 0..pos] (once per decode token into the shared A_ILIST).
+    cmp     qword [g_ctx + CTX_MAX_SEQ], QSA_TOPK
+    ja      .full_qsa
+    KD      rdi, qsaprep
+    mov     esi, 18 * 256
+    mov     edx, 256
+    mov     ecx, 1088
+    call    pk_add
+    ACTP    rcx, A_QKV
+    mov     [rax + 0], rcx
+    mov     rcx, [rbx + L_QN]
+    mov     [rax + 8], rcx
+    mov     rcx, [rbx + L_KN]
+    mov     [rax + 16], rcx
+    mov     rcx, [m_P]
+    mov     [rax + 24], rcx
+    mov     rcx, [rbx + L_CST]
+    mov     [rax + 32], rcx
+    mov     rcx, [rbx + L_SST]
+    mov     [rax + 40], rcx
+    ACTP    rcx, A_Q
+    mov     [rax + 48], rcx
+    mov     rcx, [g_ctx + CTX_MAX_SEQ]
+    mov     [rax + 56], ecx
+    mov     ecx, [q4_eps]
+    mov     [rax + 60], ecx
+    cmp     qword [pf_mode], 0
+    jne     .dense_sel
+    cmp     qword [qsa_ilist_done], 0
+    jne     .do_attn
+    mov     qword [qsa_ilist_done], 1
+.dense_sel:
+    KD      rdi, qsasel
+    mov     esi, 256
+    mov     edx, 256
+    mov     ecx, 9344
+    call    pk_add
+    ACTP    rcx, A_ISC
+    mov     [rax + 0], rcx
+    mov     rcx, [m_P]
+    mov     [rax + 8], rcx
+    ACTP    rcx, A_ILIST
+    mov     [rax + 16], rcx
+    mov     dword [rax + 24], QSA_NTOP
+    NOBAR                                   ; reads only m_P: overlaps qsaprep
+    jmp     .do_attn
+.full_qsa:
     ; QSA indexer: which blocks of 4 cells this token attends to
     mov     edi, GGML_BF16
     mov     rsi, [rbx + L_IDXW]
@@ -3628,10 +3683,7 @@ bake_qsa:
     mov     [rax + 60], ecx
     NOBAR                                   ; needs only qkv, done before qsaidx began
     KD      rdi, qsascore
-    mov     rsi, [g_ctx + CTX_MAX_SEQ]
-    shr     rsi, 5
-    add     rsi, 1
-    shl     rsi, 8
+    mov     esi, 112 * 256
     mov     edx, 256
     xor     ecx, ecx
     call    pk_add
@@ -3647,7 +3699,7 @@ bake_qsa:
     KD      rdi, qsasel
     mov     esi, 256
     mov     edx, 256
-    mov     ecx, 3200
+    mov     ecx, 9344
     call    pk_add
     ACTP    rcx, A_ISC
     mov     [rax + 0], rcx
@@ -3656,6 +3708,7 @@ bake_qsa:
     ACTP    rcx, A_ILIST
     mov     [rax + 16], rcx
     mov     dword [rax + 24], QSA_NTOP
+.do_attn:
     KD      rdi, attn256s
     mov     esi, 16 * 17 * 256
     mov     edx, 256
@@ -3669,7 +3722,7 @@ bake_qsa:
     mov     [rax + 16], rcx
     ACTP    rcx, A_APART
     mov     [rax + 24], rcx
-    mov     rcx, [m_P]
+    ACTP    rcx, A_ATT                      ; fused attncomb output
     mov     [rax + 32], rcx
     mov     rcx, [g_ctx + CTX_MAX_SEQ]
     mov     [rax + 40], ecx
@@ -3679,19 +3732,6 @@ bake_qsa:
     mov     [rax + 48], rcx
     ACTP    rcx, A_ILIST
     mov     [rax + 56], rcx
-    KD      rdi, attncomb
-    mov     esi, 16 * 256
-    mov     edx, 256
-    xor     ecx, ecx
-    call    pk_add
-    ACTP    rcx, A_APART
-    mov     [rax + 0], rcx
-    ACTP    rcx, A_ATT
-    mov     [rax + 8], rcx
-    ACTP    rcx, A_QKV
-    mov     [rax + 16], rcx
-    ACTP    rcx, A_ILIST
-    mov     [rax + 24], rcx
     mov     edi, GGML_Q8_0
     mov     rsi, [rbx + L_OUT]
     mov     edx, Q_D
@@ -4592,6 +4632,9 @@ gpu_reset_state:
     mov     r9d, 9 * Q_HCD
     call    pk_ew
     call    q4_run
+    push    rax
+    mov     qword [qsa_ilist_done], 0
+    pop     rax
     pop     qword [m_npk]
     pop     qword [m_pk0]
     pop     r13
