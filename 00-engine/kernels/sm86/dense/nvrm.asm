@@ -109,6 +109,9 @@ section .bss
 alignb 64
 global g_gpu
 g_gpu:          resb GPU_CTX_SIZE
+; RM status from the rejected 0xCDC0 alloc. 0 when that class was accepted.
+global cdc0_rm_status
+cdc0_rm_status: resd 1
 
 ; Static ioctl scratch buffers (zero stack bloat!)
 alignb 64
@@ -1488,9 +1491,10 @@ gpu_init:
     mov     [rbx + GPU_HCH_COMP], eax
 
 %ifdef SASS_SM120
-    ; Blackwell QMD v05. RM lists one compute class: 0xCDC0 on GB10 (DGX Spark,
-    ; SM121) and 0xCEC0 on GB20x (RTX 50xx, SM120). This build still carries the
-    ; SM120 SASS bytes; the hello kernel is the check that they run on SM121.
+    ; Blackwell QMD v05. Try 0xCDC0 (GB10 / SM121), then 0xCEC0 (GB20x / SM120).
+    ; This GX10 (driver 580.95.05) returns NV_ERR_NOT_SUPPORTED (0x56) for 0xCDC0.
+    ; cdc0_rm_status keeps that code; the CEC0 alloc overwrites GPU_LAST_ERR.
+    ; The SM120 SASS bytes are what then run. The hello kernel checks that.
     mov     edi, [rbx + GPU_HCH_COMP]
     mov     esi, BLACKWELL_COMPUTE_A
     xor     edx, edx
@@ -1498,7 +1502,12 @@ gpu_init:
     mov     r8d, [rbx + GPU_HROOT]
     call    rm_alloc
     test    eax, eax
-    jz      .try_gb20_comp
+    jnz     .cdc0_ok
+    mov     eax, [rbx + GPU_LAST_ERR]
+    mov     [cdc0_rm_status], eax
+    jmp     .try_gb20_comp
+.cdc0_ok:
+    mov     dword [cdc0_rm_status], 0
     mov     dword [rbx + GPU_COMPUTE_CLASS], BLACKWELL_COMPUTE_A
     mov     dword [rbx + GPU_SASS_VERSION], QMD_SASS_SM120
     jmp     .comp_ok

@@ -94,7 +94,7 @@ All numbers below were measured on a single **NVIDIA RTX 3090 (24 GB GDDR6X)** w
 
 Same Qwen3.5 static ELF, built as x86-64 and run under box64. The GPU is the GB10 Blackwell die (compute capability 12.1) on the Grace SoC used by DGX Spark, the ASUS GX10, and other GB10 boards. SASS is the SM120 pack (`-DSASS_SM120`). Linux only. Not the UEFI path above.
 
-Checked on one GX10: `Qwen3.5-0.8B` Q8_0 and Q4_K_M, and `Qwen3.5-35B-A3B` Q4_K_M short parity. Single-run `--bench` (`--kv-fp16`): 0.8B Q8_0 `pp512` 6,057 / `tg128` 120 tok/s; 0.8B Q4_K_M 2,956 / 134; 35B Q4_K_M 1,064 / 32. Notes and the run script: [`00-engine/SPARK.md`](00-engine/SPARK.md).
+Checked on one GX10: `Qwen3.5-0.8B` Q8_0 and Q4_K_M, and `Qwen3.5-35B-A3B` Q4_K_M short parity. Single-run `--bench` (`--kv-fp16`): 0.8B Q8_0 `pp512` 6,057 / `tg128` 120 tok/s; 0.8B Q4_K_M 2,956 / 134; 35B Q4_K_M 1,064 / 32. Dense `Qwen3-0.6B-Q8_0` on the same GPU: `pp512` 10,910 / `tg128` 141, against llama.cpp `llama-bench` 25,063 / 267 on that file. `rm_alloc(0xCDC0)` returns `NV_ERR_NOT_SUPPORTED` (0x56) here and the engine runs on 0xCEC0. Notes and the run script: [`00-engine/SPARK.md`](00-engine/SPARK.md).
 
 ---
 

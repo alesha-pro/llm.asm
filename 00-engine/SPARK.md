@@ -2,7 +2,7 @@
 
 Linux on **aarch64** (Grace), GPU **NVIDIA GB10** (compute capability 12.1). The engine ELF is still **x86-64** static NASM output; on Spark it is **built with a cross linker** and **run under [box64](https://box64.com/)**.
 
-`gpu_init` tries compute class **0xCDC0** (GB10 / SM121) and falls back to **0xCEC0** (GB20x / SM120). On this GX10, RM rejected 0xCDC0 and accepted 0xCEC0, so `test_hello` prints **Compute(0xCEC0 / SM120)** while `nvidia-smi` still reports **NVIDIA GB10**. Desktop RTX 50xx uses 0xCEC0 directly. The SASS pack is `-DSASS_SM120` in both cases.
+`gpu_init` tries compute class **0xCDC0** (GB10 / SM121) and falls back to **0xCEC0** (GB20x / SM120). On this GX10, driver 580.95.05 returned **NV_ERR_NOT_SUPPORTED (0x56)** for 0xCDC0 and accepted 0xCEC0. `test_hello` prints **Compute(0xCEC0 / SM120)** and `0xCDC0 rmStatus=0x56`. `nvidia-smi` still reports **NVIDIA GB10**. Desktop RTX 50xx uses 0xCEC0 directly. The SASS pack is `-DSASS_SM120` in both cases.
 
 ## Quick test
 
@@ -23,7 +23,7 @@ make -C 00-engine/kernels/sm86/qwen35-moe SASS_DEFINES=-DSASS_SM120 LD="$LD" all
 make -C 00-engine/kernels/sm86/dense SASS_DEFINES=-DSASS_SM120 SSE2=1 LD="$LD" BOX64="$BOX64" test-hello
 ```
 
-`test_hello` prints the class RM actually allocated. On this GX10 that is **Compute(0xCEC0 / SM120)**, not 0xCDC0.
+`test_hello` prints the class RM actually allocated. On this GX10 that is **Compute(0xCEC0 / SM120)** plus `0xCDC0 rmStatus=0x56`.
 
 ## Tooling assumptions
 
@@ -104,11 +104,25 @@ Host: aarch64, `nvidia-smi` reports NVIDIA GB10, compute capability 12.1. `rm_al
 
 Also on that Q4_K_M file: greedy stability 0/60, long-prefill cosine 0.99999 with the same top-5, chat including the 8192-token needle passed. `test_sampling.py` stopped because seeds 42 and 43 at temp 0.7 both matched greedy for 20 tokens. At the step where Q8_0's seeds split, the Q4_K gap between token 4874 and 803 is 1.86 logits (p(best) about 0.93 at temp 0.7) against 0.98 on Q8_0 (p(best) about 0.80). Temp 1.5 does move the Q4_K sample.
 
-Not run here: `scripts/spark-test.sh cpu`, dense Qwen3, the UEFI path, llama.cpp on this GPU, and any 3090 measurement of these Qwen3.5 files.
+`scripts/spark-test.sh cpu` passed on this host (verify, decode checks, prefill ref, emu, wy-tail). `test-pdl` stays skipped on aarch64.
+
+## Dense Qwen3-0.6B on this GPU
+
+`Qwen/Qwen3-0.6B-GGUF` `Qwen3-0.6B-Q8_0.gguf`, exclusive GB10, `asm-llm-gpu` built with `-DSASS_SM120`. The run still printed the old SM86 banner; that string is now the SM120 banner. Prompt `The capital of France is`, chat template, 16-token cap, greedy text: `The capital of France is **Paris**.` Gen ids `785 6722 315 9625 374 3070 59604 334 13`.
+
+Same binary, `--bench-pp 512 --bench-tg 128 --kv-fp16`, one sample: **pp512 10,910 tok/s**, **tg128 140.5 tok/s**.
+
+llama.cpp `b1-e1c548b` built here with CUDA 13.0.88 and `CMAKE_CUDA_ARCHITECTURES=121` (nvcc rewrote that to `121a`). `llama-bench -ngl 99 -fa 1 -p 512 -n 128` on the same file, GPU exclusive: **pp512 25,063 ± 1,657**, **tg128 267.3 ± 12.1**. Native CUDA is faster than the box64 SM120 ELF on this die for this dense file.
+
+## Still not run on this machine
+
+- UEFI. The bare-metal image is x86 `BOOTX64.EFI`. This host is aarch64 Grace, `qemu-system-x86_64` is not installed, and that image is not GB10 firmware. It was not booted.
+- A 3090. `nvidia-smi` lists only NVIDIA GB10, so the Qwen3.5 files were not remeasured on a 3090.
+- A successful 0xCDC0 allocation. The saved RM status is 0x56 (`NV_ERR_NOT_SUPPORTED`). Forcing that class would not match this driver.
 
 ## Branch checklist
 
-- [ ] `scripts/spark-test.sh cpu` green
+- [x] `scripts/spark-test.sh cpu` green
 - [ ] GPU idle (no Ollama/Whisper on GB10) — `scripts/spark-gpu-check.sh`
 - [x] `scripts/spark-test.sh gpu-smoke` green after `k_delta128_dec` SM120 schedule + STRONG_GPU loads
 - [x] `gpu-full` green after STRONG_GPU decode loads (parity, sampling seed42, chat)
