@@ -187,6 +187,8 @@ Clock reads (`CS2R.32 SR_CLOCKLO`) just before the `ISETP` and just before the g
 
 ## 5. Build & Verification Commands
 
+DGX Spark (GB10, aarch64 host, box64): see [SPARK.md](SPARK.md) and `scripts/spark-test.sh`.
+
 ```sh
 cd 00-engine
 make TARGET=nvidia-gb20x

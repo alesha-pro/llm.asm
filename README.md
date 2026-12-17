@@ -90,6 +90,12 @@ All numbers below were measured on a single **NVIDIA RTX 3090 (24 GB GDDR6X)** w
 | **Linux Static ELF** | `Qwen3.5-35B-A3B` | `Q4_K_M` | **65,536** (FP16 KV) | **5,609.5 tok/s** (`pp512`) | **224.55 tok/s** (`tg64`) | **`+46.3%`** decode / **`+9.8%`** prefill |
 | **Linux Static ELF** | `Qwen3.5-0.8B` | `Q8_0` | 8,192+ | **28,935.6 tok/s** (`pp512`) | **696.83 tok/s** (`tg64`) | **`+66.8%`** decode |
 
+### GB10 (SM121, aarch64 host)
+
+Same Qwen3.5 static ELF, built as x86-64 and run under box64. The GPU is the GB10 Blackwell die (compute capability 12.1) on the Grace SoC used by DGX Spark, the ASUS GX10, and other GB10 boards. SASS is the SM120 pack (`-DSASS_SM120`). Linux only. Not the UEFI path above.
+
+Checked on one GX10: `Qwen3.5-0.8B` Q8_0 and Q4_K_M, and `Qwen3.5-35B-A3B` Q4_K_M short parity. Single-run `--bench` (`--kv-fp16`): 0.8B Q8_0 `pp512` 6,057 / `tg128` 120 tok/s; 0.8B Q4_K_M 2,956 / 134; 35B Q4_K_M 1,064 / 32. Dense `Qwen3-0.6B-Q8_0` on the same GPU: `pp512` 10,910 / `tg128` 141, against llama.cpp `llama-bench` 25,063 / 267 on that file. `rm_alloc(0xCDC0)` returns `NV_ERR_NOT_SUPPORTED` (0x56) here and the engine runs on 0xCEC0. Notes and the run script: [`00-engine/SPARK.md`](00-engine/SPARK.md).
+
 ---
 
 ## Boot-to-GPU-to-App Architecture
@@ -192,7 +198,7 @@ Beyond the flagship bare-metal GPU OS, `llm.asm` spans seven zero-bloat low-leve
 
 | Module | What It Is | Stack & Size | Verified Highlights |
 |---|---|---:|---|
-| [`00-engine/`](00-engine/) | **Bare-Metal GPU OS & Static GPU Engines** | Pure x86-64 NASM + SM86/SM89 SASS (`BOOTX64_QWEN35.EFI` / `BOOTX64.EFI`) | Flagship UEFI AI OS (`Qwen4-35B-A3B` & `Qwen3.5-35B-A3B`), static Linux `/dev/nvidia*` engines, `llm-asm` CLI, epoll HTTP/SSE server, paged/radix scheduler, [`sass-toolchain`](00-engine/tools/sass-toolchain/), and Ada [`SM89` unified target](00-engine/PORTING_SM89.md) |
+| [`00-engine/`](00-engine/) | **Bare-Metal GPU OS & Static GPU Engines** | Pure x86-64 NASM + SM86/SM89 SASS (`BOOTX64_QWEN35.EFI` / `BOOTX64.EFI`) | Flagship UEFI AI OS (`Qwen4-35B-A3B` & `Qwen3.5-35B-A3B`), static Linux `/dev/nvidia*` engines, `llm-asm` CLI, epoll HTTP/SSE server, paged/radix scheduler, [`sass-toolchain`](00-engine/tools/sass-toolchain/), Ada [`SM89` unified target](00-engine/PORTING_SM89.md), and GB10 / SM121 notes in [`SPARK.md`](00-engine/SPARK.md) |
 | [`01-qwen3-inference/`](01-qwen3-inference/) | **Qwen3-0.6B Linux CPU Engine** | **33.2 KB** (`33,248 B`) pure x86-64 NASM | `126.8 tok/s` peak on EPYC 7642 (`40T`), **`+18%..+36%` vs `llama.cpp` CPU**, `64/64` PyTorch greedy parity, supports `.asmbin` v1/v2 (`Q8_0`) & v4 (`Q4_0`/`Q4_K`), optional `AVX1=1` / `SSE2=1` fallbacks |
 | [`02-baremetal-os/`](02-baremetal-os/) | **Bootable SMP CPU Bare-Metal OS** | **50 KB** (`50,668 B`) pure x86-64 NASM | `74–94 ms` cold boot, `134.9 tok/s` KVM (`16` vCPUs), Proxmox `0 GB` disk (`55.4 tok/s`), built-in [`usb2ps2.asm`](shared/usb/usb2ps2.asm) xHCI USB driver, `SSE2=1` / `AVX1=1` / `CHAT_SESSIONS=1..4` builds, `os-qwen35` for Qwen3.5-2B |
 | [`03-minigpt-train/`](03-minigpt-train/) | **From-Scratch Mini-GPT Trainer + TUI** | **33.9 KB** (`33,872 B`) pure x86-64 NASM | `27,662 tok/s` training (`24T` EPYC 7642), `1.0000000000` gradient cosine across all 21 tensors vs PyTorch CPU, live `80x24` UTF-8 Braille TUI |

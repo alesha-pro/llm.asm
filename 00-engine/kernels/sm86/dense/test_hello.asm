@@ -17,6 +17,7 @@ default rel
 
 extern g_gpu
 extern gpu_init
+extern cdc0_rm_status
 extern gpu_alloc
 extern gpu_submit_compute
 extern gpu_wait_u64
@@ -44,6 +45,8 @@ msg_banner:      db "=== llm.asm Phase 07: Pure NASM + Hand-Assembled SM86/SM89 
 msg_initok_sm86: db "[OK] NVRM/UVM + GPFIFO + Compute(0xC7C0 / SM86) + Copy(0xC7B5) online!", 10, 0
 msg_initok_sm89: db "[OK] NVRM/UVM + GPFIFO + Compute(0xC9C0 / SM89) + Copy(0xC7B5) online!", 10, 0
 msg_initok_sm120: db "[OK] NVRM/UVM + GPFIFO + Compute(0xCEC0 / SM120) + Copy(0xCAB5) online!", 10, 0
+msg_initok_sm121: db "[OK] NVRM/UVM + GPFIFO + Compute(0xCDC0 / GB10) + Copy(0xCAB5) online!", 10, 0
+msg_cdc0_status: db "[..] 0xCDC0 rmStatus=", 0
 msg_initfl:      db "[FAIL] gpu_init failed with step=", 0
 msg_rmstat:      db " rmStatus=", 0
 msg_nl:          db 10, 0
@@ -116,10 +119,23 @@ _start:
     lea     rdi, [rel msg_initok_sm89]
 .not_sm89:
     cmp     dword [rax + GPU_COMPUTE_CLASS], BLACKWELL_COMPUTE_B
-    jne     .print_initok
+    jne     .not_sm120
     lea     rdi, [rel msg_initok_sm120]
+.not_sm120:
+    cmp     dword [rax + GPU_COMPUTE_CLASS], BLACKWELL_COMPUTE_A
+    jne     .print_initok
+    lea     rdi, [rel msg_initok_sm121]
 .print_initok:
     call    sys_write_str
+    cmp     dword [rel cdc0_rm_status], 0
+    je      .no_cdc0_status
+    lea     rdi, [rel msg_cdc0_status]
+    call    sys_write_str
+    mov     edi, [rel cdc0_rm_status]
+    call    sys_print_hex64
+    lea     rdi, [rel msg_nl]
+    call    sys_write_str
+.no_cdc0_status:
 
     ; 2. Allocate VRAM buffer for SASS code (64KB, CPU accessible so we copy right in)
     mov     rdi, 0x10000

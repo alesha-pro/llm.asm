@@ -99,7 +99,7 @@ str_dev_pfx:    db "/dev/nvidia", 0
 ; The kernels and QMD layout are fixed at build time, so gpu_init attaches only
 ; the compute class they run on and fails before any submission otherwise.
 %ifdef SASS_SM120
-msg_no_class:   db "[FAIL] gpu_init: compute class not supported by this build: it is built for SM120 (TARGET=nvidia-gb20x) and RM rejected 0xCEC0 (GB20x). For SM86/SM89 build without TARGET=nvidia-gb20x.", 10
+msg_no_class:   db "[FAIL] gpu_init: compute class not supported by this build: it is built for Blackwell QMD v05 and RM rejected 0xCDC0 (GB10) and 0xCEC0 (GB20x). For SM86/SM89 build without TARGET=nvidia-gb20x.", 10
 %else
 msg_no_class:   db "[FAIL] gpu_init: compute class not supported by this build: it is built for SM86/SM89 and RM rejected 0xC9C0 and 0xC7C0. For GB20x (RTX 50xx, SM120) build asm-llm-gpu or q4k/test_q4k_bench with make TARGET=nvidia-gb20x; other binaries are not ported.", 10
 %endif
@@ -109,6 +109,9 @@ section .bss
 alignb 64
 global g_gpu
 g_gpu:          resb GPU_CTX_SIZE
+; RM status from the rejected 0xCDC0 alloc. 0 when that class was accepted.
+global cdc0_rm_status
+cdc0_rm_status: resd 1
 
 ; Static ioctl scratch buffers (zero stack bloat!)
 alignb 64
@@ -479,7 +482,16 @@ gpu_alloc:
     mov     r8d, [rbx + GPU_HROOT]
     call    rm_alloc
     test    eax, eax
-    jz      .fail
+    jnz     .have_hmem
+    ; GB10 (DGX Spark) has no discrete framebuffer. RM rejects NV01_MEMORY_LOCAL_USER
+    ; with NV_ERR_NOT_SUPPORTED. The same object in sysmem is the unified-memory path.
+    test    r13d, GPU_ALLOC_SYSMEM
+    jnz     .fail
+    cmp     dword [rbx + GPU_LAST_ERR], NV_ERR_NOT_SUPPORTED
+    jne     .fail
+    or      r13d, GPU_ALLOC_SYSMEM
+    jmp     .setup_sysmem
+.have_hmem:
     mov     ebp, eax                    ; ebp = hMemory
 
     ; Optional CPU mapping at exact same VA (MAP_FIXED)!
@@ -1479,8 +1491,27 @@ gpu_init:
     mov     [rbx + GPU_HCH_COMP], eax
 
 %ifdef SASS_SM120
-    ; Attach compute class: an SM120 build's kernels only run on BLACKWELL_COMPUTE_B
-    ; (0xCEC0, GB20x), which takes QMD v05_00. RM only lists the class native to the chip.
+    ; Blackwell QMD v05. Try 0xCDC0 (GB10 / SM121), then 0xCEC0 (GB20x / SM120).
+    ; This GX10 (driver 580.95.05) returns NV_ERR_NOT_SUPPORTED (0x56) for 0xCDC0.
+    ; cdc0_rm_status keeps that code; the CEC0 alloc overwrites GPU_LAST_ERR.
+    ; The SM120 SASS bytes are what then run. The hello kernel checks that.
+    mov     edi, [rbx + GPU_HCH_COMP]
+    mov     esi, BLACKWELL_COMPUTE_A
+    xor     edx, edx
+    xor     ecx, ecx
+    mov     r8d, [rbx + GPU_HROOT]
+    call    rm_alloc
+    test    eax, eax
+    jnz     .cdc0_ok
+    mov     eax, [rbx + GPU_LAST_ERR]
+    mov     [cdc0_rm_status], eax
+    jmp     .try_gb20_comp
+.cdc0_ok:
+    mov     dword [cdc0_rm_status], 0
+    mov     dword [rbx + GPU_COMPUTE_CLASS], BLACKWELL_COMPUTE_A
+    mov     dword [rbx + GPU_SASS_VERSION], QMD_SASS_SM120
+    jmp     .comp_ok
+.try_gb20_comp:
     mov     edi, [rbx + GPU_HCH_COMP]
     mov     esi, BLACKWELL_COMPUTE_B
     xor     edx, edx

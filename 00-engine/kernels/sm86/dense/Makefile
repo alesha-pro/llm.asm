@@ -3,6 +3,7 @@
 
 NASM      := nasm
 LD        := ld
+BOX64     ?=
 SHARED    := ../../../../shared
 BUILD     := build
 NASMFLAGS := -Werror -f elf64 -I. -I../../../runtime/http-server -I$(SHARED)
@@ -147,7 +148,7 @@ verify-sse2:
 test-hello: $(BUILD)/nvrm.o | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $(BUILD)/test_hello.o test_hello.asm
 	$(LD) $(LDFLAGS) -o $(BUILD)/test_hello $(BUILD)/nvrm.o $(BUILD)/test_hello.o
-	$(BUILD)/test_hello
+	$(BOX64) $(BUILD)/test_hello
 
 # SM120 decode fusions against the unfused path on synthetic data (RTX 50xx), a few seconds:
 #   make test-fusion SASS_DEFINES=-DSASS_SM120 [GPU=0]

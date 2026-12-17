@@ -104,6 +104,9 @@ msg_banner:     db "=== llm.asm: Pure x86-64 NASM + Hand-Assembled AMD RDNA3 (gf
 %elifdef RDNA2
 msg_banner:     db "=== llm.asm: Pure x86-64 NASM + Hand-Assembled AMD RDNA2 (gfx1032) ===", 10
                 db "    Zero ROCm | Zero libc | Zero LLVM at build time | Direct amdkfd AQL queue", 10, 0
+%elifdef SASS_SM120
+msg_banner:     db "=== llm.asm Phase 07: Pure x86-64 NASM + Hand-Assembled Blackwell SM120 SASS ===", 10
+                db "    Zero libcuda.so | Zero libc | Zero nvcc/ptxas | Direct NVRM+GPFIFO+QMD v05", 10, 0
 %else
 msg_banner:     db "=== llm.asm Phase 07: Pure x86-64 NASM + Hand-Assembled Ampere SM86 SASS ===", 10
                 db "    Zero libcuda.so | Zero libc | Zero nvcc/ptxas | Direct NVRM+GPFIFO+QMDv03_00", 10, 0
@@ -130,6 +133,8 @@ msg_stats1:     db 10, "--- Perf (RDNA4 gfx1201, hand-assembled, 0 ROCm) ---", 1
 msg_stats1:     db 10, "--- Perf (RDNA3 gfx1100, hand-assembled, 0 ROCm) ---", 10, "Prefill: ", 0
 %elifdef RDNA2
 msg_stats1:     db 10, "--- Perf (RDNA2 gfx1032, hand-assembled, 0 ROCm) ---", 10, "Prefill: ", 0
+%elifdef SASS_SM120
+msg_stats1:     db 10, "--- Perf (Blackwell SM120 SASS, 0 libcuda) ---", 10, "Prefill: ", 0
 %else
 msg_stats1:     db 10, "--- Perf (RTX 3090, pure SM86 SASS, 0 libcuda) ---", 10, "Prefill: ", 0
 %endif
