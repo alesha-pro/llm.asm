@@ -32,11 +32,20 @@
 ; ============================================================================
 
 ; Safe helper: print label rdi + hex qword rsi (never clobbered by say/puts).
+;
+; It cannot tail-call hex: hex leaves eax holding the last digit it emitted, and
+; gpu_probe prints a stage result and then tests it, so a tail call turned a
+; failure return of 0 into ASCII '0' and the stage read as success. That is how a
+; transient bring-up failure could set rd_bringup_done and disable every retry.
+; Save the caller's rax and hand it back.
 rd_field_reg:
+    push rax
     push rsi
     call puts
     pop rax
-    jmp hex
+    call hex
+    pop rax
+    ret
 
 %macro rd_show32 2
     mov esi,%2
