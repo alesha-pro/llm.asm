@@ -251,10 +251,14 @@ driver_fill_launch:
     mov rbx,rdi
 
     ; Zero the slot, then fill it.  reserved0 / reserved2 must be 0.
+    ; REP STOSQ counts in ecx, which is where cbuf0_va arrived, so save it
+    ; across the loop; storing rcx afterwards wrote a null kernarg_address.
+    push rcx
     xor eax,eax
     mov ecx,AQL_PACKET_BYTES / 8
     mov rdi,rbx
     rep stosq
+    pop rcx                                 ; cbuf0_va, intact again
 
     mov word [rbx + AQL_OFF_WG_X],32        ; Wave32
     mov word [rbx + AQL_OFF_WG_Y],1

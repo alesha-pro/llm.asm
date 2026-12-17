@@ -123,7 +123,10 @@ rd_mqd_build:
     mov r12,rdi                             ; mqd_gpu_va
     mov r13,rsi                             ; ring_gpu_va
     mov r14,rdx                             ; wb_gpu_va
-    ; rcx = eop_gpu_va, used at the end
+    ; rcx = eop_gpu_va, used at the end. REP STOSD below counts in ecx, so it
+    ; has to be saved: without this the EOP base came out of a zeroed rcx and
+    ; the HQD got a null EOP buffer.
+    push rcx
 
     ; Zero the whole image first: the HQD block write covers dwords 128..183
     ; and every gap in that span has to be 0, not stale memory.
@@ -205,6 +208,7 @@ rd_mqd_build:
     mov dword [rd_mqd_img + MQD_DW_WPTR_POLL_HI*4],eax
 
     ; --- EOP buffer, in 256-byte units ------------------------------------
+    pop rcx                                 ; eop_gpu_va, intact again
     mov rax,rcx
     shr rax,8
     mov dword [rd_mqd_img + MQD_DW_EOP_BASE_LO*4],eax
