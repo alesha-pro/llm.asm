@@ -1358,7 +1358,10 @@ handle_xfer:                            ; rbx = controller, event in S_ETRB
     jnz     .nobuf
     mov     r15, [rax]                  ; read before a recovery can queue anything
 .nobuf:
-    cmp     ecx, 1
+    lea     eax, [rcx - 26]             ; Stopped, - Length Invalid, - Short Packet: the answer to
+    cmp     eax, 2                      ; our own Stop Endpoint, here only if it came after the
+    jbe     .out                        ; command timed out. Recovering again would drop what has
+    cmp     ecx, 1                      ; been queued since
     je      .okc
     cmp     ecx, 13
     je      .okc
