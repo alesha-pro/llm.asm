@@ -142,7 +142,11 @@ gpu_probe:
     rd_show64 k_rd_bar_dbl_len,[rd_doorbell_len]
     call nl
 
-    test qword [rd_mmio],rd_mmio
+    ; Bail out if BAR5 came back empty - nothing below can reach the GPU without
+    ; the MMIO window. The test is on the *value* in rd_mmio, not on the address of
+    ; the variable, which is never zero and would make this dead.
+    mov rax,[rd_mmio]
+    test rax,rax
     jz .done
 
     ; Seed the ip_base table with the documented fallbacks, then let the IP
@@ -176,8 +180,12 @@ gpu_probe:
     mov edx,R_MMMC_VM_FB_LOCATION_BASE_P
     call rd_reg_read
     and eax,GMC_FB_LOCATION_BASE_MASK
-    shl eax,GPU_FB_UNIT_SHIFT         ; FB_LOCATION_BASE is in 16 MiB units
+    ; FB_LOCATION_BASE is in 16 MiB units, so the shift needs the full 64-bit
+    ; register: a 24-bit field shifted left by 24 reaches bit 47, and `shl eax,24`
+    ; would drop everything above bit 31 (0x8000 would become 0, not 0x80_0000_0000).
+    ; The FB_OFFSET read below already does it this way.
     mov rcx,rax
+    shl rcx,GPU_FB_UNIT_SHIFT
     mov [rd_vram_start],rcx
     ; vram_end = vram_start + mc_vram_size - 1  (amdgpu_gmc_vram_location)
     mov rdx,[rd_vram_size]

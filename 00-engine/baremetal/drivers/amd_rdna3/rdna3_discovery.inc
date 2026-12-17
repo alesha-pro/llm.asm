@@ -36,12 +36,17 @@
 ; ----------------------------------------------------------------------------
 rd_discovery_load:
     push rbx
+    push rbp
     push r12
     push r13
     push r14
     push r15
 
     ; --- wait for IFWI, the same 2 s bound amdgpu uses ---------------------
+    ; amdgpu_discovery_get_tmr_info() polls MP0_SMN_C2PMSG_33 bit 31 2000 times
+    ; with a 1 ms sleep between tries (amdgpu_discovery.c:313-324). Without the
+    ; sleep this loop burns through all 2000 reads in microseconds and gives up
+    ; long before the firmware has had a chance to set the bit.
     xor ebx,ebx
 .ifwi:
     cmp ebx,2000
@@ -49,6 +54,8 @@ rd_discovery_load:
     BLOAD R_EARLY_MP0_SMN_C2PMSG_33_BYTE
     test eax,0x80000000
     jnz .tmr
+    mov edi,1
+    call rd_delay_ms
     inc ebx
     jmp .ifwi
 
@@ -108,6 +115,17 @@ rd_discovery_load:
     cmp eax,DISCOVERY_BINARY_SIGNATURE
     jne .fail
 
+    ; Every offset below comes out of the table itself, so it is untrusted until
+    ; it has been checked. r10 is one past the last byte that was actually read
+    ; into rd_disc_buf, and each structure is bounded before it is read: the parse
+    ; fails rather than walking off the end of the buffer. rd_disc_size is already
+    ; clamped to DISCOVERY_TMR_SIZE above, which is exactly sizeof rd_disc_buf.
+    ; amdgpu gets the same protection by parsing through a mapped pointer into
+    ; VRAM it owns; here the table is a copy in a fixed buffer, so the check has
+    ; to be explicit.
+    lea r10,[rd_disc_buf]
+    add r10,[rd_disc_size]
+
     ; --- table_info[IP_DISCOVERY]: v0/v1 header or v2 header --------------
     movzx eax,word [rd_disc_buf+BH_VERSION_MAJOR]
     mov ebx,BH_TABLE_LIST
@@ -117,14 +135,31 @@ rd_discovery_load:
     mov ebx,BH2_TABLE_LIST
 .have_list:
     ; IP_DISCOVERY is table 0, so its table_info sits at the start of the list.
-    movzx rbx,word [rd_disc_buf+rbx+TI_OFFSET]
+    lea r11,[rd_disc_buf+rbx+TI_OFFSET+2]
+    cmp r11,r10
+    ja .fail
+    movzx ebx,word [rd_disc_buf+rbx+TI_OFFSET]
 
     ; --- ip_discovery_header -----------------------------------------------
-    mov eax,[rd_disc_buf+rbx+IDH_SIGNATURE]
+    ; Cover the whole header this parse reads: through base_addr_64_bit, which is
+    ; past die_info[16] (0x0E + 16*4 = 0x4E), so one check bounds every field.
+    lea r11,[rd_disc_buf+rbx+IDH_BASE_ADDR_64_BIT+1]
+    cmp r11,r10
+    ja .fail
+
+    ; rbp holds the ip_discovery_header for the rest of the parse. die_info[]
+    ; offsets are relative to it, and rbx is about to be reused as the per-die IP
+    ; index, so the header base cannot live in rbx. It was read from rbx before
+    ; that, which meant every die after the first indexed die_info[] from the wrong
+    ; base - on a multi-die part that reads the IP entries of a table that is not
+    ; there.
+    lea rbp,[rd_disc_buf+rbx]
+
+    mov eax,[rbp+IDH_SIGNATURE]
     cmp eax,DISCOVERY_TABLE_SIGNATURE
     jne .fail
-    movzx r12d,word [rd_disc_buf+rbx+IDH_VERSION]
-    movzx r13d,word [rd_disc_buf+rbx+IDH_NUM_DIES]
+    movzx r12d,word [rbp+IDH_VERSION]
+    movzx r13d,word [rbp+IDH_NUM_DIES]
     test r13d,r13d
     jz .fail
     cmp r13d,16
@@ -136,20 +171,43 @@ rd_discovery_load:
     xor r14d,r14d
     cmp r12d,4
     jb .no64
-    movzx r14d,byte [rd_disc_buf+rbx+IDH_BASE_ADDR_64_BIT]
+    movzx r14d,byte [rbp+IDH_BASE_ADDR_64_BIT]
     and r14d,1
 .no64:
     xor r15d,r15d                   ; die index
 .die:
     cmp r15d,r13d
     jae .done
-    movzx ecx,word [rd_disc_buf+rbx+IDH_DIE_INFO+r15*4] ; die_info[i].die_offset
-    movzx edx,word [rd_disc_buf+rcx+2]                  ; die_header.num_ips
-    lea r12,[rd_disc_buf+rcx+DIE_HEADER_SIZE]           ; first ip entry
+    ; die_info[] is part of the ip_discovery_header, so it is indexed from rbp.
+    ; The die_offset it holds is the other way round: amdgpu_discovery_reg_base_init
+    ; uses it as `discovery_bin + die_offset`, an offset from the start of the
+    ; binary, so the die_header and the IP entries are indexed from rd_disc_buf.
+    ; Mixing those two up walks the IP entries of a table that is not there.
+    ;
+    ; rbx cannot hold the header base across the loop because it is reused as the
+    ; per-die IP index, which is why the header moved into rbp: without it, die 1
+    ; onwards would read die_info[] from `header_offset + ip_index` instead of from
+    ; the header.
+    ;
+    ; die_offset is table data, so the die_header is bounded before it is read.
+    movzx ecx,word [rbp+IDH_DIE_INFO+r15*4]         ; die_info[i].die_offset
+    lea r11,[rd_disc_buf+rcx+DIE_HEADER_SIZE]
+    cmp r11,r10
+    ja .fail
+    movzx edx,word [rd_disc_buf+rcx+2]              ; die_header.num_ips
+    ; amdgpu rejects a die whose die_id does not match its index.
+    movzx eax,word [rd_disc_buf+rcx]
+    cmp eax,r15d
+    jne .fail
+    lea r12,[rd_disc_buf+rcx+DIE_HEADER_SIZE]       ; first ip entry
     xor ebx,ebx                       ; ip index
 .ip:
     cmp ebx,edx
     jae .next_die
+    ; Bound the ip_header before reading hw_id / num_base_address.
+    lea r11,[r12+IPH_HEADER_SIZE]
+    cmp r11,r10
+    ja .fail
     movzx eax,word [r12+IPH_HW_ID]
     movzx r8d,byte [r12+IPH_NUM_BASE_ADDR]
     cmp eax,HWID_GC
@@ -168,6 +226,22 @@ rd_discovery_load:
 .slot_nbif:
     mov r9d,IP_NBIO
 .base:
+    ; Bound this entry's own base-address array before reading any of it, using the
+    ; same stride the .next_ip advance uses: 8 + 4*n for 32-bit bases, 8 + 8*n for
+    ; 64-bit ones. Bounding the entry rather than a fixed 8 slots keeps this exactly
+    ; as strict as amdgpu, which reads only num_base_address entries.
+    movzx eax,byte [r12+IPH_NUM_BASE_ADDR]
+    cmp r14d,0
+    jz .entry32
+    shl eax,3
+    jmp .entry_go
+.entry32:
+    shl eax,2
+.entry_go:
+    add eax,IPH_HEADER_SIZE
+    lea r11,[r12+rax]
+    cmp r11,r10
+    ja .fail
     xor ecx,ecx                       ; BASE_IDX
 .base_loop:
     cmp ecx,r8d
@@ -219,5 +293,6 @@ rd_discovery_load:
     pop r14
     pop r13
     pop r12
+    pop rbp
     pop rbx
     ret

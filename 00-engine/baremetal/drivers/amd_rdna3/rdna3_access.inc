@@ -47,7 +47,12 @@ rd_byte_read:
     cmp rdi,[rd_mmio_len]
     jb .rd_direct
     mov [rax+RSMU_PCIE_INDEX_BYTE],edi
-    mov eax,[rax+RSMU_PCIE_INDEX_BYTE]      ; readl(index) before reading data
+    ; Read the index back before the data register, as amdgpu does. That read has
+    ; to land in rax, which is holding the BAR5 base, so reload the base for the
+    ; data read instead of adding another clobber - rdx is live in rd_mm_vram_read,
+    ; which reaches here through BLOAD.
+    mov eax,[rax+RSMU_PCIE_INDEX_BYTE]
+    mov rax,[rd_mmio]
     mov eax,[rax+RSMU_PCIE_DATA_BYTE]
     ret
 .rd_direct:
@@ -158,6 +163,30 @@ rd_reg_rmw:
     mov r9d,%3
     call rd_reg_rmw
 %endmacro
+; ----------------------------------------------------------------------------
+; rd_delay_ms(edi = milliseconds)
+;
+; The base has no shared delay helper - every driver package carries its own
+; (pol_delay_ms, e1000_delay_ms, stall_ms, xk_mdelay) - so this is the RDNA3
+; one. It uses net_now_ms, which is pure RDTSC and needs no I/O port, so it
+; works whether or not an ACPI PM timer was found.
+; ----------------------------------------------------------------------------
+rd_delay_ms:
+    push rbx
+    push r12
+    mov r12d,edi
+    call net_now_ms
+    mov rbx,rax
+.w:
+    pause
+    call net_now_ms
+    sub rax,rbx
+    cmp rax,r12
+    jbe .w
+    pop r12
+    pop rbx
+    ret
+
 ; BLOAD/BSTORE for the early registers amdgpu reads as raw BAR5 dword offsets.
 %macro BLOAD 1
     mov edi,%1
@@ -217,9 +246,12 @@ rd_vram_read:
     cmova rax,r15
     sub rax,rbx
     jbe .mm_tail
-    mov rdi,[rd_vram]
-    add rdi,rbx
-    mov rsi,r12
+    ; rep movsq and rep movsb copy rsi -> rdi, so the aperture is the *source*
+    ; here and the caller's buffer the destination. rd_vram_write below is the
+    ; same shape with the two reversed, which is the only difference between them.
+    mov rsi,[rd_vram]
+    add rsi,rbx
+    mov rdi,r12
     mov rcx,rax
     shr rcx,3
     jz .rd_bytes

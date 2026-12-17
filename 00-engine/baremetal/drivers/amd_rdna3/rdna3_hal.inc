@@ -148,6 +148,17 @@ driver_submit_compute:
     je .fail
     cmp esi,AQL_PACKET_DWORDS
     jb .fail
+    ; Validate the ring and the writeback before anything is published. Checking
+    ; rd_wb_cpu only after the copy would leave the packet in the slot and
+    ; rd_wptr_dwords advanced with no writeback and no doorbell, so the CP and the
+    ; driver would disagree about the ring from here on and the next submit would
+    ; skip a slot.
+    mov rax,[rd_ring_cpu]
+    test rax,rax
+    jz .fail
+    mov rax,[rd_wb_cpu]
+    test rax,rax
+    jz .fail
     push rbx
     push r12
     push r13
@@ -173,9 +184,7 @@ driver_submit_compute:
 
     inc rbx
     mov [rd_wptr_dwords],rbx
-    mov r13,[rd_wb_cpu]
-    test r13,r13
-    jz .fail_pop
+    mov r13,[rd_wb_cpu]                     ; validated non-null above
     mov [r13+QUEUE_WB_WPTR],rbx
     mfence
 
@@ -183,9 +192,6 @@ driver_submit_compute:
     lea rsi,[rbx-1]
     call rd_doorbell_write
     mov eax,1
-    jmp .out
-.fail_pop:
-    xor eax,eax
 .out:
     pop r13
     pop r12
