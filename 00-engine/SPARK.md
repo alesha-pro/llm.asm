@@ -90,6 +90,22 @@ Default paths in `spark-test-env.sh`:
 
 Override with env vars. Do not stop unrelated GPU services (e.g. Ollama) from automation without operator consent.
 
+`Qwen3.5-0.8B-Q4_K_M` is not a default path. On this GX10 it was an unsloth GGUF, checked separately from the pinned Q8_0 parity IDs.
+
+## Measured on one GX10 (2026-12-17)
+
+Host: aarch64, `nvidia-smi` reports NVIDIA GB10, compute capability 12.1. `rm_alloc(0xCDC0)` failed and the engine ran on `0xCEC0`. GPU exclusive. One `--bench` sample per model, `--kv-fp16`. The 5090 column is the published median in [PORTING_SM120.md](PORTING_SM120.md), not a run on this machine.
+
+| Model | GX10 pp512 | 5090 pp512 | GX10 tg128 | 5090 tg128 |
+|---|---:|---:|---:|---:|
+| `Qwen3.5-0.8B-Q8_0` | 6,057 | 107,869 | 119.7 | 1,294.7 |
+| `Qwen3.5-0.8B-Q4_K_M` | 2,956 | 76,744 | 133.7 | 1,193.8 |
+| `Qwen3.5-35B-A3B-Q4_K_M` | 1,064 | 20,357 | 31.7 | 488.4 |
+
+Also on that Q4_K_M file: greedy stability 0/60, long-prefill cosine 0.99999 with the same top-5, chat including the 8192-token needle passed. `test_sampling.py` stopped because seeds 42 and 43 at temp 0.7 both matched greedy for 20 tokens. At the step where Q8_0's seeds split, the Q4_K gap between token 4874 and 803 is 1.86 logits (p(best) about 0.93 at temp 0.7) against 0.98 on Q8_0 (p(best) about 0.80). Temp 1.5 does move the Q4_K sample.
+
+Not run here: `scripts/spark-test.sh cpu`, dense Qwen3, the UEFI path, llama.cpp on this GPU, and any 3090 measurement of these Qwen3.5 files.
+
 ## Branch checklist
 
 - [ ] `scripts/spark-test.sh cpu` green
