@@ -1,0 +1,84 @@
+#!/bin/sh
+# test_trace.sh - asm-llm-ops against the engines, launch by launch, without
+# a GPU (tools/trace: the tracing NVRM, synthetic GGUFs, cmp.py):
+#  1. Qwen3-4B Q4_K_M, asm-llm-ops vs asm-llm-gpu --kv-fp16: a short prompt
+#     (one chunk) and a long one (two chunks), 8 tokens each; --bench-pp 513
+#     --bench-tg 4 (a one-token last chunk). cmp.py: no difference.
+#  2. Runs the op runtime does not take go to the file's engine, and the
+#     traces are that engine's own, byte for byte: Qwen3-0.6B Q8_0 (no
+#     program serves it: asm-llm-gpu); Qwen3-4B without --kv-fp16
+#     (asm-llm-gpu, FP32 KV); Qwen3.5-0.8B without --kv-fp16 and with --temp 0
+#     (an option asm-llm-ops does not take: still qwen35, by the file's
+#     architecture).
+# make -C 00-engine/runtime/ops test-trace (needs python3).
+set -eu
+ops=$(cd "$(dirname "$0")/.." && pwd)
+e=$(cd "$ops/../.." && pwd)
+tr=$e/tools/trace
+dense=$e/kernels/sm86/dense/build/asm-llm-gpu-trace
+q35=$e/kernels/sm86/qwen35-moe/build/qwen35-trace
+me=$ops/build/asm-llm-ops-trace
+export LLM_OPS_DENSE="$dense" LLM_OPS_HYBRID="$q35"    # (the fallbacks: the traced engines)
+make -s -C "$e/kernels/sm86/dense" build/asm-llm-gpu-trace
+make -s -C "$e/kernels/sm86/qwen35-moe" build/qwen35-trace
+mkdir -p "$tr/build"
+for m in qwen3-4b qwen3-0.6b qwen35-0.8b; do
+	[ -f "$tr/build/$m.gguf" ] || (cd "$tr" && python3 -B synth_gguf.py $m build/$m.gguf)
+done
+out=$ops/build/trace
+rm -rf "$out"
+mkdir -p "$out"
+short="Explain x86 assembly language in one sentence."
+long=""
+for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14; do long="$long$short"; done
+rc=0
+# run NAME BINARY ARGS...: in out/NAME, which keeps the binary (cmp.py reads
+# its symbols), trace.bin and out.txt
+run() {
+	d=$out/$1; b=$2; shift 2
+	mkdir -p "$d"; cp "$b" "$d/engine"
+	(cd "$d" && ./engine "$@" > out.txt 2>&1) || { tail -5 "$d/out.txt"; echo "test_trace: $d failed"; rc=1; }
+}
+same() {
+	python3 -B "$tr/cmp.py" "$out/$1/engine" "$out/$1/trace.bin" "$out/$2/engine" "$out/$2/trace.bin" > "$out/$2.cmp" 2>&1 \
+		&& echo "$2: $(head -1 "$out/$2.cmp"), $(tail -1 "$out/$2.cmp")" \
+		|| { head -20 "$out/$2.cmp"; echo "test_trace: $2 differs from $1"; rc=1; }
+}
+m4=$tr/build/qwen3-4b.gguf
+run dense-short "$dense" -m "$m4" --gpu 0 --kv-fp16 --raw --tokens -n 8 -p "$short"
+run ops-short "$me" -m "$m4" --gpu 0 --kv-fp16 --raw --tokens -n 8 -p "$short"
+same dense-short ops-short
+run dense-long "$dense" -m "$m4" --gpu 0 --kv-fp16 --raw --tokens -n 8 -p "$long"
+run ops-long "$me" -m "$m4" --gpu 0 --kv-fp16 --raw --tokens -n 8 -p "$long"
+same dense-long ops-long
+run dense-tail "$dense" -m "$m4" --gpu 0 --kv-fp16 --bench-pp 513 --bench-tg 4
+run ops-tail "$me" -m "$m4" --gpu 0 --kv-fp16 --bench-pp 513 --bench-tg 4
+same dense-tail ops-tail
+# 2. the fallbacks
+m06=$tr/build/qwen3-0.6b.gguf
+m35=$tr/build/qwen35-0.8b.gguf
+run dense-06 "$dense" -m "$m06" --gpu 0 --kv-fp16 --raw --tokens -n 8 -p "$short"
+run ops-06 "$me" -m "$m06" --gpu 0 --kv-fp16 --raw --tokens -n 8 -p "$short"
+run dense-fp32 "$dense" -m "$m4" --gpu 0 --raw --tokens -n 8 -p "$short"
+run ops-fp32 "$me" -m "$m4" --gpu 0 --raw --tokens -n 8 -p "$short"
+run q35 "$q35" -m "$m35" --gpu 0 --raw -n 8 -p "$short"
+run ops-q35 "$me" -m "$m35" --gpu 0 --raw -n 8 -p "$short"
+run q35-temp "$q35" -m "$m35" --gpu 0 --temp 0 --raw -n 8 -p "$short"
+run ops-q35-temp "$me" -m "$m35" --gpu 0 --kv-fp16 --temp 0 --raw -n 8 -p "$short"
+nf="no graph program serves this file"
+kv="the op runtime keeps the KV cache in FP16 (--kv-fp16)"
+opt="an option the op runtime does not take"
+while IFS='|' read -r a b why; do
+	if grep -qF "asm-llm-ops: $why; running " "$out/$b/out.txt" && cmp -s "$out/$a/trace.bin" "$out/$b/trace.bin"; then
+		echo "$b: ran its engine ($why), the same trace ($(wc -c < "$out/$b/trace.bin" | tr -d ' ') bytes)"
+	else
+		head -3 "$out/$b/out.txt"; echo "test_trace: $b is not $a's run"; rc=1
+	fi
+done <<EOT
+dense-06|ops-06|$nf
+dense-fp32|ops-fp32|$kv
+q35|ops-q35|$kv
+q35-temp|ops-q35-temp|$opt
+EOT
+[ "$rc" = 0 ] && echo "test_trace: asm-llm-ops traces as asm-llm-gpu --kv-fp16; the others ran their engines"
+exit $rc
