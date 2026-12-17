@@ -2069,7 +2069,7 @@ KERNEL k_gemv_f32_4w
     S_PRMT_I R34, R34, 0x0040, R35, CTRL_ALU(6)
     S_PRMT_I R32, R32, 0x5410, R34, CTRL_ALU(6)
     S_STG_E R40, %2, R32, CTRL_RD(5, 1)
-    S_STG_E_64 R42, ((%2)/4), R28, CTRL_RD(5, 1), PRED_P1
+    S_STG_E_64 R42, ((%2)/4), R28, CTRL_RD(5, 2), PRED_P1
     S_NOP CTRL_WAIT(32, 1)
 %endmacro
 
@@ -3147,7 +3147,7 @@ KERNEL %1
     KV_LOAD4            R20, R4, 512, CTRL_WR_RD_WAIT(1, 0, 0, 1), %3
 %endif
     ; Prefetch V[t] right away on bar 2 (overlapped with K dot + softmax!)
-    KV_LOAD4            R24, R6, 0, CTRL_WR_RD_WAIT(2, 0, 0, 1), %3
+    KV_LOAD4            R24, R6, 0, CTRL_WR_RD_WAIT(2, 0, 0, 1+(%2 != 256)), %3
 %if %2 == 256
     KV_LOAD4            R28, R6, 512, CTRL_WR_RD_WAIT(2, 0, 0, 2), %3
 %endif
@@ -3235,7 +3235,7 @@ KERNEL %1
     S_IMAD_WIDE_U32_I R4, R8, 1056, R4, CTRL_ALU(6)
     S_ISETP_U32_I CMP_EQ, P0, R0, 0, CTRL_YLD(13)
     S_STG_E R4, 1024, R12, CTRL_RD(0, 1), PRED_P0
-    S_STG_E R4, 1028, R13, CTRL_RD(0, 1), PRED_P0
+    S_STG_E R4, 1028, R13, CTRL_RD(0, 2), PRED_P0
     S_IMAD_WIDE_U32_I R4, R0, 16, R4, CTRL_WAIT(1, 6)
     S_STG_E_128 R4, 0, R40, CTRL_ALU(1)
     S_STG_E_128 R4, 512, R44, CTRL_ALU(4)
