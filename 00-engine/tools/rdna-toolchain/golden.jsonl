@@ -1,0 +1,195 @@
+{"canon": "buffer_load_b128 v[0:3], off, s[4:7], s2", "nbytes": 8, "text": "buffer_load_b128 v[0:3], off, s[4:7], s2", "word": "02010000e05c0000"}
+{"canon": "buffer_load_b32 v0, off, s[4:7], s2", "nbytes": 8, "text": "buffer_load_b32 v0, off, s[4:7], s2", "word": "02010000e0500000"}
+{"canon": "buffer_load_b32 v0, off, s[4:7], s2 offset:8 slc", "nbytes": 8, "text": "buffer_load_b32 v0, off, s[4:7], s2 offset:8 slc", "word": "02010000e0501008"}
+{"canon": "buffer_load_b64 v[0:1], off, s[4:7], s2", "nbytes": 8, "text": "buffer_load_b64 v[0:1], off, s[4:7], s2", "word": "02010000e0540000"}
+{"canon": "buffer_load_sbyte v0, off, s[4:7], s2", "nbytes": 8, "text": "buffer_load_i8 v0, off, s[4:7], s2", "word": "02010000e0440000"}
+{"canon": "buffer_load_sshort v0, off, s[4:7], s2", "nbytes": 8, "text": "buffer_load_i16 v0, off, s[4:7], s2", "word": "02010000e04c0000"}
+{"canon": "buffer_load_ubyte v0, off, s[4:7], s2", "nbytes": 8, "text": "buffer_load_u8 v0, off, s[4:7], s2", "word": "02010000e0400000"}
+{"canon": "buffer_load_ushort v0, off, s[4:7], s2", "nbytes": 8, "text": "buffer_load_u16 v0, off, s[4:7], s2", "word": "02010000e0480000"}
+{"canon": "buffer_store_b16 v1, off, s[4:7], s2", "nbytes": 8, "text": "buffer_store_b16 v1, off, s[4:7], s2", "word": "02010100e0640000"}
+{"canon": "buffer_store_b32 v1, off, s[4:7], s2", "nbytes": 8, "text": "buffer_store_b32 v1, off, s[4:7], s2", "word": "02010100e0680000"}
+{"canon": "buffer_store_b8 v1, off, s[4:7], s2", "nbytes": 8, "text": "buffer_store_b8 v1, off, s[4:7], s2", "word": "02010100e0600000"}
+{"canon": "ds_load_b128 v[0:3], v1", "nbytes": 8, "text": "ds_load_b128 v[0:3], v1", "word": "00000001dbfc0000"}
+{"canon": "ds_load_b32 v0, v1", "nbytes": 8, "text": "ds_load_b32 v0, v1", "word": "00000001d8d80000"}
+{"canon": "ds_load_b32 v0, v1 offset:8", "nbytes": 8, "text": "ds_load_b32 v0, v1 offset:8", "word": "00000001d8d80008"}
+{"canon": "ds_load_b64 v[0:1], v1", "nbytes": 8, "text": "ds_load_b64 v[0:1], v1", "word": "00000001d9d80000"}
+{"canon": "ds_store_b16 v1, v2", "nbytes": 8, "text": "ds_store_b16 v1, v2", "word": "00000201d87c0000"}
+{"canon": "ds_store_b32 v1, v2", "nbytes": 8, "text": "ds_store_b32 v1, v2", "word": "00000201d8340000"}
+{"canon": "ds_store_b8 v1, v2", "nbytes": 8, "text": "ds_store_b8 v1, v2", "word": "00000201d8780000"}
+{"canon": "global_load_b128 v[0:3], v1, s[2:3]", "nbytes": 8, "text": "global_load_b128 v[0:3], v1, s[2:3]", "word": "00020001dc5e0000"}
+{"canon": "global_load_b32 v0, v1, s[2:3]", "nbytes": 8, "text": "global_load_b32 v0, v1, s[2:3]", "word": "00020001dc520000"}
+{"canon": "global_load_b32 v0, v1, s[2:3] offset:8 slc", "nbytes": 8, "text": "global_load_b32 v0, v1, s[2:3] offset:8 slc", "word": "00020001dc528008"}
+{"canon": "global_load_b64 v[0:1], v1, s[2:3]", "nbytes": 8, "text": "global_load_b64 v[0:1], v1, s[2:3]", "word": "00020001dc560000"}
+{"canon": "global_load_sbyte v0, v1, s[2:3]", "nbytes": 8, "text": "global_load_i8 v0, v1, s[2:3]", "word": "00020001dc460000"}
+{"canon": "global_load_sshort v0, v1, s[2:3]", "nbytes": 8, "text": "global_load_i16 v0, v1, s[2:3]", "word": "00020001dc4e0000"}
+{"canon": "global_load_ubyte v0, v1, s[2:3]", "nbytes": 8, "text": "global_load_u8 v0, v1, s[2:3]", "word": "00020001dc420000"}
+{"canon": "global_load_ushort v0, v1, s[2:3]", "nbytes": 8, "text": "global_load_u16 v0, v1, s[2:3]", "word": "00020001dc4a0000"}
+{"canon": "global_store_b16 v1, v2, s[4:5]", "nbytes": 8, "text": "global_store_b16 v1, v2, s[4:5]", "word": "00040201dc660000"}
+{"canon": "global_store_b32 v1, v2, s[4:5]", "nbytes": 8, "text": "global_store_b32 v1, v2, s[4:5]", "word": "00040201dc6a0000"}
+{"canon": "global_store_b8 v1, v2, s[4:5]", "nbytes": 8, "text": "global_store_b8 v1, v2, s[4:5]", "word": "00040201dc620000"}
+{"canon": "s_abs_i32 s0, s1", "nbytes": 4, "text": "s_abs_i32 s0, s1", "word": "00000000be801501"}
+{"canon": "s_add_i32 s0, s1, s2", "nbytes": 4, "text": "s_add_i32 s0, s1, s2", "word": "0000000081000201"}
+{"canon": "s_add_u32 s0, s1, s2", "nbytes": 4, "text": "s_add_u32 s0, s1, s2", "word": "0000000080000201"}
+{"canon": "s_addc_u32 s0, s1, s2", "nbytes": 4, "text": "s_addc_u32 s0, s1, s2", "word": "0000000082000201"}
+{"canon": "s_addk_i32 s0, 0x1234", "nbytes": 4, "text": "s_addk_i32 s0, 0x1234", "word": "00000000b7801234"}
+{"canon": "s_and_b32 s0, s1, s2", "nbytes": 4, "text": "s_and_b32 s0, s1, s2", "word": "000000008b000201"}
+{"canon": "s_and_b64 s[0:1], s[2:3], s[4:5]", "nbytes": 4, "text": "s_and_b64 s[0:1], s[2:3], s[4:5]", "word": "000000008b800402"}
+{"canon": "s_and_saveexec_b32 s0, s1", "nbytes": 4, "text": "s_and_saveexec_b32 s0, s1", "word": "00000000be802001"}
+{"canon": "s_and_saveexec_b64 s[0:1], s[2:3]", "nbytes": 4, "text": "s_and_saveexec_b64 s[0:1], s[2:3]", "word": "00000000be802102"}
+{"canon": "s_andn2_b32 s0, s1, s2", "nbytes": 4, "text": "s_and_not1_b32 s0, s1, s2", "word": "0000000091000201"}
+{"canon": "s_andn2_b64 s[0:1], s[2:3], s[4:5]", "nbytes": 4, "text": "s_and_not1_b64 s[0:1], s[2:3], s[4:5]", "word": "0000000091800402"}
+{"canon": "s_andn2_saveexec_b32 s0, s1", "nbytes": 4, "text": "s_and_not1_saveexec_b32 s0, s1", "word": "00000000be803001"}
+{"canon": "s_andn2_saveexec_b64 s[0:1], s[2:3]", "nbytes": 4, "text": "s_and_not1_saveexec_b64 s[0:1], s[2:3]", "word": "00000000be803102"}
+{"canon": "s_ashr_i32 s0, s1, s2", "nbytes": 4, "text": "s_ashr_i32 s0, s1, s2", "word": "0000000086000201"}
+{"canon": "s_barrier", "nbytes": 4, "text": "s_barrier", "word": "00000000bfbd0000"}
+{"canon": "s_bfe_i32 s0, s1, s2", "nbytes": 4, "text": "s_bfe_i32 s0, s1, s2", "word": "0000000093800201"}
+{"canon": "s_bfe_u32 s0, s1, s2", "nbytes": 4, "text": "s_bfe_u32 s0, s1, s2", "word": "0000000093000201"}
+{"canon": "s_bfm_b32 s0, s1, s2", "nbytes": 4, "text": "s_bfm_b32 s0, s1, s2", "word": "0000000095000201"}
+{"canon": "s_bitcmp0_b32 s1, s2", "nbytes": 4, "text": "s_bitcmp0_b32 s1, s2", "word": "00000000bf0c0201"}
+{"canon": "s_bitcmp1_b32 s1, s2", "nbytes": 4, "text": "s_bitcmp1_b32 s1, s2", "word": "00000000bf0d0201"}
+{"canon": "s_branch 4", "nbytes": 4, "text": "s_branch 4", "word": "00000000bfa00004"}
+{"canon": "s_brev_b32 s0, s1", "nbytes": 4, "text": "s_brev_b32 s0, s1", "word": "00000000be800401"}
+{"canon": "s_cbranch_execnz 4", "nbytes": 4, "text": "s_cbranch_execnz 4", "word": "00000000bfa60004"}
+{"canon": "s_cbranch_execz 4", "nbytes": 4, "text": "s_cbranch_execz 4", "word": "00000000bfa50004"}
+{"canon": "s_cbranch_scc0 4", "nbytes": 4, "text": "s_cbranch_scc0 4", "word": "00000000bfa10004"}
+{"canon": "s_cbranch_scc1 4", "nbytes": 4, "text": "s_cbranch_scc1 4", "word": "00000000bfa20004"}
+{"canon": "s_cbranch_vccnz 4", "nbytes": 4, "text": "s_cbranch_vccnz 4", "word": "00000000bfa40004"}
+{"canon": "s_cbranch_vccz 4", "nbytes": 4, "text": "s_cbranch_vccz 4", "word": "00000000bfa30004"}
+{"canon": "s_cmp_eq_i32 s1, s2", "nbytes": 4, "text": "s_cmp_eq_i32 s1, s2", "word": "00000000bf000201"}
+{"canon": "s_cmp_eq_u32 s1, s2", "nbytes": 4, "text": "s_cmp_eq_u32 s1, s2", "word": "00000000bf060201"}
+{"canon": "s_cmp_eq_u64 s[2:3], s[4:5]", "nbytes": 4, "text": "s_cmp_eq_u64 s[2:3], s[4:5]", "word": "00000000bf100402"}
+{"canon": "s_cmp_ge_i32 s1, s2", "nbytes": 4, "text": "s_cmp_ge_i32 s1, s2", "word": "00000000bf030201"}
+{"canon": "s_cmp_ge_u32 s1, s2", "nbytes": 4, "text": "s_cmp_ge_u32 s1, s2", "word": "00000000bf090201"}
+{"canon": "s_cmp_gt_i32 s1, s2", "nbytes": 4, "text": "s_cmp_gt_i32 s1, s2", "word": "00000000bf020201"}
+{"canon": "s_cmp_gt_u32 s1, s2", "nbytes": 4, "text": "s_cmp_gt_u32 s1, s2", "word": "00000000bf080201"}
+{"canon": "s_cmp_le_i32 s1, s2", "nbytes": 4, "text": "s_cmp_le_i32 s1, s2", "word": "00000000bf050201"}
+{"canon": "s_cmp_le_u32 s1, s2", "nbytes": 4, "text": "s_cmp_le_u32 s1, s2", "word": "00000000bf0b0201"}
+{"canon": "s_cmp_lg_i32 s1, s2", "nbytes": 4, "text": "s_cmp_lg_i32 s1, s2", "word": "00000000bf010201"}
+{"canon": "s_cmp_lg_u32 s1, s2", "nbytes": 4, "text": "s_cmp_lg_u32 s1, s2", "word": "00000000bf070201"}
+{"canon": "s_cmp_lg_u64 s[2:3], s[4:5]", "nbytes": 4, "text": "s_cmp_lg_u64 s[2:3], s[4:5]", "word": "00000000bf110402"}
+{"canon": "s_cmp_lt_i32 s1, s2", "nbytes": 4, "text": "s_cmp_lt_i32 s1, s2", "word": "00000000bf040201"}
+{"canon": "s_cmp_lt_u32 s1, s2", "nbytes": 4, "text": "s_cmp_lt_u32 s1, s2", "word": "00000000bf0a0201"}
+{"canon": "s_delay_alu instid0(VALU_DEP_1)", "nbytes": 4, "text": "s_delay_alu instid0(VALU_DEP_1)", "word": "00000000bf870001"}
+{"canon": "s_delay_alu instid0(VALU_DEP_2) | instid1(VALU_DEP_3)", "nbytes": 4, "text": "s_delay_alu instid0(VALU_DEP_2) | instid1(VALU_DEP_3)", "word": "00000000bf870182"}
+{"canon": "s_endpgm", "nbytes": 4, "text": "s_endpgm", "word": "00000000bfb00000"}
+{"canon": "s_getpc_b64 s[0:1]", "nbytes": 4, "text": "s_getpc_b64 s[0:1]", "word": "00000000be804700"}
+{"canon": "s_getreg_b32 s0, hwreg(HW_REG_MODE)", "nbytes": 4, "text": "s_getreg_b32 s0, hwreg(HW_REG_MODE)", "word": "00000000b880f801"}
+{"canon": "s_load_b128 s[0:3], s[2:3], null", "nbytes": 8, "text": "s_load_b128 s[0:3], s[2:3], null", "word": "f8000000f4080001"}
+{"canon": "s_load_b32 s0, s[2:3], 8", "nbytes": 8, "text": "s_load_b32 s0, s[2:3], 0x8", "word": "f8000008f4000001"}
+{"canon": "s_load_b32 s0, s[2:3], null", "nbytes": 8, "text": "s_load_b32 s0, s[2:3], null", "word": "f8000000f4000001"}
+{"canon": "s_load_b64 s[0:1], s[2:3], null", "nbytes": 8, "text": "s_load_b64 s[0:1], s[2:3], null", "word": "f8000000f4040001"}
+{"canon": "s_lshl_b32 s0, s1, s2", "nbytes": 4, "text": "s_lshl_b32 s0, s1, s2", "word": "0000000084000201"}
+{"canon": "s_lshr_b32 s0, s1, s2", "nbytes": 4, "text": "s_lshr_b32 s0, s1, s2", "word": "0000000085000201"}
+{"canon": "s_max_i32 s0, s1, s2", "nbytes": 4, "text": "s_max_i32 s0, s1, s2", "word": "000000008a000201"}
+{"canon": "s_max_u32 s0, s1, s2", "nbytes": 4, "text": "s_max_u32 s0, s1, s2", "word": "000000008a800201"}
+{"canon": "s_min_i32 s0, s1, s2", "nbytes": 4, "text": "s_min_i32 s0, s1, s2", "word": "0000000089000201"}
+{"canon": "s_min_u32 s0, s1, s2", "nbytes": 4, "text": "s_min_u32 s0, s1, s2", "word": "0000000089800201"}
+{"canon": "s_mov_b32 s0, 0x1234", "nbytes": 8, "text": "s_mov_b32 s0, 0x1234", "word": "00001234be8000ff"}
+{"canon": "s_mov_b32 s0, s1", "nbytes": 4, "text": "s_mov_b32 s0, s1", "word": "00000000be800001"}
+{"canon": "s_mov_b32 s0, src_scc", "nbytes": 4, "text": "s_mov_b32 s0, src_scc", "word": "00000000be8000fd"}
+{"canon": "s_mov_b64 s[0:1], exec", "nbytes": 4, "text": "s_mov_b64 s[0:1], exec", "word": "00000000be80017e"}
+{"canon": "s_mov_b64 s[0:1], s[2:3]", "nbytes": 4, "text": "s_mov_b64 s[0:1], s[2:3]", "word": "00000000be800102"}
+{"canon": "s_movk_i32 s0, 0x1234", "nbytes": 4, "text": "s_movk_i32 s0, 0x1234", "word": "00000000b0001234"}
+{"canon": "s_mul_i32 s0, s1, s2", "nbytes": 4, "text": "s_mul_i32 s0, s1, s2", "word": "0000000096000201"}
+{"canon": "s_nop 0", "nbytes": 4, "text": "s_nop 0", "word": "00000000bf800000"}
+{"canon": "s_not_b32 s0, s1", "nbytes": 4, "text": "s_not_b32 s0, s1", "word": "00000000be801e01"}
+{"canon": "s_or_b32 s0, s1, s2", "nbytes": 4, "text": "s_or_b32 s0, s1, s2", "word": "000000008c000201"}
+{"canon": "s_or_b64 s[0:1], s[2:3], s[4:5]", "nbytes": 4, "text": "s_or_b64 s[0:1], s[2:3], s[4:5]", "word": "000000008c800402"}
+{"canon": "s_or_saveexec_b32 s0, s1", "nbytes": 4, "text": "s_or_saveexec_b32 s0, s1", "word": "00000000be802201"}
+{"canon": "s_or_saveexec_b64 s[0:1], s[2:3]", "nbytes": 4, "text": "s_or_saveexec_b64 s[0:1], s[2:3]", "word": "00000000be802302"}
+{"canon": "s_orn2_b32 s0, s1, s2", "nbytes": 4, "text": "s_or_not1_b32 s0, s1, s2", "word": "0000000092000201"}
+{"canon": "s_orn2_b64 s[0:1], s[2:3], s[4:5]", "nbytes": 4, "text": "s_or_not1_b64 s[0:1], s[2:3], s[4:5]", "word": "0000000092800402"}
+{"canon": "s_orn2_saveexec_b32 s0, s1", "nbytes": 4, "text": "s_or_not1_saveexec_b32 s0, s1", "word": "00000000be803201"}
+{"canon": "s_orn2_saveexec_b64 s[0:1], s[2:3]", "nbytes": 4, "text": "s_or_not1_saveexec_b64 s[0:1], s[2:3]", "word": "00000000be803302"}
+{"canon": "s_sendmsg 1", "nbytes": 4, "text": "s_sendmsg sendmsg(MSG_INTERRUPT)", "word": "00000000bfb60001"}
+{"canon": "s_setpc_b64 s[0:1]", "nbytes": 4, "text": "s_setpc_b64 s[0:1]", "word": "00000000be804800"}
+{"canon": "s_setreg_b32 8, s1", "nbytes": 4, "text": "s_setreg_b32 hwreg(8, 0, 1), s1", "word": "00000000b9010008"}
+{"canon": "s_sleep 0x64", "nbytes": 4, "text": "s_sleep 0x64", "word": "00000000bf830064"}
+{"canon": "s_sub_u32 s0, s1, s2", "nbytes": 4, "text": "s_sub_u32 s0, s1, s2", "word": "0000000080800201"}
+{"canon": "s_subb_u32 s0, s1, s2", "nbytes": 4, "text": "s_subb_u32 s0, s1, s2", "word": "0000000082800201"}
+{"canon": "s_waitcnt vmcnt(0) expcnt(0) lgkmcnt(0)", "nbytes": 4, "text": "s_waitcnt vmcnt(0) expcnt(0) lgkmcnt(0)", "word": "00000000bf890000"}
+{"canon": "s_waitcnt vmcnt(1) expcnt(7) lgkmcnt(1)", "nbytes": 4, "text": "s_waitcnt vmcnt(1) lgkmcnt(1)", "word": "00000000bf890417"}
+{"canon": "s_xor_b32 s0, s1, s2", "nbytes": 4, "text": "s_xor_b32 s0, s1, s2", "word": "000000008d000201"}
+{"canon": "s_xor_b64 s[0:1], s[2:3], s[4:5]", "nbytes": 4, "text": "s_xor_b64 s[0:1], s[2:3], s[4:5]", "word": "000000008d800402"}
+{"canon": "s_xor_saveexec_b32 s0, s1", "nbytes": 4, "text": "s_xor_saveexec_b32 s0, s1", "word": "00000000be802401"}
+{"canon": "s_xor_saveexec_b64 s[0:1], s[2:3]", "nbytes": 4, "text": "s_xor_saveexec_b64 s[0:1], s[2:3]", "word": "00000000be802502"}
+{"canon": "v_add_f32_e32 v0, 0x3fc00000, v1", "nbytes": 8, "text": "v_add_f32_e32 v0, 0x3fc00000, v1", "word": "3fc00000060002ff"}
+{"canon": "v_add_f32_e32 v0, v1, v2", "nbytes": 4, "text": "v_add_f32_e32 v0, v1, v2", "word": "0000000006000501"}
+{"canon": "v_add_f32_e64 v0, v1, v2", "nbytes": 8, "text": "v_add_f32_e64 v0, v1, v2", "word": "02020501d5030000"}
+{"canon": "v_add_f32_e64 v0, |v1|, -v2", "nbytes": 8, "text": "v_add_f32_e64 v0, |v1|, -v2", "word": "42020501d5030100"}
+{"canon": "v_add_nc_i32_e64 v0, v1, v2", "nbytes": 8, "text": "v_add_nc_i32 v0, v1, v2", "word": "02020501d7260000"}
+{"canon": "v_add_nc_u32_e64 v0, v1, v2", "nbytes": 8, "text": "v_add_nc_u32_e64 v0, v1, v2", "word": "02020501d5250000"}
+{"canon": "v_add_u32_e32 v0, v1, v2", "nbytes": 4, "text": "v_add_nc_u32_e32 v0, v1, v2", "word": "000000004a000501"}
+{"canon": "v_and_b32_e32 v0, v1, v2", "nbytes": 4, "text": "v_and_b32_e32 v0, v1, v2", "word": "0000000036000501"}
+{"canon": "v_ashrrev_i32_e32 v0, v1, v2", "nbytes": 4, "text": "v_ashrrev_i32_e32 v0, v1, v2", "word": "0000000034000501"}
+{"canon": "v_bcnt_u32_b32_e64 v0, v1, v2", "nbytes": 8, "text": "v_bcnt_u32_b32 v0, v1, v2", "word": "02020501d71e0000"}
+{"canon": "v_bfe_i32 v0, v1, v2, v3", "nbytes": 8, "text": "v_bfe_i32 v0, v1, v2, v3", "word": "040e0501d6110000"}
+{"canon": "v_bfe_u32 v0, v1, v2, v3", "nbytes": 8, "text": "v_bfe_u32 v0, v1, v2, v3", "word": "040e0501d6100000"}
+{"canon": "v_bfm_b32_e64 v0, v1, v2", "nbytes": 8, "text": "v_bfm_b32 v0, v1, v2", "word": "02020501d71d0000"}
+{"canon": "v_cmp_eq_f16_e32 vcc_lo, v1.h, v2.h", "nbytes": 4, "text": "v_cmp_eq_f16_e32 vcc_lo, v1.h, v2.h", "word": "000000007c050581"}
+{"canon": "v_cmp_eq_f16_e32 vcc_lo, v1.l, v2.l", "nbytes": 4, "text": "v_cmp_eq_f16_e32 vcc_lo, v1.l, v2.l", "word": "000000007c040501"}
+{"canon": "v_cmp_eq_f16_e64 vcc_lo, v1.l, v2.l", "nbytes": 8, "text": "v_cmp_eq_f16_e64 vcc_lo, v1.l, v2.l", "word": "02020501d402006a"}
+{"canon": "v_cmp_eq_f32_e64 vcc_hi, v1, v2", "nbytes": 8, "text": "v_cmp_eq_f32_e64 vcc_hi, v1, v2", "word": "02020501d412006b"}
+{"canon": "v_cmp_eq_i16_e32 vcc_lo, v1.l, v2.l", "nbytes": 4, "text": "v_cmp_eq_i16_e32 vcc_lo, v1.l, v2.l", "word": "000000007c640501"}
+{"canon": "v_cmp_eq_u16_e32 vcc_lo, v1.h, v2.h", "nbytes": 4, "text": "v_cmp_eq_u16_e32 vcc_lo, v1.h, v2.h", "word": "000000007c750581"}
+{"canon": "v_cmp_eq_u64_e32 vcc_lo, v[2:3], v[4:5]", "nbytes": 4, "text": "v_cmp_eq_u64_e32 vcc_lo, v[2:3], v[4:5]", "word": "000000007cb40902"}
+{"canon": "v_cmp_eq_u64_e64 vcc_lo, v[2:3], v[4:5]", "nbytes": 8, "text": "v_cmp_eq_u64_e64 vcc_lo, v[2:3], v[4:5]", "word": "02020902d45a006a"}
+{"canon": "v_cos_f32_e32 v0, v1", "nbytes": 4, "text": "v_cos_f32_e32 v0, v1", "word": "000000007e006d01"}
+{"canon": "v_cvt_f32_i32_e32 v0, v1", "nbytes": 4, "text": "v_cvt_f32_i32_e32 v0, v1", "word": "000000007e000b01"}
+{"canon": "v_cvt_f32_u32_e32 v0, v1", "nbytes": 4, "text": "v_cvt_f32_u32_e32 v0, v1", "word": "000000007e000d01"}
+{"canon": "v_cvt_i32_f32_e32 v0, v1", "nbytes": 4, "text": "v_cvt_i32_f32_e32 v0, v1", "word": "000000007e001101"}
+{"canon": "v_cvt_off_f32_i4_e32 v0, v1", "nbytes": 4, "text": "v_cvt_off_f32_i4_e32 v0, v1", "word": "000000007e001d01"}
+{"canon": "v_cvt_pk_rtz_f16_f32_e32 v0, v1, v2", "nbytes": 4, "text": "v_cvt_pk_rtz_f16_f32_e32 v0, v1, v2", "word": "000000005e000501"}
+{"canon": "v_cvt_pkrtz_f16_f32_e64 v0, v1, v2", "nbytes": 8, "text": "v_cvt_pk_rtz_f16_f32_e64 v0, v1, v2", "word": "02020501d52f0000"}
+{"canon": "v_cvt_rpi_i32_f32_e32 v0, v1", "nbytes": 4, "text": "v_cvt_nearest_i32_f32_e32 v0, v1", "word": "000000007e001901"}
+{"canon": "v_cvt_u32_f32_e32 v0, v1", "nbytes": 4, "text": "v_cvt_u32_f32_e32 v0, v1", "word": "000000007e000f01"}
+{"canon": "v_exp_f32_e32 v0, v1", "nbytes": 4, "text": "v_exp_f32_e32 v0, v1", "word": "000000007e004b01"}
+{"canon": "v_fma_f16 v0, v1, v2, v3", "nbytes": 8, "text": "v_fma_f16 v0.l, v1.l, v2.l, v3.l", "word": "040e0501d6480000"}
+{"canon": "v_fma_f32 v0, v1, v2, v3", "nbytes": 8, "text": "v_fma_f32 v0, v1, v2, v3", "word": "040e0501d6130000"}
+{"canon": "v_fma_f32 v0, |v1|, |v2|, -v3", "nbytes": 8, "text": "v_fma_f32 v0, |v1|, |v2|, -v3", "word": "840e0501d6130300"}
+{"canon": "v_fma_legacy_f32 v0, v1, v2, v3", "nbytes": 8, "text": "v_fma_dx9_zero_f32 v0, v1, v2, v3", "word": "040e0501d6090000"}
+{"canon": "v_fmac_f32_e32 v0, v1, v2", "nbytes": 4, "text": "v_fmac_f32_e32 v0, v1, v2", "word": "0000000056000501"}
+{"canon": "v_log_f32_e32 v0, v1", "nbytes": 4, "text": "v_log_f32_e32 v0, v1", "word": "000000007e004f01"}
+{"canon": "v_lshlrev_b32_e32 v0, v1, v2", "nbytes": 4, "text": "v_lshlrev_b32_e32 v0, v1, v2", "word": "0000000030000501"}
+{"canon": "v_lshrrev_b32_e32 v0, v1, v2", "nbytes": 4, "text": "v_lshrrev_b32_e32 v0, v1, v2", "word": "0000000032000501"}
+{"canon": "v_max_f32_e32 v0, v1, v2", "nbytes": 4, "text": "v_max_f32_e32 v0, v1, v2", "word": "0000000020000501"}
+{"canon": "v_max_f32_e64 v0, v1, v2", "nbytes": 8, "text": "v_max_f32_e64 v0, v1, v2", "word": "02020501d5100000"}
+{"canon": "v_max_i32_e32 v0, v1, v2", "nbytes": 4, "text": "v_max_i32_e32 v0, v1, v2", "word": "0000000024000501"}
+{"canon": "v_max_u32_e32 v0, v1, v2", "nbytes": 4, "text": "v_max_u32_e32 v0, v1, v2", "word": "0000000028000501"}
+{"canon": "v_mbcnt_hi_u32_b32_e64 v0, v1, v2", "nbytes": 8, "text": "v_mbcnt_hi_u32_b32 v0, v1, v2", "word": "02020501d7200000"}
+{"canon": "v_mbcnt_lo_u32_b32_e64 v0, v1, v2", "nbytes": 8, "text": "v_mbcnt_lo_u32_b32 v0, v1, v2", "word": "02020501d71f0000"}
+{"canon": "v_med3_f32 v0, v1, v2, v3", "nbytes": 8, "text": "v_med3_f32 v0, v1, v2, v3", "word": "040e0501d61f0000"}
+{"canon": "v_med3_i32 v0, v1, v2, v3", "nbytes": 8, "text": "v_med3_i32 v0, v1, v2, v3", "word": "040e0501d6200000"}
+{"canon": "v_med3_u32 v0, v1, v2, v3", "nbytes": 8, "text": "v_med3_u32 v0, v1, v2, v3", "word": "040e0501d6210000"}
+{"canon": "v_min_f32_e32 v0, v1, v2", "nbytes": 4, "text": "v_min_f32_e32 v0, v1, v2", "word": "000000001e000501"}
+{"canon": "v_min_f32_e64 v0, v1, v2", "nbytes": 8, "text": "v_min_f32_e64 v0, v1, v2", "word": "02020501d50f0000"}
+{"canon": "v_min_i32_e32 v0, v1, v2", "nbytes": 4, "text": "v_min_i32_e32 v0, v1, v2", "word": "0000000022000501"}
+{"canon": "v_min_u32_e32 v0, v1, v2", "nbytes": 4, "text": "v_min_u32_e32 v0, v1, v2", "word": "0000000026000501"}
+{"canon": "v_mov_b32_e32 v0, 0x12345678", "nbytes": 8, "text": "v_mov_b32_e32 v0, 0x12345678", "word": "123456787e0002ff"}
+{"canon": "v_mov_b32_e32 v0, v1", "nbytes": 4, "text": "v_mov_b32_e32 v0, v1", "word": "000000007e000301"}
+{"canon": "v_msad_u8 v0, v1, v2, v3", "nbytes": 8, "text": "v_msad_u8 v0, v1, v2, v3", "word": "040e0501d6390000"}
+{"canon": "v_mul_f32_e32 v0, v1, v2", "nbytes": 4, "text": "v_mul_f32_e32 v0, v1, v2", "word": "0000000010000501"}
+{"canon": "v_mul_f32_e64 v0, v1, v2", "nbytes": 8, "text": "v_mul_f32_e64 v0, v1, v2", "word": "02020501d5080000"}
+{"canon": "v_mul_legacy_f32_e32 v0, v1, v2", "nbytes": 4, "text": "v_mul_dx9_zero_f32_e32 v0, v1, v2", "word": "000000000e000501"}
+{"canon": "v_mul_u32_u24_e32 v0, v1, v2", "nbytes": 4, "text": "v_mul_u32_u24_e32 v0, v1, v2", "word": "0000000016000501"}
+{"canon": "v_not_b32_e32 v0, v1", "nbytes": 4, "text": "v_not_b32_e32 v0, v1", "word": "000000007e006f01"}
+{"canon": "v_or_b32_e32 v0, v1, v2", "nbytes": 4, "text": "v_or_b32_e32 v0, v1, v2", "word": "0000000038000501"}
+{"canon": "v_pk_add_f16 v0, v1, v2", "nbytes": 8, "text": "v_pk_add_f16 v0, v1, v2", "word": "1a020501cc0f4000"}
+{"canon": "v_pk_fma_f16 v0, v1, v2, v3", "nbytes": 8, "text": "v_pk_fma_f16 v0, v1, v2, v3", "word": "1c0e0501cc0e4000"}
+{"canon": "v_pk_mul_f16 v0, v1, v2", "nbytes": 8, "text": "v_pk_mul_f16 v0, v1, v2", "word": "1a020501cc104000"}
+{"canon": "v_rcp_f32_e32 v0, v1", "nbytes": 4, "text": "v_rcp_f32_e32 v0, v1", "word": "000000007e005501"}
+{"canon": "v_rcp_iflag_f32_e32 v0, v1", "nbytes": 4, "text": "v_rcp_iflag_f32_e32 v0, v1", "word": "000000007e005701"}
+{"canon": "v_readfirstlane_b32_e32 s0, v1", "nbytes": 4, "text": "v_readfirstlane_b32 s0, v1", "word": "000000007e000501"}
+{"canon": "v_readlane_b32 s0, v1, s2", "nbytes": 8, "text": "v_readlane_b32 s0, v1, s2", "word": "02000501d7600000"}
+{"canon": "v_rsq_f32_e32 v0, v1", "nbytes": 4, "text": "v_rsq_f32_e32 v0, v1", "word": "000000007e005d01"}
+{"canon": "v_sin_f32_e32 v0, v1", "nbytes": 4, "text": "v_sin_f32_e32 v0, v1", "word": "000000007e006b01"}
+{"canon": "v_sqrt_f32_e32 v0, v1", "nbytes": 4, "text": "v_sqrt_f32_e32 v0, v1", "word": "000000007e006701"}
+{"canon": "v_sub_f32_e32 v0, v1, v2", "nbytes": 4, "text": "v_sub_f32_e32 v0, v1, v2", "word": "0000000008000501"}
+{"canon": "v_sub_nc_i32_e64 v0, v1, v2", "nbytes": 8, "text": "v_sub_nc_i32 v0, v1, v2", "word": "02020501d7250000"}
+{"canon": "v_sub_nc_u32_e32 v0, v1, v2", "nbytes": 4, "text": "v_sub_nc_u32_e32 v0, v1, v2", "word": "000000004c000501"}
+{"canon": "v_sub_nc_u32_e64 v0, v1, v2", "nbytes": 8, "text": "v_sub_nc_u32_e64 v0, v1, v2", "word": "02020501d5260000"}
+{"canon": "v_wmma_f32_16x16x16_f16 v[0:7], v[8:15], v[16:23], v[24:31]", "nbytes": 8, "text": "v_wmma_f32_16x16x16_f16 v[0:7], v[8:15], v[16:23], v[24:31]", "word": "1c622108cc404000"}
+{"canon": "v_xor_b32_e32 v0, v1, v2", "nbytes": 4, "text": "v_xor_b32_e32 v0, v1, v2", "word": "000000003a000501"}
+{"canon": "v_cvt_f32_f16_e32 v77, v57.l", "nbytes": 4, "text": "v_cvt_f32_f16 v77, v57.l", "word": "7e9a1739"}
+{"canon": "v_cvt_f32_f16_e32 v77, v57.h", "nbytes": 4, "text": "v_cvt_f32_f16 v77, v57.h", "word": "7e9a17b9"}
+{"canon": "v_cvt_f32_f16_e32 v77, s5", "nbytes": 4, "text": "v_cvt_f32_f16 v77, s5", "word": "7e9a1605"}

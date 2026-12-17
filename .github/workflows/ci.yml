@@ -329,6 +329,10 @@ jobs:
         run: |
           make -C 00-engine/kernels/gfx1100 verify-isa
           python3 00-engine/kernels/sm86/dense/test_prompt_file.py - 00-engine/kernels/gfx1100/build/asm-llm-rdna3 00-engine/kernels/gfx1100/build/asm-llm-qwen4
+      - name: Test the gfx1100 ISA codec
+        # Pure Python, no llvm-mc: it round-trips its own golden records, so it
+        # checks the codec rather than the installed toolchain.
+        run: python3 -B -m unittest discover -s 00-engine/tools/rdna-toolchain
 
   # CPU-only build and ISA checks. Ubuntu 24.04's default LLVM predates gfx1201.
   engine-gfx1201:
