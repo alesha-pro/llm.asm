@@ -132,7 +132,7 @@ extern ops_init, ops_upload_code, ops_act, ops_act_va, ops_begin, ops_record
 extern ops_end, ops_run, ops_flush, ops_ctx, ops_err, ops_reset_acts, ops_reset
 extern ops_act_set, ops_acts_keep, ops_settle, ops_share_q81
 extern pack_layouts, pack_layouts_end, pack_name, pack_regime, pack_state
-extern pack_out_tok, pack_forms, pack_derive, pack_tail_batch
+extern pack_out_tok, pack_forms, pack_derive, pack_tail_batch, pack_aside
 extern ops_many
 extern prog_table, prog_table_end
 extern tok_init, tok_encode, tok_piece, tok_special
@@ -141,7 +141,7 @@ extern init_rope_freqs, compute_rope_cs
 global ops_entry, ops_probe, ops_gguf_arch, ops_gpu_hung
 global fam_alloc, fam_dma, fam_submit, fam_wait, fam_qmd
 extern gpu_sm_count
-global logits_va, vocab, g_env
+global logits_va, vocab, g_env, kv_find
 
 section .text.entry
 ; ---------------------------------------------------------------------------
@@ -531,6 +531,7 @@ gguf_index:
     mov [r14+TR_OFF],rax
     add r13,12
     mov qword [r14+TR_VA],0
+    mov qword [r14+TR_VA0],0
     mov dword [r14+TR_STRIDE],0         ; placed by plan_tensors (a probe may have run)
     mov dword [r14+TR_LAY],0
     ; file row stride (0: a type this does not know)
@@ -1982,12 +1983,14 @@ derive_weights:
     test rax,rax
     jz .bad
     mov r14,rax
-    ; one dynamic graph of relayout launches
+    ; one graph of relayout launches, run once before the decode graphs
+    ; take the pool (recorded as persistent: one submit, as qwen35's
+    ; prepare_imma_weights)
     mov dword [rel ops_ctx+OC_B],1
     mov dword [rel g_rows],1
     lea rdi,[rel g_prep]
     mov esi,GK_DECODE
-    mov edx,1
+    xor edx,edx
     call ops_begin
     xor ebx,ebx
 .pk:
@@ -2023,6 +2026,8 @@ derive_weights:
     call ops_record
     test rax,rax
     jnz .bad
+    mov rax,[r12+TR_VA]
+    mov [r12+TR_VA0],rax                ; (the rows as uploaded: OPA_W0F)
     mov [r12+TR_VA],r15
 .pk_n:
     inc rbx
@@ -2083,9 +2088,14 @@ alloc_buffers:
     call ops_reset_acts
     mov dword [rel g_nviews],0
     mov qword [rel g_maxk],0
+    mov edi,[rel ops_ctx+OC_FAM]
+    call pack_forms
+    and eax,PF_ONE_ACTS
+    mov [rel g_one_acts],eax
     ; activations (handles = their indices). One with rows has two buffers:
     ; MAX_CHUNK rows for a prompt chunk's forward graph, one row for a
-    ; decode step's and for every head (acts_mode)
+    ; decode step's and for every head (acts_mode); or the first alone
+    ; (PF_ONE_ACTS)
     xor ebx,ebx
 .a: cmp ebx,[r12+PH_NACT]
     jae .a_d
@@ -2105,6 +2115,11 @@ alloc_buffers:
     mov r14,rax                         ; a row's bytes
     cmp dword [r13+4],1
     jne .one
+    cmp dword [rel g_one_acts],0
+    je .two
+    imul rax,rax,MAX_CHUNK
+    jmp .one
+.two:
     lea rdi,[r14+255]
     and rdi,-256
     xor esi,esi
@@ -2126,8 +2141,11 @@ alloc_buffers:
     lea rcx,[rel g_act_va]
     mov [rcx+rbx*8],rax
     cmp dword [r13+4],1
+    jne .single
+    cmp dword [rel g_one_acts],0
     je .reg
-    lea rcx,[rel g_act_one]             ; without rows: the one buffer
+.single:
+    lea rcx,[rel g_act_one]             ; without rows (or PF_ONE_ACTS): the one buffer
     mov [rcx+rbx*8],rax
     jmp .reg
 .view:
@@ -2257,13 +2275,15 @@ alloc_forms:
 .mk:
     mov r12,[rel g_maxk]
     lea rbx,[rel ops_ctx]
-    ; the state block and ids: coherent system memory
+    ; the state block and ids: coherent system memory; the block 256 bytes
+    ; in (the qwen35 kernels' GEMMs read the state from 8 bytes before it)
     mov edi,16384
     mov esi,ALLOC_SYS
     call fam_alloc
     test rax,rax
     jz .oom
-    mov [rbx+OC_STATE],rax
+    lea rcx,[rax+0x100]
+    mov [rbx+OC_STATE],rcx
     lea rcx,[rax+0x1000]
     mov [rbx+OC_IDS],rcx
     mov edi,[rel ops_ctx+OC_FAM]
@@ -2799,6 +2819,12 @@ do_op:
     mov [r12+OPA_WT],edx
     mov [r12+OPA_WSTRIDE],ecx
     mov [r12+OPA_WLAY],r8d
+    pop rcx
+    push rcx
+    mov rcx,[rcx+TR_VA0]                ; the rows as uploaded, too
+    test rcx,rcx
+    cmovz rcx,rax
+    mov [r12+OPA_W0F],rcx
     pop rax
     mov rcx,[rax+TR_NE1]
     mov [r12+OPA_M],ecx
@@ -2826,6 +2852,10 @@ do_op:
     je .w2s
     mov [r12+OPA_W1],r9
     mov [r12+OPA_WT1],edx
+    mov rdx,[rax+TR_VA0]
+    test rdx,rdx
+    cmovz rdx,r9
+    mov [r12+OPA_W1F],rdx
     mov rdx,[rax+TR_NE1]
     mov [r12+OPA_M1],edx
     mov [rel g_stk+8],rax
@@ -3007,6 +3037,7 @@ record_stacked:
     pop rcx
     lea rax,[rel g_stk]
     mov rdi,[rax+rbx*8]
+    mov r9,[rdi+TR_VA0]
     mov esi,[r12+OPA_ROWS]
     call wsel
     lea rdi,[rel g_opa2]
@@ -3014,6 +3045,10 @@ record_stacked:
     mov [rdi+OPA_WT],edx
     mov [rdi+OPA_WSTRIDE],ecx
     mov [rdi+OPA_WLAY],r8d
+    test r9,r9
+    cmovz r9,rax
+    mov [rdi+OPA_W0F],r9
+    mov qword [rdi+OPA_W1F],0
     mov rax,[rsp]
     mov [rdi+OPA_M],eax
     mov qword [rdi+OPA_W1],0
@@ -3104,8 +3139,11 @@ view_of:
 ; acts_mode(edi = 0 chunk | 1 one row) -> rax 0 | -1: the activations'
 ; buffers for the graph code recorded next (a prompt chunk's forward: the
 ; chunk buffers; a decode step's forward and every head: the one-row
-; buffers). The views made by record_stacked go with the old ones.
+; buffers). The views made by record_stacked go with the old ones. With
+; one buffer per activation (PF_ONE_ACTS) nothing changes.
 acts_mode:
+    cmp dword [rel g_one_acts],0
+    jne .same
     cmp edi,[rel g_mode]
     je .same
     push rbx
@@ -3185,6 +3223,24 @@ record_decode:
     call acts_mode
     test rax,rax
     jnz .r
+    ; forward alone, first (a graph the family's reference engine does not
+    ; record: it runs the first part of its decode graph; pack_aside)
+    mov edi,1
+    call pack_aside
+    mov dword [rel ops_ctx+OC_B],1
+    lea rdi,[rel g_fwd]
+    mov esi,GK_DECODE
+    xor edx,edx
+    call ops_begin
+    mov edi,1
+    call record_forward
+    test rax,rax
+    jnz .r
+    call ops_end
+    test rax,rax
+    jnz .r
+    xor edi,edi
+    call pack_aside
     ; forward + head
     mov dword [rel ops_ctx+OC_B],1
     lea rdi,[rel g_dec]
@@ -3199,20 +3255,11 @@ record_decode:
     test rax,rax
     jnz .r
     call ops_end
-    test rax,rax
-    jnz .r
-    ; forward alone
-    mov dword [rel ops_ctx+OC_B],1
-    lea rdi,[rel g_fwd]
-    mov esi,GK_DECODE
-    xor edx,edx
-    call ops_begin
-    mov edi,1
-    call record_forward
-    test rax,rax
-    jnz .r
-    call ops_end
-.r: pop rbx
+.r: push rax
+    xor edi,edi
+    call pack_aside
+    pop rax
+    pop rbx
     ret
 
 ; set_state(edi = token, esi = start, edx = rows): the pack's state block
@@ -3399,16 +3446,27 @@ lo_prefill:
     sete r15b                           ; the last chunk: with the head
     cmp r14,1
     jne .batch
+    mov edi,[rel ops_ctx+OC_FAM]
+    call pack_tail_batch                ; a one-token call or tail: the pack says
+    cmp eax,2
+    je .fwd
     cmp qword [rel g_pf_n],1            ; a one-token call: a decode step
     je .dec
-    mov edi,[rel ops_ctx+OC_FAM]
-    call pack_tail_batch                ; a one-token tail: the pack says
     test eax,eax
     jnz .batch
 .dec:
     mov edi,[r12]
     mov esi,r15d
     call run_decode
+    jmp .next
+.fwd:
+    ; the decode graph's forward, then the head as a graph of its own
+    mov edi,[r12]
+    xor esi,esi
+    call run_decode
+    test r15d,r15d
+    jz .next
+    call run_head
     jmp .next
 .batch:
     mov rdi,[rel ops_ctx+OC_IDS]
@@ -3488,6 +3546,39 @@ lo_prefill:
     pop r12
     pop rbx
     ret
+
+; run_head(): the head on the last token's row, recorded and run as a graph
+; of its own (pack_tail_batch 2)
+run_head:
+    mov dword [rel g_rows],1
+    mov dword [rel ops_ctx+OC_CHUNK],1
+    mov dword [rel ops_ctx+OC_B],1
+    mov eax,[rel g_pos]
+    mov [rel ops_ctx+OC_START],eax
+    lea rdi,[rel g_pf]
+    mov esi,GK_BATCH
+    mov edx,1
+    call ops_begin
+    call record_head
+    test rax,rax
+    jnz .fail
+    call ops_end
+    test rax,rax
+    jnz .fail
+    lea rdi,[rel g_pf]
+    call ops_run
+    test eax,eax
+    jnz .r
+    jmp gpu_timeout
+.fail:
+    lea rdi,[rel s_bad_graph]
+    call say
+    mov eax,[rel ops_err]
+    call say_hex
+    lea rdi,[rel s_bad_end]
+    call say
+    jmp gpu_timeout
+.r: ret
 
 lo_head:
     jmp out_token
@@ -3702,6 +3793,7 @@ g_ldy_auto:     resd 1
 g_nviews:       resd 1
 g_nacts_base:   resd 1                  ; the program's handles and their rh's
 g_mode:         resd 1                  ; acts_mode's
+g_one_acts:     resd 1                  ; PF_ONE_ACTS: one buffer per activation
 g_chunk:        resd 1                  ; CHUNK
 g_rope_theta:   resd 1
 g_ftmp:         resd 1

@@ -50,7 +50,7 @@ extern ops_qmd, ops_qmd_x, enc_kernel_va, enc_slot, ops_ctx
 global pack_table, pack_table_end, pack_layouts, pack_layouts_end
 global pack_images, pack_images_end, pack_name, pack_bpad
 global pack_hold_ops, pack_regime, pack_state, pack_out_tok, pack_forms, pack_derive
-global pack_tail_batch
+global pack_tail_batch, pack_aside
 
 %define QMD_DW11_SYSMEMBAR 0x44010000
 
@@ -1236,8 +1236,10 @@ pack_out_tok:
     mov eax,8
     ret
 
-; pack_tail_batch(edi = family) -> eax 1: a one-token chunk after others
-; runs the chunk graph at B = 1, as the dense engine's gpu_prefill_batch does
+; pack_tail_batch(edi = family) -> eax: a one-token chunk after others runs
+; 1: the chunk graph at B = 1, as the dense engine's gpu_prefill_batch does
+; (a one-token prompt: a decode step); 2: the decode graph's forward, then
+; the head as a graph of its own
 pack_tail_batch:
     mov eax,1
     ret
@@ -1252,4 +1254,11 @@ pack_forms:
 ; makes on the GPU for it (0: none), rdx = its bytes. None here.
 pack_derive:
     xor eax,eax
+    ret
+
+; pack_aside(edi = 1 | 0): the runtime records a graph its family's
+; reference engine does not (1) until it is done (0); a pack whose launches
+; carry state from one to the next keeps it out of it (the dense family:
+; nothing)
+pack_aside:
     ret
