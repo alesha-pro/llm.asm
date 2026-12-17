@@ -38,7 +38,7 @@ OBJS := \
 	$(BUILD)/pretok.o \
 	$(BUILD)/math.o
 
-.PHONY: all clean test-hello test-gguf-cpu test-sampling test-prompt-file test-audit test-f16-sse2 test-sse2-parity test-sse2-westmere verify-sse2 test-prefill-repeat test-fusion test-splitk FORCE
+.PHONY: all clean test-hello test-gguf-cpu test-sampling test-prompt-file test-audit test-emu-audit test-f16-sse2 test-sse2-parity test-sse2-westmere verify-sse2 test-prefill-repeat test-fusion test-splitk FORCE
 
 all: $(BUILD)/asm-llm-gpu
 
@@ -117,6 +117,13 @@ test-prompt-file: $(BUILD)/test_prompt_file.o $(BUILD)/syscalls.o $(BUILD)/asm-l
 test-audit:
 	python3 test_audit_sass.py
 	python3 test_check_sm120.py
+
+# The prompt kernels on the SM86 emulator (../../../tools/sass-toolchain/sm86_emu.py):
+# the scoreboard / latency audit over every instruction they execute, and the
+# same output in any CTA order. NumPy, no GPU; about two minutes.
+test-emu-audit: $(BUILD)/kernels_sm86.o
+	python3 -B -m unittest discover -s ../../../tools/sass-toolchain -p test_sm86_emu.py
+	python3 -B audit_emu.py $(BUILD)/kernels_sm86.o
 
 # binary16 conversions of the SSE2 build against F16C (all inputs when the CPU
 # has F16C; F16_SSE2_FULL=1 adds every one of the 2^32 binary32 inputs).

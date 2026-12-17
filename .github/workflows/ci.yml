@@ -288,6 +288,22 @@ jobs:
           PTXAS_SM37: ${{ runner.temp }}/cuda114/ptxas
         run: python3 -B -m unittest -v test_kepler_emu
 
+  # Run the SM86 dense prompt kernels on the emulator (tools/sass-toolchain/sm86_emu.py):
+  # the scoreboard / latency audit over every instruction they execute, and the
+  # same output in any CTA order. No GPU needed.
+  engine-sm86-emu:
+    name: 00-engine SM86 prompt kernels on the emulator (scoreboard audit)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends nasm python3-numpy
+      - name: Audit the dense prompt kernels on the SM86 emulator
+        run: make -C 00-engine/kernels/sm86/dense test-emu-audit
+
   # Build the RX 6600 (gfx1032) amdkfd engine and its test programs, and check
   # every hand-encoded RDNA2 kernel byte for byte against llvm-mc. No GPU needed:
   # nothing here opens /dev/kfd.
