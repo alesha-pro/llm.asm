@@ -695,10 +695,10 @@ jobs:
           python3 scripts/test_qemu_boot.py net --accel kvm --kernel build/asm-llm-os-net.elf \
             --model "$MODEL" --ram "$RAM" --log "build/ci-logs/net-$SIZE.log"
 
-      - name: Network cards other than virtio (e1000 and RTL8139 on QEMU, DHCP and /net)
+      - name: Network cards other than virtio (e1000, RTL8139 and a USB adapter on QEMU, DHCP and /net)
         if: matrix.size == '0.6b' && matrix.quant == 'q8_0'
         run: |
-          for nic in e1000 rtl8139; do
+          for nic in e1000 rtl8139 usb; do
             python3 scripts/test_qemu_boot.py net --accel kvm --nic "$nic" --kernel build/asm-llm-os-net.elf \
               --model "$MODEL" --ram "$RAM" --log "build/ci-logs/net-$nic-$SIZE.log"
           done
