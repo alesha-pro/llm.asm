@@ -20,14 +20,21 @@ DENSE_OBJS := $(addprefix $(DENSE)/build/,kernels_sm86.o gguf_loader.o tokenizer
 	nvrm.o syscalls.o tokenizer.o pretok.o math.o)
 OPS_OBJS := $(addprefix $(BUILD)/,main.o prog.o graph.o tok.o programs.o qmd3.o ops_pack.o)
 
-.PHONY: all clean dense-objs test-programs FORCE
+.PHONY: all clean dense-objs q4k-check test-programs test-probe FORCE
 
 all: $(BUILD)/asm-llm-ops
 
 $(BUILD):
 	mkdir -p $(BUILD)
 
-dense-objs: FORCE
+# The pack's Q4_K rows are the dense engine's default ones (-DQ4K_VEC
+# -DQ4K_COMPACT): with Q4K_VEC=0 its kernels read another row layout.
+q4k-check:
+ifneq ($(or $(Q4K_VEC),1),1)
+	@echo "asm-llm-ops: not built with Q4K_VEC=$(Q4K_VEC): the sm86 pack reads the dense engine's default Q4_K rows (Q4K_VEC=1)" >&2; exit 1
+endif
+
+dense-objs: q4k-check FORCE
 	$(MAKE) -C $(DENSE) $(patsubst $(DENSE)/%,%,$(DENSE_OBJS))
 
 $(DENSE_OBJS): dense-objs ;
@@ -53,7 +60,7 @@ $(BUILD)/qmd3.o: encoders/qmd3.asm ops.inc $(DENSE)/nvrm_consts.inc | $(BUILD)
 $(BUILD)/ops_pack.o: $(SM86)/ops_pack.asm ops.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
-$(BUILD)/asm-llm-ops: $(OPS_OBJS) $(DENSE_OBJS)
+$(BUILD)/asm-llm-ops: $(OPS_OBJS) $(DENSE_OBJS) | q4k-check
 	$(LD) $(LDFLAGS) -o $@ $(OPS_OBJS) $(DENSE_OBJS)
 	ls -lh $@
 
@@ -61,6 +68,11 @@ $(BUILD)/asm-llm-ops: $(OPS_OBJS) $(DENSE_OBJS)
 # alone and read back whole (tests/opdump.py); sources with errors are refused.
 test-programs:
 	sh tests/test_programs.sh
+
+# The probe on malformed GGUFs (tests/mkgguf.py writes them) and the engine
+# each run goes to, without a GPU.
+test-probe: $(BUILD)/asm-llm-ops
+	sh tests/test_probe.sh
 
 clean:
 	rm -rf $(BUILD)

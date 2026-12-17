@@ -3,7 +3,7 @@
 ; dense engine's nvrm.o), with asm-llm-gpu's command line.
 ;
 ;   asm-llm-ops -m MODEL.gguf [-p TEXT | -f FILE] [-n N] [--gpu N]
-;               [--max-seq N] [--raw] [--think] [--tokens] [--kv-fp16]
+;               [--max-seq N] [--raw] [--think] [--tokens] --kv-fp16
 ;               [--bench-pp N] [--bench-tg N]
 ;
 ; The probe first (ops_probe, no GPU): a graph program serves the file when
@@ -11,12 +11,15 @@
 ; the program and the sm86 pack serve. Then the op runtime runs the prompt
 ; and the decode steps through hal/llm_ops.inc's table, as asm-llm-gpu
 ; --kv-fp16 does: the same prompt ids, the same launches, the same output
-; lines. Otherwise (no program serves the file, or an option above is not
-; given as listed: --chat, --serve-abi, sampling, --kv-fp32, -n 0, ...) the
-; file's engine runs instead, with the same arguments: asm-llm-gpu (qwen2,
-; qwen3, llama, anything else), qwen35 (qwen35, qwen35moe) or multi-arch
-; (qwen3moe). Each is looked for in $LLM_OPS_DENSE / $LLM_OPS_HYBRID /
-; $LLM_OPS_MULTI, beside this program, then in its build directory.
+; lines. Otherwise (no program serves the file, the file is not a GGUF the
+; probe reads, --kv-fp16 is not given (the op runtime's KV cache is FP16;
+; asm-llm-gpu's default is FP32), or an option above is not given as listed:
+; --chat, --serve-abi, sampling, -n 0, ...) the file's engine runs instead,
+; with the same arguments: asm-llm-gpu (qwen2, qwen3, llama, anything else),
+; qwen35 (qwen35, qwen35moe) or multi-arch (qwen3moe), by the file's
+; general.architecture (the probe reads it whatever the options). Each is
+; looked for in $LLM_OPS_DENSE / $LLM_OPS_HYBRID / $LLM_OPS_MULTI, beside
+; this program, then in its build directory.
 ; ============================================================================
 bits 64
 default rel
@@ -57,7 +60,7 @@ extern sys_openat_ro, sys_fstat, sys_mmap_file, sys_mmap_anon, sys_munmap, sys_c
 extern sys_clock_ns, sys_exit_group
 extern write_cstr, write_u64, write_f64_2dp, parse_u64, sys_write_all, str_eq
 extern ops_entry, ops_probe, ops_gguf_arch, ops_encode_prompt, ops_is_eos
-extern ops_bench_ids
+extern ops_bench_ids, ops_gpu_hung
 
 global _start
 
@@ -125,6 +128,7 @@ def_prompt:     db "Explain in 2 short sentences what x86-64 assembly is.", 0
 s_me:           db "asm-llm-ops: ", 0
 s_why_opt:      db "an option the op runtime does not take", 0
 s_why_file:     db "no graph program serves this file", 0
+s_why_kv:       db "the op runtime keeps the KV cache in FP16 (--kv-fp16)", 0
 s_running:      db "; running ", 0
 s_no_exec:      db "asm-llm-ops: cannot run ", 0
 s_no_gpu:       db "asm-llm-ops: gpu_init failed", 10, 0
@@ -251,34 +255,51 @@ _start:
     jne .opts_ok
     mov byte [rel fallback],1
 .opts_ok:
+    ; rbx: why the file's engine runs (0: the op runtime may)
     lea rbx,[rel s_why_opt]
     cmp byte [rel fallback],0
-    jne run_engine
-
-    ; the model, mapped; the probe (no GPU)
-    lea rbx,[rel s_why_file]
+    jne .probe
+    lea rbx,[rel s_why_kv]
+    cmp qword [rel cfg_kv16],0
+    je .probe
+    xor ebx,ebx
+.probe:
+    ; the model, mapped; the probe (no GPU). It runs whatever the options:
+    ; run_engine picks the engine by the general.architecture it reads.
     mov rdi,[rel cfg_model]
+    test rdi,rdi
+    jz .no_probe
     call sys_openat_ro
     test rax,rax
-    js run_engine
+    js .no_probe
     mov r12,rax
     mov rdi,r12
     lea rsi,[rel statbuf]
     call sys_fstat
     test rax,rax
-    js run_engine
+    js .no_probe
     mov r13,[rel statbuf+STAT_ST_SIZE]
+    test r13,r13
+    jz .no_probe
     mov rdi,r13
     mov rsi,r12
     call sys_mmap_file
     test rax,rax
-    js run_engine
+    js .no_probe
     mov [rel env+QE_GGUF_BASE],rax
     mov [rel env+QE_GGUF_SIZE],r13
     lea rdi,[rel env]
     call ops_probe
-    test rax,rax
+    test rbx,rbx
     jnz run_engine
+    test rax,rax
+    jz .serve
+.no_probe:
+    test rbx,rbx
+    jnz run_engine
+    lea rbx,[rel s_why_file]
+    jmp run_engine
+.serve:
 
     ; the GPU and the op runtime
     mov rdi,[rel cfg_gpu]
@@ -334,7 +355,11 @@ _start:
     test rax,rax
     js load_fail
     mov [rel ids],rax
-    mov rdi,[rel cfg_max_gen]
+    mov rdi,[rel cfg_max_gen]           ; at most ctx_max + 1 are generated
+    mov rax,[rel ctx_max]
+    inc rax
+    cmp rdi,rax
+    cmova rdi,rax
     lea rdi,[rdi*4+4096]
     call sys_mmap_anon
     test rax,rax
@@ -399,11 +424,16 @@ _start:
     call sys_clock_ns
     sub rax,r14
     mov [rel t_pf],rax
-
-    ; decode, as asm-llm-gpu's loop: stop at the turn's end (not when
-    ; benchmarking), at -n tokens, or at the context's end
+    ; (a GPU timeout ends the run: the runtime said so; a benchmark does not
+    ; stop at the turn's end it reports, so the loop checks)
+    xor ebp,ebp
     call sys_clock_ns
     mov r14,rax
+    cmp dword [rel ops_gpu_hung],0
+    jne .dec_done
+
+    ; decode, as asm-llm-gpu's loop: stop at the turn's end (not when
+    ; benchmarking), at -n tokens, at the context's end, or after a GPU timeout
     mov r13,r12                         ; position
     xor ebp,ebp                         ; generated
 .dec:
@@ -439,7 +469,8 @@ _start:
     call [rel ops+LO_STEP]
     mov r15d,eax
     inc r13
-    jmp .dec
+    cmp dword [rel ops_gpu_hung],0
+    je .dec
 .dec_done:
     call sys_clock_ns
     sub rax,r14
@@ -480,8 +511,12 @@ _start:
     mov rdi,[rel t_dec]
     call rate
     PUTS s_stats5
+    mov edi,1                           ; a GPU timeout: exit 1
+    cmp dword [rel ops_gpu_hung],0
+    jne exit_rc
 exit_ok:
     xor edi,edi
+exit_rc:
     call sys_exit_group
 
 context_full:
