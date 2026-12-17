@@ -180,6 +180,8 @@ make test-cpu          # Runs HTTP server, CLI, and scheduler CPU test suites
 ./bin/llm-asm serve /path/to/model.gguf -- --port 8080
 ```
 
+For **AMD Radeon RX 7900 XTX / XT** (RDNA 3, `gfx1100`), run `make -C 00-engine TARGET=amd-rdna3`. The standalone `asm-llm-rdna3` and `asm-llm-qwen4` engines run dense Qwen3 and `Qwen4-35B-A3B` on one GPU over raw `amdkfd` ioctls, and `make -C 00-engine TARGET=amd-rdna3 verify-isa` checks all 41 hand-encoded RDNA3 kernels byte-for-byte against `llvm-mc -mcpu=gfx1100`. See the [RX 7900 XTX guide](00-engine/kernels/gfx1100/README.md) for the measured GEMV bandwidth, tok/s and greedy-token parity.
+
 For **AMD Radeon AI PRO R9700** (RDNA 4, `gfx1201`), run `make -C kernels/gfx1201` from `00-engine/`. The standalone `asm-llm-rdna4` engine runs dense Qwen3 GGUF models on one GPU via Linux KFD. See the [R9700 guide](00-engine/kernels/gfx1201/README.md) for GPU selection, inference commands and verification.
 
 ### 3. Build Core Pure-ASM CPU, Bare-Metal CPU OS & Trainer Phases (`01`–`03`)

@@ -107,7 +107,7 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
 │   ├── nvidia-ga10x.mk         # Production: NVIDIA Ampere SM86 (RTX 3060–3090 Ti, A40, A4000–A6000)
 │   ├── nvidia-ad10x.mk         # Contributor scaffold: NVIDIA Ada Lovelace SM89 (RTX 4070–4090, L40S)
 │   ├── nvidia-gk210.mk         # In progress: NVIDIA Kepler SM37 (Tesla K80); kernel pack only (kernels/sm37/)
-│   ├── amd-rdna3.mk            # AMD RDNA3 gfx1100 (RX 7900 XTX/XT); Linux-static pack only (kernels/gfx1100/)
+│   ├── amd-rdna3.mk            # AMD RDNA3 gfx1100 (RX 7900 XTX/XT): Linux-static pack (kernels/gfx1100/) + bare-metal UEFI driver (baremetal/drivers/amd_rdna3/)
 │   └── template.mk             # Blank manifest template for Blackwell / Intel Arc
 ├── baremetal/                  # Zero-Linux UEFI Bootable Inference OS (llm.asm)
 │   ├── hal/
@@ -155,7 +155,7 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
 | `nvidia-ad10x` | **RTX 4090 / 4080 / 4070 / L40S** | `sm89` | Verified (RTX 4090) | SM86 pack (binary-compatible) | **Bare-metal verified on RTX 4090; other SKUs help wanted** |
 | `nvidia-gk210` | **Tesla K80** | `sm37` | — | — (kernel pack and host programs build; no driver path yet) | **In progress** ([`kernels/sm37/`](kernels/sm37/README.md)) |
 | `nvidia-gb20x` | **RTX 5090 / 5080** | `sm120` | — | Verified (RTX 5090, `asm-llm-gpu`) | **Bare-metal Help Wanted** |
-| `amd-rdna3` | **RX 7900 XTX / XT (`gfx1100`)** | `gfx1100` | Compute path written, never run on silicon | Verified (RX 7900 XTX: dense Qwen3 and Qwen4-35B-A3B, [`kernels/gfx1100/`](kernels/gfx1100/README.md)) | **Linux-static verified; bare-metal VMID 0 aperture + HQD queue + AQL dispatch, unverified on hardware** ([`kernels/gfx1100/`](kernels/gfx1100/README.md)) |
+| `amd-rdna3` | **RX 7900 XTX / XT (`gfx1100`)** | `gfx1100` | UEFI image builds and boots in QEMU/OVMF; its compute path has not been run on a card | **Verified on an RX 7900 XTX** (dense Qwen3 and Qwen4-35B-A3B, measured tok/s and GEMV bandwidth, [`kernels/gfx1100/`](kernels/gfx1100/README.md)) | **Linux-static verified on silicon; bare-metal VMID 0 aperture + HQD queue + AQL dispatch written, awaiting a card** ([`kernels/gfx1100/`](kernels/gfx1100/README.md)) |
 | `intel-xe` | **Intel Arc (`Xe-HPG`)** | `xe` | — | — | **Help Wanted** |
 
 For **AMD Radeon AI PRO R9700** on Linux, build the standalone [`gfx1201` dense Qwen3 engine](kernels/gfx1201/README.md) with `make -C kernels/gfx1201` from this directory. It runs on one GPU through KFD.
