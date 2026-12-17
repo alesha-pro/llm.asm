@@ -98,6 +98,62 @@ Against the pre-merge header this fails on four fields, which is the whole
 reason it exists. `make -C 00-engine TARGET=amd-rdna3 verify-isa` runs it
 together with the pack's 41-kernel check.
 
+## Invariants worth keeping
+
+These are the shapes that were wrong and are now right. Each one is easy to
+re-break by reading the helper as if it did something more obvious.
+
+- **`RRMW reg, mask, value` computes `reg = (reg & mask) | value`.** The second
+  argument names the bits to *keep*, so clearing a field means passing its
+  complement, `~(1 << F_...)`. Passing the field preserves the very bit being
+  cleared and drops every unrelated bit in the register. Every selective call
+  site had this backwards, which is why `CP_MEC_CNTL` kept ME1/ME2 halted and
+  `RLC_CP_SCHEDULERS` never got its scheduler1 tag.
+- **`RSTORE`/`RRMW` do not preserve `rax`.** They call `rd_reg_write`, which
+  overwrites `rax` with the resolved register address and then with the MMIO read
+  value. So a high word has to be re-derived from its source (`>> 44`), never
+  produced by shifting `rax` a second time after a `>> 12` - that is how
+  `GCVM_CONTEXT0_PAGE_TABLE_{START,END}_ADDR_HI32` got BAR5-derived data.
+- **`rd_field_reg` preserves `rax`.** It cannot tail-call `console.inc`'s `hex`,
+  which leaves `eax` holding the last digit it printed. `gpu_probe` prints each
+  bring-up stage and then tests `eax`, so a tail call turned a failure return of
+  `0` into ASCII `'0'` and the stage counted as success - enough to set
+  `rd_bringup_done` on a transient failure and disable every retry.
+- **A `REP STOS` loop consumes `ecx`, which is an argument register here.**
+  `driver_fill_launch` takes `cbuf0_va` in `rcx` and `rd_mqd_build` takes
+  `eop_gpu_va` there; both zero their structure with `REP STOS`, so both stored a
+  null pointer into the field. Save `rcx` across the loop.
+- **`rd_ip_base_set` takes the base in `edx`,** which in the discovery walk is
+  also the loop bound holding `num_ips`. Save and restore it around the call.
+- **`die_info[]` entries are `{u16 die_id, u16 die_offset}`:** stride 4, offset at
+  `+2`. Reading the first u16 hands back the die id, and a first die id of zero -
+  the normal case - points the die header at the start of the binary, where
+  `BH_BINARY_SIZE` becomes `num_ips` and the binary header gets parsed as IP
+  records. The `die_offset` itself is an offset from the start of the *binary*,
+  while `die_info[]` is indexed from the `ip_discovery_header`; mixing those two
+  walks a table that is not there.
+- **`MM_INDEX_HI` is `pos >> 31` of the full 64-bit position,** not of the low
+  dword. Deriving it from `ebx` reports every offset below 4 GiB and every one
+  between 4 and 8 GiB as `hi = 0`, so a window walk past 4 GiB keeps addressing
+  the first 4 GiB.
+- **`rd_mm_vram_{read,write}` take `(rdi = vram offset, rsi = CPU pointer,
+  edx = length)`.** `rd_vram_{read,write}` hand them the caller's buffer advanced
+  by the bytes the aperture already transferred, and keep the remaining length in
+  `edx`. Passing the length in `rsi` made the window read write to address
+  `<length>` - which for discovery's four-byte signature read, taken before
+  `rd_vram_visible` is initialised, was address 4 rather than `rd_sig_tmp`.
+  `rd_mm_vram_write` flushes the HDP on the way out and that flush runs through
+  `rd_reg_read`, which clobbers `rdx`, so the write helper takes its count back
+  in `eax`.
+- **A hub that never acknowledges its invalidate has not flushed its TLB.**
+  `rd_gfxhub_identity` and `rd_mmhub_identity` return the ACK status and
+  `rd_gpuvm_init` fails and clears `rd_gpuvm_ready` if either timed out, rather
+  than publishing a working identity mapping over stale translations.
+- **Every table cursor is bounded against `r10`,** one past the bytes actually
+  read into `rd_disc_buf`. amdgpu gets this protection for free by parsing
+  through a mapped pointer into VRAM it owns; here the table is a copy in a fixed
+  buffer, so the check has to be explicit.
+
 ## Status
 
 Linux-static is verified on an RX 7900 XTX (see `../../../kernels/gfx1100/README.md`
