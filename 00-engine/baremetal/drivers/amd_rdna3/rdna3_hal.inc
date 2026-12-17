@@ -302,3 +302,127 @@ driver_query_telemetry:
     mov [hud_pstate_num],eax
 .done:
     ret
+
+; ----------------------------------------------------------------------------
+; rd_selftest() -> eax = 1 every check passed / 0 something failed
+;
+; console.inc's `selftest` prints GPU_SELFTEST, which for this target reads
+; "RDNA3 VRAM sizing / allocator selftest PASS". That claim is only honest if
+; those two things were actually exercised, so this is the check behind it.
+;
+; Both are pure software checks over what rdna3_probe published, which is what
+; makes them runnable without touching the queue or the smoke kernel:
+;
+;   VRAM sizing  - the gmc_v11_0_mc_init + amdgpu_gmc_vram_location invariants:
+;                  a non-zero size, visible clamped against both mc_vram_size and
+;                  the BAR0 aperture, vram_end == vram_start + size - 1, and both
+;                  FB addresses 16 MiB aligned because they are counted in 16 MiB
+;                  units. The second is the one that catches a 32-bit shift: a
+;                  `shl eax,24` of a 24-bit FB_LOCATION_BASE truncates to 0 and
+;                  leaves vram_start with the low 24 bits clear only by accident.
+;
+;   allocator    - driver_alloc's published contract (m2_vram_base ==
+;                  rd_vram_start, m2_vram_limit == base + visible, cur inside) and
+;                  then its actual behaviour: a 2 MiB allocation comes back 2 MiB
+;                  aligned and inside the window and advances the bump pointer by
+;                  exactly 2 MiB, and an over-large allocation is refused without
+;                  moving the bump pointer. The pointer is restored afterwards, so
+;                  the block is not really taken and the HQD ring keeps its home.
+;
+; With no gfx1100 VRAM sized there is nothing to check, and reporting PASS for
+; checks that never ran is exactly what this function exists to prevent, so that
+; case returns 0.
+; ----------------------------------------------------------------------------
+rd_selftest:
+    push rbx
+    push r12
+    mov rax,[rd_vram_visible]
+    test rax,rax
+    jz .fail                        ; probe found no gfx1100: nothing was sized
+    mov rax,[rd_vram_size]
+    test rax,rax
+    jz .fail
+    ; visible = min(mc_vram_size, aper_size), so it cannot exceed either.
+    mov rdx,[rd_vram_size]
+    mov rax,[rd_vram_visible]
+    cmp rax,rdx
+    ja .fail
+    mov rdx,[rd_vram_len]
+    test rdx,rdx
+    jz .sized_ok                    ; no BAR0 length recorded: nothing to clamp to
+    cmp rax,rdx
+    ja .fail
+.sized_ok:
+    ; vram_end = vram_start + mc_vram_size - 1
+    mov rcx,[rd_vram_start]
+    mov rdx,[rd_vram_size]
+    lea rdx,[rcx+rdx-1]
+    cmp rdx,[rd_vram_end]
+    jne .fail
+    ; FB_LOCATION_BASE and FB_OFFSET are both counted in 16 MiB units, so the
+    ; byte addresses they produce have the low 24 bits clear.
+    test rcx,0xffffff
+    jnz .fail
+    mov rcx,[rd_vram_mc_off]
+    test rcx,0xffffff
+    jnz .fail
+
+    ; --- allocator contract ------------------------------------------------
+    mov rax,[rd_vram_start]
+    cmp rax,[m2_vram_base]
+    jne .fail
+    mov rdx,[rd_vram_visible]
+    add rax,rdx
+    cmp rax,[m2_vram_limit]
+    jne .fail
+    mov rcx,[m1_usable_fb]
+    mov rdx,[rd_vram_visible]
+    cmp rcx,rdx
+    jne .fail
+    mov rax,[m2_vram_cur]
+    mov rcx,[m2_vram_base]
+    cmp rax,rcx
+    jb .fail
+    cmp rax,[m2_vram_limit]
+    ja .fail
+
+    ; --- driver_alloc behaviour --------------------------------------------
+    ; Save the bump pointer so the probe can be re-run and the ring keeps its
+    ; block: this exercises the allocator, it does not consume VRAM.
+    mov r12,[m2_vram_cur]
+    mov rdi,0x200000                        ; exactly 2 MiB
+    xor esi,esi
+    call driver_alloc
+    test rax,rax
+    jz .fail
+    test rax,0x1fffff
+    jnz .fail                             ; not 2 MiB aligned
+    cmp rax,[m2_vram_base]
+    jb .fail
+    cmp rax,[m2_vram_limit]
+    jae .fail                             ; outside the window
+    mov rbx,[m2_vram_cur]
+    sub rbx,r12
+    cmp rbx,0x200000
+    jne .fail                             ; bump moved by the wrong amount
+    ; A request that does not fit has to be refused *and* leave the pointer alone.
+    mov rdi,[m2_vram_limit]
+    sub rdi,r12
+    inc rdi                                 ; one byte past the end of the window
+    xor esi,esi
+    call driver_alloc
+    test rax,rax
+    jnz .fail
+    mov rax,[m2_vram_cur]
+    cmp rax,r12
+    jne .fail
+    mov [m2_vram_cur],r12                   ; hand the block back
+    pop r12
+    pop rbx
+    mov eax,1
+    ret
+.fail:
+    pop r12
+    pop rbx
+    xor eax,eax
+    ret

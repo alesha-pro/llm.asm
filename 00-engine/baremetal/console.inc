@@ -1207,6 +1207,11 @@ guest_test:
     test eax,eax
     jz .bad
 %endif
+%ifdef GPU_TARGET_RDNA3
+    call rd_selftest
+    test eax,eax
+    jz .bad
+%endif
     call shared_selftest
     test eax,eax
     jnz .bad
