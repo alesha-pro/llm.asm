@@ -1600,7 +1600,8 @@ GEMV_Q8_BN k_gemv_q8_b2, 2
 ; ============================================================================
 ; Third argument: Qwen4 one-token EH projection. The four inputs share
 ; the first 2048 elements; c0[0x188] points at four 2048-wide hidden rows.
-%macro GEMV_Q5K_BN 2-3 0
+; Fourth argument: share each unpacked block across two decode-order dots.
+%macro GEMV_Q5K_BN 2-4 0,0
 KERNEL %1
     S_S2R               R0, SR_TID_X, CTRL_WR(0, 1)
     S_S2R               R1, SR_CTAID_X, CTRL_WR(1, 1)
@@ -1631,7 +1632,12 @@ KERNEL %1
     S_LOP3_I            R5, R0, 8, LOP3_AND, CTRL_ALU(6)
     S_ISETP_U32_I       CMP_NE, P5, R5, 0, CTRL_ALU(2)
 
-    ; Weight pointers: R6 = w_hdr, R10 = w_qs, R42 = w_qh
+    ; Free R40..43 for the second input in the decode variant.
+%if %4
+    %define %%qh R46
+%else
+    %define %%qh R42
+%endif
     S_IMAD_WIDE_U32_R   R6, R1, R4, R6, CTRL_ALU(6)
     S_SHL_I             R5, R0, 2, CTRL_ALU(1)
     S_LOP3_I            R12, R0, 7, LOP3_AND, CTRL_ALU(6)
@@ -1639,7 +1645,7 @@ KERNEL %1
     S_SHL_I             R12, R12, 2, CTRL_ALU(6)
     S_IADD3_I           R12, R12, 16, RZ, CTRL_ALU(6)
     S_IMAD_WIDE_U32_I   R10, R5, 1, R6, CTRL_ALU(1)
-    S_IMAD_WIDE_U32_I   R42, R12, 1, R6, CTRL_ALU(2)
+    S_IMAD_WIDE_U32_I   %%qh, R12, 1, R6, CTRL_ALU(2)
 
     ; X pointers: x0..x{NB-1} at lane offset + b * K * 4
     S_SHF_R_U32_I       R5, R0, 3, CTRL_ALU(1)
@@ -1672,17 +1678,25 @@ KERNEL %1
     ; Load Q5_K weight block ONCE + x0
     S_LDG_E_128         R12, R6,  0,   CTRL_WR_RD_WAIT(1, 0, 0, 1)
     S_LDG_E             R30, R10, 0,   CTRL_WR_RD_WAIT(1, 0, 0, 1)
-    S_LDG_E             R31, R42, 0,   CTRL_WR_RD_WAIT(1, 0, 0, 1)
+    S_LDG_E             R31, %%qh, 0,  CTRL_WR_RD_WAIT(1, 0, 0, 1)
     S_LDG_E_128         R16, R8,  0,   CTRL_WR_RD_WAIT(3, 0, 0, 1)
     S_LDG_E_128         R20, R8,  128, CTRL_WR_RD_WAIT(4, 0, 0, 2)
+%if %4
+    S_LDG_E_128         R52, R48, 0,   CTRL_WR_RD_WAIT(3, 0, 0, 1)
+    S_LDG_E_128         R40, R48, 128, CTRL_WR_RD_WAIT(4, 0, 0, 2)
+%endif
 
     S_IMAD_WIDE_U32_I   R6,  R28, Q5K_BLOCK_BYTES, R6,  CTRL_WAIT(1, 1)
     S_IMAD_WIDE_U32_I   R10, R28, Q5K_BLOCK_BYTES, R10, CTRL_ALU(1)
-    S_IMAD_WIDE_U32_I   R42, R28, Q5K_BLOCK_BYTES, R42, CTRL_ALU(1)
+    S_IMAD_WIDE_U32_I   %%qh, R28, Q5K_BLOCK_BYTES, %%qh, CTRL_ALU(1)
     S_IMAD_WIDE_U32_I   R8,  R28, 1024,            R8,  CTRL_ALU(1)
     S_IADD3_I           R3, R3, -1, RZ, CTRL_ALU(6)
     S_ISETP_U32_I       CMP_NE, P1, R3, 0, CTRL_ALU(2)
 
+%if %4
+    S_IMAD_WIDE_U32_I   R48, R28, 1024, R48, CTRL_ALU(1)
+    EMIT_Q5K_COMPUTE_STAGE 12, 30, 31, 2, 0, 1
+%else
     ; Wait bar 1 (mask 2): decode scales + mins + 8 float weights into R32..R39!
     S_SHF_R_U32_I       R31, R31, 4, CTRL_WAIT(2, PAD120(4, 1)), PRED_P4
     S_SHF_R_U32_I       R31, R31, 2, CTRL_ALU(PAD120(4, 1)), PRED_P5
@@ -1821,6 +1835,7 @@ KERNEL %1
     S_FFMA_R            R47, R38, R22, R47, CTRL_ALU(4)
     S_FFMA_R            R47, R39, R23, R47, CTRL_ALU(4)
 %endif
+%endif
     S_BRA               %%lp, PRED_P1, CTRL_ALU(5)
 
     %assign _d 16
@@ -1886,6 +1901,9 @@ KERNEL %1
 
 GEMV_Q5K_BN k_gemv_q5k_b4, 4
 GEMV_Q5K_BN k_gemv_q5k_b2, 2
+%ifdef Q4_BATCH_BODY
+GEMV_Q5K_BN k_gemm_q5k_decode_b2, 2, 0, 1
+%endif
 %ifdef SASS_SM120
 %ifdef PP_Q4_MTP
 GEMV_Q5K_BN k_mtp_eh_q5k, 4, 1

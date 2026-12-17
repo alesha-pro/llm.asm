@@ -66,6 +66,24 @@ on an RTX 5060 Ti. The default build still uses C2 for the entire partial batch.
 Run `make test-wy-tail` with NumPy and nvdisasm to check the assembled kernels
 against the reference recurrence and verify the paired gate projection without a GPU.
 
+## Two-row Q6_K projection (SM86/89)
+
+Build with `-DQ4_BATCH_HEAD` to assemble `k_gemm_q6_k_q8_1_b2`.
+It uses the Q6_K matvec parameter layout with flags set to zero.
+Pass two contiguous Q8_1 activation rows and their scales, a shared Q6_K
+matrix, and space for two contiguous FP32 result rows. The input width
+must be divisible by 256. This adds the kernel only; single-request
+dispatch is unchanged.
+
+Check the output bounds and compare both rows bit for bit against separate
+matvec launches, including a zero input in either slot:
+
+```sh
+make BUILD=pair SASS_DEFINES="-DQ4_MIXED -DQ4_BATCH_HEAD" verify
+nm -n pair/kernels.o > pair/syms
+python3 -B tests/check_batch_head.py pair
+```
+
 ## Diagnostics
 
 ```sh
@@ -111,3 +129,123 @@ For hardware verification, send the same greedy BEGIN twice in one process,
 consuming NEXT through END each time. Check the second READY for a full hit
 and compare every TOKEN frame with a stock cold run using identical MTP,
 context and prefill options.
+
+## Continuous batching for Qwen4
+
+Build with `make BUILD=dual SASS_DEFINES=-DQ4_MIXED`. Use
+`--slot-stream --no-think` with a generation cap `-n`. This mode disables
+MTP and requires greedy decoding. A trusted parent drives two private
+histories sharing one model. Each round can advance a prefill chunk
+and one decode token. Two decode rows share a submission on SM86/89.
+The layers still run in sequence and reuse the same scratch space.
+
+Add `-DSERVE_REPLAY` to skip tokenization and the ID copy when BEGIN
+repeats the last admitted prompt byte for byte in the same slot. This
+retains up to 256 KiB of raw bytes per slot. Use one process per trust
+boundary. Context limits are rechecked and model state is reset even
+on a hit. Run `make test-slot-replay` without a GPU to check cancellation,
+slot reuse and context overflow through the slot HTTP protocol.
+
+With the demand-backed KV implementation installed, add `-DPAGED_KV` to
+map each slot independently as its context grows. Each slot retains its
+own mappings on cancellation. When `kv_cover.inc` is present, `make test-slots`
+also checks both K and V addresses as a second slot joins and grows.
+
+Write little-endian u32 triples (operation, slot 0/1, payload length).
+BEGIN (1) admits a free slot with UTF-8 prompt bytes. STEP (2) advances
+all live slots. CANCEL (3) releases one. Only BEGIN takes a payload.
+Graph initialization caps max-seq at 65,536. Admission also checks the
+65,536-ID slot capacity and requires prompt plus generation to fit max-seq.
+A rejected command emits (0xfffffffe, requested slot) before the normal
+live mask. The engine consumes the declared payload and keeps active
+requests intact. Truncated frames and transport failures remain fatal.
+Read (slot, token ID) u32 pairs through (0xffffffff, live mask) at startup
+and after every command. Drain each reply before sending another command.
+Close stdin to exit.
+
+Run `make test-slots` for the CPU fixture. For real weights run
+`python3 tests/test_slot_stream.py dual/qwen35 -m "$MODEL" --ple-gguf "$PLE" --gpu 0 --no-think --kv-fp16`.
+
+Add `-DQ4_HTTP` to enable a piece stream with per-request limits for
+a local serving process. No HTTP server is required to use the protocol.
+
+The parent supplies `--slot-http --no-think`. The separate `--slot-stream` protocol still returns token IDs.
+Slot HTTP uses little-endian (operation, slot, byte count) u32 triples.
+BEGIN (1) adds a u32 generation limit (1 to 2048) followed by the counted prompt.
+STEP (2) advances all live slots; CANCEL (3) releases one. Both have
+zero byte count. Replies reuse the 16-byte header from engine ABI v1:
+TOKEN has the slot index as ID and one decoded piece as payload.
+An ACK at startup and after each command carries the live bitmask as ID.
+Only BEGIN ACK has a payload: u32 prompt tokens, zero for any rejected
+BEGIN (including context overflow). Other invalid commands send an empty
+ERROR with the requested slot as ID before ACK.
+The parent waits for ACK before issuing another command.
+
+### Batch the Qwen4 output head on SM86 and SM89
+
+With the two-row Q6_K kernel installed, add `-DQ4_BATCH_HEAD` to `-DQ4_MIXED` for greedy slot streams with a Q6_K
+output matrix, width divisible by 256, and default Q8_1 activation quantization.
+Other heads and `--prefill-hmma` keep the original chained graphs.
+
+Each slot runs its own layers and final hyper-connection read. Position, KV,
+DeltaNet and PLE histories stay private. Two decode rows share one quantizer
+launch and one projection. Each warp unpacks a weight block once for both
+dot products. Separate argmax reductions write the two slot IDs. Single rows
+and mixed prefill rounds use the original projection.
+
+Compare IDs and live masks on a Linux GPU with a Q6_K head, such as
+Qwen4-35B-A3B UD-IQ4_XS. The test also checks that stderr reports exactly
+one completed batch. Omit `-DQ4_BATCH_TRACE` for timing runs.
+
+```sh
+make BUILD=pair SASS_DEFINES="-DQ4_MIXED -DQ4_BATCH_HEAD -DQ4_BATCH_TRACE"
+make BUILD=mixed SASS_DEFINES=-DQ4_MIXED
+python3 -B tests/test_slot_stream.py compare-heads mixed/qwen35 pair/qwen35 \
+  -m main.gguf --ple-gguf ple.gguf --gpu 0 --no-think --kv-fp16
+```
+
+### Pair Qwen4 body projections on SM86 and SM89
+
+Add `-DQ4_BATCH_BODY` to the paired head build for the Qwen4-35B-A3B
+UD-IQ4_XS layout. Pass `--no-kq-gemm` to use FP32 inputs for Q5_K on
+both solo and paired steps. With the default Q8_1 solo path only the
+head is paired, so a second request cannot change Q5_K arithmetic.
+Two prefills share one chunk budget. If both chunks do not fit, the
+second goes first on the next step. This keeps the same prefill boundaries
+as solo execution without delaying a decode behind a full prompt chunk.
+Two simultaneous decode rows in body mode use one persistent graph
+with a 4 MiB QMD pool. Q5_K and Q6_K share one weight block per warp.
+Q8_0 quantizes both inputs together, then selects the activation row
+and its scales by grid Y. Each row keeps the single-token DP4A order.
+
+| Paired projection | Layers | Two-row launches per step |
+| --- | ---: | ---: |
+| Q5_K GDN QKV and gate | 30 | 60 |
+| Planar Q8_0 full attention Q, K, V | 10 | 30 |
+| Planar Q8_0 SSM or attention output | 40 | 40 |
+| Q6_K attention and FFN hyper-connection up | 40 | 80 |
+
+The separate Q6_K vocabulary projection follows these 210 launches.
+HC down/inject, alpha/beta and the output mixer use ordinary row grids.
+Embedding, PLE, recurrent updates, KV attention, routing and experts run
+per slot. Solo and prefill work use the original graphs. Other body layouts
+fall back to head pairing when eligible. `--prefill-hmma` disables both.
+
+```sh
+make BUILD=body SASS_DEFINES="-DQ4_MIXED -DQ4_BATCH_HEAD -DQ4_BATCH_BODY -DQ4_BATCH_TRACE" verify
+nm -n body/kernels.o > body/syms
+python3 -B tests/check_batch_body.py body
+python3 -B tests/check_batch_head.py body
+make BUILD=head SASS_DEFINES="-DQ4_MIXED -DQ4_BATCH_HEAD"
+python3 -B tests/test_slot_stream.py compare-body head/qwen35 body/qwen35 \
+  -m main.gguf --ple-gguf ple.gguf --gpu 0 --no-think --kv-fp16
+```
+
+The first two tests emulate the assembled kernels. The last command checks both paths and needs
+a GPU and both weight files. It compares slot IDs, token IDs and live masks,
+including a solo step after cancellation. It requires the following stderr
+line once, after the first paired completion fence:
+
+```text
+Q4_BATCH_BODY completed batch=2 layers=40 q5k=60 q8_dp4a=70 q6k=80
+```

@@ -320,7 +320,7 @@ KERNEL %1
     S_IMAD_WIDE_U32_I   R38, R1, 4, R38, CTRL_ALU(6)
 
 .q8_1w_save_y:
-%if Q8_PLANAR == 2
+%if Q8_PLANAR >= 2
     ; Every lane owns one 32-element quantization block per 1024 columns.
     S_IMAD_WIDE_U32_R R6, R1, R4, R6, CTRL_ALU(6)
     S_IMAD_I R14, R0, 2, R3, CTRL_ALU(6)
@@ -332,6 +332,14 @@ KERNEL %1
     S_MOV_C0 R27, 0x1dc, CTRL_ALU(6)
     S_IMAD_WIDE_U32_I R8, R0, 32, R8, CTRL_ALU(1)
     S_IMAD_WIDE_U32_I R26, R0, 8, R26, CTRL_ALU(1)
+%if Q8_PLANAR == 3
+    ; R15 = CTA.Y * K from the single-matrix path. Q8_1 uses one byte
+    ; per element and one eight-byte scale/sum pair per 32 elements.
+    ; Let the lane offset in R8:R9 retire before adding the row offset.
+    S_SHF_R_U32_I R14, R15, 2, CTRL_ALU(6)
+    S_IMAD_WIDE_U32_I R8, R15, 1, R8, CTRL_ALU(6)
+    S_IMAD_WIDE_U32_I R26, R14, 1, R26, CTRL_ALU(6)
+%endif
     S_SHF_R_U32_I R3, R3, 10, CTRL_ALU(6)
 .q8_int_block:
     S_LDG_E_128 R16, R6, 0, CTRL_WR(0, 1)
@@ -437,6 +445,9 @@ KERNEL %1
 Q8_GEMV_1W k_gemv_q8_1w, 0
 Q8_GEMV_1W k_gemv_q8_planar, 1
 Q8_GEMV_1W k_gemv_q8_dp4a, 2
+%ifdef Q4_BATCH_BODY
+Q8_GEMV_1W k_gemm_q8_dp4a_b2, 3
+%endif
 %assign Q8_PLANAR 0
 
 
@@ -1202,9 +1213,12 @@ KERNEL k_moe_gate_up_swiglu_q4k
 ; Stage-parameterized Zero-I2FP Q5_K super-block compute macro.
 ; Args: %1 = hdr_base (12 or 48), %2 = qs_reg (30 or 52), %3 = qh_reg (31 or 53),
 ;       %4 = weight wait mask (2 or 4), %5 = init_dot (1=write R29 fresh, 0=accum into R29).
-; Uses ONLY: hdr_base+1/2, qs_reg, qh_reg, R24..27, R32..36, R58, R61, R29.
-; Never clobbers the other stage's registers or R60!
-%macro EMIT_Q5K_COMPUTE_STAGE 5
+; Default: hdr_base+1/2, qs_reg, qh_reg, R24..27, R32..36, R58, R61, R29.
+; The single-row variant leaves the other stage's registers and R60 intact.
+; %6=1: also consume R52..55 and R40..43 before the unpacked weights
+; are overwritten. Both rows use the single-token reduction, into R44/45.
+; Second row scratch: R50/51, R56/57, R59/60.
+%macro EMIT_Q5K_COMPUTE_STAGE 5-6 0
     ; Wait weight bar (%4) covering hdr, qs, qh
     S_NOP               CTRL_WAIT(%4, 1)
     S_SHF_R_U32_I       %3, %3, 4, CTRL_ALU(PAD120(4, 1)), PRED_P4
@@ -1229,6 +1243,16 @@ KERNEL k_moe_gate_up_swiglu_q4k
     S_FADD_I            R27, R27, F32_NEG_MAGIC_B1, CTRL_ALU(2)
 
     ; Wait bar 3 (mask=8, x_lo in R16..19)
+%if %6
+    S_FMUL_R            R50, R24, R52, CTRL_WAIT(8, 1)
+    S_FMUL_R            R51, R25, R53, CTRL_ALU(1)
+    S_FADD_R            R56, R52, R53, CTRL_ALU(1)
+    S_FADD_R            R57, R54, R55, CTRL_ALU(2)
+    S_FFMA_R            R50, R26, R54, R50, CTRL_ALU(1)
+    S_FFMA_R            R51, R27, R55, R51, CTRL_ALU(3)
+    S_FADD_R            R56, R56, R57, CTRL_ALU(1)
+    S_FADD_R            R50, R50, R51, CTRL_ALU(4)
+%endif
     S_FMUL_R            R32, R24, R16, CTRL_WAIT(8, 1)
     S_FMUL_R            R33, R25, R17, CTRL_ALU(1)
     S_FADD_R            R34, R16, R17, CTRL_ALU(1)
@@ -1248,6 +1272,16 @@ KERNEL k_moe_gate_up_swiglu_q4k
     S_FADD_I            R27, R27, F32_NEG_MAGIC_B1, CTRL_ALU(2)
 
     ; Wait bar 4 (mask=16, x_hi in R20..23)
+%if %6
+    S_FMUL_R            R57, R24, R40, CTRL_WAIT(16, 1)
+    S_FMUL_R            R51, R25, R41, CTRL_ALU(1)
+    S_FADD_R            R59, R40, R41, CTRL_ALU(1)
+    S_FADD_R            R60, R42, R43, CTRL_ALU(2)
+    S_FFMA_R            R57, R26, R42, R57, CTRL_ALU(1)
+    S_FFMA_R            R51, R27, R43, R51, CTRL_ALU(3)
+    S_FADD_R            R59, R59, R60, CTRL_ALU(1)
+    S_FADD_R            R57, R57, R51, CTRL_ALU(4)
+%endif
     S_FMUL_R            R35, R24, R20, CTRL_WAIT(16, 1)
     S_FMUL_R            R33, R25, R21, CTRL_ALU(1)
     S_FADD_R            R36, R20, R21, CTRL_ALU(1)
@@ -1282,7 +1316,16 @@ KERNEL k_moe_gate_up_swiglu_q4k
     S_FMUL_R            R34, R25, R34, CTRL_ALU(4)
     S_FFMA_R            R32, R58, R35, R32, CTRL_ALU(1)
     S_FFMA_R            R34, R61, R36, R34, CTRL_ALU(4)
-%if %5 == 1
+%if %6
+    S_FMUL_R            R50, R24, R50, CTRL_ALU(1)
+    S_FMUL_R            R56, R25, R56, CTRL_ALU(4)
+    S_FFMA_R            R50, R58, R57, R50, CTRL_ALU(1)
+    S_FFMA_R            R56, R61, R59, R56, CTRL_ALU(4)
+    S_FFMA_R            R44, R26, R32, R44, CTRL_ALU(1)
+    S_FFMA_R            R45, R26, R50, R45, CTRL_ALU(4)
+    S_FFMA_NEGA_R       R44, R27, R34, R44, CTRL_ALU(1)
+    S_FFMA_NEGA_R       R45, R27, R56, R45, CTRL_ALU(4)
+%elif %5 == 1
     S_FMUL_R            R29, R26, R32, CTRL_ALU(4)
     S_FFMA_NEGA_R       R29, R27, R34, R29, CTRL_ALU(4)
 %else
