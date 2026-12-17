@@ -50,7 +50,7 @@ QUEUE_OFF_MQD         equ 0x0000    ; v11_compute_mqd image
 QUEUE_OFF_WB          equ 0x1000    ; RPTR report + WPTR poll scratch
 QUEUE_OFF_EOP         equ 0x2000    ; EOP / HPD buffer, GFX11_MEC_HPD_SIZE
 QUEUE_OFF_RING        equ 0x3000    ; RING_BYTES of AQL packets
-QUEUE_OFF_PROG        equ 0x4000    ; amd_kernel_code_t + ISA
+QUEUE_OFF_PROG        equ 0x4000    ; kernel descriptor + ISA
 QUEUE_OFF_CBUF        equ 0x5000    ; kernarg segment (cbuf0)
 QUEUE_BLK_SIZE        equ 0x6000
 

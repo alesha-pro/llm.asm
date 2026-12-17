@@ -165,3 +165,28 @@ before ACQUIRE_VM, rptr/wptr page in GTT not USERPTR, CWSR sizing, doorbell
 mapping, VRAM reserve, etc.). The RDNA3 path inherits all of them; the only
 difference is the ISA encoding (RSRC1_GFX11 vs RSRC1_GFX10) and the
 gfx_target_version acceptance range (110000..110099 vs 100300..100399).
+
+## Shared with the bare-metal driver
+
+`../../baremetal/drivers/amd_rdna3/` builds its compute smoke kernel from
+`rdna3.inc` rather than carrying a second copy of the descriptor and the
+machine words. The driver's copy was a legacy 256-byte HSAIL
+`amd_kernel_code_t`, which is the wrong layout for gfx1100: the CP reads the
+modern 64-byte descriptor, so its version and machine-kind words landed in the
+LDS, private-segment and kernarg-size fields, and `compute_pgm_rsrc1` was
+`0x000c0000` instead of the `0xE0AC0000` that `llvm-mc -mcpu=gfx1100` emits here
+(the missing bits are DX10 clamp, denorms, IEEE, WGP mode, MEM_ORDERED and
+FWD_PROGRESS). `AMD_KD` is what the kernels in this pack already use, so the
+driver now uses it too.
+
+The driver contributed `G_STOREX_GLC_DLC` to `rdna3.inc`. It only had a
+GLC-only store variant, and a store that a CPU polls has to carry DLC as well:
+GLC bypasses L0 on the write-back path, DLC is what invalidates the L0 line.
+The emitted bytes are unchanged from the driver's hand-written words.
+
+`../../baremetal/tests/rdna3_smoke_isa.sh` checks that kernel object the same way
+`make verify-isa` checks the ones here — descriptor fields and instruction
+bytes against `llvm-mc -mcpu=gfx1100`. `make -C 00-engine TARGET=amd-rdna3
+verify-isa` runs both. See
+[`../../baremetal/drivers/amd_rdna3/README.md`](../../baremetal/drivers/amd_rdna3/README.md)
+for the full merge rationale.

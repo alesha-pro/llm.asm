@@ -8,7 +8,7 @@
 ;
 ; The kernel object below is assembled with ../kernels/gfx1100/rdna3.inc, the
 ; same macros the Linux-side kernels use.  This used to be a hand-rolled copy:
-; a legacy 256-byte HSAIL amd_kernel_code_t plus six literal dd words.  That
+; a legacy 256-byte HSAIL amd_kernel_code_t plus nine literal dd words.  That
 ; descriptor was the wrong layout - gfx1100 consumes the modern 64-byte
 ; descriptor, so the version major/minor and machine-kind words landed in
 ; group_segment_fixed_size, private_segment_fixed_size and kernarg_size, and

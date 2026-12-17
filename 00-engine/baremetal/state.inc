@@ -508,7 +508,7 @@ rd_wb_cpu:          resq 1                  ; RPTR_REPORT / WPTR_POLL scratch
 rd_wb_va:           resq 1
 rd_eop_cpu:         resq 1                  ; EOP (HPD) buffer
 rd_eop_va:          resq 1
-rd_prog_cpu:        resq 1                  ; kernel object (amd_kernel_code_t + ISA)
+rd_prog_cpu:        resq 1                  ; kernel object (descriptor + ISA)
 rd_prog_va:         resq 1
 rd_cbuf_cpu:        resq 1                  ; kernarg segment (cbuf0)
 rd_cbuf_va:         resq 1

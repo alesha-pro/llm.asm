@@ -221,12 +221,13 @@ driver_wait_u64:
 ; gfx10.3 in kernels/gfx1032/kfd_consts.inc.
 ;
 ; Field mapping from the vendor-neutral contract:
-;   prog_va   -> kernel_object      (CP reads amd_kernel_code_t here)
+;   prog_va   -> kernel_object      (CP reads the 64-byte kernel descriptor
+;                                    here; see AMD_KD in kernels/gfx1100/rdna3.inc)
 ;   cbuf0_va  -> kernarg_address    (AMD has no constant buffer; the kernarg
 ;                                    segment *is* cbuf0)
 ;   shmem     -> group_segment_size (LDS bytes per workgroup)
-;   num_regs  -> unused here: the kernarg size lives in amd_kernel_code_t at
-;                +0x48, which rd_smoke_build() writes, not in the packet.
+;   num_regs  -> unused here: the kernarg size lives in the kernel descriptor at
+;                +0x08, which AMD_KD emits, not in the packet.
 ;   cbuf0_cpu -> unused here: it is the CPU-side alias of kernarg_address, and
 ;                the caller already has it from driver_alloc + rd_cpu_of.
 ;
