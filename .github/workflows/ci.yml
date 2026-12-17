@@ -626,6 +626,9 @@ jobs:
       - name: Build the network test image (make nettest)
         run: make nettest
 
+      - name: USB memory stick driver on QEMU (make test-msc)
+        run: make test-msc
+
       - name: Enable KVM
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
