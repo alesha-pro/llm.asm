@@ -214,7 +214,7 @@
   v_fmac_f32 v85, v86, v46
   v_cvt_f32_ubyte3 v86, v59
   v_fmac_f32 v85, v86, v47
-  v_cvt_f32_f16 v87, v48
+  v_cvt_f32_f16 v87, v48.l
   v_fmac_f32 v88, v87, v85
   v_mov_b32 v85, v84
   v_xor_b32 v60, s27, v60
@@ -289,7 +289,7 @@
   v_fmac_f32 v85, v86, v46
   v_cvt_f32_ubyte3 v86, v67
   v_fmac_f32 v85, v86, v47
-  v_cvt_f32_f16 v87, v49
+  v_cvt_f32_f16 v87, v49.l
   v_fmac_f32 v89, v87, v85
   v_mov_b32 v85, v84
   v_xor_b32 v68, s27, v68
@@ -364,7 +364,7 @@
   v_fmac_f32 v85, v86, v46
   v_cvt_f32_ubyte3 v86, v75
   v_fmac_f32 v85, v86, v47
-  v_cvt_f32_f16 v87, v50
+  v_cvt_f32_f16 v87, v50.l
   v_fmac_f32 v90, v87, v85
   v_mov_b32 v85, v84
   v_xor_b32 v76, s27, v76
@@ -439,7 +439,7 @@
   v_fmac_f32 v85, v86, v46
   v_cvt_f32_ubyte3 v86, v83
   v_fmac_f32 v85, v86, v47
-  v_cvt_f32_f16 v87, v51
+  v_cvt_f32_f16 v87, v51.l
   v_fmac_f32 v91, v87, v85
   v_add_nc_u32 v2, s28, v2
   v_add_nc_u32 v3, s29, v3

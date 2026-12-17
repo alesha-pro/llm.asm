@@ -201,6 +201,10 @@
 %define VOP1_CVT_F32_I32 0x05
 %define VOP1_CVT_F32_U32 0x06
 %define VOP1_CVT_F32_F16 0x0B
+;   gfx1100 reads the f16 half selector from bit 7 of the Src0 field, so llvm-mc
+;   requires it spelled out: `v_cvt_f32_f16 v7, v63.l` (low half, Src0 = 256+63)
+;   or `.h` (high half, Src0 = 256+63+128). RDNA2 has no such suffix. Pass V(n)
+;   for the low half and V(n+128) for the high half.
 %define VOP1_EXP_F32    0x25             ; 2^x
 %define VOP1_RCP_F32    0x2A
 %define VOP1_RSQ_F32    0x2E
@@ -375,6 +379,14 @@
 %endmacro
 %macro G_STOREX_GLC 5
     dd 0xDC000000 | ((%1) << 18) | (2 << 16) | (1 << 14) | ((%5) & 0x1FFF)
+    dd ((%4) << 16) | ((%3) << 8) | (%2)
+%endmacro
+; The same with GLC *and* DLC (bit 13 on GFX11).  L0 vector caches are not
+; coherent across WGPs, so a store that some other agent polls has to reach L2
+; (and the HDP) rather than sit in one WGP's L0.  GLC alone is not enough: it
+; only bypasses L0 on the write-back path, DLC is what invalidates the L0 line.
+%macro G_STOREX_GLC_DLC 5
+    dd 0xDC000000 | ((%1) << 18) | (2 << 16) | (1 << 14) | (1 << 13) | ((%5) & 0x1FFF)
     dd ((%4) << 16) | ((%3) << 8) | (%2)
 %endmacro
 ; G_ATOMIC_GLC op, vdst, vaddr, vdata, saddr(even sgpr pair), imm_offset

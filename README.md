@@ -180,6 +180,10 @@ make test-cpu          # Runs HTTP server, CLI, and scheduler CPU test suites
 ./bin/llm-asm serve /path/to/model.gguf -- --port 8080
 ```
 
+For **AMD Radeon RX 7900 XTX / XT** (RDNA 3, `gfx1100`), run `make -C 00-engine TARGET=amd-rdna3`. The standalone `asm-llm-rdna3` and `asm-llm-qwen4` engines run dense Qwen3 and `Qwen4-35B-A3B` on one GPU over raw `amdkfd` ioctls, and `make -C 00-engine TARGET=amd-rdna3 verify-isa` checks all 41 hand-encoded RDNA3 kernels plus the bare-metal driver's smoke kernel byte-for-byte against `llvm-mc -mcpu=gfx1100`. See the [RX 7900 XTX guide](00-engine/kernels/gfx1100/README.md) for the measured GEMV bandwidth, tok/s and greedy-token parity.
+
+The RDNA3 target keeps **one** copy of the ISA: [`00-engine/kernels/gfx1100/`](00-engine/kernels/gfx1100/README.md) is the kernel pack, and the bare-metal driver at [`00-engine/baremetal/drivers/amd_rdna3/`](00-engine/baremetal/drivers/amd_rdna3/README.md) assembles its smoke kernel from the pack's `rdna3.inc` instead of carrying its own. The driver used to hand-roll a kernel descriptor, and it was the legacy 256-byte HSAIL layout rather than the 64-byte descriptor gfx1100 actually consumes — so its version and machine-kind words landed in the LDS, private-segment and kernarg-size fields, and `compute_pgm_rsrc1` was `0x000c0000` where `llvm-mc` emits `0xE0AC0000`. The pack's `AMD_KD` is what the silicon-measured kernels use, so the driver adopted it; the driver's GLC+DLC store reasoning and its bounded completion poll were kept, and `rdna3.inc` gained `G_STOREX_GLC_DLC` so keeping them cost no bytes. The 41 symbols describing the wrong layout were deleted rather than kept for reference. Full rationale in the [driver package README](00-engine/baremetal/drivers/amd_rdna3/README.md).
+
 For **AMD Radeon AI PRO R9700** (RDNA 4, `gfx1201`), run `make -C kernels/gfx1201` from `00-engine/`. The standalone `asm-llm-rdna4` engine runs dense Qwen3 GGUF models on one GPU via Linux KFD. See the [R9700 guide](00-engine/kernels/gfx1201/README.md) for GPU selection, inference commands and verification.
 
 ### 3. Build Core Pure-ASM CPU, Bare-Metal CPU OS & Trainer Phases (`01`–`03`)
@@ -278,7 +282,7 @@ Beyond the flagship bare-metal GPU OS, `llm.asm` spans seven zero-bloat low-leve
 - [`sidx04/llm.asm` (`riscv` branch)](https://github.com/sidx04/llm.asm/tree/riscv) — RISC-V (RV64GC, LP64D) Linux port of Phase 01 in pure riscv64 assembly, built on the AArch64 port above.
 - [`pochi111222/llm.asm-extended`](https://github.com/pochi111222/llm.asm-extended) — UEFI-native bare-metal OS based on `llm.asm`, with 64-bit memory management above 4 GiB and 1-4 core inference.
 
-Want to port `llm.asm` to a new GPU? Start with the [GPU porting guide](00-engine/PORTING_GPU.md). For examples of working Linux ports, see [NVIDIA Ada (`sm89`)](00-engine/PORTING_SM89.md) and [AMD RDNA 4 on Radeon AI PRO R9700 (`gfx1201`)](00-engine/kernels/gfx1201/README.md#how-the-port-works).
+Want to port `llm.asm` to a new GPU? Start with the [GPU porting guide](00-engine/PORTING_GPU.md). For examples of working Linux ports, see [NVIDIA Ada (`sm89`)](00-engine/PORTING_SM89.md), [AMD RDNA 3 on RX 7900 XTX (`gfx1100`)](00-engine/kernels/gfx1100/README.md) and [AMD RDNA 4 on Radeon AI PRO R9700 (`gfx1201`)](00-engine/kernels/gfx1201/README.md#how-the-port-works).
 
 Building an external port, language binding, or downstream OS? Host it in your own repository and open an issue or PR with a link to list it here.
 

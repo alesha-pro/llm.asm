@@ -705,10 +705,10 @@ amd_gemv_iq4xs_code:
     V_VOP1      VOP1_CVT_F32_I32, 6, V(62)                     ; v_cvt_f32_i32_e32 v6, v62
     V_VOP1      VOP1_CVT_F32_I32, 51, V(68)                    ; v_cvt_f32_i32_e32 v51, v68
     V_VOP1      VOP1_CVT_F32_I32, 102, V(74)                   ; v_cvt_f32_i32_e32 v102, v74
-    V_VOP1      VOP1_CVT_F32_F16, 77, V(57)                    ; v_cvt_f32_f16_e32 v77, v57
-    V_VOP1      VOP1_CVT_F32_F16, 7, V(63)                     ; v_cvt_f32_f16_e32 v7, v63
-    V_VOP1      VOP1_CVT_F32_F16, 82, V(69)                    ; v_cvt_f32_f16_e32 v82, v69
-    V_VOP1      VOP1_CVT_F32_F16, 103, V(75)                   ; v_cvt_f32_f16_e32 v103, v75
+    V_VOP1      VOP1_CVT_F32_F16, 77, V(57)                    ; v_cvt_f32_f16_e32 v77, v57.l
+    V_VOP1      VOP1_CVT_F32_F16, 7, V(63)                     ; v_cvt_f32_f16_e32 v7, v63.l
+    V_VOP1      VOP1_CVT_F32_F16, 82, V(69)                    ; v_cvt_f32_f16_e32 v82, v69.l
+    V_VOP1      VOP1_CVT_F32_F16, 103, V(75)                   ; v_cvt_f32_f16_e32 v103, v75.l
     V_VOP2      VOP2_MUL_F32, 76, V(76), 77                    ; v_mul_f32_e32 v76, v76, v77
     V_VOP2      VOP2_MUL_F32, 6, V(6), 7                       ; v_mul_f32_e32 v6, v6, v7
     V_VOP2      VOP2_MUL_F32, 51, V(51), 82                    ; v_mul_f32_e32 v51, v51, v82

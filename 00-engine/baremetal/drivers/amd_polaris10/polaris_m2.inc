@@ -18,6 +18,16 @@
 
 %include "drivers/amd_polaris10/polaris_regs.inc"
 
+; --- Base contract: ELF payload section ranges ------------------------------
+; loader.asm load_file() calls fw_sections to pick the ranges of an ELF payload
+; it read off the ESP. This build carries no FAT payload entries (the microcode
+; is linked into the image), so load_file() never runs. The symbol is part of the
+; driver-package contract, so it resolves here and reports "not an ELF payload"
+; rather than parsing a PSP image as one.
+fw_sections:
+    xor eax,eax                   ; 0 = no usable ranges -> load_file fails
+    ret
+
 ; Work area layout (offsets inside the VRAM window picked by pol_pick_window)
 POL_W_RING      equ 0x0000          ; 4 KiB PM4 ring (1024 dwords)
 POL_W_EOP       equ 0x2000          ; 2 KiB HQD EOP buffer

@@ -16,6 +16,17 @@
 %define GPU_SM       'SM89'
 %define GPU_COMPUTE  '0xC9C0'
 %define GPU_PCI_ID   '10de:2684'
+%define GPU_FW_NAME  'Loaded R610 ELF GSP.DAT'
+%define GPU_SELFTEST `R610 / GMMUv2 / Radix3 selftest PASS\r\n`
+%elifdef GPU_TARGET_RDNA3
+%define GPU_CARD     'RX 7900 XTX'
+%define GPU_CHIP     'gfx1100'
+%define GPU_ARCH     'RDNA3'
+%define GPU_SM       'gfx11'
+%define GPU_COMPUTE  'MEC10'
+%define GPU_PCI_ID   '1002:744c'
+%define GPU_FW_NAME  'Loaded gfx1100 PSP/ME/MEC/SDMA blobs'
+%define GPU_SELFTEST `RDNA3 VRAM sizing / allocator selftest PASS\r\n`
 %else
 %define GPU_CARD     'RTX 3090'
 %define GPU_CHIP     'GA102'
@@ -23,6 +34,8 @@
 %define GPU_SM       'SM86'
 %define GPU_COMPUTE  '0xC7C0'
 %define GPU_PCI_ID   '10de:2204'
+%define GPU_FW_NAME  'Loaded R610 ELF GSP.DAT'
+%define GPU_SELFTEST `R610 / GMMUv2 / Radix3 selftest PASS\r\n`
 %endif
 
 %endif

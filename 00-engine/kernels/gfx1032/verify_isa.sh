@@ -2,10 +2,15 @@
 # Check every hand-assembled RDNA kernel against llvm-mc: the code bytes that
 # follow each kernel descriptor must equal llvm-mc's encoding of the .s source.
 #
-# One field is exempt: src2 (bits 18-26 of the second dword) of two-source VOP3
-# opcodes (v_cmp*_e64 / v_cmpx*_e64, v_mul_f32_e64, v_readlane_b32). They have no
-# third operand, so the hardware ignores it, and llvm-mc has changed what it writes
-# there: LLVM 23 writes 0x80 (inline 0, what rdna2.inc emits), LLVM 18/21 write 0.
+# Two fields are exempt:
+#   * src2 (bits 18-26 of the second dword) of two-source VOP3 opcodes
+#     (v_cmp*_e64 / v_cmpx*_e64, v_mul_f32_e64, v_readlane_b32). They have no
+#     third operand, so the hardware ignores it, and llvm-mc has changed what it
+#     writes there: LLVM 23 writes 0x80 (inline 0, what rdna2.inc emits), LLVM
+#     18/21 write 0.
+#   * src1 and src2 (bits 9-26) of v_cvt_f32_f16_e64, which takes one operand and
+#     so ignores both. llvm-mc -mcpu=gfx1100 fills them with 0x80 (inline 0) where
+#     rdna3.inc leaves 0; -mcpu=gfx1032 already writes 0, so this is a no-op there.
 # Every other bit must match exactly, whatever the llvm-mc version.
 set -euo pipefail
 # Also used for gfx1100 and gfx1201 (see ../gfx1100/Makefile): KDIR = the directory with the .s references and the
@@ -24,19 +29,25 @@ LLVM_OBJDUMP=${LLVM_OBJDUMP:-llvm-objdump}
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 fail=0
 # stdin: llvm-objdump -d of the reference; argv: nasm hex, llvm-mc hex.
-# Exit 0 if they are equal once the src2 field of each VOPC e64 is cleared.
-vopc_src2_masked_equal='
+# Exit 0 if they are equal once the unused source fields listed above are cleared.
+# In the second dword, src1 is bits 9-17 and src2 is bits 18-26.
+masked_equal='
 import re, sys
 got, ref = bytearray.fromhex(sys.argv[1]), bytearray.fromhex(sys.argv[2])
 if len(got) != len(ref):
     sys.exit(1)
+SRC1, SRC2 = 0x1FF << 9, 0x1FF << 18
 for line in sys.stdin:
-    m = re.match(r"\s*(v_cmpx?_\w+_e64|v_mul_f32_e64|v_readlane_b32)\b.*//\s*([0-9A-Fa-f]+):", line)
-    if m:
-        o = int(m.group(2), 16) + 4
-        for b in (got, ref):
-            w = int.from_bytes(b[o:o + 4], "little") & ~(0x1FF << 18)
-            b[o:o + 4] = w.to_bytes(4, "little")
+    m = re.match(r"\s*(v_cmpx?_\w+_e64|v_mul_f32_e64|v_readlane_b32|v_cvt_f32_f16_e64)\b"
+                 r".*//\s*([0-9A-Fa-f]+):", line)
+    if not m:
+        continue
+    # A one-source opcode ignores both src1 and src2; a two-source one ignores only src2.
+    mask = SRC1 | SRC2 if m.group(1) == "v_cvt_f32_f16_e64" else SRC2
+    o = int(m.group(2), 16) + 4
+    for b in (got, ref):
+        w = int.from_bytes(b[o:o + 4], "little") & ~mask & 0xFFFFFFFF
+        b[o:o + 4] = w.to_bytes(4, "little")
 sys.exit(got != ref)
 '
 incs=(*_kernel.inc)
@@ -54,6 +65,11 @@ for inc in "${incs[@]}"; do
     if [ "$MCPU" = gfx1201 ]; then
         awk -f ../gfx1201/reference.awk "$ref" > "$tmp/gfx1201.s"
         ref="$tmp/gfx1201.s"
+    elif [ "$MCPU" = gfx1100 ]; then
+        # gfx1100 needs the f16 half selector spelled out on v_cvt_f32_f16; the
+        # shared RDNA2 sources omit it. A no-op on a source that already names it.
+        awk -f ../gfx1100/reference.awk "$ref" > "$tmp/gfx1100.s"
+        ref="$tmp/gfx1100.s"
     fi
     "$LLVM_MC" -triple amdgcn-amd-amdhsa -mcpu="$MCPU" -mattr=+wavefrontsize32 \
         -filetype=obj -o "$tmp/ref.o" "$ref"
@@ -73,8 +89,8 @@ for inc in "${incs[@]}"; do
     if [ "$got" = "$(cat "$tmp/ref.hex")" ]; then
         echo "[PASS] $inc: $n bytes match llvm-mc -mcpu=$MCPU"
     elif "$LLVM_OBJDUMP" -d --mcpu="$MCPU" "$tmp/ref.o" \
-            | python3 -c "$vopc_src2_masked_equal" "$got" "$(cat "$tmp/ref.hex")"; then
-        echo "[PASS] $inc: $n bytes match llvm-mc -mcpu=$MCPU (VOPC e64 src2 ignored)"
+            | python3 -c "$masked_equal" "$got" "$(cat "$tmp/ref.hex")"; then
+        echo "[PASS] $inc: $n bytes match llvm-mc -mcpu=$MCPU (unused VOP3 e64 source fields ignored)"
     else
         echo "[FAIL] $inc"; echo " nasm: $got"; echo " llvm: $(cat "$tmp/ref.hex")"; fail=1
     fi

@@ -693,10 +693,10 @@
   v_cvt_f32_i32 v6, v62
   v_cvt_f32_i32 v51, v68
   v_cvt_f32_i32 v102, v74
-  v_cvt_f32_f16 v77, v57
-  v_cvt_f32_f16 v7, v63
-  v_cvt_f32_f16 v82, v69
-  v_cvt_f32_f16 v103, v75
+  v_cvt_f32_f16 v77, v57.l
+  v_cvt_f32_f16 v7, v63.l
+  v_cvt_f32_f16 v82, v69.l
+  v_cvt_f32_f16 v103, v75.l
   v_mul_f32 v76, v76, v77
   v_mul_f32 v6, v6, v7
   v_mul_f32 v51, v51, v82

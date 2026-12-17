@@ -58,7 +58,7 @@ k_xcr: db ` XCR0=`,0
 k_high: db `Synthetic 32 GiB BAR final 2 MiB PDE=`,0
 k_glyph: db `GOP high-alias glyph and identity readback OK\r\n`,0
 k_frame: db `Conventional frame write/read PA=`,0
-pass_msg: db `R610 / GMMUv2 / Radix3 selftest PASS\r\n`,0
+pass_msg: db GPU_SELFTEST,0
 fail_test: db `selftest FAIL\r\n`,0
 console_ready: db `COM1 RX/TX and GOP console online\r\n`,0
 xhci_ready_msg: db `USB: xHCI HID input ready\r\n`,0
@@ -236,7 +236,7 @@ gsp_reg_s2: db 'RMDevidCheckIgnore',0
 gsp_reg_tbl_default_end:
 GSP_REG_TBL_BYTES equ gsp_reg_tbl_default_end - gsp_reg_tbl_default
 k_model: db 'Loaded ASML v2 MODEL.DAT',0
-k_firmware: db 'Loaded R610 ELF GSP.DAT',0
+k_firmware: db GPU_FW_NAME,0
 align 8, db 0
 pci_io_guid: dd 0x4cf5b200
     dw 0x68b8,0x4ca5
@@ -281,18 +281,29 @@ k_m2_mis:   db `M2 SASS MISMATCH tid=`,0
 k_m2_got:   db ` got=`,0
 k_m2_exp:   db ` exp=`,0
 ; --- Hand-assembled NVIDIA Ampere SM86 (GA10x) SASS Smoke Kernel ---
+%ifdef GPU_HAS_NVIDIA_DRIVER
 %include "../kernels/sm86/dense/sass_sm86.inc"
+%endif
 %ifdef GPU_TARGET_POLARIS
 %include "drivers/amd_polaris10/pci_ids.inc"
 %include "drivers/amd_polaris10/polaris_data.inc"
 %elifdef GPU_TARGET_AD10X
 %include "drivers/nvidia_ad10x/pci_ids.inc"
-%else
+%elifdef GPU_TARGET_RDNA3
+%include "drivers/amd_rdna3/pci_ids.inc"
+%elifdef GPU_HAS_NVIDIA_DRIVER
 %include "drivers/nvidia_ga10x/pci_ids.inc"
+%else
+; A GPU with no PCI table yet: gpu_match_pci_id() walks this empty table and
+; reports no match, which is the honest answer until a driver package lands.
+align 8, db 0
+gpu_pci_id_table:
+    dd 0, 0, 0, 0, 0, 0
 %endif
 %include "hal/net_pci_ids.inc"
 %include "net/net_data.inc"
 %include "net/web_ui.inc"
+%ifdef GPU_HAS_NVIDIA_DRIVER
 align 256, db 0
 m2_sass_hello:
     S_S2R           R0, SR_TID_X, CTRL_WR(0, 1)
@@ -306,6 +317,7 @@ m2_sass_hello:
     S_END_KERNEL
 m2_sass_hello_end:
 M2_SASS_HELLO_SIZE equ (m2_sass_hello_end - m2_sass_hello)
+%endif
 %ifdef QWEN35_ENGINE
 block_io_guid: dd 0x964e5b21
     dw 0x6459,0x11d2
@@ -403,7 +415,9 @@ q35_engine_bin_end:
 Q35_ENGINE_BIN_SIZE equ (q35_engine_bin_end - q35_engine_bin)
 %else
 ; --- M3: Hand-Assembled SM86 SASS Decode Kernels (Qwen3-0.6B Q8_0) ---
+%ifdef GPU_HAS_NVIDIA_DRIVER
 %include "drivers/nvidia_ga10x/sass_decode_sm86.inc"
+%endif
 %endif
 ; --- M3 FP64 RoPE Constants ---
 align 16, db 0

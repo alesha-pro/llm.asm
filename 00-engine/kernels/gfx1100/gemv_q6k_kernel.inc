@@ -539,10 +539,10 @@ amd_gemv_q6k_code:
     V_VOP2      VOP2_FMAC_F32, 7, V(11), 8                     ; v_fmac_f32_e32 v7, v11, v8
     V_VOP2      VOP2_FMAC_F32, 13, V(97), 14                   ; v_fmac_f32_e32 v13, v97, v14
     V_VOP2      VOP2_FMAC_F32, 99, V(103), 100                 ; v_fmac_f32_e32 v99, v103, v100
-    V_VOP1      VOP1_CVT_F32_F16, 86, V(55)                    ; v_cvt_f32_f16_e32 v86, v55
-    V_VOP1      VOP1_CVT_F32_F16, 11, V(63)                    ; v_cvt_f32_f16_e32 v11, v63
-    V_VOP1      VOP1_CVT_F32_F16, 97, V(71)                    ; v_cvt_f32_f16_e32 v97, v71
-    V_VOP1      VOP1_CVT_F32_F16, 103, V(79)                   ; v_cvt_f32_f16_e32 v103, v79
+    V_VOP1      VOP1_CVT_F32_F16, 86, V(55)                    ; v_cvt_f32_f16_e32 v86, v55.l
+    V_VOP1      VOP1_CVT_F32_F16, 11, V(63)                    ; v_cvt_f32_f16_e32 v11, v63.l
+    V_VOP1      VOP1_CVT_F32_F16, 97, V(71)                    ; v_cvt_f32_f16_e32 v97, v71.l
+    V_VOP1      VOP1_CVT_F32_F16, 103, V(79)                   ; v_cvt_f32_f16_e32 v103, v79.l
     V_VOP2      VOP2_FMAC_F32, 88, V(86), 82                   ; v_fmac_f32_e32 v88, v86, v82
     V_VOP2      VOP2_FMAC_F32, 89, V(11), 7                    ; v_fmac_f32_e32 v89, v11, v7
     V_VOP2      VOP2_FMAC_F32, 90, V(97), 13                   ; v_fmac_f32_e32 v90, v97, v13

@@ -329,6 +329,17 @@ jobs:
         run: |
           make -C 00-engine/kernels/gfx1100 verify-isa
           python3 00-engine/kernels/sm86/dense/test_prompt_file.py - 00-engine/kernels/gfx1100/build/asm-llm-rdna3 00-engine/kernels/gfx1100/build/asm-llm-qwen4
+      - name: Test the gfx1100 ISA codec
+        run: python3 -B -m unittest discover -s 00-engine/tools/rdna-toolchain
+      - name: Build and check the amd-rdna3 target profile
+        # `linux`, not the default `all`: the amd-rdna3 BOOTX64.EFI embeds the 9
+        # gfx1100 linux-firmware blobs, which tests/extract_amd_rdna3_blobs.py
+        # pins by decompressed SHA-256. The runner's linux-firmware is not a
+        # pinned release, so the image is built on a host that carries one (the
+        # same reason the NVIDIA EFI is not built here). See targets/amd-rdna3.mk.
+        run: |
+          make -C 00-engine TARGET=amd-rdna3 linux
+          make -C 00-engine TARGET=amd-rdna3 verify-static verify-isa
 
   # CPU-only build and ISA checks. Ubuntu 24.04's default LLVM predates gfx1201.
   engine-gfx1201:

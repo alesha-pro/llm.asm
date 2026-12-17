@@ -422,10 +422,10 @@
   v_fmac_f32 v8, v9, v47
   v_fmac_f32 v13, v14, v47
   v_fmac_f32 v50, v51, v47
-  v_cvt_f32_f16 v76, v57
-  v_cvt_f32_f16 v6, v63
-  v_cvt_f32_f16 v11, v69
-  v_cvt_f32_f16 v48, v75
+  v_cvt_f32_f16 v76, v57.l
+  v_cvt_f32_f16 v6, v63.l
+  v_cvt_f32_f16 v11, v69.l
+  v_cvt_f32_f16 v48, v75.l
   v_cvt_f32_ubyte0 v86, v56
   v_cvt_f32_ubyte0 v9, v62
   v_cvt_f32_ubyte0 v14, v68
@@ -442,10 +442,10 @@
   v_lshrrev_b32 v7, 16, v63
   v_lshrrev_b32 v12, 16, v69
   v_lshrrev_b32 v49, 16, v75
-  v_cvt_f32_f16 v77, v77
-  v_cvt_f32_f16 v7, v7
-  v_cvt_f32_f16 v12, v12
-  v_cvt_f32_f16 v49, v49
+  v_cvt_f32_f16 v77, v77.l
+  v_cvt_f32_f16 v7, v7.l
+  v_cvt_f32_f16 v12, v12.l
+  v_cvt_f32_f16 v49, v49.l
   v_cvt_f32_ubyte1 v86, v56
   v_cvt_f32_ubyte1 v9, v62
   v_cvt_f32_ubyte1 v14, v68

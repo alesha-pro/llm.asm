@@ -16,4 +16,12 @@ GSP_FIRMWARE      ?=
 AMD_FW_DIR        ?= /lib/firmware/amdgpu
 BAREMETAL_DEFINES := -DGPU_TARGET_POLARIS
 BAREMETAL_EFI     := 1
+
+# Microcode and the gfx803 kernel pack are linked into the image, so there is no
+# FAT payload manifest and no ESP firmware; the image depends on those artifacts
+# through GPU_PAYLOAD_DEPS instead. Recursive on purpose: POLARIS_FW is defined
+# after this file is included.
+GPU_MANIFEST_GEN  :=
+GPU_BLOBS_GEN     :=
+GPU_PAYLOAD_DEPS   = $(POLARIS_FW) build/gfx803_kernels.bin build/gfx803_kernels.inc build/gfx803_tests.bin
 UNPORTED_BINS     := asm-llm-gpu qwen35 multi-arch asm-llm-server llm-asm asm-llm-gpu-os

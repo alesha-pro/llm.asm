@@ -427,10 +427,10 @@ amd_gemv_q4k_code:
     V_VOP2      VOP2_FMAC_F32, 8, V(9), 47                     ; v_fmac_f32_e32 v8, v9, v47
     V_VOP2      VOP2_FMAC_F32, 13, V(14), 47                   ; v_fmac_f32_e32 v13, v14, v47
     V_VOP2      VOP2_FMAC_F32, 50, V(51), 47                   ; v_fmac_f32_e32 v50, v51, v47
-    V_VOP1      VOP1_CVT_F32_F16, 76, V(57)                    ; v_cvt_f32_f16_e32 v76, v57
-    V_VOP1      VOP1_CVT_F32_F16, 6, V(63)                     ; v_cvt_f32_f16_e32 v6, v63
-    V_VOP1      VOP1_CVT_F32_F16, 11, V(69)                    ; v_cvt_f32_f16_e32 v11, v69
-    V_VOP1      VOP1_CVT_F32_F16, 48, V(75)                    ; v_cvt_f32_f16_e32 v48, v75
+    V_VOP1      VOP1_CVT_F32_F16, 76, V(57)                    ; v_cvt_f32_f16_e32 v76, v57.l
+    V_VOP1      VOP1_CVT_F32_F16, 6, V(63)                     ; v_cvt_f32_f16_e32 v6, v63.l
+    V_VOP1      VOP1_CVT_F32_F16, 11, V(69)                    ; v_cvt_f32_f16_e32 v11, v69.l
+    V_VOP1      VOP1_CVT_F32_F16, 48, V(75)                    ; v_cvt_f32_f16_e32 v48, v75.l
     V_VOP1      VOP1_CVT_F32_UBYTE0, 86, V(56)                 ; v_cvt_f32_ubyte0_e32 v86, v56
     V_VOP1      VOP1_CVT_F32_UBYTE0, 9, V(62)                  ; v_cvt_f32_ubyte0_e32 v9, v62
     V_VOP1      VOP1_CVT_F32_UBYTE0, 14, V(68)                 ; v_cvt_f32_ubyte0_e32 v14, v68
@@ -447,10 +447,10 @@ amd_gemv_q4k_code:
     V_VOP2      VOP2_LSHRREV_B32, 7, IK(16), 63                ; v_lshrrev_b32_e32 v7, 16, v63
     V_VOP2      VOP2_LSHRREV_B32, 12, IK(16), 69               ; v_lshrrev_b32_e32 v12, 16, v69
     V_VOP2      VOP2_LSHRREV_B32, 49, IK(16), 75               ; v_lshrrev_b32_e32 v49, 16, v75
-    V_VOP1      VOP1_CVT_F32_F16, 77, V(77)                    ; v_cvt_f32_f16_e32 v77, v77
-    V_VOP1      VOP1_CVT_F32_F16, 7, V(7)                      ; v_cvt_f32_f16_e32 v7, v7
-    V_VOP1      VOP1_CVT_F32_F16, 12, V(12)                    ; v_cvt_f32_f16_e32 v12, v12
-    V_VOP1      VOP1_CVT_F32_F16, 49, V(49)                    ; v_cvt_f32_f16_e32 v49, v49
+    V_VOP1      VOP1_CVT_F32_F16, 77, V(77)                    ; v_cvt_f32_f16_e32 v77, v77.l
+    V_VOP1      VOP1_CVT_F32_F16, 7, V(7)                      ; v_cvt_f32_f16_e32 v7, v7.l
+    V_VOP1      VOP1_CVT_F32_F16, 12, V(12)                    ; v_cvt_f32_f16_e32 v12, v12.l
+    V_VOP1      VOP1_CVT_F32_F16, 49, V(49)                    ; v_cvt_f32_f16_e32 v49, v49.l
     V_VOP1      VOP1_CVT_F32_UBYTE1, 86, V(56)                 ; v_cvt_f32_ubyte1_e32 v86, v56
     V_VOP1      VOP1_CVT_F32_UBYTE1, 9, V(62)                  ; v_cvt_f32_ubyte1_e32 v9, v62
     V_VOP1      VOP1_CVT_F32_UBYTE1, 14, V(68)                 ; v_cvt_f32_ubyte1_e32 v14, v68
