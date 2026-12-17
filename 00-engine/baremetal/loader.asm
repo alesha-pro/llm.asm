@@ -1,4 +1,7 @@
 %include "efi_header.inc"
+; Which GPU driver this image carries is chosen by build flags, not by
+; an edit here. See gpu_profile.inc and gpu_strings.inc.
+%include "gpu_profile.inc"
 %define EFI_ERROR 0x8000000000000000
 %define UC_BITS 0x18
 %define WC_BITS 0x80
@@ -89,9 +92,10 @@ entry:
     checked
 %ifdef QWEN35_ENGINE
     call load_qwen35_payloads
-%elifdef GPU_TARGET_POLARIS
-    ; Polaris M2 needs no ESP payloads: RLC/MEC microcode is linked into the image.
-%else
+%elifdef GPU_HAS_NVIDIA_DRIVER
+    ; Only the NVIDIA driver streams its model and GSP firmware off the ESP.
+    ; A GPU whose firmware is linked into the image (Polaris microcode, the
+    ; gfx1100 blobs) needs no payload volume.
     call find_payload_volume
     lea r12,[manifest]
     lea r13,[payloads]
@@ -603,13 +607,13 @@ check_model:
 %include "net/tcp.inc"
 %define HTTP_HAS_FB 1
 %include "net/http_openai.inc"
+%ifdef GPU_HAS_GA10X_HELPERS
 %include "drivers/nvidia_ga10x/r610_rpc.asm"
 %include "drivers/nvidia_ga10x/radix3.asm"
 %include "drivers/nvidia_ga10x/vbios_fwsec.asm"
 %include "drivers/nvidia_ga10x/gmmu_v2.asm"
-%ifdef GPU_TARGET_POLARIS
-%include "drivers/amd_polaris10/polaris_m2.inc"
-%else
+%endif
+%ifdef GPU_HAS_NVIDIA_DRIVER
 %include "drivers/nvidia_ga10x/ga10x_probe.inc"
 %include "drivers/nvidia_ga10x/ga10x_m1.inc"
 %include "drivers/nvidia_ga10x/ga10x_m2.inc"
@@ -624,8 +628,25 @@ check_model:
 %else
 %include "drivers/nvidia_ga10x/ga10x_m3.inc"
 %endif
+%else
+; A build that names its own -DGPU_TARGET_* carries its own driver package
+; under drivers/<vendor_arch>/; nothing above changes. See PORTING_GPU.md.
+%ifdef GPU_TARGET_POLARIS
+; Polaris M2 needs no ESP payloads: RLC/MEC microcode is linked into the image.
+%include "drivers/amd_polaris10/polaris_m2.inc"
 %endif
+%endif
+%ifdef GPU_HAS_GA10X_HELPERS
 %include "tests/shared.inc"
+%else
+; tests/shared.inc exercises rpc_wire, radix3_build and gmmu_*, which come with
+; the GA10x helper objects. A GPU that carries none of those still has to
+; resolve the symbol console.inc's selftest calls, so it reports "no shared
+; ring test to fail" rather than silently claiming one passed.
+shared_selftest:
+    xor eax,eax                   ; 0 = nothing ran, nothing failed
+    ret
+%endif
 align 4096, db 0
 reloc_page:
     dd data_page,12
@@ -635,11 +656,14 @@ data_page:
     dq PREFERRED_BASE+entry
 align 8,db 0
 manifest:
-%ifndef GPU_TARGET_POLARIS
+; Only the NVIDIA driver streams payloads off the ESP, so only that build has a
+; manifest to embed. A GPU whose firmware is linked into the image emits nothing
+; here, exactly as the base did for it before, and nothing reads the label.
+%ifdef GPU_HAS_NVIDIA_DRIVER
 %include "build/manifest.inc"
 %endif
 %include "data.inc"
-%ifndef GPU_TARGET_POLARIS
+%ifdef GPU_HAS_NVIDIA_DRIVER
 %include "build/ga102_blobs.inc"
 %endif
 align 512, db 0

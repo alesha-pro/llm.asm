@@ -1202,7 +1202,7 @@ guest_test:
     call hex
     call nl
     int3
-%ifndef GPU_TARGET_POLARIS
+%ifdef GPU_HAS_NVIDIA_DRIVER
     call firmware_radix_test
     test eax,eax
     jz .bad
@@ -1361,6 +1361,10 @@ poweroff:
 
 ; Software-only DMA rehearsal using actual preloaded image bytes. Allocate
 ; conventional frames once, copy, publish raw addresses and walk back every byte.
+; Built on radix3_build, so it is part of the GA10x helper set the base has
+; always linked, Polaris included. The selftest only *calls* it where a payload
+; volume was actually loaded (see the guard in selftest).
+%ifdef GPU_HAS_GA10X_HELPERS
 firmware_radix_test:
     mov r12,[payloads+16]
     add r12,[fw_ranges]
@@ -1422,3 +1426,4 @@ firmware_radix_test:
 .bad:
     xor eax,eax
     ret
+%endif

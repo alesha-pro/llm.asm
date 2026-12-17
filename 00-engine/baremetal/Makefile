@@ -8,11 +8,22 @@ include ../targets/$(TARGET).mk
 GPU_DRIVER_SRC ?= $(GPU_DRIVER)
 GSP_CHIP ?= GA102
 TARGET_DEFINES := $(filter -DGPU_TARGET_%,$(BAREMETAL_DEFINES))
+# A build that names any -DGPU_TARGET_* selects its own driver package. The
+# base has to know that *some* flag was named, because naming none is the
+# historical default and still means the NVIDIA driver (see gpu_profile.inc).
+# Deriving the marker here is what keeps gpu_profile.inc free of a vendor list
+# for every GPU that will ever exist.
+GPU_TARGET_NAMED := $(if $(TARGET_DEFINES),-DGPU_TARGET_NAMED)
 DRV_DIR := drivers/$(GPU_DRIVER_SRC)
 # SASS kernel pack directory; Ada (sm89) runs the binary-compatible sm86 pack.
 KERNEL_DIR := $(or $(GPU_KERNEL_DIR),$(GPU_ISA))
-GPU := r610_rpc radix3 vbios_fwsec gmmu_v2
-OBJECTS := $(addprefix build/,$(addsuffix .o,$(GPU)))
+# Host-side objects built into build/libgpu.so and linked into build/native.
+# Derived from the driver package this build selects, so no target file has to
+# name them: a package that carries r610_rpc.asm is the one with host objects,
+# exactly as before. A package without it leaves OBJECTS empty and the Makefile
+# skips libgpu.so instead of failing to find a rule for it.
+GPU_HOST_OBJS ?= $(if $(wildcard $(DRV_DIR)/r610_rpc.asm),r610_rpc radix3 vbios_fwsec gmmu_v2)
+OBJECTS := $(addprefix build/,$(addsuffix .o,$(GPU_HOST_OBJS)))
 FIRMWARE ?= $(GSP_FIRMWARE)
 MODEL ?= /mnt/ssd/models/qwen3-0.6b/asm-q8_0/qwen3-0.6b-q8_0-fp16s.asmbin
 GGUF ?=
@@ -25,13 +36,17 @@ NVPROBE := build/nvprobe
 
 NET_DEPS := $(wildcard hal/*.inc drivers/net_*/*.inc drivers/usb_xhci/*.inc net/*.inc)
 
-ifeq ($(GPU_DRIVER),amd_polaris10)
-# AMD Polaris: one EFI image with the RLC/MEC/SDMA/SMC microcode linked in, no ESP payloads.
+all: build/BOOTX64.EFI $(if $(OBJECTS),build/libgpu.so)
+
+# --- Artifacts a driver package links into the image ------------------------
+# A GPU whose firmware is embedded rather than streamed off the ESP needs its
+# blobs built before the image. The base carries the rules; the target file
+# names the files it wants in GPU_PAYLOAD_DEPS, so nothing here is keyed on a
+# vendor (see targets/amd-polaris10.mk).
 AMD_FW_DIR ?= /lib/firmware/amdgpu
+
+# AMD Polaris: one EFI image with the RLC/MEC/SDMA/SMC microcode linked in.
 POLARIS_FW := $(addprefix build/polaris10_,$(addsuffix .bin,rlc mec ce pfp me sdma sdma1 smc smc_sk k_smc k2_smc))
-
-all: build/BOOTX64.EFI
-
 build/polaris10_%.bin: | build
 	@src="$(AMD_FW_DIR)/polaris10_$*.bin"; \
 	if [ -f "$$src" ]; then cp -f "$$src" $@; \
@@ -50,28 +65,52 @@ build/gfx803_kernels.inc: build/gfx803_kernels.bin ;
 build/gfx803_tests.bin: build/gfx803_kernels.inc ../tools/gfx803_testpack.py
 	python3 ../tools/gfx803_testpack.py build/gfx803_kernels.inc $@
 
-build/BOOTX64.EFI: loader.asm $(wildcard *.inc ui/*.inc $(DRV_DIR)/* drivers/nvidia_ga10x/*.asm tests/*.inc) $(NET_DEPS) $(POLARIS_FW) build/gfx803_kernels.bin build/gfx803_kernels.inc build/gfx803_tests.bin build/nasm.flags
-	nasm -Wall -Werror $(EFI_RELOC_FLAGS) $(BAREMETAL_DEFINES) $(NASMFLAGS) -f bin $< -o $@
-else
-all: build/BOOTX64.EFI build/libgpu.so
-endif
-
 build:
 	mkdir -p $@
 
-build/manifest.inc: tests/fixtures.py $(MODEL) $(FIRMWARE) | build
+# The payload manifest and the embedded firmware are both per-target artifacts.
+# A target that declares no generator ships no such file, and the EFI rule does
+# not depend on it (see PAYLOAD_DEPS).
+GPU_MANIFEST_GEN ?= tests/fixtures.py
+
+# GPU_BLOBS_CHIP is the bindata chip suffix the NVIDIA extractor takes. A GPU
+# whose extractor wants no third argument sets it empty.
+GPU_BLOBS_CHIP ?= $(GSP_CHIP)
+GPU_BLOBS_GEN ?= tests/extract_ga102_blobs.py
+GPU_BLOBS_OUT ?= build/ga102_blobs.inc
+GPU_BLOBS_SRC ?= $(NVIDIA)
+
+ifneq ($(GPU_MANIFEST_GEN),)
+build/manifest.inc: $(GPU_MANIFEST_GEN) $(MODEL) $(FIRMWARE) | build
 	python3 $< "$(MODEL)" "$(FIRMWARE)"
+endif
 
 # Stamp so that switching TARGET (GA102 <-> AD102 bindata) regenerates the blobs and the EFI.
 build/.gsp-chip-$(GSP_CHIP): | build
 	rm -f build/.gsp-chip-*
 	touch $@
 
-build/ga102_blobs.inc: tests/extract_ga102_blobs.py build/.gsp-chip-$(GSP_CHIP) | build
-	python3 $< "$(NVIDIA)" $@ $(GSP_CHIP)
+# Stamp so that switching TARGET rebuilds the EFI. Each target embeds a
+# different driver package and a different set of payload artifacts, so an
+# image left over from another target must never be reported as up to date.
+build/.target-$(TARGET): | build
+	rm -f build/.target-*
+	touch $@
+
+ifneq ($(GPU_BLOBS_GEN),)
+$(GPU_BLOBS_OUT): $(GPU_BLOBS_GEN) $(if $(GPU_BLOBS_CHIP),build/.gsp-chip-$(GSP_CHIP)) | build
+	python3 $< "$(GPU_BLOBS_SRC)" $@ $(GPU_BLOBS_CHIP)
+endif
 
 OS_DEPS := $(wildcard os/*.inc)
+GPU_DEPS := $(wildcard $(DRV_DIR)/*.inc $(DRV_DIR)/*.asm tests/*.inc)
+# A target whose driver links firmware into the image names those artifacts here
+# (amd-polaris10 -> the polaris10 microcode and the gfx803 kernel pack).
+GPU_PAYLOAD_DEPS ?=
+PAYLOAD_DEPS := $(if $(GPU_MANIFEST_GEN),build/manifest.inc) $(if $(GPU_BLOBS_GEN),$(GPU_BLOBS_OUT)) $(GPU_PAYLOAD_DEPS)
 
+# Change-detection only: nothing reads the file; switching TARGET or NASMFLAGS
+# regenerates it, which rebuilds the images that depend on it.
 .PHONY: build/nasm.flags.force
 build/nasm.flags: build/nasm.flags.force | build
 	@printf '%s\n' '$(TARGET) $(BAREMETAL_DEFINES) $(NASMFLAGS)' > $@.tmp
@@ -80,10 +119,8 @@ build/nasm.flags: build/nasm.flags.force | build
 # The flat EFI loader uses intentional absolute relocations, including in its PE fixups.
 EFI_RELOC_FLAGS := -w-reloc-abs-dword -w-reloc-abs-qword
 
-ifneq ($(GPU_DRIVER),amd_polaris10)
-build/BOOTX64.EFI: loader.asm $(wildcard *.inc ui/*.inc $(DRV_DIR)/* drivers/$(GPU_DRIVER)/* tests/*.inc) $(NET_DEPS) build/manifest.inc build/ga102_blobs.inc build/nasm.flags
-	nasm -Wall -Werror $(EFI_RELOC_FLAGS) $(TARGET_DEFINES) $(NASMFLAGS) -f bin $< -o $@
-endif
+build/BOOTX64.EFI: loader.asm $(wildcard *.inc ui/*.inc drivers/$(GPU_DRIVER)/*) $(GPU_DEPS) $(NET_DEPS) $(PAYLOAD_DEPS) build/nasm.flags build/.target-$(TARGET)
+	nasm -Wall -Werror $(EFI_RELOC_FLAGS) $(TARGET_DEFINES) $(GPU_TARGET_NAMED) $(NASMFLAGS) -f bin $< -o $@
 
 qwen35/build/qwen35_bm.bin: qwen35/Makefile qwen35/bm_qwen35_main.asm qwen35/bm_qwen35.ld \
 		../../shared/tokenizer.asm ../../shared/constants.inc \
@@ -91,8 +128,8 @@ qwen35/build/qwen35_bm.bin: qwen35/Makefile qwen35/bm_qwen35_main.asm qwen35/bm_
 		$(wildcard ../kernels/$(KERNEL_DIR)/qwen35-moe/*.asm ../kernels/$(KERNEL_DIR)/qwen35-moe/*.inc)
 	$(MAKE) -C qwen35 GPU_ISA=$(KERNEL_DIR) TARGET_DEFINES="$(TARGET_DEFINES)"
 
-build/BOOTX64_QWEN35.EFI: loader.asm $(wildcard *.inc ui/*.inc $(DRV_DIR)/* drivers/$(GPU_DRIVER)/* tests/*.inc) $(NET_DEPS) $(OS_DEPS) qwen35/build/qwen35_bm.bin build/manifest.inc build/ga102_blobs.inc build/nasm.flags
-	nasm -Wall -Werror $(EFI_RELOC_FLAGS) $(BAREMETAL_DEFINES) $(NASMFLAGS) -f bin $< -o $@
+build/BOOTX64_QWEN35.EFI: loader.asm $(wildcard *.inc ui/*.inc drivers/$(GPU_DRIVER)/*) $(GPU_DEPS) $(NET_DEPS) $(OS_DEPS) qwen35/build/qwen35_bm.bin $(PAYLOAD_DEPS) build/nasm.flags build/.target-$(TARGET)
+	nasm -Wall -Werror $(EFI_RELOC_FLAGS) $(BAREMETAL_DEFINES) $(GPU_TARGET_NAMED) $(NASMFLAGS) -f bin $< -o $@
 
 qwen35-efi: build/BOOTX64_QWEN35.EFI
 
@@ -413,6 +450,11 @@ test-net: build/test_rtl8168h build/test_arp
 	build/test_rtl8168h
 	build/test_arp
 
+# The tiny_c, mouse, HTTP, JSON-gate and sampler suites are vendor-neutral:
+# they exercise the base, not a driver, so every target runs them. The native
+# harness and tests/verify.py exercise the host-side driver objects, so they
+# only apply to a target that has any.
+ifneq ($(OBJECTS),)
 verify: build/libgpu.so build/native build/test_tiny_c build/test_mouse build/native_http_sec build/native_json_gate build/native_sample_gate test-net
 	build/native "$(FIRMWARE)"
 	PYTHONDONTWRITEBYTECODE=1 python3 tests/verify.py "$(FIRMWARE)" "$(NVIDIA)" "$(TARGET)"
@@ -421,6 +463,14 @@ verify: build/libgpu.so build/native build/test_tiny_c build/test_mouse build/na
 	PYTHONDONTWRITEBYTECODE=1 python3 tests/test_http_security.py build/native_http_sec
 	PYTHONDONTWRITEBYTECODE=1 python3 tests/test_json_gate.py build/native_json_gate
 	build/native_sample_gate
+else
+verify: build/test_tiny_c build/test_mouse build/native_http_sec build/native_json_gate build/native_sample_gate test-net
+	PYTHONDONTWRITEBYTECODE=1 python3 tests/test_tiny_c.py build/test_tiny_c
+	build/test_mouse
+	PYTHONDONTWRITEBYTECODE=1 python3 tests/test_http_security.py build/native_http_sec
+	PYTHONDONTWRITEBYTECODE=1 python3 tests/test_json_gate.py build/native_json_gate
+	build/native_sample_gate
+endif
 
 # ---- Parser fuzzers (host libFuzzer; see tests/fuzz/README.md) ------------------
 # Build the REAL HTTP and DHCP parsers host-side and drive them with a PROT_NONE guard-page
