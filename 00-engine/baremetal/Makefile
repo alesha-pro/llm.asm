@@ -107,6 +107,11 @@ GPU_DEPS := $(wildcard $(DRV_DIR)/*.inc $(DRV_DIR)/*.asm tests/*.inc)
 # A target whose driver links firmware into the image names those artifacts here
 # (amd-polaris10 -> the polaris10 microcode and the gfx803 kernel pack).
 GPU_PAYLOAD_DEPS ?=
+# A driver package that %includes a shared macro file out of the kernel pack
+# names it here (amd-rdna3 -> ../kernels/gfx1100/rdna3.inc, which the smoke
+# kernel's descriptor and machine code come from). Without it the image looks
+# up to date after an edit to the pack while verify-isa re-assembles it.
+GPU_INCLUDE_DEPS ?=
 PAYLOAD_DEPS := $(if $(GPU_MANIFEST_GEN),build/manifest.inc) $(if $(GPU_BLOBS_GEN),$(GPU_BLOBS_OUT)) $(GPU_PAYLOAD_DEPS)
 
 # Change-detection only: nothing reads the file; switching TARGET or NASMFLAGS
@@ -119,7 +124,7 @@ build/nasm.flags: build/nasm.flags.force | build
 # The flat EFI loader uses intentional absolute relocations, including in its PE fixups.
 EFI_RELOC_FLAGS := -w-reloc-abs-dword -w-reloc-abs-qword
 
-build/BOOTX64.EFI: loader.asm $(wildcard *.inc ui/*.inc drivers/$(GPU_DRIVER)/*) $(GPU_DEPS) $(NET_DEPS) $(PAYLOAD_DEPS) build/nasm.flags build/.target-$(TARGET)
+build/BOOTX64.EFI: loader.asm $(wildcard *.inc ui/*.inc drivers/$(GPU_DRIVER)/*) $(GPU_DEPS) $(NET_DEPS) $(PAYLOAD_DEPS) $(GPU_INCLUDE_DEPS) build/nasm.flags build/.target-$(TARGET)
 	nasm -Wall -Werror $(EFI_RELOC_FLAGS) $(TARGET_DEFINES) $(GPU_TARGET_NAMED) $(NASMFLAGS) -f bin $< -o $@
 
 qwen35/build/qwen35_bm.bin: qwen35/Makefile qwen35/bm_qwen35_main.asm qwen35/bm_qwen35.ld \
@@ -128,7 +133,7 @@ qwen35/build/qwen35_bm.bin: qwen35/Makefile qwen35/bm_qwen35_main.asm qwen35/bm_
 		$(wildcard ../kernels/$(KERNEL_DIR)/qwen35-moe/*.asm ../kernels/$(KERNEL_DIR)/qwen35-moe/*.inc)
 	$(MAKE) -C qwen35 GPU_ISA=$(KERNEL_DIR) TARGET_DEFINES="$(TARGET_DEFINES)"
 
-build/BOOTX64_QWEN35.EFI: loader.asm $(wildcard *.inc ui/*.inc drivers/$(GPU_DRIVER)/*) $(GPU_DEPS) $(NET_DEPS) $(OS_DEPS) qwen35/build/qwen35_bm.bin $(PAYLOAD_DEPS) build/nasm.flags build/.target-$(TARGET)
+build/BOOTX64_QWEN35.EFI: loader.asm $(wildcard *.inc ui/*.inc drivers/$(GPU_DRIVER)/*) $(GPU_DEPS) $(NET_DEPS) $(OS_DEPS) qwen35/build/qwen35_bm.bin $(PAYLOAD_DEPS) $(GPU_INCLUDE_DEPS) build/nasm.flags build/.target-$(TARGET)
 	nasm -Wall -Werror $(EFI_RELOC_FLAGS) $(BAREMETAL_DEFINES) $(GPU_TARGET_NAMED) $(NASMFLAGS) -f bin $< -o $@
 
 qwen35-efi: build/BOOTX64_QWEN35.EFI

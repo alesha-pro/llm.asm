@@ -91,3 +91,9 @@ GPU_BLOBS_OUT     := build/gfx1100_blobs.inc
 GPU_BLOBS_SRC     ?= /usr/lib/firmware/amdgpu
 # The AMD extractor takes no bindata chip argument.
 GPU_BLOBS_CHIP    :=
+# drivers/amd_rdna3/driver.inc %includes this pack file to emit the smoke
+# kernel's descriptor and machine code, so the EFI images have to depend on it:
+# an edit to AMD_KD or a shared instruction macro has to rebuild the image, not
+# only change what verify-isa assembles. Recursive on purpose, for the same
+# reason as ISA_VERIFY above.
+GPU_INCLUDE_DEPS  = ../kernels/$(GPU_ISA)/rdna3.inc
