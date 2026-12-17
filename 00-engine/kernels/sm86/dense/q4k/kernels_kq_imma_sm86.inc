@@ -128,7 +128,7 @@ k_q8_sums_batch:
     S_MOV_C0            R8, 0x178, CTRL_ALU(1)              ; 32-blocks per token
     S_MOV_C0            R12, 0x180, CTRL_ALU(1)             ; state
     S_MOV_C0            R13, 0x184, CTRL_ALU(1)
-    S_MOV_I             R9, 0x01010101, CTRL_ALU(4)
+    S_MOV_I             R9, 0x01010101, CTRL_ALU(5)
     S_LDG_E             R14, R12, 16, CTRL_WR(2, 1)         ; batch_B
     S_SHF_R_U32_I       R15, R8, 1, CTRL_ALU(1)             ; pairs per token
     S_MOV_R             R10, R0, CTRL_WAIT(1, 1)            ; j = tid

@@ -3301,7 +3301,7 @@ KERNEL %1
     S_MOV_C0            R5, 0x17c, CTRL_ALU(1)
     S_MOV_C0            R6, 0x180, CTRL_ALU(1)          ; out_va
     S_MOV_C0            R7, 0x184, CTRL_ALU(1)
-    S_MOV_C0            R14, 0x190, CTRL_ALU(4)         ; nhead
+    S_MOV_C0            R14, 0x190, CTRL_ALU(6)         ; nhead
 
     S_IMAD_R            R19, R3, R14, R2, CTRL_ALU(6)   ; b*nhead + q_h
     S_IMAD_I            R20, R19, %2, R16, CTRL_ALU(1)  ; out_idx = (b*nhead+q_h)*hdim + tid

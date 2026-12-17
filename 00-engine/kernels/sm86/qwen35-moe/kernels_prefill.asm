@@ -1242,7 +1242,7 @@ KERNEL %1
     S_SHL_I R18, R18, 7, CTRL_ALU(6)
     ; CTA Y indexes compact expert tiles emitted by the prefix scan.
     S_MOV_C0            R6, 0x188, CTRL_ALU(1)
-    S_MOV_C0            R7, 0x18c, CTRL_ALU(4)
+    S_MOV_C0            R7, 0x18c, CTRL_ALU(6)
     S_IMAD_WIDE_U32_I   R6, R2, 16, R6, CTRL_WAIT(4, 6)
     S_LDG_E_128         R116, R6, 2048, CTRL_WR(4, 4)
     S_MOV_R             R2, R116, CTRL_WAIT(16, 1)
@@ -1317,7 +1317,7 @@ KERNEL %1
     S_ISETP_U32_I CMP_NE, P0, RZ, 0, CTRL_YLD(13), PRED_NP6
     S_IADD3_R           R18, R121, R18, RZ, CTRL_ALU(6)     ; idx = off + t_loc
     S_MOV_C0            R4,  0x190, CTRL_ALU(1)             ; sorted_tok_va
-    S_MOV_C0            R5,  0x194, CTRL_ALU(4)
+    S_MOV_C0            R5,  0x194, CTRL_ALU(6)
     S_IMAD_WIDE_U32_I   R4,  R18, 4, R4, CTRL_ALU(6), PRED_P0
     S_MOV_I             R19, 0, CTRL_ALU(1)
     S_LDG_E             R19, R4, 0, CTRL_WR(4, 1), PRED_P0  ; tok_id (bar 4)
@@ -1526,7 +1526,7 @@ KERNEL %1
     S_S2R               R3, SR_LANEID, CTRL_WR(3, 1)
     ; CTA Y indexes compact expert tiles emitted by the prefix scan.
     S_MOV_C0            R6, 0x188, CTRL_ALU(1)
-    S_MOV_C0            R7, 0x18c, CTRL_ALU(4)
+    S_MOV_C0            R7, 0x18c, CTRL_ALU(6)
     S_IMAD_WIDE_U32_I   R6, R2, 16, R6, CTRL_WAIT(4, 6)
     S_LDG_E_128         R116, R6, 2048, CTRL_WR(4, 4)
     S_MOV_R             R2, R116, CTRL_WAIT(16, 1)
@@ -3204,7 +3204,7 @@ KERNEL k_moe_grouped_iq4xs_hmma
 
     ; Load compact tile descriptor
     S_MOV_C0            R6, 0x188, CTRL_ALU(1)
-    S_MOV_C0            R7, 0x18c, CTRL_ALU(4)
+    S_MOV_C0            R7, 0x18c, CTRL_ALU(6)
     S_IMAD_WIDE_U32_I   R6, R2, 16, R6, CTRL_WAIT(4, 6)
     S_LDG_E_128         R116, R6, 2048, CTRL_WR(4, 4)
     S_MOV_R             R2,   R116, CTRL_WAIT(16, 1)
@@ -3259,7 +3259,7 @@ KERNEL k_moe_grouped_iq4xs_hmma
     S_ISETP_U32_I       CMP_NE, P0, RZ, 0, CTRL_YLD(13), PRED_NP6
     S_IADD3_R           R18, R121, R18, RZ, CTRL_ALU(6)
     S_MOV_C0            R4,  0x190, CTRL_ALU(1)
-    S_MOV_C0            R5,  0x194, CTRL_ALU(4)
+    S_MOV_C0            R5,  0x194, CTRL_ALU(6)
     S_IMAD_WIDE_U32_I   R4,  R18, 4, R4, CTRL_ALU(6), PRED_P0
     S_MOV_I             R19, 0, CTRL_ALU(1)
     S_LDG_E             R19, R4, 0, CTRL_WR(4, 1), PRED_P0
