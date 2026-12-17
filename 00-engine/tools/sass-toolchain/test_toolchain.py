@@ -609,5 +609,68 @@ class AuditTests(unittest.TestCase):
                                  [("scoreboard-RAW", "B0: P0,P1,P2,P3,P4,P5,P6")])
 
 
+class MaxwellTests(unittest.TestCase):
+    def test_compare_codes(self):
+        """ISETP keeps the condition in bits 49..51 and signedness in bit 48."""
+        import maxwell
+        codes = {"LT": 1, "EQ": 2, "LE": 3, "GT": 4, "NE": 5, "GE": 6}
+        forms = [f for f in maxwell.FORMS if f.name.startswith("ISETP.")]
+        self.assertTrue(forms)
+        for f in forms:
+            self.assertEqual(codes[f.name.split(".")[1]], f.base >> 49 & 7, f.name)
+            self.assertEqual(".U32" not in f.name, bool(f.base >> 48 & 1), f.name)
+
+    def test_hazard_audit(self):
+        import maxwell
+        from maxwell_hazards import audit
+
+        def codes(*lines):
+            return {f.code for f in audit(list(maxwell.instructions(maxwell.assemble("\n".join(lines)))))}
+        load = "LDG.E R4, [R6+0x0] | sched=0x00712"          # wr=0
+        self.assertEqual(set(), codes(load, "MOV R6, R4 | sched=0x00ff6", "EXIT | sched=0x007ff"))
+        # 0x017f6 waits on SB1, not SB0.
+        self.assertEqual({"scoreboard-RAW", "scoreboard-WAR"},
+                         codes(load, "MOV R6, R4 | sched=0x017f6", "EXIT | sched=0x007ff"))
+        # The address register is replaced while the load may still read it.
+        self.assertEqual({"scoreboard-WAR"}, codes(load, "MOV R6, RZ | sched=0x007f6", "EXIT | sched=0x007ff"))
+        self.assertEqual({"fixed-latency"},
+                         codes("ISETP.EQ.AND P0, PT, R0, RZ, PT | sched=0x007f6", "@P0 EXIT | sched=0x007ff"))
+        # Stall 13 reaches its full length only with yield (bit 4 clear).
+        setp = "ISETP.EQ.AND P0, PT, R0, RZ, PT | sched="
+        self.assertEqual({"fixed-latency"}, codes(setp + "0x007fd", "@P0 EXIT | sched=0x007ff"))
+        self.assertEqual(set(), codes(setp + "0x007ed", "@P0 EXIT | sched=0x007ff"))
+        self.assertEqual({"scoreboard-RAW"},
+                         codes("I2F.F32.S32 R2, R2 | sched=0x007f6", "FMUL R4, R2, R3 | sched=0x007f6"))
+
+    def test_no_overlapping_forms(self):
+        import maxwell
+        for i, a in enumerate(maxwell.FORMS):
+            for b in maxwell.FORMS[i+1:]:
+                both = a.mask & b.mask
+                self.assertNotEqual(
+                    a.base & both, b.base & both,
+                    f"SM50 forms overlap: {a.name} ({a.template}) vs {b.name} ({b.template})")
+
+    def test_round_trip_and_bundles(self):
+        import maxwell
+        src = """
+start:
+    MOV R1, c[0x0][0x20] | sched=0x0007f6
+    S2R R0, SR_TID.X | sched=0x00071f
+    ISETP.GE.U32.AND P0, PT, R0, c[0x0][0x150], PT | sched=0x000fed
+    @P0 BRA done | sched=0x0007f0
+    FFMA R2, R0, R0, c[0x0][0x148] | sched=0x0007f1
+    STG.E [R4+0x0], R2 | sched=0x0007f5
+done:
+    EXIT | sched=0x0007ff
+    BRA done | sched=0x0007ff
+"""
+        code = maxwell.assemble(src)
+        self.assertEqual(len(code) % 32, 0)
+        ops = list(maxwell.instructions(code))
+        re = maxwell.assemble("\n".join(op.text() for op in ops))
+        self.assertEqual(re, code)
+
+
 if __name__ == "__main__":
     unittest.main()
