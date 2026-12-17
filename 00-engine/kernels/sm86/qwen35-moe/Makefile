@@ -26,7 +26,7 @@ $(BUILD)/swiglu_q8.inc: $(BASE)/kernels_prefill_sm86.asm Makefile | $(BUILD)
 # The dense pack's K-quant IMMA prefill GEMM core and its GGUF-block loaders.
 $(BUILD)/kq_imma.inc: $(BASE)/q4k/kernels_kq_imma_sm86.inc $(BASE)/q4k/kernels_kq_gguf_sm86.inc $(BASE)/q4k/kernels_mv_gguf_sm86.inc Makefile | $(BUILD)
 	cat $(BASE)/q4k/kernels_kq_imma_sm86.inc $(BASE)/q4k/kernels_kq_gguf_sm86.inc $(BASE)/q4k/kernels_mv_gguf_sm86.inc | awk '{ if ($$0 == "align 256") print "KERNEL_ALIGN"; else print; if ($$0 ~ /^k_[a-z0-9_]*:$$/) print "    L2_ENTRY" }' > $@
-$(BUILD)/kernels.o: kernels.asm stream_sum.inc ple_sigmoid.inc ple_rows.inc resident_top2.inc $(BUILD)/sass.flags $(BUILD)/kq_imma.inc $(BUILD)/swiglu_q8.inc $(BUILD)/decode_quant.inc kernels_dp4a.asm $(BUILD)/q8_imma.inc kernels_decode.asm kernels_mtp_pair.asm conv4_output.inc kernels_prefill.asm kernels_attention.asm kernels_qwen4.asm kernels_sm120_prefill.asm kernels_sm120_decode.asm sass_qwen35_ext.inc p20_flags.inc $(BASE)/sass_sm86.inc | $(BUILD)
+$(BUILD)/kernels.o: kernels.asm stream_sum.inc ple_sigmoid.inc ple_rows.inc resident_top2.inc $(BUILD)/sass.flags $(BUILD)/kq_imma.inc $(BUILD)/swiglu_q8.inc $(BUILD)/decode_quant.inc kernels_dp4a.asm $(BUILD)/q8_imma.inc kernels_decode.asm kernels_mtp_pair.asm conv4_output.inc kernels_prefill.asm kernels_attention.asm kernels_qwen4.asm kernels_delta_wy.asm kernels_sm120_prefill.asm kernels_sm120_decode.asm sass_qwen35_ext.inc p20_flags.inc $(BASE)/sass_sm86.inc | $(BUILD)
 	$(ASM) -o $@ $<
 $(BUILD)/nvrm.o: $(BASE)/nvrm.asm $(BUILD)/sass.flags $(BASE)/nvrm_consts.inc $(BASE)/qmd_v5_table.inc | $(BUILD)
 	$(ASM) -o $@ $<
@@ -98,7 +98,7 @@ test-prefill-ref:
 	python3 tests/sim_moe_hmma_sm120.py
 
 # Requires NumPy and nvdisasm, but no GPU.
-.PHONY: test-wy-tail
+.PHONY: test-wy-tail test-wy-sm86
 test-wy-tail: wy_dir = $(BUILD)/wy-tail
 test-wy-tail:
 	$(MAKE) BUILD=$(wy_dir) SASS_DEFINES="-DSASS_SM120 -DWY_MASK_TAIL" all
@@ -107,6 +107,14 @@ test-wy-tail:
 	nm -n $(wy_dir)/kernels.o > $(wy_dir)/k.syms
 	python3 -B tests/test_delta_wy.py $(wy_dir)
 	python3 -B tests/check_p20_prefill.py $(wy_dir) ab
+
+test-wy-sm86: wy_dir = $(BUILD)/wy-sm86
+test-wy-sm86:
+	$(MAKE) BUILD=$(wy_dir) SASS_DEFINES="" all
+	objcopy -O binary -j .rodata $(wy_dir)/kernels.o $(wy_dir)/k.bin
+	$(DISASM) -b SM86 -raw $(wy_dir)/k.bin > $(wy_dir)/k.dis
+	nm -n $(wy_dir)/kernels.o > $(wy_dir)/k.syms
+	python3 -B tests/test_delta_wy.py --sm86 $(wy_dir)
 
 .PHONY: test-pdl
 $(BUILD)/libpdl_test.so: tests/native_pdl_test.asm host_pdl.inc pdl_whitelist.inc | $(BUILD)

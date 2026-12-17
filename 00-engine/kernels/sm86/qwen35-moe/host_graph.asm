@@ -203,12 +203,12 @@ kq_ldy: resd 1                      ; Y row stride for kq_pack_gemm (0: the rows
 kq_cur_m: resd 1
 kq_cur_ldy: resd 1
 ab_src: resq 1                      ; alpha | beta GEMM rows for k_delta_gates_precompute
+delta_ws: resq 1
 %ifdef SASS_SM120
 sk_part: resq 1
 sk_ctr: resq 1
 bk_hist: resq 1                     ; P22: router block histogram [32, 256] u32
 bk_fused: resd 1                    ; P22: this layer's router built bk_hist
-delta_ws: resq 1
 sab: resq 1                         ; P20: [CHUNK, 2 Hv] f32 alpha | beta GEMM output
 pair_tensor: resb tensor_size       ; P20: stacked two-tensor view for emit_fast_gemv
 p20_force: resb 1                   ; P20: 1 = IMMA 16x16 split-K tile, 2 = IMMA, any tile
@@ -1003,10 +1003,31 @@ graph_alloc:
     call router_f16_weights
 .no_router_f16:
 %endif
+%else
+    mov rax,[ctrl]
+    add rax,0x3000
+    mov [state_va],rax
+    add rax,0x100
+    mov [token_ids_va],rax
+%endif
 %ifndef NO_DELTA_WY
     ; Chunkwise WY DeltaNet workspace: log2 g [CHUNK x Hv] f32, then Hv x CHUNK/32
     ; chunk records (17.9 MB at Hv = 32). A failed allocation leaves delta_ws = 0
-    ; and the layers on k_delta128_prefill_c2.
+    ; and the layers on k_delta128_prefill(_c2).
+    ; On non-SM120 builds, default-enable on Ada (SM89: 0xC9C0 / GPU_TARGET_AD10X)
+    ; until verified on real Ampere (SM86) hardware (-DDELTA_WY_SM86 opts in).
+%ifndef SASS_SM120
+%ifndef DELTA_WY_SM86
+%ifdef BAREMETAL_BRIDGE
+%ifndef GPU_TARGET_AD10X
+    jmp .no_delta_ws
+%endif
+%else
+    cmp dword [g_gpu+GPU_COMPUTE_CLASS],ADA_COMPUTE_A
+    jne .no_delta_ws
+%endif
+%endif
+%endif
     cmp qword [nlayer],0
     je .no_delta_ws
     imul rdi,[hvalue],CHUNK*4+(CHUNK/32)*DWY_REC_BYTES
@@ -1014,13 +1035,6 @@ graph_alloc:
     call gpu_alloc
     mov [delta_ws],rax
 .no_delta_ws:
-%endif
-%else
-    mov rax,[ctrl]
-    add rax,0x3000
-    mov [state_va],rax
-    add rax,0x100
-    mov [token_ids_va],rax
 %endif
     mov edi,CHUNK*1024
     mov esi,2|16                    ; BAR-mapped WC VRAM for fast GPU RoPE reads + NT burst writes
@@ -4435,7 +4449,6 @@ emit_one_layer:
     test rax,rcx
     jnz .dn_delta_fast
 
-%ifdef SASS_SM120
 %ifndef NO_DELTA_WY
 %ifdef WY_MASK_TAIL
     %define DWY_RESUME_C2 1
@@ -4463,11 +4476,17 @@ emit_one_layer:
     dec rcx
     mov [args+0x24],ecx             ; hv_mask = hvalue - 1
     ARG64_AT 0x28,[delta_ws]        ; log2 g (clobbers rax!)
+%ifdef SASS_SM120
 %ifndef NO_P20_AB_FUSE
     xor eax,eax
     cmp byte [p20_ab_fused],0
     cmovne rax,[sab]
     mov [args+0x30],rax             ; alpha | beta rows (0: sa and sb)
+%endif
+%else
+    mov rax,[ab_src]
+    mov [args+0x30],rax             ; alpha | beta rows of one GEMM, or 0
+    mov qword [ab_src],0
 %endif
     mov dword [grid_y],1
     mov dword [grid_z],1
@@ -4505,7 +4524,11 @@ emit_one_layer:
     mov [grid_y],eax
     mov dword [grid_z],1
     mov dword [k_block_x],128
+%ifdef SASS_SM120
     mov dword [k_regs],96
+%else
+    mov dword [k_regs],104          ; max R95 + SM89 hw reserve
+%endif
     mov dword [k_shmem],0xab00
     mov dword [k_smem_cfg],26       ; 100 KB carveout: two 43.75 KB CTAs per SM
     mov dword [k_prefetch],4096
@@ -4529,7 +4552,11 @@ emit_one_layer:
     mov dword [grid_y],8            ; 16 value columns per CTA
     mov dword [grid_z],1
     mov dword [k_block_x],128
+%ifdef SASS_SM120
     mov dword [k_regs],120
+%else
+    mov dword [k_regs],128          ; max R119 + SM89 hw reserve
+%endif
     mov dword [k_shmem],0x8000
     mov dword [k_smem_cfg],26       ; 32 KB + the 1 KB reserve: three CTAs per SM
     mov dword [k_prefetch],4096
@@ -4546,7 +4573,6 @@ emit_one_layer:
 %endif
     jmp .dn_after_delta
 .dn_c2:
-%endif
 %endif
     ARG64_AT 0x00,[sa]
     ARG64_AT 0x08,[sb]

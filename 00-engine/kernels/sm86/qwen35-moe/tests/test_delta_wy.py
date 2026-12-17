@@ -12,6 +12,7 @@ kernel (4 warps x 32 lanes, partials reduced in warp order).
 
     uv run tests/test_delta_wy.py
     make test-wy-tail  # also emulate the SM120 kernels
+    make test-wy-sm86  # also emulate the SM86/SM89 kernels
 """
 import sys
 
@@ -272,13 +273,52 @@ def vfrag_to_a(Vh, s):
     return A
 
 
-def check_masked(build, q, k, v, lg, beta, S0):
+def check_masked(build, q, k, v, lg, beta, S0, sm86=False):
     from check_p20_prefill import emu, load, pk
 
     kernels = load(build)
     ok = True
-    cases = ((64, 0), (65, 1), (70, 6), (71, 0), (95, 0), (127, 0),
-             (137, 9), (138, 0), (257, 0))
+    prep_regs, state_regs = (104, 128) if sm86 else (96, 120)
+    if sm86:
+        # Also exercise SM86/SM89 k_delta_gates_log_precompute (both ab_va=0 and interleaved ab_va).
+        rng = np.random.default_rng(5678)
+        t_g, hv_g = 160, 4
+        alpha_g = (rng.standard_normal((t_g, hv_g)) * 2.0 - 2.0).astype(f32)
+        beta_in = rng.standard_normal((t_g, hv_g)).astype(f32)
+        acoef = np.array([-1.0, -4.0, -16.0, -8.0], f32)
+        dt_bias = np.array([-0.5, 0.25, -1.0, 0.75], f32)
+        x64 = alpha_g.astype(np.float64) + dt_bias[None, :].astype(np.float64)
+        ref_sp = np.logaddexp(0.0, x64)
+        ref_lg = acoef[None, :].astype(np.float64) * ref_sp * np.log2(np.e)
+        ref_g = np.exp2(ref_lg)
+        ref_b = 1.0 / (1.0 + np.exp(-beta_in.astype(np.float64)))
+        for fused in (False, True):
+            mem = emu.Memory()
+
+            def gbuf(x):
+                size = (x.nbytes + mem.PAGE - 1) // mem.PAGE * mem.PAGE
+                va = mem.alloc(size, mem.PAGE) + size - x.nbytes
+                mem.put(va, x)
+                return va
+
+            sa_va = gbuf(np.zeros_like(alpha_g) if fused else alpha_g.copy())
+            sb_va = gbuf(np.zeros_like(beta_in) if fused else beta_in.copy())
+            lg_va = gbuf(np.zeros((t_g, hv_g), f32))
+            ab_va = gbuf(np.concatenate([alpha_g, beta_in], axis=1)) if fused else 0
+            g_args = pk(("q", sa_va), ("q", sb_va), ("q", gbuf(acoef)), ("q", gbuf(dt_bias)),
+                        ("i", t_g * hv_g), ("i", hv_g - 1), ("q", lg_va), ("q", ab_va))
+            kernels.launch("k_delta_gates_log_precompute", ((t_g * hv_g + 127) // 128,),
+                           128, g_args, mem, shmem=0x400, regs=32)
+            got_g = mem.get(sa_va, f32, t_g * hv_g).reshape(t_g, hv_g)
+            got_b = mem.get(sb_va, f32, t_g * hv_g).reshape(t_g, hv_g)
+            got_lg = mem.get(lg_va, f32, t_g * hv_g).reshape(t_g, hv_g)
+            eg, eb, el = err(got_g, ref_g), err(got_b, ref_b), err(got_lg, ref_lg)
+            print(f"WY SASS gates fused={int(fused)} T={t_g} Hv={hv_g} vs FP64: g {eg:.3e} beta {eb:.3e} log2g {el:.3e}")
+            ok &= eg < 1e-5 and eb < 1e-5 and el < 1e-5
+        cases = ((64, 0), (96, 0), (128, 0), (160, 0))
+    else:
+        cases = ((64, 0), (65, 1), (70, 6), (71, 0), (95, 0), (127, 0),
+                 (137, 9), (138, 0), (257, 0))
     for t, tail in cases:
         mem = emu.Memory()
 
@@ -294,12 +334,12 @@ def check_masked(build, q, k, v, lg, beta, S0):
         rec = mem.alloc(nc * REC)
         prep = pk(*[("q", buf(x)) for x in inputs], ("q", rec),
                   ("i", 1), ("i", 1), ("i", D), ("i", nc), ("i", t))
-        kernels.launch("k_delta_chunk_prep", (1, nc), 128, prep, mem, shmem=0xab00, regs=96)
+        kernels.launch("k_delta_chunk_prep", (1, nc), 128, prep, mem, shmem=0xab00, regs=prep_regs)
         state = buf(S0[:1])
         capacity = max(nc * C, t + 1)
         out = buf(np.full((capacity, D), -12345, f32))
         args = pk(("q", rec), ("q", state), ("q", out), ("i", D), ("i", nc), ("i", t))
-        kernels.launch("k_delta_chunk_state", (1, 8), 128, args, mem, shmem=0x8000, regs=120)
+        kernels.launch("k_delta_chunk_state", (1, 8), 128, args, mem, shmem=0x8000, regs=state_regs)
         if tail:
             # C2 consumes the precomputed sigmoid and g, and resumes the
             # FP32 state without revisiting the prefix.
@@ -360,8 +400,11 @@ def main():
     print(f"chunkwise WY (FP16 operands) vs FP64: out {e_out:.3e}  state {e_st:.3e}  (max|err| / max|ref|)")
     print(f"chunkwise WY vs FP32 recurrence: out {err(outw, out32):.3e}  state {err(Sw, S32):.3e}")
     ok = e_out < 1e-3 and e_st < 1e-3
-    if len(sys.argv) > 1:
-        ok &= check_masked(sys.argv[1], q, k, v, lg, beta, S0)
+    args = sys.argv[1:]
+    sm86 = "--sm86" in args
+    builds = [a for a in args if a != "--sm86"]
+    if builds:
+        ok &= check_masked(builds[0], q, k, v, lg, beta, S0, sm86=sm86)
     print("PASS" if ok else "FAIL")
     return 0 if ok else 1
 

@@ -3,7 +3,7 @@ default rel
 %define CHUNK 512
 %include "p20_flags.inc"
 %include "nvrm_consts.inc"
-extern gpu_init,gpu_alloc,gpu_fill_qmd_base,gpu_submit_compute,gpu_wait_u64,gpu_dma_copy
+extern gpu_init,gpu_alloc,gpu_fill_qmd_base,gpu_submit_compute,gpu_wait_u64,gpu_dma_copy,g_gpu
 %ifdef SASS_SM120
 extern gpu_qmd_to_v5
 %endif
@@ -50,15 +50,15 @@ extern k_gemv_q5k_1w,k_mtp_pack_eh,k_vram_copy_128
 extern k_gemv_q8_dp4a_pair,k_matvec_q6_k_pair,k_gemv_q5k_pair
 %endif
 extern k_gemv_q8_b4,k_gemv_q5k_b4,k_gemv_q6k_b4,k_gemv_q8_b2,k_gemv_q5k_b2,k_gemv_q6k_b2
+%ifndef NO_DELTA_WY
+extern k_delta_gates_log_precompute,k_delta_chunk_prep,k_delta_chunk_state
+%endif
 %ifdef SASS_SM120
 extern k_delta128_prefill_c4,k_delta128_prefill_c2,k_swiglu_batch_f32
 extern k_gemm_q4k_hmma_sk,k_gemm_q5k_hmma_sk,k_gemm_q6k_hmma_sk,k_gemm_f32_hmma_sk
 extern k_moe_bucket_fast_p1,k_moe_bucket_fast_p2,k_moe_bucket_fast_p3
 %ifndef NO_IMMA_SK
 extern k_gemm_imma_64x128_sk_q8_0
-%endif
-%ifndef NO_DELTA_WY
-extern k_delta_gates_log_precompute,k_delta_chunk_prep,k_delta_chunk_state
 %endif
 %ifndef NO_MOE_Q4K_128
 extern k_moe_grouped_q4k_hmma_sm120
