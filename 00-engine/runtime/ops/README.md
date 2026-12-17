@@ -26,7 +26,7 @@ launches that engine makes.
 
 ```sh
 make -C 00-engine linux            # bin/asm-llm-ops, beside the engines
-bin/asm-llm-ops -m Qwen3-4B-Q4_K_M.gguf --gpu 0 --raw --tokens -n 64 -p "The capital of France is"
+bin/asm-llm-ops -m Qwen3-4B-Q4_K_M.gguf --gpu 0 --kv-fp16 --raw --tokens -n 64 -p "The capital of France is"
 ```
 
 `asm-llm-ops` takes `asm-llm-gpu`'s command line: `-m`, `-p`, `-f`, `-n`,
@@ -36,12 +36,21 @@ whether a graph program serves the file (`ops_probe`: the file's
 `general.architecture` is one a program names, and every tensor the program
 reads is there, of a type the program and the pack serve). If one does, the
 op runtime runs it as `asm-llm-gpu --kv-fp16` would: the same prompt ids, the
-same launches, the same output lines. If none does, or the command line has
-anything else (`--chat`, `--serve-abi`, sampling, `--kv-fp32`, `-n 0`, ...),
-the file's engine runs instead with the same arguments: `asm-llm-gpu` (qwen2,
+same launches, the same output lines. The op runtime's KV cache is FP16, so
+`--kv-fp16` is required; without it (`asm-llm-gpu`'s default is FP32) the
+file's engine runs. It also runs when no program serves the file, when the
+file is not a GGUF the probe can read (a truncated or malformed one: the
+engine reports it), or when the command line has anything else (`--chat`,
+`--serve-abi`, sampling, `--kv-fp32`, `-n 0`, ...): `asm-llm-gpu` (qwen2,
 qwen3, llama and anything else), `qwen35` (qwen35, qwen35moe) or `multi-arch`
-(qwen3moe), from `$LLM_OPS_DENSE`, `$LLM_OPS_HYBRID` or `$LLM_OPS_MULTI`,
-else beside `asm-llm-ops`, else in its build directory.
+(qwen3moe) by the file's `general.architecture`, with the same arguments,
+from `$LLM_OPS_DENSE`, `$LLM_OPS_HYBRID` or `$LLM_OPS_MULTI`, else beside
+`asm-llm-ops`, else in its build directory. A GPU timeout ends the run (exit
+1), `--bench-tg` included. `make -C 00-engine/runtime/ops test-probe` checks
+the probe on malformed GGUFs and the engine it picks.
+
+`asm-llm-ops` is built with the dense engine's default kernels: with
+`Q4K_VEC=0` (another Q4_K row layout) `make linux` leaves it out.
 
 Today the one program is `qwen3` and the one pack row set is the dense
 family's on sm86, with Q4_K and Q6_K projections (Qwen3 Q4_K_M files). A

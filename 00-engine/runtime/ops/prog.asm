@@ -138,7 +138,7 @@ extern prog_table, prog_table_end
 extern tok_init, tok_encode, tok_piece, tok_special
 extern init_rope_freqs, compute_rope_cs
 
-global ops_entry, ops_probe, ops_gguf_arch
+global ops_entry, ops_probe, ops_gguf_arch, ops_gpu_hung
 global fam_alloc, fam_dma, fam_submit, fam_wait, fam_qmd
 extern gpu_sm_count
 global logits_va, vocab, g_env
@@ -380,7 +380,18 @@ say_hex:                                ; (eax)
 ; ===========================================================================
 ; GGUF
 ; ===========================================================================
-; gguf_index() -> rax 0 | -1: keys, tensors (with a name hash), data base
+; gguf_index() -> rax 0 | -1: keys, tensors (with a name hash), data base.
+; Every length and count is checked against the mapped bytes before it is
+; used (ROOM), and every tensor's data must lie inside the data region: a
+; truncated or malformed file is -1, not a fault.
+%define MAX_TNAME       256             ; a tensor name's bytes at most
+; ROOM n: at least n bytes from the cursor (r13) to the end (r15), else .bad
+%macro ROOM 1
+    mov r8,r15
+    sub r8,r13
+    cmp r8,%1
+    jb .bad
+%endmacro
 gguf_index:
     push rbx
     push r12
@@ -390,6 +401,8 @@ gguf_index:
     mov rax,[rel g_env]
     mov r12,[rax+QE_GGUF_BASE]
     mov r15,[rax+QE_GGUF_SIZE]
+    cmp r15,24                          ; magic, version, counts
+    jb .bad
     add r15,r12                         ; end
     cmp dword [r12],'GGUF'
     jne .bad
@@ -412,36 +425,48 @@ gguf_index:
     jae .kv_done
     lea rax,[rel kv_key]
     mov [rax+rbx*8],r13
+    ROOM 8                              ; the key: length, bytes
     mov rcx,[r13]
-    lea r13,[r13+rcx+8]
-    cmp r13,r15
-    jae .bad
+    add r13,8
+    ROOM rcx
+    add r13,rcx
+    ROOM 4                              ; the value's type
     mov eax,[r13]
     lea rcx,[rel kv_type]
     mov [rcx+rbx*4],eax
     add r13,4
     lea rcx,[rel kv_val]
     mov [rcx+rbx*8],r13
-    ; general.alignment
-    mov rcx,[rel kv_key]
+    mov edi,eax
+    call skip_value
+    test rax,rax
+    jnz .bad
+    ; general.alignment: a UINT32, a power of two
     lea rdx,[rel kv_key]
     mov rcx,[rdx+rbx*8]
     cmp qword [rcx],17
-    jne .skip
+    jne .next
     mov rdx,'general.'
     cmp [rcx+8],rdx
-    jne .skip
+    jne .next
     mov rdx,'alignmen'
     cmp [rcx+16],rdx
-    jne .skip
-    mov eax,[r13]
+    jne .next
+    cmp byte [rcx+24],'t'
+    jne .next
+    lea rdx,[rel kv_type]
+    cmp dword [rdx+rbx*4],4
+    jne .bad
+    lea rdx,[rel kv_val]
+    mov rdx,[rdx+rbx*8]
+    mov eax,[rdx]
+    test eax,eax
+    jz .bad
+    lea ecx,[rax-1]
+    test eax,ecx
+    jnz .bad
     mov [rel g_align],rax
-.skip:
-    lea rcx,[rel kv_type]
-    mov edi,[rcx+rbx*4]
-    call skip_value
-    cmp r13,r15
-    ja .bad
+.next:
     inc rbx
     jmp .kv
 .kv_done:
@@ -459,26 +484,35 @@ gguf_index:
     imul r14,rbx,TR_SIZE
     lea rax,[rel t_rec]
     add r14,rax
+    ROOM 8                              ; the name: length, bytes
     mov rcx,[r13]
-    lea rax,[r13+8]
-    mov [r14+TR_NAME],rax
+    add r13,8
+    cmp rcx,MAX_TNAME
+    ja .bad
+    ROOM rcx
+    mov [r14+TR_NAME],r13
     mov [r14+TR_NLEN],ecx
-    lea r13,[r13+rcx+8]
-    mov ecx,[r13]                       ; dims
+    add r13,rcx
+    ROOM 4                              ; dims: 1 to 4
+    mov ecx,[r13]
     add r13,4
+    test ecx,ecx
+    jz .bad
     cmp ecx,4
     ja .bad
+    lea rax,[rcx*8+12]                  ; the dims, the type, the offset
+    ROOM rax
     mov rax,[r13]
     mov [r14+TR_NE0],rax
-    mov edx,1
-    mov eax,1
-    cmp ecx,1
-    je .d1
+    mov eax,1                           ; rows: the other dims' product
+    mov r9d,1
 .dn:
-    imul rax,[r13+rdx*8]
-    inc edx
-    cmp edx,ecx
-    jb .dn
+    cmp r9d,ecx
+    jae .d1
+    mul qword [r13+r9*8]
+    jc .bad
+    inc r9d
+    jmp .dn
 .d1:
     mov [r14+TR_NE1],rax
     lea r13,[r13+rcx*8]
@@ -490,14 +524,14 @@ gguf_index:
     mov qword [r14+TR_VA],0
     mov dword [r14+TR_STRIDE],0         ; placed by plan_tensors (a probe may have run)
     mov dword [r14+TR_LAY],0
-    ; file row stride
+    ; file row stride (0: a type this does not know)
     mov edi,[r14+TR_TYPE]
     mov rsi,[r14+TR_NE0]
     call row_bytes
-    test rax,rax
-    jz .t_bad_type
+    mov rcx,rax
+    shr rcx,32
+    jnz .bad
     mov [r14+TR_SRCSTR],eax
-.t_bad_type:
     ; hash in
     mov rdi,[r14+TR_NAME]
     mov esi,[r14+TR_NLEN]
@@ -507,8 +541,6 @@ gguf_index:
     mov [r14+TR_NEXT],edx
     lea edx,[rbx+1]
     mov [rcx+rax*4],edx
-    cmp r13,r15
-    ja .bad
     inc rbx
     jmp .t
 .t_done:
@@ -520,10 +552,32 @@ gguf_index:
     not rcx
     and rax,rcx
     add rax,r12
+    cmp rax,r15
+    ja .bad
     mov [rel g_data],rax
     mov rcx,r15
     sub rcx,rax
     mov [rel g_data_bytes],rcx
+    ; each tensor of a known type inside the data region
+    xor ebx,ebx
+.tb:
+    cmp rbx,[rel g_nt]
+    jae .tb_done
+    imul r14,rbx,TR_SIZE
+    lea rax,[rel t_rec]
+    add r14,rax
+    inc rbx
+    mov eax,[r14+TR_SRCSTR]
+    test eax,eax
+    jz .tb
+    mul qword [r14+TR_NE1]
+    jc .bad
+    add rax,[r14+TR_OFF]
+    jc .bad
+    cmp rax,[rel g_data_bytes]
+    ja .bad
+    jmp .tb
+.tb_done:
     ; general.architecture
     lea rdi,[rel k_arch]
     call kv_find
@@ -552,42 +606,61 @@ gguf_index:
     pop rbx
     ret
 
-; skip_value(edi = type, r13 = cursor) -> r13 past the value
+; skip_value(edi = type, r13 = cursor, r15 = end) -> rax 0, r13 past the
+; value; or rax -1: the value runs past the end, or its type is not one
+; GGUF v3 has (arrays of arrays are not read either)
 skip_value:
     cmp edi,8
     jne .arr
-    mov rax,[r13]
-    lea r13,[r13+rax+8]
-    ret
+    ROOM 8                              ; a string: length, bytes
+    mov rcx,[r13]
+    add r13,8
+    ROOM rcx
+    add r13,rcx
+    jmp .ok
 .arr:
     cmp edi,9
     jne .fixed
+    ROOM 12                             ; an array: type, count, values
     mov edi,[r13]
     mov rcx,[r13+4]
     add r13,12
     cmp edi,8
     je .strs
     cmp edi,12
-    ja .r
+    ja .bad
     lea rax,[rel gguf_widths]
     movzx eax,byte [rax+rdi]
-    imul rax,rcx
+    test eax,eax
+    jz .bad
+    mul rcx
+    jc .bad
+    ROOM rax
     add r13,rax
-    ret
+    jmp .ok
 .strs:
     test rcx,rcx
-    jz .r
+    jz .ok
+    ROOM 8
     mov rax,[r13]
-    lea r13,[r13+rax+8]
+    add r13,8
+    ROOM rax
+    add r13,rax
     dec rcx
     jmp .strs
 .fixed:
     cmp edi,12
-    ja .r
+    ja .bad
     lea rax,[rel gguf_widths]
     movzx eax,byte [rax+rdi]
+    ROOM rax
     add r13,rax
-.r: ret
+.ok:
+    xor eax,eax
+    ret
+.bad:
+    mov rax,-1
+    ret
 
 ; row_bytes(edi = type, rsi = cols) -> rax = bytes per row in the file (0: unknown)
 row_bytes:
@@ -606,7 +679,8 @@ row_bytes:
     test rdx,rdx
     jnz .no
     mov ecx,[r8+8]
-    imul rax,rcx
+    mul rcx
+    jc .no                              ; (past 64 bits: not a row)
     ret
 .no:
     xor eax,eax
@@ -3194,7 +3268,8 @@ out_token:
 
 gpu_timeout:
     push rbx
-    lea rdi,[rel s_timeout]
+    mov dword [rel ops_gpu_hung],1      ; (a host's loop that does not stop
+    lea rdi,[rel s_timeout]             ; at the turn's end reads it)
     call say
     mov edi,[rel ops_ctx+OC_FAM]
     call pack_out_tok
@@ -3597,6 +3672,7 @@ g_head_mode:    resd 1
 g_wsel_str:     resd 1
 g_nlayers:      resd 1
 g_pos:          resd 1
+ops_gpu_hung:   resd 1                  ; 1 after a GPU timeout
 g_regime:       resd 1
 g_stk_n:        resd 1
 g_ldy_auto:     resd 1

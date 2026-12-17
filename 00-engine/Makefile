@@ -28,8 +28,14 @@ LINUX_BINS :=
 endif
 # The op runtime (runtime/ops) with the sm86 kernel pack: SM86 SASS (GA10x;
 # AD10x runs it too). Files no graph program serves run the engines above.
+# Its pack reads the dense engine's default Q4_K rows (Q4K_VEC=1): a Q4K_VEC=0
+# build leaves it out.
 ifeq ($(GPU_KERNEL_DIR)$(findstring SASS_SM120,$(SASS_DEFINES)),sm86)
+ifeq ($(or $(Q4K_VEC),1),1)
 LINUX_BINS += $(BIN)/asm-llm-ops
+else
+$(info asm-llm-ops is not built with Q4K_VEC=$(Q4K_VEC): the sm86 pack reads the default Q4_K rows (Q4K_VEC=1))
+endif
 endif
 
 # Only targets backed by the loader.asm/r610_rpc.asm bare-metal driver build bin/BOOTX64.EFI

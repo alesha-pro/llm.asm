@@ -158,6 +158,8 @@ jobs:
         run: make -C 00-engine/kernels/sm86/qwen35-moe test-prefill-ref
       - name: Assemble the op runtime's graph programs and read them back
         run: make -C 00-engine/runtime/ops test-programs
+      - name: Probe malformed GGUFs with the op runtime (no GPU)
+        run: make -C 00-engine/runtime/ops test-probe
       - name: Test Safetensors shard merge
         run: python3 -B scripts/test_merge_safetensors.py
       - name: Test Tiny C and the bare-metal HTTP handler
