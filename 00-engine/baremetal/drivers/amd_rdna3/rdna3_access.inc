@@ -381,8 +381,12 @@ rd_mm_vram_read:
 .mm_rd:
     test r13d,r13d
     jz .mm_rd_done
-    mov eax,ebx
-    shr eax,31
+    ; hi = pos >> 31 of the *full* 64-bit position (WREG32(mmMM_INDEX_HI, pos >> 31)).
+    ; Deriving it from ebx alone reports every offset below 4 GiB and every one
+    ; between 4 and 8 GiB as hi = 0, so a window walk past 4 GiB would keep
+    ; addressing the first 4 GiB of VRAM.
+    mov rax,rbx
+    shr rax,31
     cmp eax,r14d
     je .mm_rd_idx
     mov r14d,eax
@@ -416,8 +420,8 @@ rd_mm_vram_write:
 .mm_wr:
     test r13d,r13d
     jz .mm_wr_done
-    mov eax,ebx
-    shr eax,31
+    mov rax,rbx                             ; hi from the full position, as above
+    shr rax,31
     cmp eax,r14d
     je .mm_wr_idx
     mov r14d,eax
