@@ -92,17 +92,23 @@ rd_gfxhub_identity:
     RSTORE R_GCVM_CONTEXT0_PAGE_TABLE_BASE_ADDR_HI32,0
     RSTORE R_GCVM_CONTEXT0_PAGE_TABLE_START_ADDR_LO32,0
     RSTORE R_GCVM_CONTEXT0_PAGE_TABLE_START_ADDR_HI32,0
+    ; The high word is derived from the source value again rather than by
+    ; shifting rax a second time: RSTORE calls rd_reg_write, which overwrites rax
+    ; with the resolved register address and then the MMIO read value, so a
+    ; `shr rax,32` after it would store BAR5-derived data. >>44 is >>12 then >>32.
     mov rax,[rd_vram_start]
     shr rax,12
     mov ecx,eax
     RSTORE R_GCVM_CONTEXT0_PAGE_TABLE_START_ADDR_LO32,ecx
-    shr rax,32
+    mov rax,[rd_vram_start]
+    shr rax,44
     RSTORE R_GCVM_CONTEXT0_PAGE_TABLE_START_ADDR_HI32,eax
     mov rax,r12
     shr rax,12
     mov ecx,eax
     RSTORE R_GCVM_CONTEXT0_PAGE_TABLE_END_ADDR_LO32,ecx
-    shr rax,32
+    mov rax,r12
+    shr rax,44
     RSTORE R_GCVM_CONTEXT0_PAGE_TABLE_END_ADDR_HI32,eax
 
     ; --- init_system_aperture_regs ----------------------------------------
