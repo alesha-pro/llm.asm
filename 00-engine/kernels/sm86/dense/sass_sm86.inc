@@ -201,9 +201,13 @@
 ; SASS_CTRL(stall, yield, wr_bar, rd_bar, wait_mask)
 ;   stall: 0..15, yield: 1=no-yield / 0=yield, wr_bar: 0..5 (7=none),
 ;   rd_bar: 0..5 (7=none), wait_mask: 6-bit mask (bit b waits barrier b)
+; A variable-latency instruction sets its write/read barrier a cycle after it issues,
+; so a wait on that barrier in the very next cycle (stall 1) can pass before the
+; barrier is set. On SM86 and SM120 alike, an instruction that sets a barrier must
+; stall >= 2 before the next instruction may wait on it. SM120 builds raise every
+; barrier setter to 2 here; SM86 sources write the 2 where the next instruction
+; waits, and audit_sass.py checks it.
 %ifdef SASS_SM120
-; SM120 registers a scoreboard one cycle later than SM86: an instruction that sets a
-; write/read barrier must stall >= 2 before the next instruction may wait on it.
 %define SASS_STALL(st, wr, rd) ((st) + ((((st) & 15) < 2) && ((((wr) & 7) != 7) || (((rd) & 7) != 7))) * (2 - ((st) & 15)))
 %else
 %define SASS_STALL(st, wr, rd) (st)
