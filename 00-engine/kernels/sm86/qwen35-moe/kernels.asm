@@ -1075,6 +1075,9 @@ KERNEL k_gemm_q4k_hmma_sm86
 .q4g_ep:
     EMIT_PF_GEMM_64x64_EPILOGUE q4g
 
+%ifndef SASS_SM120
+%include "kernels_delta_wy.asm"
+%endif
 %ifdef SASS_SM120
 %include "kernels_sm120_prefill.asm"
 %include "kernels_sm120_decode.asm"

@@ -59,6 +59,9 @@ extern k_hc_broadcast,k_hc_norm4,k_hc_down_silu,k_hc_gate_mean,k_hc_write
 extern k_ple_gate_bcast,k_ple_conv_add,k_moe_gate_up_swiglu_iq4xs,k_mtp_eh_combine,k_rmsnorm_sigmoid_heads
 extern k_gemv_q5k_1w,k_mtp_pack_eh,k_vram_copy_128
 extern k_gemv_q8_b4,k_gemv_q5k_b4,k_gemv_q6k_b4,k_gemv_q8_b2,k_gemv_q5k_b2,k_gemv_q6k_b2
+%ifndef NO_DELTA_WY
+extern k_delta_gates_log_precompute,k_delta_chunk_prep,k_delta_chunk_state
+%endif
 
 ; Bare-metal environment table passed by BOOTX64.EFI in RDI
 %define ENV_GGUF_BASE       0
