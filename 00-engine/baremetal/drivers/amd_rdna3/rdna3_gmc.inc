@@ -57,14 +57,24 @@ rd_gpuvm_init:
     jz .fail                        ; FB_LOCATION_BASE unprogrammed: no aperture
 
     ; ---- GC hub ----------------------------------------------------------
+    ; Both hubs report whether their invalidate ACK actually arrived. A hub whose
+    ; TLB never acknowledges has not flushed the old translations, so publishing
+    ; rd_gpuvm_ready anyway would let the queue and the smoke kernel run against a
+    ; walker that may still hold stale entries - and rd_bringup_done would then
+    ; stop gpu_probe from ever trying again.
     call rd_gfxhub_identity
+    test eax,eax
+    jz .fail
     ; ---- MM hub ----------------------------------------------------------
     call rd_mmhub_identity
+    test eax,eax
+    jz .fail
 
     mov byte [rd_gpuvm_ready],1
     mov eax,1
     jmp .out
 .fail:
+    mov byte [rd_gpuvm_ready],0
     xor eax,eax
 .out:
     pop r12
@@ -72,7 +82,7 @@ rd_gpuvm_init:
     ret
 
 ; ----------------------------------------------------------------------------
-; rd_gfxhub_identity()
+; rd_gfxhub_identity() -> eax = 1 TLB flushed / 0 invalidate ACK timed out
 ;
 ; gfxhub_v3_0_gart_enable() for a depth-0 VMID 0, in the order the C code runs
 ; it: init_gart_aperture_regs, init_system_aperture_regs, init_tlb_regs,
@@ -185,8 +195,12 @@ rd_gfxhub_identity:
 
     ; --- program_invalidation ---------------------------------------------
     ; Every invalidate engine sees the whole address space, then VMID 0 is
-    ; flushed on both L1 and L2.
+    ; flushed on both L1 and L2. The ACK status is parked in r12d because the
+    ; SH_MEM_CONFIG store below runs through rd_reg_write, which overwrites eax.
+    ; r12 is the caller's (rd_gpuvm_init pushes it) and vram_end has no further
+    ; use here.
     call rd_gfxhub_invalidate_all
+    mov r12d,eax
 
     ; --- shader aperture for VMID 0 ---------------------------------------
     ; gfx_v11_0_init_compute_vmid() writes SH_MEM_CONFIG for every VMID
@@ -194,10 +208,11 @@ rd_gfxhub_identity:
     ; reset bases.  64-bit address mode, unaligned allowed, prefetch 3.
     mov ecx,DEFAULT_SH_MEM_CONFIG
     RSTORE R_SH_MEM_CONFIG,ecx
+    mov eax,r12d
     ret
 
 ; ----------------------------------------------------------------------------
-; rd_gfxhub_invalidate_all()
+; rd_gfxhub_invalidate_all() -> eax = 1 ACK seen / 0 timed out
 ;
 ; gfxhub_v3_0_program_invalidation(): for i = 0..17 write
 ; GCVM_INVALIDATE_ENG0_ADDR_RANGE_LO32 + i = 0xFFFFFFFF and the HI32 pair =
@@ -236,15 +251,18 @@ rd_gfxhub_invalidate_all:
 .ack:
     RLOAD R_GCVM_INVALIDATE_ENG0_ACK
     test eax,1
-    jnz .done
+    jnz .acked
     inc ebx
     cmp ebx,0x1000000
     jb .ack
-.done:
+    mov eax,0                           ; no ACK: the TLB was not flushed
+    ret
+.acked:
+    mov eax,1
     ret
 
 ; ----------------------------------------------------------------------------
-; rd_mmhub_identity()
+; rd_mmhub_identity() -> eax = 1 TLB flushed / 0 invalidate ACK timed out
 ;
 ; mmhub_v3_0 mirrors gfxhub_v3_0 register for register, with MMVM_* / MMMC_VM_*
 ; names and invalidate engine 17 as the last entry.  Same values, same order.
@@ -297,9 +315,12 @@ rd_mmhub_identity:
 .mm_ack:
     RLOAD R_MMVM_INVALIDATE_ENG17_ACK
     test eax,1
-    jnz .mm_done
+    jnz .mm_acked
     inc ebx
     cmp ebx,0x1000000
     jb .mm_ack
-.mm_done:
+    xor eax,eax                         ; no ACK: the MM TLB was not flushed
+    ret
+.mm_acked:
+    mov eax,1
     ret
