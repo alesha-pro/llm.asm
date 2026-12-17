@@ -23,7 +23,38 @@ NVPROBE := build/nvprobe
 
 .PHONY: all qwen35-efi iso usb-img media boot verify test-net clean fuzz fuzz-replay nvprobe nvprobe-audit bmnet bmnet-test netprobe netprobe-test bmload test-bmload bmload-test bmb-media bmb-blobs-test bmb bmb-audit bmb-audit-all bmb-sim-m1 bmb-sim-m2 ehsim ehsim-test m3blob m3sim m3hw m3hw-audit m5blob m5sim m5sim-test m5hw m5hw-audit
 
+NET_DEPS := $(wildcard hal/*.inc drivers/net_*/*.inc drivers/usb_xhci/*.inc net/*.inc)
+
+ifeq ($(GPU_DRIVER),amd_polaris10)
+# AMD Polaris: one EFI image with the RLC/MEC/SDMA/SMC microcode linked in, no ESP payloads.
+AMD_FW_DIR ?= /lib/firmware/amdgpu
+POLARIS_FW := $(addprefix build/polaris10_,$(addsuffix .bin,rlc mec ce pfp me sdma sdma1 smc smc_sk k_smc k2_smc))
+
+all: build/BOOTX64.EFI
+
+build/polaris10_%.bin: | build
+	@src="$(AMD_FW_DIR)/polaris10_$*.bin"; \
+	if [ -f "$$src" ]; then cp -f "$$src" $@; \
+	elif [ -f "$$src.zst" ]; then zstd -q -d -f "$$src.zst" -o $@; \
+	elif [ -f "$$src.xz" ]; then xz -d -c "$$src.xz" > $@; \
+	else echo "missing $$src[.zst|.xz]: install linux-firmware or set AMD_FW_DIR"; exit 1; fi
+
+# gfx803 kernel pack (llvm-mc with the AMDGPU target)
+GFX803_SRC := ../kernels/gfx803/decode_base.s ../kernels/gfx803/decode_qwen35.s
+# One run writes both files: the .bin owns the recipe and the .inc follows it,
+# so make -j never starts build_gfx803.py twice.
+build/gfx803_kernels.bin: $(GFX803_SRC) ../tools/build_gfx803.py | build
+	python3 ../tools/build_gfx803.py $(GFX803_SRC) build/
+build/gfx803_kernels.inc: build/gfx803_kernels.bin ;
+
+build/gfx803_tests.bin: build/gfx803_kernels.inc ../tools/gfx803_testpack.py
+	python3 ../tools/gfx803_testpack.py build/gfx803_kernels.inc $@
+
+build/BOOTX64.EFI: loader.asm $(wildcard *.inc ui/*.inc $(DRV_DIR)/* drivers/nvidia_ga10x/*.asm tests/*.inc) $(NET_DEPS) $(POLARIS_FW) build/gfx803_kernels.bin build/gfx803_kernels.inc build/gfx803_tests.bin build/nasm.flags
+	nasm -Wall -Werror $(EFI_RELOC_FLAGS) $(BAREMETAL_DEFINES) $(NASMFLAGS) -f bin $< -o $@
+else
 all: build/BOOTX64.EFI build/libgpu.so
+endif
 
 build:
 	mkdir -p $@
@@ -39,19 +70,20 @@ build/.gsp-chip-$(GSP_CHIP): | build
 build/ga102_blobs.inc: tests/extract_ga102_blobs.py build/.gsp-chip-$(GSP_CHIP) | build
 	python3 $< "$(NVIDIA)" $@ $(GSP_CHIP)
 
-NET_DEPS := $(wildcard hal/*.inc drivers/net_*/*.inc drivers/usb_xhci/*.inc net/*.inc)
 OS_DEPS := $(wildcard os/*.inc)
 
 .PHONY: build/nasm.flags.force
 build/nasm.flags: build/nasm.flags.force | build
-	@printf '%s\n' '$(NASMFLAGS)' > $@.tmp
+	@printf '%s\n' '$(TARGET) $(BAREMETAL_DEFINES) $(NASMFLAGS)' > $@.tmp
 	@cmp -s $@ $@.tmp 2>/dev/null && rm -f $@.tmp || mv -f $@.tmp $@
 
 # The flat EFI loader uses intentional absolute relocations, including in its PE fixups.
 EFI_RELOC_FLAGS := -w-reloc-abs-dword -w-reloc-abs-qword
 
+ifneq ($(GPU_DRIVER),amd_polaris10)
 build/BOOTX64.EFI: loader.asm $(wildcard *.inc ui/*.inc $(DRV_DIR)/* drivers/$(GPU_DRIVER)/* tests/*.inc) $(NET_DEPS) build/manifest.inc build/ga102_blobs.inc build/nasm.flags
 	nasm -Wall -Werror $(EFI_RELOC_FLAGS) $(TARGET_DEFINES) $(NASMFLAGS) -f bin $< -o $@
+endif
 
 qwen35/build/qwen35_bm.bin: qwen35/Makefile qwen35/bm_qwen35_main.asm qwen35/bm_qwen35.ld \
 		../../shared/tokenizer.asm ../../shared/constants.inc \
@@ -351,22 +383,44 @@ build/test_tiny_c: tests/native_tiny_c.asm os/tiny_c.inc os/tiny_c_state.inc | b
 	nasm -Werror -f elf64 $< -o build/native_tiny_c.o
 	ld -z noexecstack -o $@ build/native_tiny_c.o
 
+build/test_mouse: tests/native_mouse.asm mouse.inc os/wm_split.inc os/app_fs.inc os/tiny_c.inc os/theme.inc os/os_data.inc state.inc | build
+	nasm -Werror -f elf64 $< -o build/native_mouse.o
+	ld -z noexecstack -o $@ build/native_mouse.o
+
 build/native_http_sec: tests/native_http_sec.asm net/http_openai.inc net/net_data.inc net/net_state.inc net/tcp_layout.inc net/web_ui.inc hal/net_layout.inc state.inc os/tiny_c_state.inc build/nasm.flags | build
 	nasm -Werror $(NASMFLAGS) -f elf64 $< -o build/native_http_sec.o
 	ld -z noexecstack -o $@ build/native_http_sec.o
+
+build/native_json_gate: tests/native_json_gate.asm qwen35/json_gate.inc | build
+	nasm -Werror -f elf64 $< -o build/native_json_gate.o
+	ld -z noexecstack -o $@ build/native_json_gate.o
+
+SAMPLER_DIR := ../kernels/sm86/qwen35-moe
+build/native_sample_gate: tests/native_sample_gate.asm $(SAMPLER_DIR)/host_sampling.asm ../../shared/math.asm | build
+	nasm -Werror -f elf64 -I$(SAMPLER_DIR)/ $< -o build/native_sample_gate.o
+	nasm -Werror -f elf64 -I../../shared/ ../../shared/math.asm -o build/native_sample_math.o
+	ld -z noexecstack -o $@ build/native_sample_gate.o build/native_sample_math.o
 
 build/test_rtl8168h: tests/native_rtl8168h.asm $(NET_DEPS) | build
 	nasm -Werror -f elf64 $< -o build/native_rtl8168h.o
 	ld -z noexecstack -o $@ build/native_rtl8168h.o
 
-test-net: build/test_rtl8168h
-	$<
+build/test_arp: tests/native_arp.asm $(NET_DEPS) | build
+	nasm -Werror -f elf64 $< -o build/native_arp.o
+	ld -z noexecstack -o $@ build/native_arp.o
 
-verify: build/libgpu.so build/native build/test_tiny_c build/native_http_sec test-net
+test-net: build/test_rtl8168h build/test_arp
+	build/test_rtl8168h
+	build/test_arp
+
+verify: build/libgpu.so build/native build/test_tiny_c build/test_mouse build/native_http_sec build/native_json_gate build/native_sample_gate test-net
 	build/native "$(FIRMWARE)"
 	PYTHONDONTWRITEBYTECODE=1 python3 tests/verify.py "$(FIRMWARE)" "$(NVIDIA)" "$(TARGET)"
 	PYTHONDONTWRITEBYTECODE=1 python3 tests/test_tiny_c.py build/test_tiny_c
+	build/test_mouse
 	PYTHONDONTWRITEBYTECODE=1 python3 tests/test_http_security.py build/native_http_sec
+	PYTHONDONTWRITEBYTECODE=1 python3 tests/test_json_gate.py build/native_json_gate
+	build/native_sample_gate
 
 # ---- Parser fuzzers (host libFuzzer; see tests/fuzz/README.md) ------------------
 # Build the REAL HTTP and DHCP parsers host-side and drive them with a PROT_NONE guard-page

@@ -34,6 +34,7 @@ extern k_swiglu_batch_outf16
 extern k_quant_q8_1_vec, k_rmsnorm_q8_1
 extern k_matvec_q4_k_q8_1, k_matvec_q4_k_q8_1_4w, k_matvec_swiglu_q4_k_q8_1
 extern k_matvec_q6_k_q8_1, k_matvec_q6_k_q8_1_4w
+extern k_mv_q4k_v4, k_mv_q4k_c4, k_mv_q6k_w4
 %include "nvrm_consts.inc"
 
 %define GPU_ALLOC_SYSMEM    1
@@ -127,6 +128,8 @@ extern k_gemm_imma_64x128_q8_0
 extern k_gemm_imma_64x128_sk_q8_0
 %endif
 extern k_gemm_imma_16x16_sk4_q8_0
+extern pack_prefill_gemm_tab, pack_prefill_gemm_n
+extern gpu_sm_count
 extern k_qk_norm_rope_kv_batch_bias, k_qk_norm_rope_kv_batch_bias_f16
 extern k_qk_norm_rope_kv_batch, k_qk_norm_rope_kv_batch_f16
 extern k_causal_gqa_batch, k_causal_gqa_batch_f16
@@ -220,6 +223,23 @@ extern k_copy_last_x
 %define BP_PATCH_GEMM_KQUANT 5
 %define BP_PATCH_GQA_Q8      6
 %define BP_PATCH_GQA_F16     7
+%define BP_PATCH_GEMM_PACK   8     ; pack prefill GEMM (flags = weight class)
+; pack_prefill_gemm_tab entry fields (kernels_sm86.asm)
+%define PFE_FLAGS   4
+%define PFE_KERNEL  8
+%define PFE_DW17    16
+%define PFE_DW18    20
+%define PFE_DW20    24
+%define PFE_TM_SH   28
+%define PFE_TN_SH   32
+%define PFE_BLOCK   36
+%define PFE_REGS    40
+%define PFE_SMEM    44
+%define PFE_PREP    48
+%define PFE_POST    56
+%define PFE_SK      64
+%define PFE_SIZE    72
+%define PF_FX_BYTES (256 * 128 * 64 * 4) ; stream-K partial tiles (<= 256 CTAs)
 %define MAX_BP_PATCHES       2048
 
 struc bp_patch
@@ -295,11 +315,42 @@ li_qc_down: resd 1
 li_ffn_q8: resd 1           ; this layer's SwiGLU matvec writes the down-proj Q8_1 input
 %endif
 bp_patch_count: resd 1
+; Prefill only: the weight class of a projection that a pack GEMM reads with
+; Q8 activations (li_qc_* then says Q8 for the graph), else 0.
+li_kc_q: resd 1
+li_kc_k: resd 1
+li_kc_v: resd 1
+li_kc_o: resd 1
+li_kc_gate: resd 1
+li_kc_up: resd 1
+li_kc_down: resd 1
+ss_valid: resd 1           ; PX_SS holds the sums of the current PX_Q8
 alignb 16
 packed_f16_va: resq 1
+px_ss_va: resq 1           ; Q8 block sums (scale * sum q) beside PX_SC
+px_fx_va: resq 1           ; stream-K partial tiles of the pack GEMMs
 bp_patches: resb MAX_BP_PATCHES * bp_patch_size
 %define QMD_SLOT_BYTES      1024    ; 256B QMD + 768B cbuf0 (aligned 256B)
 %define STAGE_CHUNK_BYTES   (16 << 20)
+qmd_slot_end: resq 1       ; QMD slots gpu_model_init reserved
+qmd_overflow: resd 1       ; alloc_qmd_slot was asked for a slot past them
+alignb 256
+qmd_spill: resb QMD_SLOT_BYTES ; where it bakes that QMD instead
+
+; QMD slots per layer. Decode: at most 13 (split Q/K/V + Q8_1 quant + mixed
+; Gate/Up). Batched prefill, worst case with pack GEMMs (block sums, GEMM and
+; stream-K fixup; the block sums only once per Q8 input): Q8 and FP16 input
+; norms with Q/K/V as three GEMMs 8, QK norm/RoPE and attention 2, O 3, FFN
+; post norm, Gate and Up as two GEMMs (3 + 2), SwiGLU, its Q8 quantizer and
+; Down (3) 11. SM120 has no pack GEMMs: one QMD per projection, at most 15.
+; Each graph adds at most 6 (embedding, logits tail).
+%define DEC_SLOTS_LAYER     14
+%ifdef SASS_SM120
+%define BP_SLOTS_LAYER      18
+%else
+%define BP_SLOTS_LAYER      24
+%endif
+%define GRAPH_SLOTS_FIXED   8
 
 ; Helper macro: align reg up to 64 / 256 bytes
 %macro ALIGN64 1
@@ -434,6 +485,7 @@ patch_qmd_kernel:
 ; -> rax = qmd_ptr, rdx = cbuf0_ptr (qmd_ptr + 256)
 ; ----------------------------------------------------------------------------
 alloc_qmd_slot:
+    mov     dword [rel ss_valid], 0
     push    rbx
     push    r12
     push    r13
@@ -445,11 +497,19 @@ alloc_qmd_slot:
     mov     r14d, r8d                   ; regs
     mov     r15d, r9d                   ; shmem
 
-    ; Compute qmd_ptr = g_gmod.qmds_va + slot_idx * 1024
+    ; Compute qmd_ptr = g_gmod.qmds_va + slot_idx * 1024. A slot past the
+    ; reserved ones is baked into qmd_spill instead, and gpu_model_init fails
+    ; (qmd_overflow) before any chain is built from the slots.
     shl     rdi, 10
     lea     rax, [rel g_gmod]
     add     rdi, [rax + GMOD_QMDS_VA]
     mov     rbx, rdi                    ; rbx = qmd_ptr
+    mov     rax, [rsp]
+    cmp     rax, [rel qmd_slot_end]
+    jb      .slot_in_range
+    mov     dword [rel qmd_overflow], 1
+    lea     rbx, [rel qmd_spill]
+.slot_in_range:
 
     ; Resolve kernel VRAM VA
     mov     rdi, rsi
@@ -894,6 +954,54 @@ load_layer_info:
     ret
 
 ; ----------------------------------------------------------------------------
+; pf_gemm_entry(edi = weight class) -> rax = the kernel pack's prefill GEMM
+; entry for that class (pack_prefill_gemm_tab), or 0. Clobbers rax, rcx.
+; ----------------------------------------------------------------------------
+pf_gemm_entry:
+    lea     rax, [rel pack_prefill_gemm_tab]
+    mov     ecx, [rel pack_prefill_gemm_n]
+.lp:
+    test    ecx, ecx
+    jz      .none
+    cmp     [rax], edi
+    je      .ret
+    add     rax, PFE_SIZE
+    dec     ecx
+    jmp     .lp
+.none:
+    xor     eax, eax
+.ret:
+    ret
+
+; ----------------------------------------------------------------------------
+; pf_retarget: after load_layer_info, for the batched prefill graph only. A
+; projection whose class has a pack prefill GEMM keeps its class in li_kc_*
+; and is marked Q8 in li_qc_*, so the graph feeds it Q8 activations.
+; ----------------------------------------------------------------------------
+%macro PF_RETARGET_ONE 1
+    mov     dword [rel li_kc_%1], 0
+    mov     edi, [rel li_qc_%1]
+    test    edi, edi
+    jz      %%skip
+    call    pf_gemm_entry
+    test    rax, rax
+    jz      %%skip
+    mov     eax, [rel li_qc_%1]
+    mov     [rel li_kc_%1], eax
+    mov     dword [rel li_qc_%1], QCLASS_Q8
+%%skip:
+%endmacro
+pf_retarget:
+    PF_RETARGET_ONE q
+    PF_RETARGET_ONE k
+    PF_RETARGET_ONE v
+    PF_RETARGET_ONE o
+    PF_RETARGET_ONE gate
+    PF_RETARGET_ONE up
+    PF_RETARGET_ONE down
+    ret
+
+; ----------------------------------------------------------------------------
 ; Internal helper: record_bp_patch(edi=qmd_idx, esi=kind, edx=flags, ecx=m_dim, r8d=k_dim)
 ; Appends a patch descriptor for gpu_prefill_batch. Preserves callee-saved regs.
 ; ----------------------------------------------------------------------------
@@ -961,6 +1069,26 @@ bake_decode_matvec:
     jmp     .do_alloc
 
 .sel_q4k:
+%ifdef Q4K_VEC
+    ; 128-bit nibble loads, eight super-blocks in flight per warp, four warps per
+    ; row for every M (kernels_q4k_vec_sm86.inc).
+%ifdef Q4K_COMPACT
+    ; The header-plane kernel for rows of at least 16 super-blocks; shorter rows
+    ; leave warps idle and run faster on k_mv_q4k_v4 (measured, A10G).
+    lea     rsi, [rel k_mv_q4k_c4]
+    mov     edx, r15d
+    mov     r8d, 88
+    cmp     dword [rsp + 8], 4096       ; K
+    jae     .do_alloc_kq
+    lea     rsi, [rel k_mv_q4k_v4]
+    mov     r8d, 80
+%else
+    lea     rsi, [rel k_mv_q4k_v4]
+    mov     edx, r15d
+    mov     r8d, 80
+%endif
+    jmp     .do_alloc_kq
+%endif
 %ifdef Q4K_DISPATCH_BY_K
     ; Opt-in (-DQ4K_DISPATCH_BY_K): split K across four warps only for long rows with
     ; enough output rows, K >= 4096 and M >= 1536; otherwise one warp per row. Chosen on
@@ -986,6 +1114,18 @@ bake_decode_matvec:
     jmp     .do_alloc_kq
 
 .sel_q6k:
+%ifdef Q4K_VEC
+    ; Four warps per row for every M (the 1-warp kernel is slower on the A10G even
+    ; for the LM head); 32 weights per lane per super-block when K/256 is even.
+    lea     rsi, [rel k_matvec_q6_k_q8_1_4w]
+    mov     edx, r15d
+    mov     r8d, 48
+    test    dword [rsp + 8], 256        ; K/256 odd: rows are only 2-byte aligned
+    jnz     .do_alloc_kq
+    lea     rsi, [rel k_mv_q6k_w4]
+    mov     r8d, 72
+    jmp     .do_alloc_kq
+%endif
     cmp     r15d, 5120
     ja      .q6k_1w
     lea     rsi, [rel k_matvec_q6_k_q8_1_4w]
@@ -1120,7 +1260,8 @@ bake_bp_gemm:
     push    r13
     push    r14
     push    r15
-    sub     rsp, 24                     ; [rsp]=K, [rsp+8]=bp_qmd_idx (6+3 pushes+ret=80 -> 16B aligned)
+    sub     rsp, 40                     ; [rsp]=K, [rsp+8]=bp_qmd_idx, [rsp+16]=pack class,
+                                        ; [rsp+20]=slots used, [rsp+24]=ss_valid on entry
     lea     rbp, [rel g_gmod]
     mov     rbx, rdi                    ; slot
     mov     r12, rsi                    ; y_va
@@ -1130,10 +1271,31 @@ bake_bp_gemm:
     mov     rax, rbx
     sub     rax, [rel bp_slot_base]
     mov     [rsp + 8], rax              ; bp_qmd_idx
+    mov     eax, [rel ss_valid]
+    mov     [rsp + 24], eax
+    mov     dword [rsp + 20], 1
+    ; A projection marked Q8 by pf_retarget: its own class picks a pack GEMM.
+    xor     eax, eax
+%macro BG_KC 1
+    cmp     r13, [rel li_w_%1]
+    jne     %%n
+    mov     eax, [rel li_kc_%1]
+%%n:
+%endmacro
+    BG_KC q
+    BG_KC k
+    BG_KC v
+    BG_KC o
+    BG_KC gate
+    BG_KC up
+    BG_KC down
+    mov     [rsp + 16], eax
 
     mov     eax, [rel arg_qc]
     test    eax, eax
     jnz     .kquant
+    cmp     dword [rsp + 16], 0
+    jne     .pack
 
     ; Q8_0 IMMA GEMM (placeholder 64x64; dynamically switched in gpu_prefill_batch)
     mov     rdi, rbx
@@ -1291,8 +1453,131 @@ bake_bp_gemm:
     mov     r8d, [rsp]
     call    record_bp_patch
 
+    jmp     .done
+
+.pack:
+    ; Pack GEMM on the stored K-quant weights; Q8 block sums first when the
+    ; kernel needs them and PX_SS does not hold the current PX_Q8's yet.
+    mov     edi, [rsp + 16]
+    call    pf_gemm_entry
+    mov     r14, rax
+    cmp     qword [r14 + PFE_PREP], 0
+    je      .pack_gemm
+    cmp     dword [rsp + 24], 0
+    jne     .pack_gemm
+    mov     rdi, rbx
+    mov     rsi, [r14 + PFE_PREP]       ; activation scales + block sums -> XS (one CTA per token row)
+    mov     edx, 64                     ; grid_x patched to B_pad
+    mov     ecx, 256
+    mov     r8d, 64
+    mov     r9d, 0x400
+    call    alloc_qmd_slot
+    mov     rax, [rbp + GMOD_STATE_VA]
+    mov     [rdx + 0x180], rax          ; batch_B (XS token stride = B rounded up to 128)
+    mov     rax, [rel px_ss_va]
+    mov     [rdx + 0x160], rax
+    mov     rax, [rbp + GMOD_VA_PX_Q8]
+    mov     [rdx + 0x168], rax
+    mov     rax, [rbp + GMOD_VA_PX_SC]
+    mov     [rdx + 0x170], rax
+    mov     eax, [rsp]
+    shr     eax, 5
+    mov     [rdx + 0x178], eax          ; 32-blocks per token
+    mov     edi, [rsp + 8]
+    mov     esi, BP_PATCH_GX_BPAD
+    xor     edx, edx
+    xor     ecx, ecx
+    xor     r8d, r8d
+    call    record_bp_patch
+    inc     rbx
+    inc     qword [rsp + 8]
+    mov     dword [rsp + 20], 2
+    mov     dword [rsp + 24], 1
+.pack_gemm:
+    mov     rdi, rbx
+    mov     rsi, [r14 + PFE_KERNEL]
+    mov     edx, 1                      ; grid patched per chunk
+    mov     ecx, [r14 + PFE_BLOCK]
+    mov     r8d, [r14 + PFE_REGS]
+    mov     r9d, [r14 + PFE_SMEM]
+    call    alloc_qmd_slot
+    mov     [rdx + 0x160], r12
+    mov     [rdx + 0x168], r13
+    mov     rax, [rbp + GMOD_VA_PX_Q8]
+    mov     [rdx + 0x170], rax
+    mov     rax, [rbp + GMOD_VA_PX_SC]
+    mov     [rdx + 0x178], rax
+    mov     rax, [rbp + GMOD_STATE_VA]
+    mov     [rdx + 0x180], rax
+    mov     eax, [rel arg_ldy]          ; Y row stride (split Q+K / V write into PQKV)
+    test    eax, eax
+    jnz     .pack_ldy
+    mov     eax, r15d
+.pack_ldy:
+    mov     [rdx + 0x188], eax
+    mov     eax, [rsp]
+    mov     [rdx + 0x18c], eax          ; K
+    mov     eax, [rel arg_stride]
+    mov     [rdx + 0x190], eax
+    mov     eax, [rel arg_add]
+    mov     [rdx + 0x194], eax
+    mov     rax, [rel px_ss_va]
+    mov     [rdx + 0x198], rax
+    mov     dword [rdx + 0x1a0], 0      ; stream-K CTAs (patched per chunk)
+    mov     eax, r15d
+    shr     eax, 6
+    mov     [rdx + 0x1a4], eax          ; M / 64
+    mov     rax, [rel px_fx_va]
+    mov     [rdx + 0x1a8], rax
+    mov     eax, [rsp + 24]
+    mov     [rsp + 28], eax             ; ss_valid after this GEMM
+    mov     edi, [rsp + 8]
+    mov     esi, BP_PATCH_GEMM_PACK
+    mov     edx, [rsp + 16]
+    mov     ecx, r15d
+    mov     r8d, [rsp]
+    call    record_bp_patch
+    ; the stream-K fixup QMD right after the GEMM (grid / CTAs patched per chunk)
+    cmp     qword [r14 + PFE_POST], 0
+    je      .pack_end
+    inc     rbx
+    inc     dword [rsp + 20]
+    mov     rdi, rbx
+    mov     rsi, [r14 + PFE_POST]
+    mov     edx, 1
+    mov     ecx, 256
+    mov     r8d, 56
+    mov     r9d, 0x400
+    call    alloc_qmd_slot
+    mov     [rdx + 0x160], r12
+    mov     rax, [rel px_fx_va]
+    mov     [rdx + 0x168], rax
+    mov     rax, [rbp + GMOD_STATE_VA]
+    mov     [rdx + 0x170], rax
+    mov     eax, [rel arg_ldy]
+    test    eax, eax
+    jnz     .post_ldy
+    mov     eax, r15d
+.post_ldy:
+    mov     [rdx + 0x178], eax
+    mov     eax, [rsp]
+    shr     eax, 6
+    mov     [rdx + 0x17c], eax          ; K / 64
+    mov     eax, r15d
+    shr     eax, 6
+    mov     [rdx + 0x180], eax          ; M / 64
+    mov     dword [rdx + 0x184], 0
+.pack_end:
+    mov     eax, [rsp + 28]
+    mov     [rel ss_valid], eax
+    jmp     .done_pack
+
 .done:
-    add     rsp, 24
+    mov     eax, [rsp + 24]             ; a Q8_0 / HMMA GEMM leaves PX_Q8 as it was
+    mov     [rel ss_valid], eax
+.done_pack:
+    mov     eax, [rsp + 20]             ; QMD slots used
+    add     rsp, 40
     pop     r15
     pop     r14
     pop     r13
@@ -1991,6 +2276,9 @@ gpu_model_init:
     imul    rax, MAX_PREFILL_CHUNK      ; PX_SC bytes
     ALIGN256 rax
     add     r12, rax
+    add     r12, rax                    ; PX_SS: XS {sx, sx, ss, ss} per 64 (2 x PX_SC bytes)
+    add     r12, rax
+    add     r12, PF_FX_BYTES + 256      ; stream-K partial tiles
     add     r12, 4096
 
     mov     rdi, r12
@@ -2040,6 +2328,21 @@ gpu_model_init:
     ALIGN256 r12
 
     mov     [rbp + GMOD_VA_PX_SC], r12
+    mov     rax, r13
+    shr     rax, 5
+    shl     rax, 2
+    imul    rax, MAX_PREFILL_CHUNK
+    ALIGN256 rax
+    add     rax, r12
+    mov     [rel px_ss_va], rax         ; PX_SS = PX_SC + PX_SC bytes
+    mov     rcx, r13
+    shr     rcx, 5
+    shl     rcx, 2
+    imul    rcx, MAX_PREFILL_CHUNK
+    ALIGN256 rcx
+    add     rax, rcx
+    add     rax, rcx
+    mov     [rel px_fx_va], rax         ; FX after PX_SS (2 x PX_SC bytes)
 
     ; Scan the validated per-layer descriptors before reserving FP16 scratch.
     ; The original Q8-only allocation and command graph remain sufficient there.
@@ -2066,14 +2369,16 @@ gpu_model_init:
     jz      .err_alloc
     mov     [rel packed_f16_va], rax
 .packed_scratch_ready:
-    ; Slot budgets handle up to 13 decode QMDs/layer (split Q/K/V + Q8_1 quant + mixed Gate/Up)
-    ; Reserve batched slots for mixed input and output quantizers.
-    imul    r12, [rbx + CTX_N_LAYERS], 14
-    add     r12, 8
+    ; Slot budgets: DEC_SLOTS_LAYER / BP_SLOTS_LAYER per layer (see their
+    ; definitions), GRAPH_SLOTS_FIXED per graph.
+    imul    r12, [rbx + CTX_N_LAYERS], DEC_SLOTS_LAYER
+    add     r12, GRAPH_SLOTS_FIXED
     mov     [bp_slot_base], r12
-    imul    r13, [rbx + CTX_N_LAYERS], 18
-    add     r13, 8
+    imul    r13, [rbx + CTX_N_LAYERS], BP_SLOTS_LAYER
+    add     r13, GRAPH_SLOTS_FIXED
     lea     rdi,[r12+r13]
+    mov     [rel qmd_slot_end], rdi
+    mov     dword [rel qmd_overflow], 0
 %ifdef SASS_SM120
     mov     eax,1024                    ; slot only: chains and shadows are separate below
 %else
@@ -2724,6 +3029,9 @@ gpu_model_init:
     jz      .dec_ffn_q8
     cmp     eax, QCLASS_Q4K
     jne     .dec_ffn_split
+%ifdef Q4K_VEC
+    jmp     .dec_ffn_split
+%endif
 
     ; Fused Q4_K Gate, Up and SwiGLU. One warp handles each output row.
     mov     r14, [rbx + CTX_HIDDEN_DIM]
@@ -2945,6 +3253,11 @@ gpu_model_init:
 
     mov     eax, [rsp + 168]
     mov     [rbp + GMOD_NUM_QMDS_DEC], eax
+    ; The decode graphs must end at the batched slots (which the bake below
+    ; rewrites, so an overflow into them has not been used yet).
+    mov     rax, [rsp + 168]
+    cmp     rax, [bp_slot_base]
+    ja      .err_slots
 
     ; ========================================================================
     ; 10b. BAKE BATCHED TENSOR CORE (IMMA/HMMA) PREFILL QMD GRAPH
@@ -3003,6 +3316,7 @@ gpu_model_init:
 
     mov     rdi, r12
     call    load_layer_info
+    call    pf_retarget
 
     mov     rax, r12
     imul    rax, [rbp + GMOD_LAYER_KV_BYTES]
@@ -3043,7 +3357,12 @@ gpu_model_init:
     mov     eax, [rel li_qc_q]
     cmp     eax, [rel li_qc_k]
     jne     .bp_qkv_split3
+    mov     ecx, [rel li_kc_q]
+    cmp     ecx, [rel li_kc_k]
+    jne     .bp_qkv_split3
     cmp     eax, [rel li_qc_v]
+    jne     .bp_qkv_split2
+    cmp     ecx, [rel li_kc_v]
     jne     .bp_qkv_split2
 
     ; Uniform Q, K, V -> single fused QKV GEMM
@@ -3060,7 +3379,7 @@ gpu_model_init:
     mov     r8d, r14d
     mov     r9d, [rbx + CTX_DIM]
     call    bake_bp_gemm
-    inc     qword [rsp + 168]
+    add     [rsp + 168], rax
     jmp     .bp_qkv_done
 
 .bp_qkv_split2:
@@ -3079,7 +3398,7 @@ gpu_model_init:
     mov     rcx, [rbp + GMOD_VA_PATT]
     mov     r9d, [rbx + CTX_DIM]
     call    bake_bp_gemm
-    inc     qword [rsp + 168]
+    add     [rsp + 168], rax
 
     mov     rsi, [rbx + CTX_Q_DIM]
     add     rsi, [rbx + CTX_KV_DIM]
@@ -3097,7 +3416,7 @@ gpu_model_init:
     mov     r8d, [rbx + CTX_KV_DIM]
     mov     r9d, [rbx + CTX_DIM]
     call    bake_bp_gemm
-    inc     qword [rsp + 168]
+    add     [rsp + 168], rax
     jmp     .bp_qkv_done
 
 .bp_qkv_split3:
@@ -3114,7 +3433,7 @@ gpu_model_init:
     mov     r8d, [rbx + CTX_Q_DIM]
     mov     r9d, [rbx + CTX_DIM]
     call    bake_bp_gemm
-    inc     qword [rsp + 168]
+    add     [rsp + 168], rax
 
     mov     rsi, [rbx + CTX_Q_DIM]
     shl     rsi, 2
@@ -3131,7 +3450,7 @@ gpu_model_init:
     mov     r8d, [rbx + CTX_KV_DIM]
     mov     r9d, [rbx + CTX_DIM]
     call    bake_bp_gemm
-    inc     qword [rsp + 168]
+    add     [rsp + 168], rax
 
     mov     rsi, [rbx + CTX_Q_DIM]
     add     rsi, [rbx + CTX_KV_DIM]
@@ -3149,7 +3468,7 @@ gpu_model_init:
     mov     r8d, [rbx + CTX_KV_DIM]
     mov     r9d, [rbx + CTX_DIM]
     call    bake_bp_gemm
-    inc     qword [rsp + 168]
+    add     [rsp + 168], rax
 
 .bp_qkv_done:
     ; k_qk_norm_rope_kv_batch (grid_x = nH + nKVH, grid_y = B [patched])
@@ -3284,13 +3603,27 @@ gpu_model_init:
     mov     r8d, [rbx + CTX_DIM]
     mov     r9d, [rbx + CTX_Q_DIM]
     call    bake_bp_gemm
-    inc     qword [rsp + 168]
+    add     [rsp + 168], rax
 
     ; FFN: fast uniform Q8_0 path vs K-quant / mixed-quant path
     mov     eax, [rel li_qc_gate]
     or      eax, [rel li_qc_up]
     or      eax, [rel li_qc_down]
     jnz     .bp_ffn_kquant
+    ; Pack GEMMs: Gate and Up fuse only with one stored class and contiguous rows.
+    mov     eax, [rel li_kc_gate]
+    cmp     eax, [rel li_kc_up]
+    jne     .bp_ffn_kquant
+    test    eax, eax
+    jz      .bp_ffn_pure
+    mov     ecx, [rel li_str_gate]
+    cmp     ecx, [rel li_str_up]
+    jne     .bp_ffn_kquant
+    imul    rcx, [rbx + CTX_HIDDEN_DIM]
+    add     rcx, [rel li_w_gate]
+    cmp     rcx, [rel li_w_up]
+    jne     .bp_ffn_kquant
+.bp_ffn_pure:
 
     ; Pure Q8_0 FFN (fused Gate+Up -> PGU[B, 2*H] -> k_swiglu_quant_q8_batch -> Down)
     mov     rdi, [rsp + 168]
@@ -3311,7 +3644,7 @@ gpu_model_init:
     mov     rcx, [rbp + GMOD_VA_PATT]
     mov     r9d, [rbx + CTX_DIM]
     call    bake_bp_gemm
-    inc     qword [rsp + 168]
+    add     [rsp + 168], rax
 
     mov     rdi, [rsp + 168]
     lea     rsi, [rel k_swiglu_quant_q8_batch]
@@ -3351,7 +3684,7 @@ gpu_model_init:
     mov     r8d, [rbx + CTX_DIM]
     mov     r9d, [rbx + CTX_HIDDEN_DIM]
     call    bake_bp_gemm
-    inc     qword [rsp + 168]
+    add     [rsp + 168], rax
     jmp     .bp_ffn_done
 
 .bp_ffn_kquant:
@@ -3413,7 +3746,7 @@ gpu_model_init:
     mov     rcx, [rbp + GMOD_VA_PATT]
     mov     r9d, [rbx + CTX_DIM]
     call    bake_bp_gemm
-    inc     qword [rsp + 168]
+    add     [rsp + 168], rax
     jmp     .bp_k_swiglu
 .bp_separate_gu:
     ; Gate -> PGU_0 [B, H]
@@ -3430,7 +3763,7 @@ gpu_model_init:
     mov     r8d, [rbx + CTX_HIDDEN_DIM]
     mov     r9d, [rbx + CTX_DIM]
     call    bake_bp_gemm
-    inc     qword [rsp + 168]
+    add     [rsp + 168], rax
 
     ; Up -> PGU_1 [B, H]
     mov     eax, [rel li_str_up]
@@ -3446,7 +3779,7 @@ gpu_model_init:
     mov     r8d, [rbx + CTX_HIDDEN_DIM]
     mov     r9d, [rbx + CTX_DIM]
     call    bake_bp_gemm
-    inc     qword [rsp + 168]
+    add     [rsp + 168], rax
 
 .bp_k_swiglu:
     ; In-place vectorized FP32 SwiGLU: PGU_0 = silu(PGU_0) * PGU_1
@@ -3525,7 +3858,7 @@ gpu_model_init:
     mov     r8d, [rbx + CTX_DIM]
     mov     r9d, [rbx + CTX_HIDDEN_DIM]
     call    bake_bp_gemm
-    inc     qword [rsp + 168]
+    add     [rsp + 168], rax
 
 .bp_ffn_done:
     inc     qword [rsp + 160]
@@ -3601,6 +3934,8 @@ gpu_model_init:
     mov     eax, [rsp + 168]
     sub     eax,[bp_slot_base]
     mov     [rbp + GMOD_NUM_QMDS_BPL], eax
+    cmp     dword [rel qmd_overflow], 0
+    jne     .err_slots
 
     ; 11. Bake packed DEPENDENT_QMD0 hardware chains + single-root-PCAS pushbuffers!
     mov     rdi, [rbp + GMOD_CHAIN_PREF_VA]
@@ -3727,8 +4062,7 @@ gpu_model_init:
     ; Every cbuf is final: copy the slots into the VRAM mirror the chains use.
     mov     rsi, [rbp + GMOD_QMDS_VA]
     mov     rdi, [rel slot_mirror]
-    imul    ecx, [rbx + CTX_N_LAYERS], 32
-    add     ecx, 16                     ; slots, as allocated in gpu_model_init
+    mov     rcx, [rel qmd_slot_end]     ; slots, as allocated in gpu_model_init
     shl     ecx, 5                      ; 32-byte moves per 1024 B slot
 .slot_mirror_lp:
 %if SSE2
@@ -3803,6 +4137,8 @@ gpu_model_init:
 .err_arena: mov rax, -5
             jmp .ret
 .err_gpu:   sub rax, 100                ; -101..-134 = gpu_init stage error
+            jmp .ret
+.err_slots: mov rax, -201               ; a graph needs more QMD slots than reserved
             jmp .ret
 .err_alloc: mov rax, -200
 
@@ -4145,6 +4481,8 @@ gpu_prefill_batch:
     je      .p_gemm_kq
     cmp     eax, BP_PATCH_GEMM_Q8
     je      .p_gemm_q8
+    cmp     eax, BP_PATCH_GEMM_PACK
+    je      .p_gemm_pack
     cmp     eax, BP_PATCH_GQA_Q8
     je      .p_gqa_q8
     cmp     eax, BP_PATCH_GQA_F16
@@ -4217,6 +4555,112 @@ gpu_prefill_batch:
     mov     ecx, [r11 + bp_patch.m_dim]
     shr     ecx, 6
     mov     r10d, 0x00228001
+    call    patch_qmd_kernel
+    jmp     .p_next
+
+.p_gemm_pack:
+    ; Pack prefill GEMM: tiles = ceil(B / tile_n) x M / tile_m. Stream-K over the
+    ; pack's CTA count when whole-tile waves would use < 90% of it (llama.cpp's
+    ; rule); then the fixup QMD after the GEMM runs with the same CTA count.
+    mov     r10, rdi
+    movzx   edi, word [r11 + bp_patch.flags]
+    call    pf_gemm_entry
+    mov     rdi, r10
+    push    r12
+    push    r13
+    mov     r12, rax                    ; entry
+    mov     ecx, [r12 + PFE_TN_SH]
+    mov     edx, 1
+    shl     edx, cl
+    dec     edx
+    add     edx, [rsp + 16 + 56]        ; B + tile_n - 1
+    shr     edx, cl                     ; tiles_n
+    mov     ecx, [r12 + PFE_TM_SH]
+    mov     r8d, [r11 + bp_patch.m_dim]
+    shr     r8d, cl                     ; tiles_m
+    mov     r13d, r8d
+    imul    r13d, edx                   ; tiles
+    xor     r9d, r9d                    ; stream-K CTAs (0: whole tiles)
+    mov     r10d, [r12 + PFE_SK]        ; CTAs per SM x the GPU's SMs
+    mov     eax, [rel gpu_sm_count]
+    test    eax, eax
+    jnz     .pk_sms
+    mov     eax, 80
+.pk_sms:
+    imul    r10d, eax
+    cmp     r10d, 256
+    jbe     .pk_ctas
+    mov     r10d, 256
+.pk_ctas:
+    test    r10d, r10d
+    jz      .pk_grid
+    lea     eax, [r13d + r10d - 1]
+    push    rdx
+    xor     edx, edx
+    div     r10d                        ; waves
+    pop     rdx
+    imul    eax, r10d                   ; CTA slots used by whole tiles
+    imul    ecx, r13d, 100
+    push    rdx
+    mov     r9d, eax
+    mov     eax, ecx
+    xor     edx, edx
+    div     r9d                         ; efficiency %
+    pop     rdx
+    xor     r9d, r9d
+    cmp     eax, 90
+    jae     .pk_grid
+    ; two or more whole waves: the tail is small next to the fixup's cost
+    ; (A10G, B=512: QKV's 384 tiles are 10% faster without stream-K)
+    lea     eax, [r10d + r10d]
+    cmp     r13d, eax
+    jae     .pk_grid
+    mov     r9d, r10d
+    ; no empty CTAs: at most one per 64-deep k step
+    mov     eax, [r11 + bp_patch.k_dim]
+    shr     eax, 6
+    imul    eax, r13d
+    cmp     r9d, eax
+    cmova   r9d, eax
+.pk_grid:
+    ; GEMM cbuf (dw32/33 of the QMD point at it): stream-K CTAs
+    mov     eax, [rdi + 32*4]
+    mov     r10d, [rdi + 33*4]
+    and     r10d, 0x1ffff
+    shl     r10, 32
+    or      rax, r10
+    mov     [rax + 0x1a0], r9d
+    cmp     qword [r12 + PFE_POST], 0
+    je      .pk_nopost
+    mov     eax, [rdi + 256 + 32*4]
+    mov     r10d, [rdi + 256 + 33*4]
+    and     r10d, 0x1ffff
+    shl     r10, 32
+    or      rax, r10
+    mov     [rax + 0x184], r9d
+    mov     eax, r9d
+    test    eax, eax
+    jnz     .pk_post_g
+    inc     eax
+.pk_post_g:
+    mov     [rdi + 256 + 12*4], eax
+    mov     dword [rdi + 256 + 13*4], 1
+.pk_nopost:
+    mov     ecx, r8d                    ; grid_y = tiles_m
+    test    r9d, r9d
+    jz      .pk_launch
+    mov     edx, r9d                    ; stream-K: grid (CTAs, 1)
+    mov     ecx, 1
+.pk_launch:
+    mov     rsi, [r12 + PFE_KERNEL]
+    lea     rax, [rel sass_kernels_start]
+    sub     rsi, rax
+    add     rsi, [rbx + GMOD_VRAM_CODE]
+    mov     r8d, [r12 + PFE_DW17]
+    mov     r9d, [r12 + PFE_DW18]
+    mov     r10d, [r12 + PFE_DW20]
+    pop     r13
+    pop     r12
     call    patch_qmd_kernel
     jmp     .p_next
 

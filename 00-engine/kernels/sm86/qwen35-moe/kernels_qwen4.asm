@@ -1448,7 +1448,7 @@ KERNEL %1
     S_LDG_E_U16         R16, R4,  0, CTRL_WR_RD_WAIT(1, 0, 0, 1)
     S_LDG_E_S8          R17, R6,  0, CTRL_WR_RD_WAIT(1, 0, 0, 1)
     S_LDG_E             R18, R8,  0, CTRL_WR_RD_WAIT(2, 0, 0, 1)
-    S_LDG_E             R19, R10, 0, CTRL_WR_RD_WAIT(2, 0, 0, 1)
+    S_LDG_E             R19, R10, 0, CTRL_WR_RD_WAIT(2, 0, 0, 1+(%2 != 4))
 %if %2 == 4
     S_LDG_E             R20, R12, 0, CTRL_WR_RD_WAIT(2, 0, 0, 1)
     S_LDG_E             R21, R14, 0, CTRL_WR_RD_WAIT(2, 0, 0, 2)

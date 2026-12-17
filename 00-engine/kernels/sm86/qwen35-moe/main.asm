@@ -145,10 +145,11 @@ extern k_moe_down_q5k_q8_shared_2w_ef
 section .rodata
 usage: db 'qwen35 -m MODEL --gpu N [-p TEXT | --chat | --token ID | --input-ids FILE] [-n COUNT]',10
     db '  [--raw] [--no-think] [--tokens] [--max-seq N] [--kv-fp16 | --kv-fp32]',10
-    db '  [--prefill-chunk N] [--prefill-imma | --prefill-hmma]',10
+    db '  [--prefill-chunk N] [--prefill-imma | --prefill-hmma] [--no-kq-gemm]',10
     db '  [--temp T] [--top-k K] [--top-p P] [--seed N] [--repeat-penalty R]',10
     db '  [--inspect | --upload | --tokenize | --detokenize | --dump-logits | --bench]',10,0
 hmma_opt: db '--prefill-hmma',0
+nokq_opt: db '--no-kq-gemm',0
 imma_opt: db '--prefill-imma',0
 temp_opt: db '--temp',0
 topk_opt: db '--top-k',0
@@ -219,6 +220,7 @@ _start:
     jnz %2
 %endmacro
     OPTION hmma_opt,.hmma
+    OPTION nokq_opt,.nokq
     OPTION imma_opt,.imma
     OPTION temp_opt,.temp
     OPTION topk_opt,.topk
@@ -252,6 +254,9 @@ _start:
     jmp usage_error
 .hmma:
     mov byte [use_imma],0
+    jmp .options
+.nokq:
+    mov byte [kq_gemm_off],1        ; K-quant projections on the previous kernels
     jmp .options
 .imma:
     mov byte [use_imma],1
@@ -421,6 +426,9 @@ _start:
     jmp success
 .allocate:
     call init_sampling
+%ifdef RESIDENT_TOP2
+    call init_resident_top2
+%endif
     call graph_alloc
     cmp byte [dump_mode],1
     je dump_logits
@@ -451,6 +459,9 @@ _start:
     dec r15
     jmp .generate
 success:
+%ifdef PAGED_KV
+    call kv_release
+%endif
     xor edi,edi
     mov eax,231
     syscall
@@ -486,6 +497,9 @@ usage_error:
     lea rdi,[usage]
 fatal:
     call sys_write_str
+%ifdef PAGED_KV
+    call kv_release
+%endif
     mov edi,1
     mov eax,231
     syscall

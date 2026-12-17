@@ -395,14 +395,18 @@ db 'int gpu_temp();    // degrees C',10
 db 'int vram_used();   // MiB (not bytes)',10
 db 'int vram_total();  // MiB (not bytes)',10
 db 'int last_tps();    // tokens/s of the last reply',10
-db 'Callbacks: void on_init(), void on_key(int k), void on_tick(), void on_draw().',10
+db 'int mouse_x(); int mouse_y(); // pointer on the canvas, -1 when outside',10
+db 'int mouse_b();     // buttons held: 1=left 2=right 4=middle',10
+db 'Callbacks: void on_init(), void on_key(int k), void on_tick(), void on_draw(), void on_mouse(int b) (a button went down or up; b as mouse_b()).',10
 db 'Keys: ASCII (0-9, + - * / = c, 13=Enter, 8=BS), 0x81=Up,0x82=Down,0x83=Left,0x84=Right.',10
 db 'Example C app:',10
 db '#include <os.h>',10
 db 'int n=0;',10
 db 'void on_init(){n=0;}',10
 db 'void on_key(int k){if(k==43)n++; if(k==45)n--;}',10
-db 'void on_draw(){clear(0x0d1117);text2(20,20,"CNT",0x38bdf8);num2(20,60,n,0x4ade80);}',10
+db 'void on_mouse(int b){int x=mouse_x(); int y=mouse_y(); if(b==1 && x>=20 && x<100 && y>=110 && y<140)n++;} // click inside the button',10
+db 'void on_draw(){clear(0x0d1117);text2(20,20,"CNT",0x38bdf8);num2(20,60,n,0x4ade80);rect(20,110,80,30,0x1f6feb);text(52,121,"+1",0xffffff);}',10
+db 'For clickable buttons: draw each with rect()+text() in on_draw and test mouse_x()/mouse_y() against the same rectangles in on_mouse.',10
 db 'Use tools ONLY when asked to inspect/change the OS, theme, apps, or Web UI. For greetings or casual chat (hi, hey, dude, general questions), reply directly in plain text with NO tool calls. After tools finish, always give a brief plain-text reply. Write concise, complete C using ONLY int/char/void/bool (NO float, NO double, NO struct, NO typedef; use int arrays and fixed-point math for 3D) and fix any compiler line error if reported.',0
 K_AGENT_SYS_PROMPT_LEN equ ($ - k_agent_sys_prompt - 1)
 
@@ -539,6 +543,7 @@ k_os_st_2:         db ' | ctx=',0
 k_os_st_3:         db ' | layers=',0
 k_os_st_4:         db ' | experts=',0
 k_os_help:         db 'Keys: TAB/Ctrl+W (focus) F1(HUD) F2(Apps) F3(App) ESC(stop reply / back to Chat) PgUp/PgDn/Home/End (chat history) [live during gen!]',10
+                   db 'Mouse: click a pane to focus it, the F1/F2/F3 tabs or the hints at the bottom to switch, an app in the launcher to run it; wheel scrolls the chat',10
                    db 'Cmds: /reset /clear /effort off|low|high|xhigh /think /temp 0..2 /font small|medium|large /tools /httptools on|off /apps /hud /focus /stats /net /shell /reboot /shutdown',10,0
 
 k_os_c_reset:      db '/reset',0

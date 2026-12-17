@@ -44,9 +44,14 @@
 %define KEY_PGDN            0x86
 %define KEY_HOME            0x87
 %define KEY_END             0x88
+%define KEY_WHEEL_UP        0x89        ; mouse wheel over the chat: 3 lines, not a page
+%define KEY_WHEEL_DN        0x8A
 %define KEY_F1              0x91
 %define KEY_F2              0x92
 %define KEY_F3              0x93
+%ifndef KEY_MOUSE
+%define KEY_MOUSE           0xA0
+%endif
 
 ; Chat history ring (char, color tag): 1M entries * 2 bytes = 2 MiB. Feeds the
 ; PgUp/PgDn scrollback and the theme/font redraw.
@@ -720,7 +725,7 @@ wm_chat_go_live:
 wm_chat_scroll_key:
     cmp edi,KEY_PGUP
     jb .no
-    cmp edi,KEY_END
+    cmp edi,KEY_WHEEL_DN
     ja .no
     push rbx
     push r12
@@ -739,6 +744,11 @@ wm_chat_scroll_key:
     jge .page_ok
     mov edx,1
 .page_ok:
+    cmp ebx,KEY_WHEEL_UP
+    jb .step_ok
+    mov edx,3                           ; wheel: PgUp / PgDn with a 3-line step
+    sub ebx,KEY_WHEEL_UP-KEY_PGUP
+.step_ok:
     ; cur_first = anchored line when scrolled, or max_first when live
     cmp dword [chat_view_off],0
     je .cur_live
@@ -1837,6 +1847,8 @@ wm_read_chat_line:
     je .hk_f2
     cmp eax,KEY_F3
     je .hk_f3
+    cmp eax,KEY_MOUSE
+    je .hk_mouse
 
     ; Route by active pane focus!
     cmp byte [wm_focus],WM_FOCUS_RIGHT
@@ -1901,6 +1913,10 @@ wm_read_chat_line:
 ; === Global Hotkey Handlers ===
 .hk_tab:
     call wm_toggle_focus
+    jmp .rd
+
+.hk_mouse:
+    call wm_mouse_event
     jmp .rd
 
 .hk_f1:
@@ -2029,6 +2045,8 @@ wm_bg_pump:
     je .bg_f2
     cmp ebx,KEY_F3
     je .bg_f3
+    cmp ebx,KEY_MOUSE
+    je .bg_mouse
 
     ; Right-pane keys when focused on App / Launcher
     cmp byte [wm_focus],WM_FOCUS_RIGHT
@@ -2057,6 +2075,9 @@ wm_bg_pump:
     jmp .k_next
 .bg_tab:
     call wm_toggle_focus
+    jmp .k_next
+.bg_mouse:
+    call wm_mouse_event
     jmp .k_next
 .bg_f1:
     mov byte [wm_right_mode],WM_MODE_HUD
@@ -2162,6 +2183,235 @@ wm_bg_pump:
     pop r12
     pop rbx
 .ret:
+    ret
+
+; ----------------------------------------------------------------------------
+; wm_mouse_event() - act on the mouse event mouse_tick just reported (KEY_MOUSE):
+;   wheel        over the chat: scroll it 3 lines; over the launcher: move the selection
+;   left press   on a pane: focus it; on a launcher row: run that app;
+;                on a top-bar tab (F1:HUD F2:APPS F3:app) or a footer hint
+;                (TAB F1 F2 F3 ESC): same as the key
+;   any button   pressed on the running C app's canvas, and its release wherever
+;                the pointer is by then: on_mouse(buttons), then redraw the app
+; Called from wm_read_chat_line and wm_bg_pump, so it works while the model writes.
+; ----------------------------------------------------------------------------
+wm_mouse_event:
+    push rbx
+    push r12
+    push r13
+    mov r12d,[mouse_x]
+    mov r13d,[mouse_y]
+
+    mov eax,[mouse_ev_wheel]
+    test eax,eax
+    jz .buttons
+    cmp r12d,WM_RIGHT_X
+    jae .wheel_right
+    mov edi,KEY_WHEEL_UP
+    test eax,eax
+    jg .wheel_chat
+    mov edi,KEY_WHEEL_DN
+.wheel_chat:
+    call wm_chat_scroll_key
+    jmp .buttons
+.wheel_right:
+    cmp byte [wm_right_mode],WM_MODE_APPS
+    jne .buttons
+    test eax,eax
+    jl .wheel_dn
+    cmp dword [wm_apps_sel],0
+    jle .buttons
+    dec dword [wm_apps_sel]
+    call wm_draw_apps_launcher
+    jmp .buttons
+.wheel_dn:
+    mov edi,[wm_apps_sel]
+    inc edi
+    call wm_launcher_nth_slot
+    cmp eax,0
+    jl .buttons
+    inc dword [wm_apps_sel]
+    call wm_draw_apps_launcher
+
+.buttons:
+    test byte [mouse_ev_press],1        ; left button went down
+    jz .app
+    mov r12d,[mouse_x]
+    mov r13d,[mouse_y]
+    ; Footer hints (wm_draw_bottom_bar: y 770..799, 8 px text from x 16) act as the keys do:
+    ; "TAB:Switch Focus  F1:HUD  F2:Apps  F3:App  ESC:Chat"
+    lea eax,[r13d-770]
+    cmp eax,30
+    jae .topbar
+    cmp r12d,16
+    jb .app
+    cmp r12d,16+16*8                    ; TAB:Switch Focus
+    jb .foot_tab
+    cmp r12d,16+18*8
+    jb .app
+    cmp r12d,16+24*8                    ; F1:HUD
+    jb .tab_hud
+    cmp r12d,16+26*8
+    jb .app
+    cmp r12d,16+33*8                    ; F2:Apps
+    jb .tab_apps
+    cmp r12d,16+35*8
+    jb .app
+    cmp r12d,16+41*8                    ; F3:App
+    jb .tab_app
+    cmp r12d,16+43*8
+    jb .app
+    cmp r12d,16+51*8                    ; ESC:Chat
+    jae .app
+    mov byte [wm_focus],WM_FOCUS_CHAT
+    call wm_draw_topbar
+    call wm_draw_focus_borders
+    jmp .done
+.foot_tab:
+    call wm_toggle_focus
+    jmp .done
+.topbar:
+    ; Top-bar tabs (wm_draw_topbar: y 10..35; F1 x 674, F2 x 760, F3 x 854) act as the keys do
+    lea eax,[r13d-10]
+    cmp eax,26
+    jae .panes
+    cmp r12d,674
+    jb .app
+    cmp r12d,674+80
+    jb .tab_hud
+    cmp r12d,760
+    jb .app
+    cmp r12d,760+88
+    jb .tab_apps
+    cmp r12d,854
+    jb .app
+    cmp r12d,854+156
+    jae .app
+.tab_app:
+    cmp dword [wm_active_app],0         ; F3: only when an app has been run
+    jl .app
+    mov byte [wm_right_mode],WM_MODE_APP
+    jmp .tab_draw
+.tab_hud:
+    mov byte [wm_right_mode],WM_MODE_HUD
+    mov byte [wm_focus],WM_FOCUS_CHAT
+    jmp .tab_draw
+.tab_apps:
+    mov byte [wm_right_mode],WM_MODE_APPS
+.tab_draw:
+    call wm_draw_topbar
+    call wm_draw_focus_borders
+    call wm_render_right_pane
+    jmp .done
+.panes:
+    cmp r13d,WM_LEFT_Y
+    jb .app
+    cmp r13d,WM_LEFT_Y+WM_LEFT_H
+    jae .app
+    cmp r12d,WM_LEFT_X
+    jb .app
+    cmp r12d,WM_LEFT_X+WM_LEFT_W
+    jae .click_right
+    cmp byte [wm_focus],WM_FOCUS_CHAT
+    je .app
+    mov byte [wm_focus],WM_FOCUS_CHAT
+    call wm_draw_topbar
+    call wm_draw_focus_borders
+    jmp .app
+.click_right:
+    cmp r12d,WM_RIGHT_X
+    jb .app
+    cmp r12d,WM_RIGHT_X+WM_RIGHT_W
+    jae .app
+    cmp byte [wm_right_mode],WM_MODE_HUD
+    je .app                             ; the HUD takes no input
+    cmp byte [wm_focus],WM_FOCUS_RIGHT
+    je .focused
+    mov byte [wm_focus],WM_FOCUS_RIGHT
+    call wm_draw_topbar
+    call wm_draw_focus_borders
+.focused:
+    cmp byte [wm_right_mode],WM_MODE_APPS
+    jne .app
+    ; Launcher rows: 34 px each from APP_CANVAS_Y + 56 (wm_draw_apps_launcher)
+    mov eax,[mouse_y]                   ; (the draw calls above do not keep r13)
+    sub eax,APP_CANVAS_Y+56
+    jl .app
+    xor edx,edx
+    mov ecx,34
+    div ecx
+    mov ebx,eax
+    mov edi,eax
+    call wm_launcher_nth_slot
+    cmp eax,0
+    jl .app
+    mov [wm_apps_sel],ebx
+    mov [wm_active_app],eax
+    mov byte [wm_right_mode],WM_MODE_APP
+    call wm_draw_topbar
+    call wm_draw_focus_borders
+    call wm_render_right_pane
+    jmp .done                           ; this click chose the app; it is not sent to it
+
+.app:
+    cmp byte [wm_right_mode],WM_MODE_APP
+    jne .done
+    mov edi,[wm_active_app]
+    cmp edi,0
+    jl .done
+    lea ebx,[edi+1]                     ; 1-based slot token for wm_mouse_grab
+    cmp byte [mouse_ev_press],0
+    je .no_press
+    call wm_mouse_in_canvas             ; a press reaches the app only on its canvas ...
+    jnc .done
+    mov [wm_mouse_grab],bl
+    jmp .send
+.no_press:
+    movzx eax,byte [mouse_btn]
+    cmp al,[mouse_ev_prev]
+    je .done                            ; wheel only
+    cmp [wm_mouse_grab],bl              ; ... and only the app that got the press gets the release,
+    jne .done                           ; wherever the pointer is by then
+.send:
+    mov bl,[mouse_btn]                  ; keep mouse_b() consistent with b on press+release
+    movzx esi,bl
+    or sil,[mouse_ev_press]             ; pressed and released inside one poll: the press first
+    mov [mouse_btn],sil
+    mov edi,[wm_active_app]
+    call app_fs_dispatch_mouse
+    mov [mouse_btn],bl
+    movzx esi,bl
+    mov al,[mouse_ev_press]
+    not al
+    or al,sil
+    cmp al,0xff
+    je .done
+    mov edi,[wm_active_app]             ; ... then the release
+    call app_fs_dispatch_mouse
+.done:
+    cmp byte [mouse_btn],0
+    jne .ret
+    mov byte [wm_mouse_grab],0
+.ret:
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; CF = 1 when the pointer is over the app canvas
+wm_mouse_in_canvas:
+    mov eax,[mouse_x]
+    sub eax,APP_CANVAS_X
+    cmp eax,APP_CANVAS_W
+    jae .out
+    mov eax,[mouse_y]
+    sub eax,APP_CANVAS_Y
+    cmp eax,APP_CANVAS_H
+    jae .out
+    stc
+    ret
+.out:
+    clc
     ret
 
 ; ============================================================================
@@ -2385,7 +2635,32 @@ tc_os_call:
     je .do_vtot
     cmp ebx,SYS_LAST_TPS
     je .do_tps
+    cmp ebx,SYS_MOUSE_X
+    je .do_mx
+    cmp ebx,SYS_MOUSE_Y
+    je .do_my
+    cmp ebx,SYS_MOUSE_B
+    je .do_mb
     xor eax,eax
+    jmp .ret
+
+; mouse_x() / mouse_y(): pointer in canvas pixels, -1 when it is not over the canvas
+.do_mx:
+    call wm_mouse_in_canvas
+    mov rax,-1
+    jnc .ret
+    mov eax,[mouse_x]
+    sub eax,APP_CANVAS_X
+    jmp .ret
+.do_my:
+    call wm_mouse_in_canvas
+    mov rax,-1
+    jnc .ret
+    mov eax,[mouse_y]
+    sub eax,APP_CANVAS_Y
+    jmp .ret
+.do_mb:
+    movzx eax,byte [mouse_btn]          ; 1 left, 2 right, 4 middle
     jmp .ret
 
 .do_clear:

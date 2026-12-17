@@ -1,5 +1,5 @@
 ; ============================================================================
-; drivers/usb_xhci/xhci_kbd.inc - Flat-Binary Polled xHCI USB Boot Keyboard
+; drivers/usb_xhci/xhci_kbd.inc - Flat-Binary Polled xHCI USB Boot Keyboard + Mouse
 ;
 ; Pure x86-64 NASM, 100% PIC-safe, zero section directives (usable inside flat
 ; BOOTX64.EFI / BOOTX64_QWEN35.EFI). Drives Intel Lynx Point / C220 (8086:8c31),
@@ -14,8 +14,10 @@
 ; (see the step codes at XS_STEP) so a boot log shows why no keyboard was found.
 
 ; Public API:
-;   xhci_kbd_init() -> initializes first xHCI with a HID boot keyboard
-;   xhci_kbd_poll() -> returns next ASCII / virtual keycode in al (0 if none)
+;   xhci_kbd_init() -> initializes the first xHCI with a HID boot keyboard, and
+;                      a HID boot mouse on the same controller if there is one
+;   xhci_kbd_poll() -> returns next ASCII / virtual keycode in al (0 if none);
+;                      mouse reports add up in xhci_mouse_dx/dy/wheel/btn/press
 ; ============================================================================
 
 ; DMA block layout relative to [xhci_dma_pa]: 256 KiB of rings/contexts/state,
@@ -25,13 +27,13 @@
 %define XK_CMD          0x02000         ; 4 KiB: Command Ring (256 * 16B TRBs)
 %define XK_EVT          0x03000         ; 4 KiB: Event Ring (256 * 16B TRBs)
 %define XK_INCTX        0x04000         ; 4 KiB: Input Context
-%define XK_DEVCTX       0x05000         ; 4 KiB: Output Device Context (slot)
-%define XK_EP0R         0x06000         ; 4 KiB: EP0 Transfer Ring
-%define XK_INTR         0x07000         ; 4 KiB: Interrupt IN Transfer Ring
+%define XK_INTR         0x07000         ; 4 KiB: keyboard Interrupt IN Transfer Ring
 %define XK_BUF          0x08000         ; 4 KiB: Descriptor / HID Report DMA buffer (+0 desc, +0x800 rpt)
 %define XK_RPT_OFF      0x08800         ; 8-byte HID Boot Keyboard Report buffer
-%define XK_EP0R2        0x09000         ; 4 KiB: EP0 ring of a device behind a hub
-%define XK_DEVCTX2      0x0A000         ; 4 KiB: Output Device Context of that device
+%define XK_RPT2_OFF     0x08900         ; 64-byte HID Boot Mouse Report buffer
+%define XK_INTR2        0x09000         ; 4 KiB: mouse Interrupt IN Transfer Ring
+%define XK_DEVPOOL      0x10000         ; 16 x 8 KiB: {Output Device Context, EP0 ring} per kept device
+%define XK_DEVPOOL_MAX  16
 %define XK_ST           0x30000         ; 4 KiB: Controller runtime state
 %define XK_SPA          0x31000         ; 8 KiB: Scratchpad Buffer Array (1023 pointers)
 %define XK_FIXED        0x40000         ; bytes zeroed per controller
@@ -49,18 +51,14 @@ XK_SCAN_PASSES equ 8                    ; 300 ms + 7 * 250 ms = ~2 s worst case
 %define XS_CSZ          0x20            ; dword Context size (32 or 64)
 %define XS_MAXPORTS     0x24            ; dword MaxPorts
 %define XS_MAXSLOTS     0x28            ; dword MaxSlots
-%define XS_SLOT         0x2C            ; dword Active keyboard slot ID
+%define XS_SLOT         0x2C            ; dword slot ID of the current device record
 %define XS_CMD_IDX      0x30            ; dword Command ring enqueue index
 %define XS_CMD_CYC      0x34            ; dword Command ring cycle bit (0/1)
 %define XS_EVT_IDX      0x38            ; dword Event ring dequeue index
 %define XS_EVT_CYC      0x3C            ; dword Event ring cycle bit (0/1)
 %define XS_EP0_IDX      0x40            ; dword EP0 ring enqueue index
 %define XS_EP0_CYC      0x44            ; dword EP0 ring cycle bit
-%define XS_INT_IDX      0x48            ; dword INT-IN ring enqueue index
-%define XS_INT_CYC      0x4C            ; dword INT-IN ring cycle bit
-%define XS_INT_DCI      0x50            ; dword INT-IN DCI (2..31)
-%define XS_INT_MPS      0x54            ; dword INT-IN Max Packet Size
-%define XS_INT_LEN      0x58            ; dword HID report read length (8)
+%define XS_DEVN         0x48            ; dword XK_DEVPOOL entries held by kept devices
 %define XS_EV_LO        0x60            ; qword Last captured Event TRB param
 %define XS_EV_STS       0x68            ; dword Last Event TRB status
 %define XS_EV_CTL       0x6C            ; dword Last Event TRB control
@@ -86,13 +84,34 @@ XK_SCAN_PASSES equ 8                    ; 300 ms + 7 * 250 ms = ~2 s worst case
 %define XS_D_CC         0xF8            ; dword completion code of the failed step
 %define XS_D_HPORT      0xFC            ; dword hub port being handled (0 = root port)
 
-XE_KBD   equ 0                          ; xk_enum results
+; Interrupt IN pipes: one for the keyboard, one for the mouse. A combo device
+; (wireless receiver with both interfaces) owns both on one slot.
+%define XS_PIPE_K       0x100
+%define XS_PIPE_M       0x130
+%define XP_SLOT         0x00            ; dword slot ID (0 = not found)
+%define XP_DCI          0x04            ; dword DCI (3..31)
+%define XP_MPS          0x08            ; dword Max Packet Size
+%define XP_LEN          0x0C            ; dword report read length
+%define XP_IDX          0x10            ; dword ring enqueue index
+%define XP_CYC          0x14            ; dword ring cycle bit
+%define XP_RING         0x18            ; qword transfer ring
+%define XP_RPT          0x20            ; qword report buffer
+; xk_enum's descriptor parse: interface number, endpoint address (0 = none), MPS
+%define XS_P_KIF        0x160
+%define XS_P_KEP        0x164
+%define XS_P_KMPS       0x168
+%define XS_P_MIF        0x16C
+%define XS_P_MEP        0x170
+%define XS_P_MMPS       0x174
+%define XS_D_GOT        0x178           ; dword what the last XE_HID device gave: 1 keyboard | 2 mouse
+
+XE_HID   equ 0                          ; xk_enum results
 XE_HUB   equ 1
 XE_OTHER equ 2
 XE_ERR   equ 3
 
 ; Step codes in the report line: p<port>:<code>
-;   K keyboard  n not a boot keyboard  r port reset/enable failed
+;   K keyboard  M mouse  KM both  n neither  r port reset/enable failed
 ;   hub  a USB2 hub on a root port; its ports follow as p<port>.<hub port>:<code>
 ;   e<step>c<cc> transfer/command failed (cc = xHCI completion code)
 %define XST_SLOT        2
@@ -491,18 +510,32 @@ xk_ctrl_xfer:
     pop rbx
     ret
 
-; xk_arm_int(r14=st, r15=dma) - enqueue 1 Normal TRB on INT-IN ring + ring doorbell
+; xk_arm_int(rbx=pipe, r14=st) - enqueue 1 Normal TRB on the pipe's ring + ring doorbell
 xk_arm_int:
-    lea rdi,[r15+XK_INTR]
-    lea rsi,[r14+XS_INT_IDX]
-    lea r8,[r15+XK_RPT_OFF]
-    mov r9d,[r14+XS_INT_LEN]
+    mov rdi,[rbx+XP_RING]
+    lea rsi,[rbx+XP_IDX]
+    mov r8,[rbx+XP_RPT]
+    mov r9d,[rbx+XP_LEN]
     mov r10d,(1<<10)|(1<<5)|(1<<2)      ; TRB_NORMAL | IOC | ISP
     call xk_ring_enq
-    mov eax,[r14+XS_SLOT]
-    mov edx,[r14+XS_INT_DCI]
+    mov eax,[rbx+XP_SLOT]
+    mov edx,[rbx+XP_DCI]
     mov rcx,[r14+XS_DB]
     mov [rcx+rax*4],edx
+    ret
+
+; xk_got_tag: print what the device just enumerated gave (XS_D_GOT): K, M or KM
+xk_got_tag:
+    test byte [r14+XS_D_GOT],1
+    jz .m
+    mov al,'K'
+    call xk_chr
+.m:
+    test byte [r14+XS_D_GOT],2
+    jz .ret
+    mov al,'M'
+    call xk_chr
+.ret:
     ret
 
 ; ----------------------------------------------------------------------------
@@ -515,11 +548,19 @@ xhci_kbd_init:
     push r13
     push r14
     push r15
+    sub rsp,8
+    mov dword [rsp],-1                  ; first mouse-only controller index (-1 none, -2 fallback pass)
     mov byte [xhci_active],0
     mov dword [xhci_kbuf_head],0
     mov dword [xhci_kbuf_tail],0
     mov qword [xhci_prev_rep],0
     mov byte [xhci_mods],0
+    mov byte [xhci_mouse],0
+    mov byte [xhci_mouse_btn],0
+    mov byte [xhci_mouse_press],0
+    mov dword [xhci_mouse_dx],0
+    mov dword [xhci_mouse_dy],0
+    mov dword [xhci_mouse_wheel],0
 
     mov r15,[xhci_dma_pa]
     test r15,r15
@@ -530,7 +571,12 @@ xhci_kbd_init:
     xor ebp,ebp                         ; controller index
 .next_ctrl:
     cmp ebp,[xhci_count]
-    jae .done
+    jb .probe_ctrl
+    mov ebp,[rsp]                       ; no keyboard on any controller: retry mouse-only fallback?
+    cmp ebp,0
+    jl .done
+    mov dword [rsp],-2
+.probe_ctrl:
     lea rax,[xhci_ecam]
     mov r12,[rax+rbp*8]
     lea rax,[xhci_bar0]
@@ -750,13 +796,13 @@ xhci_kbd_init:
     call xk_mdelay
 
 .scan_pass:
-    ; Scan all root-hub ports for a HID Boot Keyboard
+    ; Scan all root-hub ports for a HID Boot Keyboard and a HID Boot Mouse
     mov r12d,1                          ; 1-based port index
 .port_lp:
     cmp r12d,[r14+XS_MAXPORTS]
     ja .pass_end
     lea eax,[r12d-1]
-    bt [r14+XS_SEEN],rax                ; already examined (not a keyboard)
+    bt [r14+XS_SEEN],rax                ; already examined (kept, or nothing for us)
     jc .port_next
     mov eax,r12d
     dec eax
@@ -807,12 +853,16 @@ xhci_kbd_init:
     mov dword [r14+XS_D_ROUTE],0
     mov dword [r14+XS_D_TT],0
     mov dword [r14+XS_D_HPORT],0
-    lea rax,[r15+XK_EP0R]
-    mov [r14+XS_EP0RING],rax
-    lea rax,[r15+XK_DEVCTX]
+    mov eax,[r14+XS_DEVN]               ; next free XK_DEVPOOL entry
+    cmp eax,XK_DEVPOOL_MAX
+    jae .pass_end
+    shl eax,13
+    lea rax,[r15+XK_DEVPOOL+rax]
     mov [r14+XS_DEVCTXP],rax
+    add rax,4096
+    mov [r14+XS_EP0RING],rax
     call xk_enum
-    cmp eax,XE_KBD
+    cmp eax,XE_HID
     je .found
     cmp eax,XE_HUB
     je .hub
@@ -829,11 +879,13 @@ xhci_kbd_init:
     call xk_port_tag
     lea rdi,[k_xk_hub]
     call xk_say
-    call xk_hub_scan                    ; eax = 0: keyboard behind the hub is live
+    inc dword [r14+XS_DEVN]             ; the hub holds its pool entry while its ports are scanned
+    call xk_hub_scan                    ; eax = 0: a keyboard or mouse behind the hub is kept
     mov dword [r14+XS_D_HPORT],0
     test eax,eax
-    jz .found_nl
+    jz .kept
     call xk_disable_slot                ; release the hub
+    dec dword [r14+XS_DEVN]
     jmp .mark_seen
 .not_kbd:
     call xk_port_tag
@@ -845,12 +897,18 @@ xhci_kbd_init:
     jmp .port_next
 .found:
     call xk_port_tag
-    mov al,'K'
-    call xk_chr
-.found_nl:
-    call nl
-    mov byte [xhci_active],1
-    jmp .done
+    call xk_got_tag
+    inc dword [r14+XS_DEVN]             ; the device keeps its pool entry
+.kept:
+    lea eax,[r12d-1]
+    bts [r14+XS_SEEN],rax
+    cmp dword [r14+XS_PIPE_M+XP_SLOT],0
+    je .port_next
+    cmp dword [rsp],-2                  ; fallback pass: mouse found, no keyboard expected
+    je .scan_end
+    cmp dword [r14+XS_PIPE_K+XP_SLOT],0
+    je .port_next
+    jmp .scan_end                       ; keyboard and mouse: nothing left to look for
 .port_rfail:
     cmp dword [r14+XS_SCAN],XK_SCAN_PASSES-1
     jb .port_next
@@ -862,12 +920,50 @@ xhci_kbd_init:
     jmp .port_lp
 
 .pass_end:
+    ; With a keyboard the pass that found it also looked at every other port
+    ; for a mouse: stop here, a missing mouse must not slow the boot.
+    cmp dword [r14+XS_PIPE_K+XP_SLOT],0
+    jne .scan_end
     inc dword [r14+XS_SCAN]
     cmp dword [r14+XS_SCAN],XK_SCAN_PASSES
-    jae .ctrl_halt
+    jae .passes_done
     mov ecx,250
     call xk_mdelay
     jmp .scan_pass
+.passes_done:
+    ; No keyboard on this controller. If a mouse was found, remember the first
+    ; mouse-only controller and keep scanning remaining controllers for a keyboard;
+    ; only fall back to mouse-only when no controller has a keyboard.
+    cmp dword [r14+XS_PIPE_M+XP_SLOT],0
+    je .ctrl_halt
+    cmp dword [rsp],-2                  ; already on fallback pass
+    je .scan_end
+    cmp dword [rsp],0
+    jge .have_mfallback
+    mov [rsp],ebp                       ; remember first mouse-only controller
+.have_mfallback:
+    lea eax,[ebp+1]
+    cmp eax,[xhci_count]
+    jae .scan_end                       ; last controller: keep this mouse right away
+    jmp .ctrl_halt
+
+.scan_end:
+    call nl
+    mov byte [xhci_active],1
+    ; Arm the interrupt endpoints only now. Enumeration waits for "a transfer
+    ; event"; a key or mouse report arriving in the middle would be taken for
+    ; the control transfer's completion and its endpoint never re-armed.
+    lea rbx,[r14+XS_PIPE_K]
+    cmp dword [rbx+XP_SLOT],0
+    je .no_arm_k
+    call xk_arm_int
+.no_arm_k:
+    lea rbx,[r14+XS_PIPE_M]
+    cmp dword [rbx+XP_SLOT],0
+    je .done
+    call xk_arm_int
+    mov byte [xhci_mouse],1
+    jmp .done
 
 .ctrl_halt:
     ; No keyboard on this controller: halt it cleanly before trying next
@@ -876,6 +972,8 @@ xhci_kbd_init:
     mov rbx,[r14+XS_OP]
     and dword [rbx],~1
 .ctrl_skip:
+    cmp dword [rsp],-2                  ; fallback pass failed: do not re-scan other controllers
+    je .done
     inc ebp
     jmp .next_ctrl
 .ctrl_fail:                             ; rdi = reason
@@ -892,6 +990,7 @@ xhci_kbd_init:
     jmp .done
 
 .done:
+    add rsp,8
     pop r15
     pop r14
     pop r13
@@ -946,7 +1045,8 @@ xk_swap:
 ; ----------------------------------------------------------------------------
 ; xk_enum(r14=st, r15=dma): enumerate the device described by XS_D_SPEED/RPORT/
 ; ROUTE/TT on the current device record (XS_EP0RING / XS_DEVCTXP).
-;   XE_KBD   boot keyboard configured, first interrupt transfer armed (slot kept)
+;   XE_HID   boot keyboard and/or boot mouse configured: its pipes (XS_PIPE_K,
+;            XS_PIPE_M) are set, XS_D_GOT says which; not armed yet (slot kept)
 ;   XE_HUB   hub addressed and configured (slot kept)
 ;   XE_OTHER something else (slot disabled)
 ;   XE_ERR   XS_STEP / XS_D_CC say what failed (slot disabled)
@@ -1109,13 +1209,14 @@ xk_enum:
     test eax,eax
     jnz .err_slot
 
-    ; Parse: HID Boot Keyboard interface (3/1/1) + its interrupt IN endpoint;
-    ; also note a hub interface (class 9)
+    ; Parse: HID boot keyboard (3/1/1) and boot mouse (3/1/2) interfaces, each
+    ; with its first interrupt IN endpoint; also note a hub interface (class 9).
+    ; A kind an earlier device already provides is skipped.
+    mov dword [r14+XS_P_KEP],0
+    mov dword [r14+XS_P_MEP],0
     lea rsi,[r15+XK_BUF]
     lea rdi,[rsi+r9]
-    xor ebx,ebx                         ; bl=in_kbd_iface, bh=bConfigVal
-    xor edx,edx                         ; dl=iface_num, dh=ep_addr
-    xor ecx,ecx                         ; cx=mps, bits 16..23=interval
+    xor ebx,ebx                         ; bl = kind of the interface being read (1 kbd, 2 mouse), bh = bConfigVal
 .desc_lp:
     lea rax,[rsi+2]
     cmp rax,rdi
@@ -1148,10 +1249,25 @@ xk_enum:
     jne .d_next
     cmp byte [rsi+6],1                  ; Boot subclass
     jne .d_next
+    movzx edx,byte [rsi+2]              ; bInterfaceNumber
     cmp byte [rsi+7],1                  ; Keyboard protocol
+    jne .d_mouse
+    cmp dword [r14+XS_PIPE_K+XP_SLOT],0
+    jne .d_next
+    cmp dword [r14+XS_P_KEP],0
     jne .d_next
     mov bl,1
-    mov dl,[rsi+2]                      ; bInterfaceNumber
+    mov [r14+XS_P_KIF],edx
+    jmp .d_next
+.d_mouse:
+    cmp byte [rsi+7],2                  ; Mouse protocol
+    jne .d_next
+    cmp dword [r14+XS_PIPE_M+XP_SLOT],0
+    jne .d_next
+    cmp dword [r14+XS_P_MEP],0
+    jne .d_next
+    mov bl,2
+    mov [r14+XS_P_MIF],edx
     jmp .d_next
 .d_ep:
     cmp r8d,5                           ; Endpoint
@@ -1166,20 +1282,27 @@ xk_enum:
     jne .d_next
     test byte [rsi+2],0x80              ; IN
     jz .d_next
-    mov dh,[rsi+2]                      ; bEndpointAddress
+    movzx edx,byte [rsi+2]              ; bEndpointAddress
     movzx ecx,word [rsi+4]
     and ecx,0x7ff                       ; MPS
-    movzx eax,byte [rsi+6]
-    shl eax,16
-    or ecx,eax
-    jmp .desc_done
+    cmp bl,1
+    jne .d_ep_m
+    mov [r14+XS_P_KEP],edx
+    mov [r14+XS_P_KMPS],ecx
+    xor bl,bl
+    jmp .d_next
+.d_ep_m:
+    mov [r14+XS_P_MEP],edx
+    mov [r14+XS_P_MMPS],ecx
+    xor bl,bl
 .d_next:
     movzx eax,byte [rsi]
     add rsi,rax
     jmp .desc_lp
 .desc_done:
-    test dh,dh
-    jnz .kbd
+    mov eax,[r14+XS_P_KEP]
+    or eax,[r14+XS_P_MEP]
+    jnz .hid
     cmp ebp,9
     je .hub
     call xk_disable_slot
@@ -1200,10 +1323,7 @@ xk_enum:
     mov eax,XE_HUB
     jmp .ret
 
-.kbd:
-    push rbx
-    push rdx
-    push rcx
+.hid:
     mov dword [r14+XS_STEP],XST_SETCFG
     movzx eax,bh
     shl rax,16
@@ -1213,66 +1333,77 @@ xk_enum:
     xor r10d,r10d
     call xk_ctrl_xfer
     test eax,eax
-    jnz .pop3_err
-    mov rdx,[rsp+8]
-    movzx eax,dl
-    shl rax,32
-    or rax,0x0000000000000b21           ; SET_PROTOCOL(Boot) on the interface
-    mov r8,rax
-    xor r9d,r9d
-    xor r10d,r10d
-    call xk_ctrl_xfer                   ; best-effort (some keyboards stall it)
-    mov rdx,[rsp+8]
-    movzx eax,dl
-    shl rax,32
-    or rax,0x0000000000000a21           ; SET_IDLE(0)
-    mov r8,rax
-    xor r9d,r9d
-    xor r10d,r10d
-    call xk_ctrl_xfer                   ; best-effort
-    pop rcx
-    pop rdx
-    pop rbx
+    jnz .err_slot
+    cmp dword [r14+XS_P_KEP],0
+    je .no_kif
+    mov eax,[r14+XS_P_KIF]
+    call .boot_proto
+.no_kif:
+    cmp dword [r14+XS_P_MEP],0
+    je .no_mif
+    mov eax,[r14+XS_P_MIF]
+    call .boot_proto
+.no_mif:
 
-    ; DCI = (ep_num * 2) + 1 (IN endpoint)
-    movzx eax,dh
-    and eax,0x0f
-    jz .err_slot
-    shl eax,1
-    inc eax
-    mov [r14+XS_INT_DCI],eax
-    movzx edx,cx
-    cmp edx,8
-    jae .mps_ok
-    mov edx,8
-.mps_ok:
-    mov [r14+XS_INT_MPS],edx
-    mov dword [r14+XS_INT_LEN],8
-
+    ; Input Context: Slot + one Interrupt IN endpoint per claimed interface
     lea rdi,[r15+XK_INCTX]
     xor eax,eax
     mov ecx,4096/8
     rep stosq
-    lea rdi,[r15+XK_INTR]
-    mov ecx,4096/8
-    rep stosq
-    mov dword [r14+XS_INT_IDX],0
-    mov dword [r14+XS_INT_CYC],1
+    xor r12d,r12d                       ; Add Flags of the endpoints
+    xor r13d,r13d                       ; highest DCI
+    cmp dword [r14+XS_P_KEP],0
+    je .no_kep
+    lea rbx,[r14+XS_PIPE_K]
+    mov eax,[r14+XS_P_KEP]
+    mov edx,[r14+XS_P_KMPS]
+    cmp edx,8
+    jae .kmps_ok
+    mov edx,8
+.kmps_ok:
+    lea rsi,[r15+XK_INTR]
+    lea rdi,[r15+XK_RPT_OFF]
+    call .pipe_ctx
+    jc .err_slot0
+.no_kep:
+    mov eax,[r14+XS_P_MEP]
+    test eax,eax
+    jz .no_mep
+    mov ecx,[r14+XS_P_KEP]
+    test ecx,ecx
+    jz .mep_ok
+    xor ecx,eax
+    test ecx,0x0f                       ; malformed combo descriptor reusing keyboard EP?
+    jnz .mep_ok
+    mov dword [r14+XS_P_MEP],0
+    jmp .no_mep
+.mep_ok:
+    lea rbx,[r14+XS_PIPE_M]
+    mov edx,[r14+XS_P_MMPS]
+    lea rsi,[r15+XK_INTR2]
+    lea rdi,[r15+XK_RPT2_OFF]
+    call .pipe_ctx
+    jc .err_slot0
+    mov eax,[rbx+XP_MPS]                ; boot reports are 3-4 bytes; take up to one packet
+    cmp eax,64
+    jbe .mlen_ok
+    mov eax,64
+.mlen_ok:
+    mov [rbx+XP_LEN],eax
+.no_mep:
 
-    ; Add Flags: A0 (Slot) | (1 << DCI)
-    mov ecx,[r14+XS_INT_DCI]
-    mov eax,1
-    shl eax,cl
+    ; Add Flags: A0 (Slot) | the endpoints
+    mov eax,r12d
     or eax,1
     mov [r15+XK_INCTX+4],eax
 
-    ; Slot Context from the Output Device Context, Context Entries = DCI
+    ; Slot Context from the Output Device Context, Context Entries = highest DCI
     mov r8d,[r14+XS_CSZ]
     mov rsi,[r14+XS_DEVCTXP]
     lea rdi,[r15+XK_INCTX+r8]
     mov eax,[rsi]
     and eax,0x07ffffff
-    mov edx,ecx
+    mov edx,r13d
     shl edx,27
     or eax,edx
     mov [rdi],eax
@@ -1283,23 +1414,6 @@ xk_enum:
     mov eax,[rsi+12]
     mov [rdi+12],eax
 
-    ; Interrupt IN Endpoint Context at XK_INCTX + (DCI + 1) * CSZ
-    lea eax,[ecx+1]
-    imul eax,r8d
-    lea rdi,[r15+XK_INCTX+rax]
-    mov dword [rdi+0],(6<<16)           ; Interval = 2^6 * 125 us = 8 ms
-    mov eax,[r14+XS_INT_MPS]
-    shl eax,16
-    or eax,(3<<1)|(7<<3)                ; CErr=3, EPType=Interrupt IN (7)
-    mov [rdi+4],eax
-    lea rax,[r15+XK_INTR]
-    or rax,1
-    mov [rdi+8],rax
-    mov eax,[r14+XS_INT_MPS]
-    shl eax,16
-    or eax,8
-    mov [rdi+16],eax
-
     mov dword [r14+XS_STEP],XST_CFGEP
     lea r8,[r15+XK_INCTX]
     xor r9d,r9d
@@ -1309,12 +1423,95 @@ xk_enum:
     call xk_cmd
     test eax,eax
     jnz .err_slot
-    call xk_arm_int
-    mov eax,XE_KBD
+    ; The pipes belong to this slot from here on (armed when the scan ends)
+    mov eax,[r14+XS_SLOT]
+    xor edx,edx
+    cmp dword [r14+XS_P_KEP],0
+    je .no_kclaim
+    mov [r14+XS_PIPE_K+XP_SLOT],eax
+    or edx,1
+.no_kclaim:
+    cmp dword [r14+XS_P_MEP],0
+    je .no_mclaim
+    mov [r14+XS_PIPE_M+XP_SLOT],eax
+    or edx,2
+.no_mclaim:
+    mov [r14+XS_D_GOT],edx
+    mov eax,XE_HID
     jmp .ret
 
-.pop3_err:
-    add rsp,24
+; eax = interface: SET_PROTOCOL(Boot) and SET_IDLE(0), both best-effort (some
+; devices stall them)
+.boot_proto:
+    push rax
+    shl rax,32
+    or rax,0x0000000000000b21
+    mov r8,rax
+    xor r9d,r9d
+    xor r10d,r10d
+    call xk_ctrl_xfer
+    pop rax
+    shl rax,32
+    or rax,0x0000000000000a21
+    mov r8,rax
+    xor r9d,r9d
+    xor r10d,r10d
+    jmp xk_ctrl_xfer
+
+; rbx = pipe, eax = bEndpointAddress, edx = MPS, rsi = ring page, rdi = report
+; buffer: fill the pipe (not its slot) and its Endpoint Context in XK_INCTX,
+; add its flag to r12d and raise r13d to its DCI. CF = 1: bad endpoint address.
+.pipe_ctx:
+    and eax,0x0f
+    jz .pc_bad
+    lea eax,[rax*2+1]                   ; DCI of an IN endpoint
+    mov [rbx+XP_DCI],eax
+    test edx,edx
+    jnz .pc_mps
+    mov edx,8
+.pc_mps:
+    mov [rbx+XP_MPS],edx
+    mov dword [rbx+XP_LEN],8
+    mov dword [rbx+XP_IDX],0
+    mov dword [rbx+XP_CYC],1
+    mov [rbx+XP_RING],rsi
+    mov [rbx+XP_RPT],rdi
+    mov rdi,rsi
+    xor eax,eax
+    mov ecx,4096/8
+    rep stosq
+    mov ecx,[rbx+XP_DCI]
+    mov eax,1
+    shl eax,cl
+    or r12d,eax
+    cmp ecx,r13d
+    jbe .pc_ctx
+    mov r13d,ecx
+.pc_ctx:
+    lea eax,[ecx+1]                     ; Endpoint Context at XK_INCTX + (DCI + 1) * CSZ
+    imul eax,[r14+XS_CSZ]
+    lea rdi,[r15+XK_INCTX+rax]
+    mov dword [rdi+0],(6<<16)           ; Interval = 2^6 * 125 us = 8 ms
+    mov eax,[rbx+XP_MPS]
+    shl eax,16
+    or eax,(3<<1)|(7<<3)                ; CErr=3, EPType=Interrupt IN (7)
+    mov [rdi+4],eax
+    mov rax,[rbx+XP_RING]
+    or rax,1
+    mov [rdi+8],rax
+    mov eax,[rbx+XP_MPS]
+    shl eax,16
+    or eax,8
+    mov [rdi+16],eax
+    clc
+    ret
+.pc_bad:
+    stc
+    ret
+
+.err_slot0:
+    xor eax,eax
+    jmp .err_slot
 .err_slot:
     mov [r14+XS_D_CC],eax
     call xk_disable_slot
@@ -1378,8 +1575,8 @@ xk_hub_port_feature:
 ; xk_hub_scan(r12d = root port): the current device record is a configured hub
 ; on a root port (XS_D_SPEED = its speed). Marks the slot as a hub, powers and
 ; resets every hub port and enumerates what is attached (one hub tier).
-; -> eax = 0 a keyboard behind the hub is configured and is now the current
-;    record (the hub stays parked in XS_H_*); 1 none (the hub is current again)
+; -> eax = 0 a keyboard or mouse behind the hub is configured (the hub must
+;    stay); 1 none. The hub is the current record again either way.
 ; ----------------------------------------------------------------------------
 xk_hub_scan:
     push rbx
@@ -1387,6 +1584,7 @@ xk_hub_scan:
     push r12
     push r13
     sub rsp,8
+    mov dword [rsp+4],0                 ; [rsp+4] = a device behind the hub was kept
     mov ebp,[r14+XS_D_SPEED]            ; hub speed
     cmp ebp,4
     jae .none                           ; SuperSpeed hub: its USB2 half is a separate port
@@ -1534,10 +1732,14 @@ xk_hub_scan:
     mov dword [r14+XS_H_SLOT],0
     mov dword [r14+XS_H_IDX],0
     mov dword [r14+XS_H_CYC],1
-    lea rsi,[r15+XK_EP0R2]
-    mov [r14+XS_H_RING],rsi
-    lea rsi,[r15+XK_DEVCTX2]
+    mov esi,[r14+XS_DEVN]               ; next free XK_DEVPOOL entry
+    cmp esi,XK_DEVPOOL_MAX
+    jae .none
+    shl esi,13
+    lea rsi,[r15+XK_DEVPOOL+rsi]
     mov [r14+XS_H_CTX],rsi
+    add rsi,4096
+    mov [r14+XS_H_RING],rsi
     call xk_swap
     mov [r14+XS_D_SPEED],eax
     mov dword [r14+XS_D_TT],0
@@ -1553,12 +1755,12 @@ xk_hub_scan:
     mov [r14+XS_D_ROUTE],r13d           ; tier-1 route string = hub port
     call xk_enum
     mov r12d,[r14+XS_D_RPORT]
-    cmp eax,XE_KBD
-    je .kbd
+    cmp eax,XE_HID
+    je .hid
     cmp eax,XE_HUB
     jne .child_done
     ; Unhandled nested hub (tier > 1): disable its slot before swapping back
-    ; so its slot and XK_DEVCTX2/XK_EP0R2 are not leaked or reused live.
+    ; so its slot and pool entry are not leaked or reused live.
     call xk_disable_slot
     mov eax,XE_OTHER
 .child_done:
@@ -1590,13 +1792,21 @@ xk_hub_scan:
     jbe .hp_lp
 .none:
     mov eax,1
-    jmp .out
-.kbd:
-    call xk_port_tag
-    mov al,'K'
-    call xk_chr
+    cmp dword [rsp+4],0
+    je .out
     xor eax,eax
     jmp .out
+.hid:
+    call xk_swap                        ; the hub is current again
+    inc dword [r14+XS_DEVN]             ; the device keeps its pool entry
+    mov dword [rsp+4],1
+    call xk_port_tag
+    call xk_got_tag
+    cmp dword [r14+XS_PIPE_K+XP_SLOT],0
+    je .hp_next
+    cmp dword [r14+XS_PIPE_M+XP_SLOT],0
+    je .hp_next
+    jmp .none                           ; keyboard and mouse: nothing left to look for
 .hub_err:
     mov [r14+XS_D_CC],eax
     mov r12d,[r14+XS_D_RPORT]
@@ -1634,17 +1844,69 @@ xhci_kbd_poll:
     test eax,eax
     jz .pop_key
     mov eax,[r14+XS_EV_CTL]
+    mov ecx,eax
     shr eax,10
     and eax,0x3f
     cmp eax,32                          ; TRB_XFER_EVT
     jne .drain
+    ; Whose report: Slot ID (31:24) and Endpoint ID (20:16) name the pipe
+    mov eax,ecx
+    shr eax,24
+    shr ecx,16
+    and ecx,0x1f
+    lea rbx,[r14+XS_PIPE_K]
+    cmp eax,[rbx+XP_SLOT]
+    jne .not_kbd
+    cmp ecx,[rbx+XP_DCI]
+    je .kbd_evt
+.not_kbd:
+    lea rbx,[r14+XS_PIPE_M]
+    cmp eax,[rbx+XP_SLOT]
+    jne .drain
+    cmp ecx,[rbx+XP_DCI]
+    jne .drain
+    ; HID Boot Mouse Report: buttons, dx, dy, optional wheel
+    mov eax,[r14+XS_EV_STS]
+    mov edx,eax
+    shr eax,24
+    cmp eax,1
+    je .m_rpt
+    cmp eax,13
+    jne .rearm
+.m_rpt:
+    and edx,0x00ffffff                  ; bytes not transferred
+    mov ecx,[rbx+XP_LEN]
+    sub ecx,edx
+    cmp ecx,3
+    jl .rearm
+    mov rsi,[rbx+XP_RPT]
+    mov al,[rsi]
+    and al,7                            ; bit 0 left, 1 right, 2 middle
+    mov dl,[xhci_mouse_btn]
+    not dl
+    and dl,al
+    or [xhci_mouse_press],dl            ; went down since the OS last looked
+    mov [xhci_mouse_btn],al
+    movsx eax,byte [rsi+1]
+    add [xhci_mouse_dx],eax
+    movsx eax,byte [rsi+2]
+    add [xhci_mouse_dy],eax
+    cmp ecx,4
+    jl .rearm
+    movsx eax,byte [rsi+3]
+    add [xhci_mouse_wheel],eax
+.rearm:
+    call xk_arm_int                     ; rbx = the mouse pipe
+    jmp .drain
+
+.kbd_evt:
     ; Check completion code (1=Success or 13=Short Packet)
     mov eax,[r14+XS_EV_STS]
     shr eax,24
     cmp eax,1
     je .got_rpt
     cmp eax,13
-    jne .rearm
+    jne .rearm_k
 .got_rpt:
     ; Decode 8-byte HID Boot Keyboard Report at [r15+XK_RPT_OFF]
     lea rsi,[r15+XK_RPT_OFF]
@@ -1686,7 +1948,8 @@ xhci_kbd_poll:
 .save_prev:
     mov rax,[rsi]
     mov [xhci_prev_rep],rax
-.rearm:
+.rearm_k:
+    lea rbx,[r14+XS_PIPE_K]
     call xk_arm_int
     jmp .drain
 

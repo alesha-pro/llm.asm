@@ -19,6 +19,10 @@ build/asm-llm-rdna2 -m Qwen3-0.6B-Q8_0.gguf -p "The capital of France is" -n 32
 build/asm-llm-rdna2 -m Qwen3-8B-Q4_K_M.gguf --chat           # fits in VRAM
 # Qwen4-35B-A3B: give the first split; the PLE shard (-00002-of-00002) is found next to it
 build/asm-llm-qwen4 -m Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf -p "The capital of France is" -n 32
+# Note: the VRAM expert cache (`KA_PUBLIC`) requires Resizable BAR (CPU-visible VRAM);
+# without it, Qwen4 logs a note and falls back to CPU MoE.
+# The first long prefill (>= 128 tokens) incurs a one-time ~600 ms cache warmup
+# (`hc_repart` + expert upload) before decode runs from VRAM.
 ```
 
 ## Engine
@@ -30,6 +34,7 @@ barrier-ordered AQL packets behind one doorbell write. The host writes
 `{token, pos, cos, sin}` and the token's embedding row (dequantized on the
 CPU from the mmapped GGUF) to GTT pages per step and reads back the argmax.
 The embedding table therefore never takes VRAM unless it is also the LM head.
+The kernels and the kernargs of the chain are in VRAM.
 
 Weights are repacked at upload, per tensor, by quant type:
 

@@ -349,11 +349,30 @@ xhci_kbuf_tail:     resd 1
 xhci_kbuf:          resb 64
 xhci_prev_rep:      resb 8
 xhci_mods:          resb 1
-resb 7
+xhci_mouse:         resb 1              ; a HID boot mouse is live
+xhci_mouse_btn:     resb 1              ; buttons now (bit 0 left, 1 right, 2 middle)
+xhci_mouse_press:   resb 1              ; buttons that went down since last read
+xhci_mouse_dx:      resd 1              ; movement and wheel since last read
+xhci_mouse_dy:      resd 1
+xhci_mouse_wheel:   resd 1
+; mouse.inc
+mouse_ready:        resb 1
+mouse_drawn:        resb 1              ; the arrow is on screen at (mouse_x, mouse_y)
+mouse_idle:         resb 1
+mouse_btn:          resb 1              ; buttons as of the last event
+mouse_ev_press:     resb 1              ; last event: buttons that went down
+mouse_ev_prev:      resb 1              ; last event: buttons before it
+wm_mouse_grab:      resb 1              ; the running app got a press and is owed the release
+resb 1
+mouse_ev_wheel:     resd 1              ; last event: wheel steps (+ = away from the user)
+mouse_x:            resd 1              ; pointer, screen pixels
+mouse_y:            resd 1
+mouse_save:         resd 12*19          ; pixels under the arrow
+resb 4
 %ifdef QWEN35_ENGINE
 ; --- Self-Evolving Bare-Metal OS V1 State (HAL + Theme + WM + AppFS + Agent + TinyC) ---
 reserve_align 64
-llm_ops_table:      resq 9                ; LLM_OPS_TABLE_SIZE / 8 (hal/llm_ops.inc)
+llm_ops_table:      resq 11               ; LLM_OPS_TABLE_SIZE / 8 (hal/llm_ops.inc)
 llm_info_cur:       resb 128
 os_theme:           resb 96
 wm_last_tick_ms:    resq 1
@@ -379,6 +398,8 @@ ag_stop_req:        resb 1                ; Esc pressed during generation
 ag_coding_shown:    resb 1
 ag_step_http:       resb 1
 agent_http_tools:   resb 1
+agent_http_sampled: resb 1                ; this API request changed the sampler; restore after
+ag_tc_passthru:     resb 1                ; this API request's tool calls go back to the caller
 wm_str_buf:         resb 128
 agent_fam_ptr:      resq 1
 agent_temp_milli:   resd 1                ; sampling temperature x1000 (/temp)

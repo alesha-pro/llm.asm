@@ -310,36 +310,32 @@ def quantize_matrix_q8_0_row_split(w: np.ndarray, scale_dtype: str = "fp16") -> 
     nb = K // 32
     blocks = w.reshape(M, nb, 32).astype(np.float32, copy=False)
     require_finite(blocks, "Q8_0 weights")
-    amax = np.max(np.abs(blocks), axis=2)  # [M, nb]
-    scale_f32 = np.where(amax > 0.0, amax / np.float32(127.0), np.float32(0.0)).astype(np.float32)
+    # Keep one contiguous FP32 workspace even for strided checkpoint views.
+    work = np.empty((M, nb, 32), dtype=np.float32)
+    np.abs(blocks, out=work)
+    amax = np.max(work, axis=2)
+    scale = np.divide(amax, np.float32(127.0), out=np.zeros_like(amax), where=amax > 0)
     if scale_dtype == "fp16":
         with np.errstate(over="ignore"):
-            scale_f16 = scale_f32.astype(np.float16)
-        require_finite(scale_f16, "Q8_0 FP16 scales")
-        scale_eff = scale_f16.astype(np.float32)
-        inv_scale = np.where(scale_eff > 0.0, np.float32(1.0) / scale_eff, np.float32(0.0)).astype(np.float32)
-        q = np.clip(np.rint(blocks * inv_scale[:, :, None]), -127, 127).astype(np.int8)
-        s_bytes = scale_f16.astype("<f2").view(np.uint8).reshape(M, nb * 2)
-        scale_bytes_per_block = 2
+            stored = scale.astype("<f2")
+        require_finite(stored, "Q8_0 FP16 scales")
+        scale = stored.astype(np.float32)
     elif scale_dtype == "fp32":
-        # A representable subnormal scale need not have a finite reciprocal.
-        # Retain ordinary rounding and wire bytes; divide only those blocks
-        # directly so their smaller values do not all saturate at +/-127.
-        tiny = (scale_f32 > 0) & (scale_f32 <= np.float32(1.0 / np.finfo(np.float32).max))
-        safe = np.where(tiny, np.float32(1.0), scale_f32)
-        inv_scale = np.divide(np.float32(1.0), safe, out=np.zeros_like(safe), where=safe > 0)
-        scaled = blocks * inv_scale[:, :, None]
-        if tiny.any():
-            scaled[tiny] = blocks[tiny] / scale_f32[tiny, None]
-        q = np.clip(np.rint(scaled), -127, 127).astype(np.int8)
-        s_bytes = scale_f32.astype("<f4").view(np.uint8).reshape(M, nb * 4)
-        scale_bytes_per_block = 4
+        stored = scale.astype("<f4", copy=False)
     else:
         raise ValueError(f"Unsupported scale_dtype: {scale_dtype}")
-    q_flat = q.reshape(M, K)  # [M, K] int8
-    # Pack each row contiguously: [K int8][nb*scale_bytes_per_block scale bytes]
-    row_packed = np.concatenate([q_flat.view(np.uint8), s_bytes], axis=1)
-    assert row_packed.shape == (M, K + nb * scale_bytes_per_block)
+    # A zero block (including FP16 underflow) has no reciprocal.
+    tiny = (scale > 0) & (scale <= np.float32(1.0 / np.finfo(np.float32).max))
+    inv_scale = np.divide(np.float32(1), scale, out=np.zeros_like(scale), where=(scale > 0) & ~tiny)
+    np.multiply(blocks, inv_scale[:, :, None], out=work)
+    if tiny.any():
+        work[tiny] = blocks[tiny] / scale[tiny, None]
+    np.rint(work, out=work)
+    np.clip(work, -127, 127, out=work)
+    # Narrow directly into the code prefix of each output row.
+    row_packed = np.empty((M, K + nb * stored.itemsize), dtype=np.uint8)
+    row_packed[:, :K].view(np.int8)[:] = work.reshape(M, K)
+    row_packed[:, K:] = stored.view(np.uint8).reshape(M, nb * stored.itemsize)
     return row_packed.tobytes()
 
 
@@ -362,34 +358,41 @@ def _quantize_q4_0_rows(w: np.ndarray, search: str, imp=None) -> bytes:
         ts = Q4_SEARCH_T_WIDE
     else:
         wts = None
-        ts = (-8.0,) if search == "none" else Q4_SEARCH_T
-    best_d = None
-    best_score = None
-    for t in ts:
-        q = np.clip(np.rint(x * (np.float32(t) / safe_m)), -8, 7)
-        wq = q if wts is None else wts * q
-        sxq = np.sum(x * wq, axis=2)
-        sqq = np.sum(q * wq, axis=2)
-        if search == "none" and wts is None:
-            d = (m[:, :, 0] / np.float32(t)).astype(np.float32)
-            score = np.zeros_like(d)
-        else:
-            d = np.where(sqq > 0, sxq / np.where(sqq > 0, sqq, 1.0), 0.0).astype(np.float32)
-            score = np.where(sqq > 0, sxq * sxq / np.where(sqq > 0, sqq, 1.0), 0.0)
-        if best_d is None:
-            best_d, best_score = d, score
-        else:
-            better = score > best_score
-            best_d = np.where(better, d, best_d)
-            best_score = np.where(better, score, best_score)
+        ts = Q4_SEARCH_T
+    if search == "none" and wts is None:
+        # Direct scaling has no candidate comparison or least-squares fit.
+        best_d = m[:, :, 0] / np.float32(-8)
+    else:
+        best_d = None
+        q = np.empty_like(x, order="C")
+        for t in ts:
+            np.multiply(x, np.float32(t) / safe_m, out=q)
+            np.rint(q, out=q)
+            np.clip(q, -8, 7, out=q)
+            wq = q if wts is None else wts * q
+            sxq = np.sum(x * wq, axis=2)
+            sqq = np.sum(q * wq, axis=2)
+            denom = np.where(sqq > 0, sqq, 1.0)
+            score = np.where(sqq > 0, sxq * sxq / denom, 0.0)
+            if best_d is None:
+                best_d = np.divide(sxq, denom, out=np.zeros_like(sxq), where=sqq > 0)
+                best_score = score
+            else:
+                better = score > best_score
+                np.divide(sxq, denom, out=best_d, where=better)
+                np.copyto(best_score, score, where=better)
+        del q, wq
     with np.errstate(over="ignore"):
         d16 = np.where(m[:, :, 0] == 0.0, 0.0, best_d).astype(np.float16)
     require_finite(d16, "Q4_0 FP16 scales")
     d_eff = d16.astype(np.float32)
     inv = np.where(d_eff != 0.0, np.float32(1.0) / np.where(d_eff == 0.0, 1.0, d_eff), 0.0).astype(np.float32)
-    q = np.clip(np.rint(x * inv[:, :, None]), -8, 7).astype(np.int16)
-    c = (q + 8).astype(np.uint8).reshape(M, K // 64, 2, 32)
-    packed = (c[:, :, 0, :] | (c[:, :, 1, :] << 4)).astype(np.uint8).reshape(M, K // 2)
+    codes = np.multiply(x, inv[:, :, None], order="C")
+    np.rint(codes, out=codes)
+    np.clip(codes, -8, 7, out=codes)
+    codes += 8
+    c = codes.astype(np.uint8).reshape(M, K // 64, 2, 32)
+    packed = (c[:, :, 0, :] | (c[:, :, 1, :] << 4)).reshape(M, K // 2)
     s_bytes = d16.astype("<f2").view(np.uint8).reshape(M, nb * 2)
     return np.concatenate([packed, s_bytes], axis=1).tobytes()
 

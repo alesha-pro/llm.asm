@@ -135,6 +135,7 @@ emit:
 ; Scroll framebuffer region [scroll_top .. height) up by edx pixels, fill bottom with [background]
 ; When [tui_active] != 0, clips strictly to left chat viewport [vp_x0-4 .. vp_x1+8] x [scroll_top .. vp_y1]!
 scroll_up_px:
+    call mouse_hide                     ; or the scroll copies the arrow along; mouse_tick redraws it
     push rbx
 %ifdef QWEN35_ENGINE
     cmp byte [tui_active],0
@@ -794,6 +795,9 @@ read_key_dual:
     call xhci_kbd_poll
     test al,al
     jnz .done
+    call mouse_tick                     ; moves the cursor; KEY_MOUSE on a button or wheel event
+    test al,al
+    jnz .done
     jmp .idle
 .ct_on:
     mov byte [ps2_ctrl],1
@@ -1032,6 +1036,9 @@ report_gop:
     field k_owner,[gop_owner]
     jmp nl
 report_payload:
+%ifdef GPU_TARGET_POLARIS
+    ret                         ; microcode is linked in; no ESP payloads
+%endif
     lea r12,[payloads]
     mov r13d,2
 .loop:
@@ -1079,8 +1086,17 @@ report_pat:
     mov rax,cr3
     call hex
     say k_xcr
+%ifdef GPU_TARGET_POLARIS
+    xor eax,eax
+    mov rdx,cr4
+    bt edx,18                   ; xgetbv #UDs without CR4.OSXSAVE
+    jnc .no_xsave
+%endif
     xor ecx,ecx
     xgetbv
+%ifdef GPU_TARGET_POLARIS
+.no_xsave:
+%endif
     call hex
     mov eax,1
     cpuid
@@ -1186,9 +1202,11 @@ guest_test:
     call hex
     call nl
     int3
+%ifndef GPU_TARGET_POLARIS
     call firmware_radix_test
     test eax,eax
     jz .bad
+%endif
     call shared_selftest
     test eax,eax
     jnz .bad
@@ -1217,6 +1235,7 @@ shell:
     call xhci_kbd_poll
     test al,al
     jnz .ready
+    call mouse_tick                     ; cursor only: the shell has no use for clicks
     push r12
     call net_now_ms
     mov r12,rax

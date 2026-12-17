@@ -64,6 +64,31 @@ NVDISASM=/usr/local/cuda/bin/nvdisasm python3 -B -m unittest -v
 NVDISASM=/usr/local/cuda/bin/nvdisasm sh verify_repo.sh .. /path/to/new-output-directory
 ```
 
+## SM86 emulator and scoreboard audit
+
+`sm86_emu.py` runs SM86 kernels written with the NASM macros (`kernels/sm86/dense/sass_sm86.inc` and the kernel files' own) on the CPU and audits the schedule of every instruction they execute. `sm86_macros.py` decodes each 16-byte word back to the macro that emits it, from the macro definitions themselves, so the emulator runs the bytes the GPU gets and needs neither a GPU nor `nvdisasm`. Arithmetic is IEEE float32 with a correctly rounded FFMA, and exact integer, IMMA and DP4A results.
+
+The audit follows the path the kernel takes for the given arguments, with the warp's issue cycle advanced by each stall count, and reports, per site:
+
+| Rule | |
+| --- | --- |
+| Fixed latency | A result read sooner than its latency: 4 cycles, 5 for `IMAD.WIDE`, `I2F` and `IDP4A`, 6 for a `MOV` from `c[0x0]` |
+| Predicates | A guard or select reading a predicate sooner than 13 cycles after it is set |
+| Stall and yield | A stall above 11 without the yield form |
+| Scoreboards | A variable-latency result read or overwritten before a wait on its write scoreboard; a wait on a scoreboard the previous instruction set with stall 0 or 1 (#500) |
+| Memory sources | A memory op's source register overwritten before a wait on its read or write scoreboard or a `BAR.SYNC`; `MEM_READ_WINDOW = N` allows it N cycles after the op instead |
+| Registers and branches | A 2- or 4-register operand not aligned to its size; a branch that is not uniform over the lanes reaching it |
+
+Pending results and reads are tracked per lane, so a load under `@P0` and a write of its destination under `@!P0` do not conflict. An IMMA or HMMA result read inside the 24-cycle tensor window is an advisory, as in `sass.py verify`. `sass.py verify` and `dense/audit_sass.py` check every path statically; the emulator checks the paths a launch executes, with the timing rules above.
+
+```sh
+python3 -B -m unittest -v test_sm86_emu
+make -C ../../kernels/sm86/dense test-emu-audit   # the dense prompt kernels, about two minutes
+python3 -B sm86_macros.py ../../kernels/sm86/dense/build/kernels_sm86.o 0 0x100   # decoded listing
+```
+
+`dense/audit_emu.py` runs the dense prompt kernels (the Q4_K and Q6_K IMMA GEMMs with and without stream-K, RMSNorm + quantization, Q/K norm + RoPE + KV store, causal attention, SwiGLU + quantization) on small shapes with their CTAs in launch order and in reverse, and fails if the outputs differ or a kernel has more hazard sites than its `KNOWN` entry. `--strict-mem` drops the 20-cycle memory-source window those kernels rely on; `--int-lat 6` gives every integer-pipe result 6 cycles.
+
 ## SM37: Kepler GK210 (Tesla K80)
 
 `--arch SM37` assembles, disassembles and verifies Kepler GK210 code, the first step towards a Tesla K80 target. Kepler code is a series of 64-byte groups: one scheduling control word, then seven 64-bit instructions. That layout has its own codec, `kepler.py`, with 944 instruction forms. They cover the instruction classes that token-decoding kernels need (`FFMA`, `FMUL`, `FADD`, `MUFU`, global and shared loads and stores, `SHFL`, `BAR`, `ISETP`, `BRA`, `EXIT`, `S2R`, `IMAD`, `ISCADD`) and every instruction CUDA 11.4 `ptxas` emits for the reference kernels in `sm37_reference.ptx` and the emulator's test kernels in `sm37_semantics.ptx`. `hello_sm37.sass` is a smoke kernel, `out[i] = i * 3 + base`, as `ptxas` compiles it; it assembles to the same 128 bytes.

@@ -65,6 +65,9 @@ endif
 # Portable defaults (override on CLI, e.g. make inference FAST_Q8=0)
 FAST_Q8 ?= 1
 AVX1    ?= 0
+AVX_VNNI ?= 1
+TEST_K ?= 160
+REQUIRE_AVX_VNNI ?= 0
 # SSE2=1: x86-64 BASELINE build of Phase 1 (`make inference`) and the bare-metal OS
 # (`make os`): no AVX/AVX2/FMA/F16C/SSSE3 at all, so it runs on any x86-64 CPU (Core 2,
 # Athlon 64/Phenom, ...). Implies FAST_Q8=1 and uses shared/matmul_sse2.asm. Q8_0 and
@@ -124,12 +127,12 @@ $(error TLOG must be 0 or 1)
 endif
 
 # Stamp file tracks FAST_Q8 / AVX1 / SSE2 compile-time toggles so toggling rebuilds cleanly
-FAST_Q8_STAMP := $(BUILD)/.cfg_q8_$(FAST_Q8)_avx1_$(AVX1)_sse2_$(SSE2)
+FAST_Q8_STAMP := $(BUILD)/.cfg_q8_$(FAST_Q8)_avx1_$(AVX1)_sse2_$(SSE2)_avxvnni_$(AVX_VNNI)
 CHAT_SESSIONS_STAMP := $(BUILD)/.chat_sessions_$(CHAT_SESSIONS)
 
 # --- Shared x86-64 NASM modules ---
 SHARED_DIR := shared
-AFLAGS     := -f elf64 -DFAST_Q8=$(FAST_Q8) -DAVX1=$(AVX1) -DSSE2=$(SSE2) -I$(SHARED_DIR)/
+AFLAGS     := -f elf64 -DFAST_Q8=$(FAST_Q8) -DAVX1=$(AVX1) -DAVX_VNNI=$(AVX_VNNI) -DSSE2=$(SSE2) -I$(SHARED_DIR)/
 
 # --- Phase 1: Qwen3-0.6B Linux Inference Engine (12 KB static ELF) ---
 ifeq ($(FAST_Q8):$(AVX1):$(SSE2),1:0:0)
@@ -178,6 +181,7 @@ TEST_Q8R_OBJS := \
 
 # --- Phase 2: Bare-Metal Bootable LLM OS (22 KB Multiboot 1 kernel) ---
 P2_DIR     := 02-baremetal-os
+UEFI_TP_SELFTEST ?= 0
 ifeq ($(TLOG),1)
 OS_SUFFIX := $(OS_SUFFIX)-tlog
 endif
@@ -191,11 +195,17 @@ ifeq ($(KVM_IDLE),1)
 IDLE_SUFFIX := -idle
 OS_SUFFIX := $(OS_SUFFIX)$(IDLE_SUFFIX)
 endif
+ifeq ($(UEFI_TP_SELFTEST),1)
+OS_SUFFIX := $(OS_SUFFIX)-tp-run-selftest
+endif
 OS_BUILD   := $(BUILD)/os$(OS_SUFFIX)
 OS_ELF64   := $(OS_BUILD)/asm-llm-os.elf64
 OS_ELF     := $(BUILD)/asm-llm-os$(OS_SUFFIX).elf
 OS_ISO     := $(BUILD)/asm-llm-os$(OS_SUFFIX).iso
-OS_AFLAGS  := -f elf64 -DBARE_METAL -DFAST_Q8=$(FAST_Q8) -DAVX1=$(AVX1) -DSSE2=$(SSE2) -DMAX_CHAT_SESSIONS=$(CHAT_SESSIONS) -DTLOG=$(TLOG) -DNET=$(NET) -I$(SHARED_DIR)/ -I$(P2_DIR)/
+OS_AFLAGS  := -f elf64 -DBARE_METAL -DFAST_Q8=$(FAST_Q8) -DAVX1=$(AVX1) -DAVX_VNNI=$(AVX_VNNI) -DSSE2=$(SSE2) -DMAX_CHAT_SESSIONS=$(CHAT_SESSIONS) -DTLOG=$(TLOG) -DNET=$(NET) -I$(SHARED_DIR)/ -I$(P2_DIR)/
+ifeq ($(UEFI_TP_SELFTEST),1)
+OS_AFLAGS += -DTP_RUN_SELFTEST=1
+endif
 ifeq ($(MODEL_ARCH),qwen35)
 OS_AFLAGS  += -DQWEN35=1
 endif
@@ -222,8 +232,10 @@ OS_OBJS := \
 	$(OS_BUILD)/ctxshift.o \
 	$(OS_BUILD)/usb2ps2.o \
 	$(OS_BUILD)/xhci.o \
-	$(OS_BUILD)/xhci_drivers_hid.o \
 	$(OS_BUILD)/pci.o
+ifeq ($(UEFI_TP_SELFTEST),1)
+OS_OBJS += $(OS_BUILD)/tp_run_selftest.o
+endif
 ifeq ($(TLOG),1)
 OS_OBJS += $(OS_BUILD)/tlog.o $(OS_BUILD)/tlogcmd.o
 ifeq ($(NET),1)
@@ -231,11 +243,14 @@ OS_OBJS += $(OS_BUILD)/tlognet.o $(OS_BUILD)/tokxfer.o   # /tlog send, load, hos
 endif
 endif
 
-# NET=1 adds the network drivers (shared/net/) and /net (02-baremetal-os/net/)
+# NET=1 adds the network drivers (shared/net/) and /net (02-baremetal-os/net/). The xhci class
+# driver table then also lists the USB Ethernet driver; without it the table is keyboard / mouse only.
 NET_CORE    := nic nicutil netstack dhcp
-NET_DRIVERS := virtio_net i219
+NET_DRIVERS := e1000 r8169 rtl8139 virtio_net i219 usb_ecm
 ifeq ($(NET),1)
-OS_OBJS += $(OS_BUILD)/netcmd.o $(foreach m,$(NET_CORE) $(NET_DRIVERS),$(OS_BUILD)/$(m).o)
+OS_OBJS += $(OS_BUILD)/netcmd.o $(foreach m,$(NET_CORE) $(NET_DRIVERS),$(OS_BUILD)/$(m).o) $(OS_BUILD)/xhci_drivers_net.o
+else
+OS_OBJS += $(OS_BUILD)/xhci_drivers_hid.o
 endif
 
 # --- Phase 3: Pure x86-64 Mini-GPT Training & Inference Engine (32 KB ELF) ---
@@ -253,7 +268,7 @@ TRAIN_OBJS := \
 	$(TRAIN_BUILD)/tui.o \
 	$(TRAIN_BUILD)/main.o
 
-.PHONY: fuzz-net fuzz-net-run all inference test-math test-q4 test-q8r check os os-qwen35 os-check os-iso os-iso-dual os-run isa-check train train-check check-all export-check qwen3-8b-check pretok-check long-prompt-check bpe-check nettest clean
+.PHONY: fuzz-net fuzz-net-run all inference test-math test-avx-vnni test-q4 test-q8r check os os-qwen35 os-check os-iso os-iso-dual os-run isa-check train train-check check-all export-check qwen3-8b-check pretok-check long-prompt-check bpe-check nettest clean
 
 all: inference $(TEST) os train
 
@@ -261,6 +276,35 @@ all: inference $(TEST) os train
 inference: $(TARGET)
 
 test-math: $(TEST)
+
+# Differentially compare runtime-dispatched 256-bit AVX-VNNI with the AVX2 fallback.
+test-avx-vnni:
+	$(MAKE) --no-print-directory BUILD=$(BUILD)/avx2-k256 AVX_VNNI=0 TEST_K=256 REQUIRE_AVX_VNNI=0 test-math
+	$(MAKE) --no-print-directory BUILD=$(BUILD)/vnni-k256 AVX_VNNI=1 TEST_K=256 REQUIRE_AVX_VNNI=1 test-math
+	python3 scripts/test_math.py $(BUILD)/vnni-k256/test_math $(BUILD)/avx2-k256/test_math 256
+	$(MAKE) --no-print-directory BUILD=$(BUILD)/avx2-k288 AVX_VNNI=0 TEST_K=288 REQUIRE_AVX_VNNI=0 test-math
+	$(MAKE) --no-print-directory BUILD=$(BUILD)/vnni-k288 AVX_VNNI=1 TEST_K=288 REQUIRE_AVX_VNNI=1 test-math
+	python3 scripts/test_math.py $(BUILD)/vnni-k288/test_math $(BUILD)/avx2-k288/test_math 288
+	$(MAKE) --no-print-directory BUILD=$(BUILD)/avx2-k320 AVX_VNNI=0 TEST_K=320 REQUIRE_AVX_VNNI=0 test-math
+	$(MAKE) --no-print-directory BUILD=$(BUILD)/vnni-k320 AVX_VNNI=1 TEST_K=320 REQUIRE_AVX_VNNI=1 test-math
+	python3 scripts/test_math.py $(BUILD)/vnni-k320/test_math $(BUILD)/avx2-k320/test_math 320
+	$(MAKE) --no-print-directory BUILD=$(BUILD)/avx2-k352 AVX_VNNI=0 TEST_K=352 REQUIRE_AVX_VNNI=0 test-math
+	$(MAKE) --no-print-directory BUILD=$(BUILD)/vnni-k352 AVX_VNNI=1 TEST_K=352 REQUIRE_AVX_VNNI=1 test-math
+	python3 scripts/test_math.py $(BUILD)/vnni-k352/test_math $(BUILD)/avx2-k352/test_math 352
+
+# Exercise callback coverage, per-thread IDs, pool reuse and empty ranges.
+.PHONY: test-tp-run
+test-tp-run: $(BUILD)/test_tp_run
+	$(BUILD)/test_tp_run
+
+$(BUILD)/threads_tp_run_test.o: $(SHARED_DIR)/threads.asm $(SHARED_DIR)/constants.inc $(SHARED_DIR)/isa.inc $(SHARED_DIR)/sse2_compat.inc $(FAST_Q8_STAMP) | $(BUILD)
+	$(NASM) $(AFLAGS) $< -o $@
+
+$(BUILD)/test_tp_run.o: scripts/test_tp_run.asm $(SHARED_DIR)/constants.inc | $(BUILD)
+	$(NASM) -f elf64 -I$(SHARED_DIR)/ $< -o $@
+
+$(BUILD)/test_tp_run: $(BUILD)/threads_tp_run_test.o $(BUILD)/test_tp_run.o
+	$(LD) $(LDFLAGS) $^ -o $@
 
 $(BUILD):
 	mkdir -p $(BUILD)
@@ -284,7 +328,7 @@ $(BUILD)/main.o: $(P1_DIR)/main.asm $(SHARED_DIR)/constants.inc $(SHARED_DIR)/is
 $(BUILD)/pretok.o: $(SHARED_DIR)/unicode.inc
 
 $(BUILD)/test_math.o: $(P1_DIR)/test_math.asm $(SHARED_DIR)/constants.inc $(FAST_Q8_STAMP) | $(BUILD) test-math-sse2-guard
-	$(NASM) $(AFLAGS) $< -o $@
+	$(NASM) $(AFLAGS) -DTEST_K=$(TEST_K) -DREQUIRE_AVX_VNNI=$(REQUIRE_AVX_VNNI) $< -o $@
 
 # test_math.asm drives the kernels through ymm registers (fast_expf_avx2 etc.)
 .PHONY: test-math-sse2-guard
@@ -379,11 +423,14 @@ $(foreach m,$(NET_CORE),$(OS_BUILD)/$(m).o): $(OS_BUILD)/%.o: $(SHARED_DIR)/net/
 $(OS_BUILD)/pci.o: $(SHARED_DIR)/pci/pci.asm | $(OS_BUILD)
 	$(NASM) $(OS_AFLAGS) $< -o $@
 
-$(foreach m,$(NET_DRIVERS),$(OS_BUILD)/$(m).o): $(OS_BUILD)/%.o: $(SHARED_DIR)/net/drivers/%.asm | $(OS_BUILD)
-	$(NASM) $(OS_AFLAGS) $< -o $@
+$(foreach m,$(NET_DRIVERS) xhci_drivers_net,$(OS_BUILD)/$(m).o): $(OS_BUILD)/%.o: $(SHARED_DIR)/net/drivers/%.asm $(SHARED_DIR)/usb/xhci.inc | $(OS_BUILD)
+	$(NASM) $(OS_AFLAGS) -I$(SHARED_DIR)/usb/ $< -o $@
 
 $(foreach m,usb2ps2 xhci xhci_drivers_hid,$(OS_BUILD)/$(m).o): $(OS_BUILD)/%.o: $(SHARED_DIR)/usb/%.asm $(SHARED_DIR)/usb/xhci.inc | $(OS_BUILD)
 	$(NASM) $(OS_AFLAGS) -I$(SHARED_DIR)/usb/ $< -o $@
+
+$(OS_BUILD)/tp_run_selftest.o: $(P2_DIR)/tp_run_selftest.asm | $(OS_BUILD)
+	$(NASM) $(OS_AFLAGS) $< -o $@
 
 $(OS_BUILD)/transformer.o: $(SHARED_DIR)/transformer.asm $(SHARED_DIR)/constants.inc $(SHARED_DIR)/isa.inc $(SHARED_DIR)/sse2_compat.inc $(FAST_Q8_STAMP) | $(OS_BUILD)
 	$(NASM) $(OS_AFLAGS) $< -o $@
@@ -439,6 +486,42 @@ os-run: $(OS_ELF)
 	qemu-system-x86_64 $(QEMU_ACCEL) -m $(RAM) -smp $(SMP) \
 		-kernel $(OS_ELF) -initrd "$(MODEL)" \
 		-append '$(CMDLINE)' -nographic
+
+# Bare-metal console regression tests (no generation).
+# KVM by default; CONSOLE_ACCEL=tcg works without /dev/kvm.
+CONSOLE_ACCEL ?= kvm
+CONSOLE_LOG_DIR ?= $(BUILD)/console-logs
+
+.PHONY: keyboard-check completion-check console-check
+
+keyboard-check: $(OS_ELF)
+	@test "$(MODEL_ARCH)" = qwen3
+	mkdir -p "$(CONSOLE_LOG_DIR)"
+	python3 scripts/verify_keyboard.py --accel $(CONSOLE_ACCEL) \
+	    --kernel "$(OS_ELF)" --model "$(MODEL)" \
+	    --log "$(CONSOLE_LOG_DIR)/keyboard.raw"
+
+completion-check: $(OS_ELF)
+	@test "$(MODEL_ARCH)" = qwen3
+	mkdir -p "$(CONSOLE_LOG_DIR)"
+	python3 scripts/verify_completion.py --accel $(CONSOLE_ACCEL) \
+	    --kernel "$(OS_ELF)" --model "$(MODEL)" \
+	    --sessions $(CHAT_SESSIONS) \
+	    $(if $(filter 1,$(NET)),--net) \
+	    $(if $(filter 1,$(TLOG)),--tlog) \
+	    --input serial --vga-colors \
+	    --log "$(CONSOLE_LOG_DIR)/completion-serial.raw"
+	python3 scripts/verify_completion.py --accel $(CONSOLE_ACCEL) \
+	    --kernel "$(OS_ELF)" --model "$(MODEL)" \
+	    --sessions $(CHAT_SESSIONS) \
+	    $(if $(filter 1,$(NET)),--net) \
+	    $(if $(filter 1,$(TLOG)),--tlog) \
+	    --input ps2 --vga-colors \
+	    --log "$(CONSOLE_LOG_DIR)/completion-ps2.raw"
+
+console-check:
+	$(MAKE) keyboard-check
+	$(MAKE) completion-check
 
 # --- Phase 3 Targets ---
 $(TRAIN_BUILD):

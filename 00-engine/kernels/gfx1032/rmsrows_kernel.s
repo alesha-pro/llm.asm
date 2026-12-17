@@ -234,6 +234,22 @@
   global_store_dword v8, v26, s[4:5] offset:1024
   v_fmac_f32 v27, v9, v43
   global_store_dword v8, v27, s[4:5] offset:1536
+  global_load_dword v28, v1, s[6:7] offset:0
+  global_load_dword v29, v1, s[6:7] offset:512
+  global_load_dword v30, v1, s[6:7] offset:1024
+  global_load_dword v31, v1, s[6:7] offset:1536
+  global_load_dword v32, v6, s[6:7] offset:0
+  global_load_dword v33, v6, s[6:7] offset:512
+  global_load_dword v34, v6, s[6:7] offset:1024
+  global_load_dword v35, v6, s[6:7] offset:1536
+  global_load_dword v36, v7, s[6:7] offset:0
+  global_load_dword v37, v7, s[6:7] offset:512
+  global_load_dword v38, v7, s[6:7] offset:1024
+  global_load_dword v39, v7, s[6:7] offset:1536
+  global_load_dword v40, v8, s[6:7] offset:0
+  global_load_dword v41, v8, s[6:7] offset:512
+  global_load_dword v42, v8, s[6:7] offset:1024
+  global_load_dword v43, v8, s[6:7] offset:1536
   v_fmac_f32 v2, v12, v12
   v_fmac_f32 v2, v13, v13
   v_fmac_f32 v2, v14, v14
@@ -255,22 +271,6 @@
   v_add_nc_u32 v6, 0x800, v1
   v_add_nc_u32 v7, 0x1000, v1
   v_add_nc_u32 v8, 0x1800, v1
-  global_load_dword v28, v1, s[6:7] offset:0
-  global_load_dword v29, v1, s[6:7] offset:512
-  global_load_dword v30, v1, s[6:7] offset:1024
-  global_load_dword v31, v1, s[6:7] offset:1536
-  global_load_dword v32, v6, s[6:7] offset:0
-  global_load_dword v33, v6, s[6:7] offset:512
-  global_load_dword v34, v6, s[6:7] offset:1024
-  global_load_dword v35, v6, s[6:7] offset:1536
-  global_load_dword v36, v7, s[6:7] offset:0
-  global_load_dword v37, v7, s[6:7] offset:512
-  global_load_dword v38, v7, s[6:7] offset:1024
-  global_load_dword v39, v7, s[6:7] offset:1536
-  global_load_dword v40, v8, s[6:7] offset:0
-  global_load_dword v41, v8, s[6:7] offset:512
-  global_load_dword v42, v8, s[6:7] offset:1024
-  global_load_dword v43, v8, s[6:7] offset:1536
   s_waitcnt vmcnt(0)
   v_mul_f32 v12, v12, v5
   v_mul_f32 v12, v12, v28

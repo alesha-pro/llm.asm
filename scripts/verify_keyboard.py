@@ -2,6 +2,7 @@
 """Verify bare-metal keyboard layouts and UTF-8 input through QEMU QMP."""
 
 import argparse
+import os
 import json
 import socket
 import subprocess
@@ -63,12 +64,24 @@ class QMP:
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--accel", choices=["kvm", "tcg"],
+                    default="kvm",
+                    help="QEMU accelerator (default: kvm)")
     ap.add_argument("--kernel", default="build/asm-llm-os.elf")
     ap.add_argument("--model", default="models/qwen3-0.6b-q8_0.asmbin")
     ap.add_argument("--smp", type=int, default=4)
     ap.add_argument("--timeout", type=int, default=30)
     ap.add_argument("--log", default="runs/keyboard-serial.log")
     args = ap.parse_args()
+    if args.accel == "kvm" and not os.access(
+        "/dev/kvm", os.R_OK | os.W_OK
+    ):
+        ap.error("--accel kvm but /dev/kvm is not accessible")
+
+    if args.accel == "kvm":
+        accel = ["-enable-kvm", "-cpu", "host"]
+    else:
+        accel = ["-accel", "tcg,thread=multi", "-cpu", "max"]
 
     for path in (args.kernel, args.model):
         if not Path(path).is_file():
@@ -84,7 +97,7 @@ def main():
 
         cmd = [
             "qemu-system-x86_64",
-            "-enable-kvm", "-cpu", "host",
+            *accel,
             "-m", "2G", "-smp", str(args.smp),
             "-kernel", args.kernel,
             "-initrd", args.model,

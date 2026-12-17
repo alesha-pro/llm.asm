@@ -38,6 +38,7 @@ global kfd_eputu
 %ifdef QWEN4
 global kfd_eputhex
 global kfd_csig, kfd_enqueue_barrier
+global kfd_free_bo, kfd_last_handle
 %endif
 global kfd_puthex
 global kfd_now_ns
@@ -60,7 +61,8 @@ key_memsize:    db "size_in_bytes", 0
 section .bss
 %ifdef QWEN4
 alignb 8
-kfd_csig:   resq 1                  ; completion signal for KQ_CSIG dispatches
+kfd_csig:        resq 1                  ; completion signal for KQ_CSIG dispatches
+kfd_last_handle: resq 1                  ; handle from the most recent kfd_alloc
 %endif
 alignb 64
 g_kfd:          resb KFD_STATE_SIZE
@@ -683,6 +685,13 @@ kfd_alloc:
     mov     eax, KFD_ALLOC_USERPTR | KFD_ALLOC_WRITABLE | KFD_ALLOC_NO_SUBSTITUTE | KFD_ALLOC_COHERENT | KFD_ALLOC_UNCACHED
     jmp     .flags_mem
 .not_userptr:
+%ifdef QWEN4
+    test    r13d, KA_PUBLIC
+    jz      .not_public
+    or      eax, KFD_ALLOC_PUBLIC
+    jmp     .flags_mem
+.not_public:
+%endif
     test    r13d, KA_HOST
     jz      .flags_mem
     mov     eax, KFD_ALLOC_GTT | KFD_ALLOC_WRITABLE | KFD_ALLOC_NO_SUBSTITUTE | KFD_ALLOC_COHERENT | KFD_ALLOC_UNCACHED
@@ -697,10 +706,17 @@ kfd_alloc:
     test    rax, rax
     js      .out
     mov     r14, [args + AM_HANDLE]
+%ifdef QWEN4
+    mov     [kfd_last_handle], r14
+%endif
 
     test    r13d, KA_USERPTR
     jnz     .map_gpu
+%ifdef QWEN4
+    test    r13d, KA_HOST | KA_PUBLIC
+%else
     test    r13d, KA_HOST
+%endif
     jz      .map_gpu
     ; CPU view: map the BO over our reserved window through the render node
     mov     eax, SYS_mmap
@@ -712,7 +728,11 @@ kfd_alloc:
     mov     r9, [args + AM_MMAP_OFF]
     syscall
     cmp     rax, -4096
+%ifdef QWEN4
+    ja      .mmap_fail
+%else
     ja      .errno
+%endif
 
 .map_gpu:
     lea     rdx, [args]
@@ -724,7 +744,11 @@ kfd_alloc:
     mov     esi, AMDKFD_IOC_MAP_MEMORY_TO_GPU
     call    kfd_ioctl
     test    rax, rax
+%ifdef QWEN4
+    js      .map_fail
+%else
     js      .out
+%endif
     mov     rax, rbx
 %ifdef KFD_TRACE
     push    rax
@@ -742,6 +766,29 @@ kfd_alloc:
 .errno:
     mov     [g_kfd + KFD_LAST_ERR], eax
     jmp     .out
+%ifdef QWEN4
+.map_fail:
+    push    rax
+    test    r13d, KA_USERPTR
+    jnz     .free_bo_only
+    test    r13d, KA_HOST | KA_PUBLIC
+    jz      .free_bo_only
+    mov     eax, 11                         ; SYS_munmap
+    mov     rdi, rbx
+    mov     rsi, r12
+    syscall
+    jmp     .free_bo_only
+.mmap_fail:
+    mov     [g_kfd + KFD_LAST_ERR], eax
+    push    rax
+.free_bo_only:
+    lea     rdx, [args]
+    mov     [rdx], r14
+    mov     esi, AMDKFD_IOC_FREE_MEMORY_OF_GPU
+    call    kfd_ioctl
+    pop     rax
+    jmp     .out
+%endif
 .nomem:
     mov     rax, -12
 .out:
@@ -750,6 +797,37 @@ kfd_alloc:
     pop     r12
     pop     rbx
     ret
+
+%ifdef QWEN4
+; kfd_free_bo(rdi = handle, rsi = va, rdx = size) -> rax = 0 | negative
+kfd_free_bo:
+    push    rbx
+    push    r12
+    push    r13
+    mov     rbx, rdi
+    mov     r12, rsi
+    mov     r13, rdx
+    lea     rdx, [args]
+    mov     [rdx + MM_HANDLE], rbx
+    lea     rax, [g_kfd + KFD_GPU_ID]
+    mov     [rdx + MM_DEV_PTR], rax
+    mov     dword [rdx + MM_N_DEV], 1
+    mov     dword [rdx + MM_N_SUCCESS], 0
+    mov     esi, AMDKFD_IOC_UNMAP_MEMORY_FROM_GPU
+    call    kfd_ioctl
+    mov     eax, 11                         ; SYS_munmap
+    mov     rdi, r12
+    mov     rsi, r13
+    syscall
+    lea     rdx, [args]
+    mov     [rdx], rbx
+    mov     esi, AMDKFD_IOC_FREE_MEMORY_OF_GPU
+    call    kfd_ioctl
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+%endif
 
 ; -------------------------------------------------------------- dispatch ---
 ; kfd_dispatch(rdi = kd VA, rsi = kernarg VA, edx = grid_x, ecx = wg_x, r8d = LDS)

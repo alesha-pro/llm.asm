@@ -170,6 +170,22 @@
 .Lmoecomb:
   s_load_dwordx8 s[24:31], s[8:9], 0x0
   s_load_dword s32, s[8:9], 0x20
+  v_mov_b32 v15, 0
+  s_cmp_eq_u64 s[16:17], 0
+  s_cbranch_scc1 .Lmc_load8
+  s_add_u32 s34, s16, 0x2000
+  s_addc_u32 s35, s17, 0
+  v_mov_b32 v16, 0
+  global_load_dword v15, v16, s[34:35] glc
+  s_waitcnt vmcnt(0)
+  v_readfirstlane_b32 s33, v15
+  s_cmp_eq_u32 s33, 0
+  s_cbranch_scc1 .Lmc_zero_d
+  global_load_dword v15, v2, s[16:17] glc
+  s_branch .Lmc_load8
+.Lmc_zero_d:
+  v_mov_b32 v15, 0
+.Lmc_load8:
   global_load_dword v3, v2, s[6:7]
   v_mov_b32 v6, v2
   global_load_dword v7, v6, s[4:5]
@@ -187,11 +203,6 @@
   global_load_dword v13, v6, s[4:5]
   v_add_nc_u32 v6, s22, v6
   global_load_dword v14, v6, s[4:5]
-  v_mov_b32 v15, 0
-  s_cmp_eq_u64 s[16:17], 0
-  s_cbranch_scc1 .Lmcgo
-  global_load_dword v15, v2, s[16:17]
-.Lmcgo:
   s_waitcnt vmcnt(0) lgkmcnt(0)
   v_mul_f32 v5, s32, v3
   v_fmac_f32 v5, s24, v7

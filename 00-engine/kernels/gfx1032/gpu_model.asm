@@ -641,6 +641,14 @@ gpu_model_init:
     mov     ecx, -32
     js      .fail_ecx
     mov     [m_P], rax
+    lea     rdi, [rk_start]                 ; run the kernels from VRAM
+    mov     esi, rk_end - rk_start
+    mov     edx, KA_EXEC
+    call    to_vram
+    mov     ecx, -30
+    test    rax, rax
+    js      .fail_ecx
+    mov     [m_code], rax
     mov     edi, MAX_PKTS * KA_SLOT
     mov     esi, KA_HOST
     call    valloc
@@ -1087,6 +1095,10 @@ gpu_model_init:
     mov     dword [rax + 36], 256
     mov     rax, [m_npk]
     mov     [g_gmod + GMOD_NUM_PKTS], eax
+    call    kargs_to_vram
+    mov     ecx, -33
+    test    rax, rax
+    js      .fail_ecx
 
     ; ---- report
     lea     rdi, [msg_rdna2]

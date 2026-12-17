@@ -111,6 +111,9 @@ extern highmem_test
 extern sys_mmap_anon
 extern highmem_alloc_test
 extern smp_init
+%ifdef TP_RUN_SELFTEST
+extern tp_run_selftest
+%endif
 extern tp_shutdown
 extern model_init
 %ifdef REPORT_MODEL_ERROR
@@ -378,6 +381,23 @@ kernel_main:
     mov     rdi, [rel opt_req_threads]
     call    smp_init
     mov     [rel g_active_cores], rax
+%ifdef TP_RUN_SELFTEST
+    ; Test-only UEFI runtime path: stop before model initialization.
+    call    tp_run_selftest
+    test    rax, rax
+    jnz     .tp_run_selftest_failed
+    mov     eax, 0x10                    ; isa-debug-exit: success (QEMU exit 33)
+    jmp     .tp_run_selftest_exit
+.tp_run_selftest_failed:
+    mov     eax, 0x11                    ; isa-debug-exit: failure (QEMU exit 35)
+.tp_run_selftest_exit:
+    mov     dx, 0xF4
+    out     dx, eax
+.tp_run_selftest_halt:
+    cli
+    hlt
+    jmp     .tp_run_selftest_halt
+%endif
     call    cpu_pm_init                 ; probe turbo/HWP/APERF
     call    cpu_pm_enable               ; default: performance policy. /turbo off still works.
 

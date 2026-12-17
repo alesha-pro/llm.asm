@@ -19,6 +19,7 @@
 %define HTTP_SSE_BUF_CAP    2048
 %define HTTP_STOP_MAX       4           ; "stop" sequences per request (OpenAI's limit)
 %define HTTP_STOP_CAP       64          ; each up to 63 bytes
+%define HTTP_TR_PRE_LEN     16          ; strlen("<tool_response>\n")
 
 ; Request struct passed to bm_http_generate(rdi=req, rsi=out_stats):
 %define HREQ_MSGS_PTR       0
@@ -26,12 +27,18 @@
 %define HREQ_MAX_TOKENS     16
 %define HREQ_STREAM_CB      24
 %define HREQ_CB_CTX         32
+; Sampling for this request only; fields the caller left out keep the console's setting.
+%define HREQ_TEMP_MILLI     40          ; dd temperature * 1000, -1 = not given
+%define HREQ_TOP_P_MILLI    44          ; dd top_p * 1000, -1 = not given
+%define HREQ_TOP_K          48          ; dd top_k, 0 = not given
+%define HREQ_SEED_SET       52          ; dd 1 = HREQ_SEED given
+%define HREQ_SEED           56          ; dq seed
 
 ; Output stats struct filled by bm_http_generate:
 %define HSTAT_PROMPT_TOKS   0
 %define HSTAT_COMP_TOKS     8
 %define HSTAT_TPS10         16
-%define HSTAT_FINISH        24          ; 0="stop", 1="length", 2="abort"
+%define HSTAT_FINISH        24          ; 0="stop", 1="length", 2="abort", 4="tool_calls"
 
 ; ----------------------------------------------------------------------------
 ; http_register_engine(rdi = bm_http_generate_fn_ptr)
@@ -182,8 +189,25 @@ json_escape_append:
     je .esc_t
     cmp al,32
     jb .esc_u
+    cmp al,0xc0                         ; UTF-8 lead byte: check whole codepoint fits
+    jb .raw_one
+    mov ebx,2
+    cmp al,0xe0
+    jb .utf8_chk
+    mov ebx,3
+    cmp al,0xf0
+    jb .utf8_chk
+    mov ebx,4
+.utf8_chk:
+    lea rdx,[rdi+rbx]
+    cmp rdx,r14
+    ja .trunc
+    mov [rdi],al
+    inc rdi
+    jmp .lp
+.raw_one:
     cmp rdi,r14
-    jae .done
+    jae .trunc
     mov [rdi],al
     inc rdi
     jmp .lp
@@ -204,7 +228,7 @@ json_escape_append:
 .two:
     lea rax,[rdi+2]
     cmp rax,r14
-    ja .done
+    ja .trunc
     mov byte [rdi],'\'
     mov [rdi+1],bl
     add rdi,2
@@ -212,7 +236,7 @@ json_escape_append:
 .esc_u:
     lea rbx,[rdi+6]
     cmp rbx,r14
-    ja .done
+    ja .trunc
     mov dword [rdi],'\u00'              ; little-endian: '\','u','0','0'
     mov edx,eax
     shr edx,4
@@ -233,6 +257,14 @@ json_escape_append:
     add rdi,6
     jmp .lp
 .done:
+    xor eax,eax
+    pop rdx
+    pop rsi
+    pop rcx
+    pop rbx
+    ret
+.trunc:
+    mov eax,1
     pop rdx
     pop rsi
     pop rcx
@@ -655,6 +687,7 @@ json_parse_string:
     mov r12,rdi                         ; dst (0 = skip mode)
     xor r13d,r13d                       ; written_len
     mov rbx,rdx                         ; dst_cap
+    mov byte [http_json_trunc],0
 
 .lp:
     cmp rsi,r15
@@ -800,10 +833,13 @@ json_parse_string:
     test r12,r12
     jz .put_ret
     cmp r13,rbx
-    jae .put_ret
+    jae .put_trunc
     mov [r12+r13],dl
     inc r13
 .put_ret:
+    ret
+.put_trunc:
+    mov byte [http_json_trunc],1
     ret
 
 .ok:
@@ -907,6 +943,80 @@ json_skip_value:
     xor eax,eax
     ret
 
+; json_parse_milli(rsi=ptr, r15=end) -> eax = value * 1000 (fraction truncated to three
+; places), r9d = 1 if any non-zero fractional digit was truncated beyond three places,
+; rsi = after the number. eax = -1 for anything but a plain non-negative decimal
+; (no sign, no exponent). The whole part saturates at 1,000,000.
+json_parse_milli:
+    call json_skip_ws
+    xor eax,eax
+    xor ecx,ecx                         ; digits seen
+    xor r9d,r9d                         ; non-zero digit beyond thousandths
+.whole:
+    cmp rsi,r15
+    jae .scaled
+    movzx edx,byte [rsi]
+    sub edx,'0'
+    cmp edx,9
+    ja .scaled
+    inc ecx
+    inc rsi
+    cmp eax,100000                      ; saturate before *10 so *1000 never wraps 32 bits
+    jae .whole_sat
+    imul eax,eax,10
+    add eax,edx
+    jmp .whole
+.whole_sat:
+    mov eax,1000000
+    jmp .whole
+.scaled:
+    imul eax,eax,1000
+    cmp rsi,r15
+    jae .end
+    cmp byte [rsi],'.'
+    jne .end
+    inc rsi
+    mov r8d,100
+.frac:
+    cmp rsi,r15
+    jae .end
+    movzx edx,byte [rsi]
+    sub edx,'0'
+    cmp edx,9
+    ja .end
+    inc ecx
+    inc rsi
+    test r8d,r8d
+    jnz .frac_add
+    test edx,edx
+    jz .frac
+    mov r9d,1                           ; non-zero digit past 3 decimal places
+    jmp .frac
+.frac_add:
+    imul edx,r8d
+    add eax,edx
+    push rax
+    mov eax,r8d
+    xor edx,edx
+    mov r8d,10
+    div r8d
+    mov r8d,eax
+    pop rax
+    jmp .frac
+.end:
+    test ecx,ecx
+    jz .bad
+    cmp rsi,r15
+    jae .ret
+    mov dl,[rsi]
+    or dl,32
+    cmp dl,'e'
+    jne .ret
+.bad:
+    mov eax,-1
+.ret:
+    ret
+
 ; json_parse_int(rsi=ptr, r15=end) -> rax=val, rsi=after_digits
 json_parse_int:
     call json_skip_ws
@@ -931,12 +1041,580 @@ json_parse_int:
     ret
 
 ; ----------------------------------------------------------------------------
+; json_obj_key(rsi=inside an object, r15=end) -> eax = 1: the next key is in
+; http_json_key, r12 = its length, rsi at its value; 0: the object ended ('}' consumed);
+; -1: syntax error.
+; ----------------------------------------------------------------------------
+json_obj_key:
+.lp:
+    call json_skip_ws
+    cmp rsi,r15
+    jae .err
+    cmp byte [rsi],'}'
+    je .end
+    cmp byte [rsi],','
+    jne .key
+    inc rsi
+    jmp .lp
+.key:
+    cmp byte [rsi],'"'
+    jne .err
+    lea rdi,[http_json_key]
+    mov edx,60
+    call json_parse_string
+    cmp rax,-1
+    je .err
+    mov r12,rax
+    call json_skip_ws
+    cmp rsi,r15
+    jae .err
+    cmp byte [rsi],':'
+    jne .err
+    inc rsi
+    call json_skip_ws
+    cmp rsi,r15
+    jae .err
+    mov eax,1
+    ret
+.end:
+    inc rsi
+    xor eax,eax
+    ret
+.err:
+    mov eax,-1
+    ret
+
+%macro JSON_KEY_EQ 1                    ; ZF = 0 when the key json_obj_key read is %1
+    push rsi
+    lea rdi,[http_json_key]
+    mov esi,r12d
+    lea rdx,[%1]
+    call http_slice_eq
+    pop rsi
+    test eax,eax
+%endmacro
+
+; http_buf_puts_raw(rdi=dst, rsi=zstr) -> rdi after the copy. The caller has checked room.
+http_buf_puts_raw:
+.lp:
+    lodsb
+    test al,al
+    jz .done
+    stosb
+    jmp .lp
+.done:
+    ret
+
+; http_text_put(rdi=dst in http_msg_text_buf, rsi=src, rcx=len) -> rdi after, CF = no room
+http_text_put:
+    lea rax,[rdi+rcx]
+    lea rdx,[http_msg_text_buf + HTTP_MSG_TEXT_CAP - 1]
+    cmp rdx,rax
+    jb .ret
+    rep movsb
+    clc
+.ret:
+    ret
+; http_text_putz(rdi=dst, rsi=zstr) -> same, for a string
+http_text_putz:
+    push rsi
+    xor ecx,ecx
+.len:
+    cmp byte [rsi+rcx],0
+    je .go
+    inc ecx
+    jmp .len
+.go:
+    pop rsi
+    jmp http_text_put
+
+; ----------------------------------------------------------------------------
+; http_parse_tool_calls(rsi=at '[', r15=end, rdx=message text so far) -> rsi after the
+; array; eax = 1 ok, 0 no room, -1 syntax error.
+; An assistant message's "tool_calls": each call is appended at http_msg_text_cur as
+;   <tool_call>\n{"name": "<name>", "arguments": <arguments>}\n</tool_call>
+; which is what the model produced when it made the call. The name and the arguments
+; (a JSON string, or an object as some clients send it) are staged in http_gen_buf,
+; which is not in use while a request is parsed.
+; ----------------------------------------------------------------------------
+%define HTTP_TC_NAME_CAP 128
+http_parse_tool_calls:
+    push rbx
+    push rbp
+    push r12
+    push r13
+    push r14
+    mov rbp,rdx                         ; nonzero: something precedes the next call
+    inc rsi
+.arr:
+    call json_skip_ws
+    cmp rsi,r15
+    jae .bad
+    cmp byte [rsi],']'
+    je .arr_end
+    cmp byte [rsi],','
+    jne .elem
+    inc rsi
+    jmp .arr
+.elem:
+    cmp byte [rsi],'{'
+    jne .bad
+    inc rsi
+    xor r13d,r13d                       ; name length
+    xor r14d,r14d                       ; arguments length
+.call_key:
+    call json_obj_key
+    test eax,eax
+    js .bad
+    jz .call_end
+    JSON_KEY_EQ k_jk_function
+    jz .skip
+    cmp byte [rsi],'{'
+    jne .skip
+    inc rsi
+.fn_key:
+    call json_obj_key
+    test eax,eax
+    js .bad
+    jz .call_key
+    JSON_KEY_EQ k_jk_name
+    jz .fn_args
+    cmp byte [rsi],'"'
+    jne .fn_skip
+    lea rdi,[http_gen_buf]
+    mov edx,HTTP_TC_NAME_CAP
+    call json_parse_string
+    cmp rax,-1
+    je .bad
+    cmp byte [http_json_trunc],0
+    jne .full
+    mov r13,rax
+    jmp .fn_key
+.fn_args:
+    JSON_KEY_EQ k_jk_arguments
+    jz .fn_skip
+    cmp byte [rsi],'"'
+    jne .fn_raw
+    lea rdi,[http_gen_buf+HTTP_TC_NAME_CAP]
+    mov edx,HTTP_GEN_BUF_CAP-HTTP_TC_NAME_CAP
+    call json_parse_string
+    cmp rax,-1
+    je .bad
+    cmp byte [http_json_trunc],0
+    jne .full
+    mov r14,rax
+    jmp .fn_key
+.fn_raw:                                ; arguments given as a JSON value, not a string
+    mov rbx,rsi
+    call json_skip_value
+    mov r14,rsi
+    sub r14,rbx
+    cmp r14,HTTP_GEN_BUF_CAP-HTTP_TC_NAME_CAP
+    ja .full
+    push rsi
+    mov rsi,rbx
+    lea rdi,[http_gen_buf+HTTP_TC_NAME_CAP]
+    mov rcx,r14
+    rep movsb
+    pop rsi
+    jmp .fn_key
+.fn_skip:
+    call json_skip_value
+    jmp .fn_key
+.skip:
+    call json_skip_value
+    jmp .call_key
+.call_end:
+    test r13,r13
+    jz .arr                             ; no function name: nothing to show the model
+    push rsi
+    mov rdi,[http_msg_text_cur]
+    test rbp,rbp
+    jz .first
+    lea rsi,[k_cf_nl_http]
+    call http_text_putz
+    jc .full_pop
+.first:
+    lea rsi,[k_tc_hist_a]
+    call http_text_putz
+    jc .full_pop
+    lea rsi,[http_gen_buf]
+    mov rcx,r13
+    call http_text_put
+    jc .full_pop
+    lea rsi,[k_tc_hist_b]
+    call http_text_putz
+    jc .full_pop
+    lea rsi,[http_gen_buf+HTTP_TC_NAME_CAP]
+    mov rcx,r14
+    test r14,r14
+    jnz .args
+    lea rsi,[k_empty_obj]
+    mov ecx,2
+.args:
+    call http_text_put
+    jc .full_pop
+    lea rsi,[k_tc_hist_c]
+    call http_text_putz
+    jc .full_pop
+    mov [http_msg_text_cur],rdi
+    mov ebp,1
+    pop rsi
+    jmp .arr
+.arr_end:
+    inc rsi
+    mov eax,1
+    jmp .out
+.full_pop:
+    pop rsi
+.full:
+    xor eax,eax
+    jmp .out
+.bad:
+    mov eax,-1
+.out:
+    pop r14
+    pop r13
+    pop r12
+    pop rbp
+    pop rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; http_tools_render() -> eax = 1 ok, 0 no room. r15 = end of the request body.
+; Writes the request's "tools" into the system turn, each definition on a line of its
+; own between <tools> tags, with the instruction for how to call one. The caller's own
+; system message stays in front; without one a system message is added. Sets
+; http_req_tools. Does nothing with tool_choice "none" or an empty list.
+; ----------------------------------------------------------------------------
+http_tools_render:
+    push rbx
+    push r12
+    push r13
+    mov rsi,[http_req_tools_ptr]
+    test rsi,rsi
+    jz .ok
+    cmp byte [http_req_tc_none],0
+    jne .ok
+    ; Empty "tools": [] is a no-op; detect before copying the system message.
+    push rsi
+    inc rsi
+    call json_skip_ws
+    cmp rsi,r15
+    jae .empty_pop
+    cmp byte [rsi],']'
+    je .empty_pop
+    pop rsi
+    mov r12,[http_msg_text_cur]         ; the new system text starts here
+    mov rdi,r12
+    xor r13d,r13d                       ; definitions written
+    cmp qword [http_msgs],0             ; is the first message a system one?
+    jne .pre
+    push rsi
+    mov rsi,[http_msgs+8]
+    mov rcx,[http_msgs+16]
+    call http_text_put
+    jc .full_pop
+    lea rsi,[k_nl2]
+    call http_text_putz
+    jc .full_pop
+    pop rsi
+.pre:
+    push rsi
+    lea rsi,[k_tools_pre]
+    call http_text_putz
+    jc .full_pop
+    pop rsi
+    inc rsi                             ; past '['
+.arr:
+    call json_skip_ws
+    cmp rsi,r15
+    jae .arr_end
+    cmp byte [rsi],']'
+    je .arr_end
+    cmp byte [rsi],','
+    jne .elem
+    inc rsi
+    jmp .arr
+.elem:
+    mov rbx,rsi
+    push rdi
+    call json_skip_value
+    pop rdi
+    mov rcx,rsi
+    sub rcx,rbx
+    jz .arr_end                         ; no progress: malformed
+    push rsi
+    mov rsi,rbx
+    call http_text_put
+    jc .full_pop
+    lea rsi,[k_cf_nl_http]
+    call http_text_putz
+    jc .full_pop
+    pop rsi
+    inc r13d
+    jmp .arr
+.arr_end:
+    test r13d,r13d
+    jz .ok                              ; "tools": []
+    lea rsi,[k_tools_post]
+    call http_text_putz
+    jc .full
+    mov [http_msg_text_cur],rdi
+    sub rdi,r12
+    cmp qword [http_msgs],0
+    je .set
+    ; no system message: make room for one in front
+    mov rcx,[http_req_msg_count]
+    cmp rcx,HTTP_MAX_MSGS
+    jae .full
+    inc qword [http_req_msg_count]
+    imul rcx,rcx,HTTP_MSG_ENTRY_SZ
+    push rdi
+    lea rsi,[http_msgs]
+    lea rsi,[rsi+rcx-1]
+    lea rdi,[rsi+HTTP_MSG_ENTRY_SZ]
+    std
+    rep movsb
+    cld
+    pop rdi
+    mov qword [http_msgs],0
+.set:
+    mov [http_msgs+8],r12
+    mov [http_msgs+16],rdi
+    mov byte [http_req_tools],1
+.ok:
+    mov eax,1
+    jmp .out
+.empty_pop:
+    pop rsi
+    jmp .ok
+.full_pop:
+    pop rsi
+.full:
+    xor eax,eax
+.out:
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; http_tc_extract() -> eax = 1 when the model's call at http_tc_ptr / http_tc_len is
+; {"name": "<string>", "arguments": <value>}: the name goes to http_tc_name and the
+; arguments' span to http_tc_args_ptr / _len ("{}" when left out). 0 = not usable.
+; ----------------------------------------------------------------------------
+http_tc_extract:
+    push r12
+    push r15
+    mov rsi,[http_tc_ptr]
+    test rsi,rsi
+    jz .no
+    mov r15,rsi
+    add r15,[http_tc_len]
+    mov dword [http_tc_name_len],0
+    lea rax,[k_empty_obj]
+    mov [http_tc_args_ptr],rax
+    mov qword [http_tc_args_len],2
+    call json_skip_ws
+    cmp rsi,r15
+    jae .no
+    cmp byte [rsi],'{'
+    jne .no
+    inc rsi
+.key:
+    call json_obj_key
+    test eax,eax
+    js .end                             ; cut short: use it if the name is there
+    jz .end
+    JSON_KEY_EQ k_jk_name
+    jz .args
+    cmp byte [rsi],'"'
+    jne .skip
+    lea rdi,[http_tc_name]
+    mov edx,127
+    call json_parse_string
+    cmp rax,-1
+    je .no
+    mov [http_tc_name_len],eax
+    jmp .key
+.args:
+    JSON_KEY_EQ k_jk_arguments
+    jz .skip
+    mov r12,rsi
+    call json_skip_value
+    test eax,eax
+    jz .no                              ; truncated argument value: fall back to text
+    mov rax,rsi
+    sub rax,r12
+    jz .key                             ; empty span: keep default "{}"
+    mov [http_tc_args_ptr],r12
+    mov [http_tc_args_len],rax
+    jmp .key
+.skip:
+    call json_skip_value
+    jmp .key
+.end:
+    cmp dword [http_tc_name_len],0
+    je .no
+    mov eax,1
+    jmp .out
+.no:
+    xor eax,eax
+.out:
+    pop r15
+    pop r12
+    ret
+
+; http_put_tool_call(rdi=dst, r14=limit, edx=1 in a streamed delta) -> rdi
+;   "tool_calls":[{"id":"call_<n>","type":"function","function":{"name":..,"arguments":".."}}]
+http_put_tool_call:
+    push rdx
+    lea rsi,[k_tc_out_a]
+    call http_buf_puts
+    pop rdx
+    test edx,edx
+    jz .id
+    lea rsi,[k_tc_out_idx]
+    call http_buf_puts
+.id:
+    lea rsi,[k_tc_out_b]
+    call http_buf_puts
+    inc qword [http_tc_seq]
+    mov rax,[http_tc_seq]
+    call http_buf_u64
+    lea rsi,[k_tc_out_c]
+    call http_buf_puts
+    lea rsi,[http_tc_name]
+    mov edx,[http_tc_name_len]
+    call json_escape_append
+    lea rsi,[k_tc_out_d]
+    call http_buf_puts
+    mov rsi,[http_tc_args_ptr]
+    mov rdx,[http_tc_args_len]
+    call json_escape_append
+    lea rsi,[k_tc_out_e]
+    jmp http_buf_puts
+
+; http_json_esc_len(rsi=ptr, rdx=len) -> rax = exact JSON-escaped byte count
+http_json_esc_len:
+    xor eax,eax
+    xor ecx,ecx
+.lp:
+    cmp rcx,rdx
+    jae .done
+    movzx r8d,byte [rsi+rcx]
+    inc rcx
+    cmp r8b,'"'
+    je .two
+    cmp r8b,'\'
+    je .two
+    cmp r8b,0x20
+    jae .one
+    cmp r8b,10
+    je .two
+    cmp r8b,13
+    je .two
+    cmp r8b,9
+    je .two
+    add rax,6
+    jmp .lp
+.two:
+    add rax,2
+    jmp .lp
+.one:
+    inc rax
+    jmp .lp
+.done:
+    ret
+
+; http_tc_settle(r12=req): after generation. A finish of 4 (the model called one of the
+; caller's tools) stands only when the call can be read and fits http_resp_buf with its
+; full JSON envelope; otherwise its text is sent as ordinary content (or finish=length
+; if a non-streamed reply already filled the response buffer).
+http_tc_settle:
+    cmp qword [http_gen_stats+HSTAT_FINISH],4
+    jne .ret
+    call http_tc_extract
+    test eax,eax
+    jz .fallback_text
+    push rbx
+    lea rsi,[http_tc_name]
+    mov edx,[http_tc_name_len]
+    call http_json_esc_len
+    mov rbx,rax
+    mov rsi,[http_tc_args_ptr]
+    mov rdx,[http_tc_args_len]
+    call http_json_esc_len
+    add rbx,rax
+    add rbx,384                         ; tool_calls JSON + SSE/completion envelope margin
+    cmp byte [http_req_stream],0
+    jne .chk_fit
+    lea rsi,[http_gen_buf]
+    mov edx,[http_gen_len]
+    call http_json_esc_len
+    add rbx,rax
+.chk_fit:
+    cmp rbx,HTTP_RESP_BUF_CAP
+    pop rbx
+    jbe .ret
+    cmp byte [http_req_stream],0
+    jne .fallback_text                  ; streaming: chunked plain text never overflows
+    mov dword [http_gen_trunc],1        ; non-streaming: keep valid JSON with finish=length
+    mov qword [http_gen_stats+HSTAT_FINISH],1
+    ret
+.fallback_text:
+    mov qword [http_gen_stats+HSTAT_FINISH],0
+    push rbx
+    push r13
+    mov rbx,[http_tc_ptr]
+    test rbx,rbx
+    jz .sent
+    mov r13,[http_tc_len]
+.piece:
+    test r13,r13
+    jz .sent
+    mov esi,128
+    cmp r13,rsi
+    cmovb rsi,r13
+    mov rdi,rbx
+    add rbx,rsi
+    sub r13,rsi
+    mov rdx,[r12+HREQ_CB_CTX]
+    call http_emit_cb
+    test eax,eax
+    jnz .piece
+.sent:
+    pop r13
+    pop rbx
+.ret:
+    ret
+
+; http_fin_str() -> rsi = the finish_reason for http_gen_stats
+http_fin_str:
+    lea rsi,[k_fin_length]
+    cmp qword [http_gen_stats+HSTAT_FINISH],1
+    je .ret
+    lea rsi,[k_fin_tool_calls]
+    cmp qword [http_gen_stats+HSTAT_FINISH],4
+    je .ret
+    lea rsi,[k_fin_stop]
+.ret:
+    ret
+
+; ----------------------------------------------------------------------------
 ; http_parse_chat_json(rdi=body, rsi=body_len) -> eax = 1 ok / 0 bad
 ; Extracts: http_req_stream (0/1), http_req_max_tokens (1..4096),
 ;           http_msgs[0..http_req_msg_count) with unescaped content,
-;           stop (a string or up to 4, each up to 63 bytes),
-;           stream_options.include_usage, n (only 1 is accepted).
-; A known field with a value out of range fails with http_req_bad_param = 1.
+;           temperature (0..2 or null), top_p (0..1 or null), top_k (0..1000 or null),
+;           seed (int or null), stop (a string or up to 4, each up to 63 bytes),
+;           stream_options.include_usage, n (only 1 or null is accepted),
+;           response_format (type text or json_object, or null),
+;           tools (function definitions the caller runs) and tool_choice (auto / none).
+; Messages may have role "tool" (a tool's result) and, for the assistant, "tool_calls";
+; both are written into the text the way the model saw or produced them.
+; A known field with a value out of range fails with http_req_bad_param = 1; messages
+; and tools that do not fit the text buffer fail with http_req_bad_param = 2.
 ; ----------------------------------------------------------------------------
 http_parse_chat_json:
     push rbx
@@ -949,9 +1627,17 @@ http_parse_chat_json:
     mov byte [http_req_stream],0
     mov qword [http_req_max_tokens],1024
     mov qword [http_req_msg_count],0
+    mov dword [http_req_temp],-1
+    mov dword [http_req_top_p],-1
+    mov dword [http_req_top_k],0
+    mov byte [http_req_seed_set],0
     mov byte [http_req_bad_param],0
     mov dword [http_stop_cnt],0
     mov byte [http_req_usage],0
+    mov byte [http_req_json],0
+    mov qword [http_req_tools_ptr],0
+    mov byte [http_req_tools],0
+    mov byte [http_req_tc_none],0
     lea rax,[http_msg_text_buf]
     mov [http_msg_text_cur],rax
 
@@ -1027,7 +1713,7 @@ http_parse_chat_json:
 .is_mt:
     pop rsi
     test eax,eax
-    jz .chk_stop
+    jz .chk_temp
     call json_parse_int
     cmp rax,1
     jae .mt_lo
@@ -1050,6 +1736,100 @@ http_parse_chat_json:
     pop rsi
     test eax,eax
 %endmacro
+.chk_temp:
+    JSON_KEY_IS k_jk_temperature
+    jz .chk_top_p
+    call json_skip_ws
+    cmp rsi,r15
+    jae .fail
+    cmp byte [rsi],'n'                  ; temperature: null -> default
+    jne .temp_num
+    mov dword [http_req_temp],-1
+    jmp .skip_null
+.temp_num:
+    call json_parse_milli
+    cmp eax,2000                        ; 0..2 (unsigned: -1 = not a plain number)
+    ja .bad_param
+    jne .temp_ok
+    test r9d,r9d                        ; reject 2.0001.. > 2.0
+    jnz .bad_param
+.temp_ok:
+    mov [http_req_temp],eax
+    jmp .top_lp
+.chk_top_p:
+    JSON_KEY_IS k_jk_top_p
+    jz .chk_top_k
+    call json_skip_ws
+    cmp rsi,r15
+    jae .fail
+    cmp byte [rsi],'n'                  ; top_p: null -> default
+    jne .top_p_num
+    mov dword [http_req_top_p],-1
+    jmp .skip_null
+.top_p_num:
+    call json_parse_milli
+    cmp eax,1000                        ; 0..1
+    ja .bad_param
+    jne .top_p_ok
+    test r9d,r9d                        ; reject 1.0001.. > 1.0
+    jnz .bad_param
+.top_p_ok:
+    mov [http_req_top_p],eax
+    jmp .top_lp
+.chk_top_k:
+    JSON_KEY_IS k_jk_top_k
+    jz .chk_seed
+    call json_skip_ws
+    cmp rsi,r15
+    jae .fail
+    cmp byte [rsi],'n'                  ; top_k: null -> default
+    jne .top_k_num
+    mov dword [http_req_top_k],0
+    jmp .skip_null
+.top_k_num:
+    call json_parse_milli
+    cmp eax,1000*1000                   ; 0..1000, whole (0 = default)
+    ja .bad_param
+    test r9d,r9d                        ; reject 5.0001.. (non-integer)
+    jnz .bad_param
+    xor edx,edx
+    mov ecx,1000
+    div ecx
+    test edx,edx
+    jnz .bad_param
+    mov [http_req_top_k],eax
+    jmp .top_lp
+.chk_seed:
+    JSON_KEY_IS k_jk_seed
+    jz .chk_stop
+    call json_skip_ws
+    cmp rsi,r15
+    jae .fail
+    cmp byte [rsi],'n'                  ; "seed": null -> default
+    jne .seed_num
+    mov byte [http_req_seed_set],0
+    jmp .skip_null
+.seed_num:
+    xor r8d,r8d                         ; r8d = negative flag
+    cmp byte [rsi],'-'
+    jne .seed_dig0
+    mov r8d,1
+    inc rsi
+    cmp rsi,r15
+    jae .bad_param
+.seed_dig0:
+    movzx edx,byte [rsi]
+    sub edx,'0'
+    cmp edx,9
+    ja .bad_param                       ; reject strings/booleans/objects/bare '-'
+    call json_parse_int
+    test r8d,r8d
+    jz .seed_store
+    neg rax
+.seed_store:
+    mov [http_req_seed],rax
+    mov byte [http_req_seed_set],1
+    jmp .val_delim
 .chk_stop:
     JSON_KEY_IS k_jk_stop
     jz .chk_n
@@ -1062,8 +1842,7 @@ http_parse_chat_json:
     je .stop_arr
     cmp byte [rsi],'n'
     jne .bad_param
-    call json_skip_value                ; null
-    jmp .top_lp
+    jmp .skip_null
 .stop_one:
     call .stop_add
     jmp .top_lp
@@ -1121,22 +1900,14 @@ http_parse_chat_json:
     cmp rsi,r15
     jae .fail
     cmp byte [rsi],'n'                  ; null counts as 1
-    jne .n_num
-    lea rax,[rsi+4]
-    cmp rax,r15
-    ja .bad_param
-    cmp dword [rsi],'null'
-    jne .bad_param
-    add rsi,4
-    jmp .n_delim
-.n_num:
+    je .skip_null
     cmp byte [rsi],'1'
     jne .bad_param
     inc rsi
     cmp rsi,r15
     jae .top_lp
     cmp byte [rsi],'.'
-    jne .n_delim
+    jne .val_delim
     inc rsi                             ; allow 1.0, 1.00, ...
     cmp rsi,r15
     jae .bad_param
@@ -1148,7 +1919,15 @@ http_parse_chat_json:
     jae .top_lp
     cmp byte [rsi],'0'
     je .n_frac
-.n_delim:
+    jmp .val_delim
+.skip_null:
+    lea rax,[rsi+4]
+    cmp rax,r15
+    ja .bad_param
+    cmp dword [rsi],'null'
+    jne .bad_param
+    add rsi,4
+.val_delim:
     cmp rsi,r15
     jae .top_lp
     movzx eax,byte [rsi]
@@ -1167,7 +1946,7 @@ http_parse_chat_json:
     jmp .bad_param
 .chk_sopts:
     JSON_KEY_IS k_jk_stream_opts
-    jz .chk_msgs
+    jz .chk_rfmt
     call json_skip_ws
     cmp rsi,r15
     jae .fail
@@ -1175,8 +1954,7 @@ http_parse_chat_json:
     je .so_obj
     cmp byte [rsi],'n'
     jne .bad_param
-    call json_skip_value                ; null
-    jmp .top_lp
+    jmp .skip_null
 .so_obj:
     inc rsi
 .so_lp:
@@ -1223,8 +2001,149 @@ http_parse_chat_json:
 .so_end:
     inc rsi
     jmp .top_lp
+.chk_rfmt:
+    JSON_KEY_IS k_jk_resp_format
+    jz .chk_tools
+    call json_skip_ws
+    cmp rsi,r15
+    jae .fail
+    cmp byte [rsi],'{'
+    je .rf_obj
+    cmp byte [rsi],'n'
+    jne .bad_param
+    mov byte [http_req_json],0
+    jmp .skip_null
+.rf_obj:
+    inc rsi
+.rf_lp:
+    call json_skip_ws
+    cmp rsi,r15
+    jae .fail
+    cmp byte [rsi],'}'
+    je .rf_end
+    cmp byte [rsi],','
+    jne .rf_key
+    inc rsi
+    jmp .rf_lp
+.rf_key:
+    cmp byte [rsi],'"'
+    jne .fail
+    lea rdi,[http_json_val]
+    mov edx,30
+    call json_parse_string
+    cmp rax,-1
+    je .fail
+    mov r12,rax
+    call json_skip_ws
+    cmp rsi,r15
+    jae .fail
+    cmp byte [rsi],':'
+    jne .fail
+    inc rsi
+    call json_skip_ws
+    cmp rsi,r15
+    jae .fail
+    push rsi
+    lea rdi,[http_json_val]
+    mov esi,r12d
+    lea rdx,[k_jk_type]
+    call http_slice_eq
+    pop rsi
+    test eax,eax
+    jz .rf_skip
+    cmp byte [rsi],'"'
+    jne .bad_param
+    lea rdi,[http_json_val]
+    mov edx,30
+    call json_parse_string
+    cmp rax,-1
+    je .fail
+    mov r12,rax
+    push rsi
+    lea rdi,[http_json_val]
+    mov esi,r12d
+    lea rdx,[k_jv_json_object]
+    call http_slice_eq
+    mov [http_req_json],al
+    lea rdx,[k_jv_text]
+    call http_slice_eq
+    pop rsi
+    or al,[http_req_json]
+    jz .bad_param                       ; "json_schema", etc.
+    cmp byte [http_req_json],0
+    je .rf_lp
+%ifdef QWEN35_ENGINE
+    cmp qword [llm_ops_table+LLM_OPS_SET_JSON],0
+    je .bad_param                       ; engine does not implement JSON mode
+%else
+    jmp .bad_param                      ; target has no constrained JSON sampler
+%endif
+    jmp .rf_lp
+.rf_skip:
+    call json_skip_value
+    test eax,eax
+    jz .fail
+    jmp .rf_lp
+.rf_end:
+    inc rsi
+    jmp .top_lp
+.chk_tools:
+    JSON_KEY_IS k_jk_tools
+    jz .chk_tchoice
+    call json_skip_ws
+    cmp rsi,r15
+    jae .fail
+    cmp byte [rsi],'['
+    jne .tools_null
+    mov [http_req_tools_ptr],rsi        ; rendered once the messages are known
+    jmp .skip_top_val
+.tools_null:
+    lea rax,[rsi+4]
+    cmp rax,r15
+    ja .bad_param
+    cmp dword [rsi],'null'
+    jne .bad_param
+    jmp .skip_top_val
+.chk_tchoice:
+    JSON_KEY_IS k_jk_tool_choice
+    jz .chk_msgs
+    call json_skip_ws
+    cmp rsi,r15
+    jae .fail
+    cmp byte [rsi],'n'                  ; null
+    jne .tc_str
+    lea rax,[rsi+4]
+    cmp rax,r15
+    ja .bad_param
+    cmp dword [rsi],'null'
+    jne .bad_param
+    jmp .skip_top_val
+.tc_str:
+    cmp byte [rsi],'"'
+    jne .bad_param                      ; naming one function to force is not supported
+    lea rdi,[http_json_val]
+    mov edx,30
+    call json_parse_string
+    cmp rax,-1
+    je .fail
+    mov r12,rax
+    push rsi
+    lea rdi,[http_json_val]
+    mov esi,r12d
+    lea rdx,[k_jv_none]
+    call http_slice_eq
+    mov [http_req_tc_none],al
+    lea rdx,[k_jv_auto]
+    call http_slice_eq
+    pop rsi
+    or al,[http_req_tc_none]
+    jz .bad_param                       ; "required"
+    jmp .top_lp
 .bad_param:
     mov byte [http_req_bad_param],1
+    jmp .fail
+.too_large:
+    mov byte [http_req_bad_param],2
     jmp .fail
 
 .chk_msgs:
@@ -1260,8 +2179,13 @@ http_parse_chat_json:
     jne .fail
     inc rsi
     mov r13d,1                          ; default role = 1 (user)
-    mov r14,[http_msg_text_cur]         ; content_ptr
-    xor ebx,ebx                         ; content_len
+    lea rax,[http_msg_text_buf + HTTP_MSG_TEXT_CAP - 1 - HTTP_TR_PRE_LEN]
+    cmp [http_msg_text_cur],rax
+    jae .mobj_no_tr_pre
+    add qword [http_msg_text_cur],HTTP_TR_PRE_LEN   ; room for a tool result's opening tag
+.mobj_no_tr_pre:
+    mov r14,[http_msg_text_cur]         ; text_ptr: content and tool calls, in key order
+    xor ebx,ebx                         ; text_len
 
 .mfield_lp:
     call json_skip_ws
@@ -1326,8 +2250,17 @@ http_parse_chat_json:
     lea rdx,[k_jr_assistant]
     call http_slice_eq
     test eax,eax
-    jz .r_user
+    jz .r_tool
     mov r13d,2                          ; 2 = assistant
+    jmp .r_done
+.r_tool:
+    lea rdi,[http_json_val]
+    mov esi,r13d
+    lea rdx,[k_jr_tool]
+    call http_slice_eq
+    test eax,eax
+    jz .r_user
+    mov r13d,3                          ; a tool result: becomes a user turn at .mobj_end
     jmp .r_done
 .r_user:
     mov r13d,1                          ; 1 = user
@@ -1343,23 +2276,38 @@ http_parse_chat_json:
     call http_slice_eq
     pop rsi
     test eax,eax
-    jz .skip_mval
+    jz .chk_mtcalls
 
     cmp rsi,r15
     jae .fail
     cmp byte [rsi],'"'
     jne .chk_content_arr
     ; Plain string content: decode directly into http_msg_text_cur!
-    mov r14,[http_msg_text_cur]
+    mov rdi,[http_msg_text_cur]
     lea rdx,[http_msg_text_buf + HTTP_MSG_TEXT_CAP - 1]
-    sub rdx,r14
-    jbe .skip_mval
-    mov rdi,r14
+    sub rdx,rdi
+    jbe .too_large
     call json_parse_string
     cmp rax,-1
     je .fail
-    mov rbx,rax
+    cmp byte [http_json_trunc],0
+    jne .too_large
+    add rbx,rax
     add [http_msg_text_cur],rax
+    jmp .mfield_lp
+
+.chk_mtcalls:
+    JSON_KEY_IS k_jk_tool_calls
+    jz .skip_mval
+    cmp byte [rsi],'['
+    jne .skip_mval                      ; null
+    mov rdx,rbx
+    call http_parse_tool_calls          ; appends the calls as text
+    test eax,eax
+    js .fail
+    jz .too_large
+    mov rbx,[http_msg_text_cur]
+    sub rbx,r14
     jmp .mfield_lp
 
 .chk_content_arr:
@@ -1367,8 +2315,6 @@ http_parse_chat_json:
     jne .skip_mval
     ; OpenAI multi-part content array: [{"type":"text","text":"..."}]
     inc rsi
-    mov r14,[http_msg_text_cur]
-    xor ebx,ebx
 .carr_lp:
     call json_skip_ws
     cmp rsi,r15
@@ -1418,10 +2364,12 @@ http_parse_chat_json:
     mov rdi,[http_msg_text_cur]
     lea rdx,[http_msg_text_buf + HTTP_MSG_TEXT_CAP - 1]
     sub rdx,rdi
-    jbe .cpart_sv
+    jbe .too_large
     call json_parse_string
     cmp rax,-1
     je .fail
+    cmp byte [http_json_trunc],0
+    jne .too_large
     add [http_msg_text_cur],rax
     add rbx,rax
     jmp .cpart_f
@@ -1450,6 +2398,28 @@ http_parse_chat_json:
 
 .mobj_end:
     inc rsi                             ; consume '}'
+    cmp r13d,3
+    jne .m_store
+    ; A tool result goes to the model as a user turn: <tool_response>\n...\n</tool_response>
+    mov r13d,1
+    lea rdi,[r14+rbx]
+    lea rax,[rdi+20]
+    lea rdx,[http_msg_text_buf + HTTP_MSG_TEXT_CAP - 1]
+    cmp rax,rdx
+    ja .too_large
+    push rsi
+    lea rsi,[k_tr_hist_b]
+    call http_buf_puts_raw
+    mov [http_msg_text_cur],rdi
+    sub r14,HTTP_TR_PRE_LEN
+    mov rdi,r14
+    lea rsi,[k_tr_hist_a]
+    mov ecx,HTTP_TR_PRE_LEN
+    rep movsb
+    pop rsi
+    mov rbx,[http_msg_text_cur]
+    sub rbx,r14
+.m_store:
     ; Store message entry if slots remain
     mov rax,[http_req_msg_count]
     cmp rax,HTTP_MAX_MSGS
@@ -1475,6 +2445,12 @@ http_parse_chat_json:
 .done_top:
     cmp qword [http_req_msg_count],1
     jb .fail
+    call http_tools_render
+    test eax,eax
+    jz .too_large
+    mov al,[http_req_json]              ; JSON mode leaves the model no way to call a tool
+    test al,[http_req_tools]
+    jnz .bad_param
     mov eax,1
     jmp .out
 .fail:
@@ -1791,6 +2767,13 @@ http_inner_cb:
     jne http_sse_token_cb
     jmp http_buf_token_cb
 
+; http_emit_cb(rdi=bytes_ptr, esi=bytes_len, rdx=tcb) -> eax = 1 / 0 / -1
+; Direct dispatch matching [r12+HREQ_STREAM_CB] without an indirect call.
+http_emit_cb:
+    cmp dword [http_stop_cnt],0
+    jne http_stop_cb
+    jmp http_inner_cb
+
 ; ----------------------------------------------------------------------------
 ; http_buf_token_cb(rdi=bytes_ptr, esi=bytes_len, rdx=tcb) -> eax = 1 / 0 abort
 ; Non-streaming collector: appends tokens into http_gen_buf & keeps NIC alive.
@@ -1977,6 +2960,10 @@ http_handle_chat:
     je .send_400
     lea rcx,[k_err_param]
     mov r8d,K_ERR_PARAM_LEN
+    cmp byte [http_req_bad_param],1
+    je .send_400
+    lea rcx,[k_err_nofit]
+    mov r8d,K_ERR_NOFIT_LEN
 .send_400:
     call http_send_simple
     jmp .done
@@ -1995,6 +2982,16 @@ http_handle_chat:
     mov rax,[http_req_max_tokens]
     mov [r12+HREQ_MAX_TOKENS],rax
     mov [r12+HREQ_CB_CTX],rbx
+    mov eax,[http_req_temp]
+    mov [r12+HREQ_TEMP_MILLI],eax
+    mov eax,[http_req_top_p]
+    mov [r12+HREQ_TOP_P_MILLI],eax
+    mov eax,[http_req_top_k]
+    mov [r12+HREQ_TOP_K],eax
+    movzx eax,byte [http_req_seed_set]
+    mov [r12+HREQ_SEED_SET],eax
+    mov rax,[http_req_seed]
+    mov [r12+HREQ_SEED],rax
 
     cmp byte [http_req_stream],0
     je .do_nonstream
@@ -2015,6 +3012,7 @@ http_handle_chat:
     mov rdi,r12
     lea rsi,[http_gen_stats]
     call [http_gen_fn]
+    call http_tc_settle
     mov rdi,rbx
     call http_stop_finish
     cmp byte [http_stop_hit],1
@@ -2037,15 +3035,40 @@ http_handle_chat:
     je .log_chat
     lea rdi,[http_sse_buf]
     lea r14,[rdi+HTTP_SSE_BUF_CAP-4]
+    cmp qword [http_gen_stats+HSTAT_FINISH],4
+    jne .sd_fin
+    ; The model called one of the caller's tools: one chunk with the whole call
+    lea rdi,[http_resp_buf]
+    lea r14,[rdi+HTTP_RESP_BUF_CAP-4]
+    lea rsi,[k_sse_pre_a]
+    call http_buf_puts
+    call http_model_ptr
+    call http_buf_puts
+    lea rsi,[k_sse_tc_b]
+    call http_buf_puts
+    mov edx,1
+    call http_put_tool_call
+    lea rsi,[k_sse_post+1]              ; },"finish_reason":null}]} and the blank line
+    call http_buf_puts
+    lea rsi,[http_resp_buf]
+    mov rdx,rdi
+    sub rdx,rsi
+    mov rdi,rbx
+    call tcp_send
+    test eax,eax
+    jz .log_chat
+    lea rdi,[http_sse_buf]
+    lea r14,[rdi+HTTP_SSE_BUF_CAP-4]
+.sd_fin:
     lea rsi,[k_sse_done_a]
     call http_buf_puts
     call http_model_ptr
     call http_buf_puts
-    lea rsi,[k_sse_done_stop_b]
-    cmp qword [http_gen_stats+HSTAT_FINISH],1
-    jne .sd_b
-    lea rsi,[k_sse_done_len_b]
-.sd_b:
+    lea rsi,[k_sse_done_b]
+    call http_buf_puts
+    call http_fin_str
+    call http_buf_puts
+    lea rsi,[k_sse_done_c]
     call http_buf_puts
     cmp byte [http_req_usage],0
     je .sd_tail
@@ -2087,6 +3110,7 @@ http_handle_chat:
     mov rdi,r12
     lea rsi,[http_gen_stats]
     call [http_gen_fn]
+    call http_tc_settle
     mov rdi,rbx
     call http_stop_finish
     cmp byte [http_stop_hit],1
@@ -2098,9 +3122,9 @@ http_handle_chat:
     mov qword [http_gen_stats+HSTAT_FINISH],1
 .ns_finish_ok:
 
-    ; Build OpenAI chat.completion JSON in http_resp_buf
+    ; Build OpenAI chat.completion JSON in http_resp_buf (reserve 168 B for closing envelope)
     lea rdi,[http_resp_buf]
-    lea r14,[rdi+HTTP_RESP_BUF_CAP-4]
+    lea r14,[rdi+HTTP_RESP_BUF_CAP-168]
     lea rsi,[k_cmpl_0a]
     call http_buf_puts
     call http_model_ptr
@@ -2110,13 +3134,22 @@ http_handle_chat:
     lea rsi,[http_gen_buf]
     mov edx,[http_gen_len]
     call json_escape_append
+    test eax,eax
+    jz .ns_esc_ok
+    mov qword [http_gen_stats+HSTAT_FINISH],1   ; escaped reply hit response buffer: "length"
+.ns_esc_ok:
+    lea r14,[http_resp_buf+HTTP_RESP_BUF_CAP-4]
     lea rsi,[k_cmpl_1]
-    call http_buf_puts
-    lea rsi,[k_fin_stop]
-    cmp qword [http_gen_stats+HSTAT_FINISH],1
+    cmp qword [http_gen_stats+HSTAT_FINISH],4
     jne .fr_ok
-    lea rsi,[k_fin_length]
+    lea rsi,[k_cmpl_tc]                 ; close "content", then the call
+    call http_buf_puts
+    xor edx,edx
+    call http_put_tool_call
+    lea rsi,[k_cmpl_1+1]
 .fr_ok:
+    call http_buf_puts
+    call http_fin_str
     call http_buf_puts
     lea rsi,[k_cmpl_2]
     call http_buf_puts
@@ -2184,10 +3217,91 @@ http_tools_allowed:
     xor eax,eax
     test edi,edi
     jnz .done
+    cmp byte [http_req_json],0
+    jne .done
+    cmp byte [http_req_tc_none],0
+    jne .done
     cmp byte [agent_http_tools],1
     jne .done
     movzx eax,byte [agent_tools_on]
 .done:
+    ret
+
+; ----------------------------------------------------------------------------
+; http_apply_sampling(rdi=req_ptr): apply the request's temperature / top_p / top_k /
+; seed to the engine. Does nothing when the request gave none of them. Sets
+; agent_http_sampled so http_restore_sampling puts the console's setting back.
+; ----------------------------------------------------------------------------
+http_apply_sampling:
+    cmp byte [http_req_json],0          ; JSON mode: see .have_p
+    jne .apply
+    mov eax,[rdi+HREQ_TEMP_MILLI]
+    and eax,[rdi+HREQ_TOP_P_MILLI]
+    cmp eax,-1
+    jne .apply
+    mov eax,[rdi+HREQ_TOP_K]
+    or eax,[rdi+HREQ_SEED_SET]
+    jz .ret
+.apply:
+    mov byte [agent_http_sampled],1
+    mov eax,[rdi+HREQ_TEMP_MILLI]
+    cmp eax,-1
+    jne .have_t
+    mov eax,[agent_temp_milli]
+.have_t:
+    xor esi,esi                         ; top-p: engine default unless given
+    mov ecx,[rdi+HREQ_TOP_P_MILLI]
+    cmp ecx,-1
+    je .have_p
+    test ecx,ecx
+    jnz .p_bits
+    xor eax,eax                         ; top_p 0 = only the most likely token: greedy
+    jmp .have_p
+.p_bits:
+    cvtsi2ss xmm0,ecx
+    divss xmm0,[k_net_f1000]
+    movd esi,xmm0
+.have_p:
+    mov edx,[rdi+HREQ_TOP_K]
+    cmp byte [http_req_json],0
+    je .t_bits
+    test eax,eax
+    jnz .t_bits
+    ; JSON mode works in the sampler, which greedy decoding skips: the same choice
+    ; (the most likely token that is allowed) is the sampler with top-k 1.
+    mov eax,1000
+    mov edx,1
+.t_bits:
+    cvtsi2ss xmm0,eax
+    divss xmm0,[k_net_f1000]
+    movd eax,xmm0
+    xor ecx,ecx
+    cmp dword [rdi+HREQ_SEED_SET],0
+    je .set
+    mov rcx,0x9e3779b97f4a7c15          ; any seed, 0 included, to a nonzero RNG state
+    xor rcx,[rdi+HREQ_SEED]
+    jnz .set
+    inc rcx
+.set:
+    mov edi,eax
+    jmp llm_hal_set_sampling
+.ret:
+    ret
+
+; http_restore_sampling(): after the request, back to the console's /temp and the
+; engine's default top-p / top-k. The RNG just carries on.
+http_restore_sampling:
+    cmp byte [agent_http_sampled],0
+    je .ret
+    mov byte [agent_http_sampled],0
+    cvtsi2ss xmm0,dword [agent_temp_milli]
+    divss xmm0,[k_net_f1000]
+    movd edi,xmm0
+    xor esi,esi
+    xor edx,edx
+    xor ecx,ecx
+    jmp llm_hal_set_sampling
+.ret:
     ret
 %endif
 

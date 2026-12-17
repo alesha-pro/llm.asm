@@ -103,6 +103,11 @@ amd_gemv_q8_mt_code:
     S_SOP2      SOP2_ADDC_U32, 77, 75, IK(0)                   ; s_addc_u32 s77, s75, 0
     S_SOP2      SOP2_ADD_U32, 78, 76, 26                       ; s_add_u32 s78, s76, s26
     S_SOP2      SOP2_ADDC_U32, 79, 77, IK(0)                   ; s_addc_u32 s79, s77, 0
+    S_SOPC      SOPC_CMP_EQ_U32, 18, IK(0)                     ; s_cmp_eq_u32 s18, 0
+    S_CBRANCH   SOPP_CBRANCH_SCC0, .loop                       ; s_cbranch_scc0 .Lloop
+    S_SOP1      SOP1_MOV_B32, 18, IK(1)                        ; s_mov_b32 s18, 1
+    S_SOP1      SOP1_MOV_B32, R_EXEC_LO, LIT                   ; s_mov_b32 exec_lo, 0xffff
+    dd          0x0000FFFF
 .loop:
     G_LOADX     GLOBAL_LOAD_DWORDX4, 16, 2, 48, 0              ; global_load_dwordx4 v[16:19], v2, s[48:49]
     G_LOADX     GLOBAL_LOAD_DWORDX4, 20, 2, 48, 16             ; global_load_dwordx4 v[20:23], v2, s[48:49] offset:16
@@ -1003,6 +1008,7 @@ amd_gemv_q8_mt_code:
     S_SOP2      SOP2_SUB_U32, 18, 18, IK(1)                    ; s_sub_u32 s18, s18, 1
     S_SOPC      SOPC_CMP_LG_U32, 18, IK(0)                     ; s_cmp_lg_u32 s18, 0
     S_CBRANCH   SOPP_CBRANCH_SCC1, .loop                       ; s_cbranch_scc1 .Lloop
+    S_SOP1      SOP1_MOV_B32, R_EXEC_LO, 193                   ; s_mov_b32 exec_lo, -1
     DS_OP       DS_SWIZZLE_B32, 16, 180, 0, 0, 0x401f          ; ds_swizzle_b32 v16, v180 offset:swizzle(SWAP,16)
     DS_OP       DS_SWIZZLE_B32, 17, 181, 0, 0, 0x401f          ; ds_swizzle_b32 v17, v181 offset:swizzle(SWAP,16)
     DS_OP       DS_SWIZZLE_B32, 18, 182, 0, 0, 0x401f          ; ds_swizzle_b32 v18, v182 offset:swizzle(SWAP,16)

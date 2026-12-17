@@ -1,5 +1,8 @@
 section .rodata
 bad_gpu: db 'GPU selection, initialization or VRAM allocation failed',10,0
+bad_seq_head: db 'VRAM allocation failed: the attention cache for --max-seq ',0
+bad_seq_mid: db ' does not fit in free GPU memory. Try --max-seq ',0
+bad_seq_tail: db ' or lower.',10,0
 section .bss
 ctrl: resq 1
 qmd_pool: resq 1
@@ -654,6 +657,13 @@ submit_decode_and_wait:
     sfence
     mov esi,8
     call gpu_submit_compute
+%ifdef ABI_AHEAD
+    cmp byte [abi_inflight],0
+    je .sync
+    pop rbx
+    ret
+.sync:
+%endif
     mov rdi,[ctrl]
     add rdi,0x2000
     mov rsi,[sequence]

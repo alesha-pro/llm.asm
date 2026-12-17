@@ -33,7 +33,8 @@ tokenizer) linked with the shared `gfx1032/gpu_model.asm` (compiled with
 chain of about `9 * layers + 5` barrier-ordered AQL packets behind one
 doorbell write. The host writes `{token, pos, cos, sin}` and the token's
 embedding row (dequantized on the CPU from the mmapped GGUF) to GTT pages per
-step and reads back the argmax.
+step and reads back the argmax. The kernels and the kernargs of the chain are in
+VRAM: GTT is uncached host memory, where every instruction cache miss crosses PCIe.
 
 Weights are repacked at upload, per tensor, by quant type:
 
@@ -83,19 +84,20 @@ median of 3 after one warm-up run (2026-12-16):
 
 | Model | Prefill (1013 tokens, token by token) | Decode |
 |---|---:|---:|
-| Qwen3-0.6B Q8_0 | 383 tok/s | 329 tok/s (127 tokens) |
-| Qwen3-0.6B Q4_K_M | 371 tok/s | 353 tok/s (98 tokens, EOS) |
-| Qwen3-8B Q4_K_M | 94 tok/s | 87 tok/s (127 tokens) |
+| Qwen3-0.6B Q8_0 | 534 tok/s | 437 tok/s (127 tokens) |
+| Qwen3-0.6B Q4_K_M | 608 tok/s | 494 tok/s (98 tokens, EOS) |
+| Qwen3-8B Q4_K_M | 104 tok/s | 95 tok/s (127 tokens) |
 
-Decode speed of Qwen3-8B Q4_K_M by context length, before (4 V loads in flight per wave in `attn`) and now
-(32). `--raw -n 32`, the same sentence repeated, `--max-seq 8192` for the last two, median of 3:
+Decode speed of Qwen3-8B Q4_K_M by context length: with 4 and with 32 V loads in flight per wave in `attn`,
+and now (32 loads, kernels and kernargs in VRAM). `--raw -n 32`, the same sentence repeated, `--max-seq 8192`
+for the last two, median of 3:
 
-| Context (tokens) | 4 loads | 32 loads |
-|---:|---:|---:|
-| 11 | 89.7 tok/s | 89.7 tok/s |
-| 1701 | 73.7 tok/s | 85.1 tok/s |
-| 4001 | 59.0 tok/s | 78.5 tok/s |
-| 8001 | 44.0 tok/s | 68.5 tok/s |
+| Context (tokens) | 4 loads | 32 loads | Now |
+|---:|---:|---:|---:|
+| 11 | 89.7 tok/s | 89.7 tok/s | 98.7 tok/s |
+| 1701 | 73.7 tok/s | 85.1 tok/s | 92.6 tok/s |
+| 4001 | 59.0 tok/s | 78.5 tok/s | 84.5 tok/s |
+| 8001 | 44.0 tok/s | 68.5 tok/s | 73.1 tok/s |
 
 Greedy tokens against `../gfx1032/tools/qwen3_ref.py`: Q8_0 8/8, 48/48 and 16/16 after a 1013-token
 prompt; Q4_K_M, Q5_K_M and IQ4_XS 48/48 each (closest top-1/top-2 gaps 0.025, 0.023, 0.051); 8B Q4_K_M
@@ -124,9 +126,9 @@ Measured on the RX 7900 XTX (UD-IQ4_XS, greedy, `-n 128`, GGUF files in the page
 
 | Prompt | Tokens | Prefill | Decode |
 |---|---:|---:|---:|
-| `--raw -p "The capital of France is"` | 5 | | 83 tok/s |
-| the top-level README and a question about it, `--max-seq 16384` | 8678 | 193 tok/s | 80 tok/s |
-| the same plus `00-engine/README.md`, `--max-seq 65536` | 13028 | 192 tok/s | 80 tok/s |
+| `--raw -p "The capital of France is"` | 5 | | 115 tok/s |
+| the top-level README and a question about it, `--max-seq 16384` | 8807 | 262 tok/s | 109 tok/s |
+| the same plus `00-engine/README.md`, `--max-seq 65536` | 13209 | 260 tok/s | 109 tok/s |
 
 Loading takes 5 s from the page cache and 25 s from an NVMe drive.
 
@@ -134,7 +136,7 @@ Checked against `../gfx1032/tools/qwen4_ref.py`: 16/16 greedy tokens after "The 
 with a small indexer top_k (`Q4_DEFS=-DQSA_TOPK=16` and the env var `QSA_TOPK=16`). `res` after each of the 40
 layers matches to a relative error of 2.4e-5 to 8.9e-5, with the same 8 experts in every layer
 (`Q4_DEFS=-DQ4DBG` and `tools/qwen4_cmp.py`). With 14 expert layers forced onto the CPU, the same 200 tokens
-come out at 70 tok/s.
+come out at 88 tok/s.
 
 ## Files
 

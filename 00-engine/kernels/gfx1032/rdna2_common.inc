@@ -1,6 +1,6 @@
 ; rdna2_common.inc - helpers shared by the RDNA2/RDNA3 backends (gpu_model.asm, follow-up models).
 ; The including module defines m_P, m_stage, m_code, m_karg, m_npk, m_pkts, rk_start,
-; path_used_a, path_used_b, P_KARG_UPLOAD, STAGE_HALF, PK_SIZE, and the KD macro.
+; path_used_a, path_used_b, P_KARG_UPLOAD, STAGE_HALF, PK_SIZE, KA_SLOT, and the KD macro.
 
 ; valloc(rdi bytes, esi KA flags) -> rax VA, or jumps to the caller's error path via CF
 valloc:
@@ -24,6 +24,60 @@ stage_copy:
     js      .out
     mov     edi, 10000
     jmp     kfd_wait
+.out:
+    ret
+
+; to_vram(rdi = host data, esi = bytes, edx = KA_EXEC or 0) -> rax = VA of a copy in VRAM, or negative.
+; Host buffers are uncached GTT memory: whatever a kernel reads there, its own instructions
+; included, crosses PCIe every time. Data that stays the same is better off in VRAM.
+to_vram:
+    push    rbx
+    push    r12
+    push    r13
+    mov     r12, rdi
+    mov     r13d, esi
+    lea     edi, [rsi + 1023]
+    mov     esi, edx
+    call    kfd_alloc                       ; KA_VRAM = 0
+    test    rax, rax
+    js      .out
+    mov     rbx, rax
+    mov     rdi, [m_stage]
+    mov     rsi, r12
+    mov     ecx, r13d
+    rep     movsb
+    sfence
+    mov     rdi, rbx
+    xor     esi, esi
+    lea     edx, [r13 + 1023]
+    and     edx, -1024
+    call    stage_copy
+    test    rax, rax
+    cmovns  rax, rbx
+.out:
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; kargs_to_vram() -> rax = 0 or negative. Moves the kernargs of the baked chain [0, m_npk) to
+; VRAM. They never change after baking: what differs from token to token is in the P page.
+kargs_to_vram:
+    mov     rdi, [m_karg]
+    imul    esi, [m_npk], KA_SLOT
+    xor     edx, edx
+    call    to_vram
+    test    rax, rax
+    js      .out
+    sub     rax, [m_karg]
+    mov     rcx, [m_npk]
+    lea     rdx, [m_pkts]
+.pk:
+    add     [rdx + 8], rax
+    add     rdx, PK_SIZE
+    dec     rcx
+    jnz     .pk
+    xor     eax, eax
 .out:
     ret
 
@@ -329,6 +383,23 @@ upload_k:
 
 ; pk_add(rdi = kd VA, esi = grid, edx = wg, ecx = lds) -> rax = kernarg slot (zeroed)
 pk_add:
+%ifdef PK_HCC_PEND
+    cmp     qword [hcc_pend], 0             ; anything else first emits a pending HCCOMB
+    je      .go
+    mov     qword [hcc_pend], 0
+    push    rdi
+    push    rsi
+    push    rdx
+    push    rcx
+    sub     rsp, 8
+    call    pk_hccomb_now
+    add     rsp, 8
+    pop     rcx
+    pop     rdx
+    pop     rsi
+    pop     rdi
+.go:
+%endif
     mov     r8, [m_npk]
 %if PK_SIZE == 32
     mov     r9, r8

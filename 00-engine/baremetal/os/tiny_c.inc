@@ -42,6 +42,7 @@
 %define TC_META_PC_DRAW     20
 %define TC_META_PC_MAIN     24
 %define TC_META_SEED        28
+%define TC_META_PC_MOUSE    32
 
 %define SYM_SZ              48
 %define SYM_NAME            0           ; 32 bytes
@@ -191,6 +192,9 @@
 %define SYS_STRCPY          18
 %define SYS_STRCMP          19
 %define SYS_MEMSET          20
+%define SYS_MOUSE_X         21
+%define SYS_MOUSE_Y         22
+%define SYS_MOUSE_B         23
 
 ; Runtime fault codes
 %define TC_FAULT_NONE       0
@@ -4974,6 +4978,7 @@ tiny_c_compile:
     mov dword [r13+TC_META_PC_TICK],-1
     mov dword [r13+TC_META_PC_DRAW],-1
     mov dword [r13+TC_META_PC_MAIN],-1
+    mov dword [r13+TC_META_PC_MOUSE],-1
     mov dword [r13+TC_META_SEED],0x13579bdf
 
     ; Resolve well-known entry points
@@ -5008,9 +5013,16 @@ tiny_c_compile:
     lea rdi,[k_tc_fn_main]
     call tc_find_func
     test rax,rax
-    jz .ok
+    jz .e6
     mov ecx,[rax+FN_PC]
     mov [r13+TC_META_PC_MAIN],ecx
+.e6:
+    lea rdi,[k_tc_fn_mouse]
+    call tc_find_func
+    test rax,rax
+    jz .ok
+    mov ecx,[rax+FN_PC]
+    mov [r13+TC_META_PC_MOUSE],ecx
 
 .ok:
     mov eax,1
@@ -5782,6 +5794,9 @@ tc_builtin_table:
     dd SYS_STRCPY,     2, k_bi_strcpy     - tc_builtin_table
     dd SYS_STRCMP,     2, k_bi_strcmp     - tc_builtin_table
     dd SYS_MEMSET,     3, k_bi_memset     - tc_builtin_table
+    dd SYS_MOUSE_X,    0, k_bi_mouse_x    - tc_builtin_table
+    dd SYS_MOUSE_Y,    0, k_bi_mouse_y    - tc_builtin_table
+    dd SYS_MOUSE_B,    0, k_bi_mouse_b    - tc_builtin_table
     dd -1, 0, 0
 k_bi_clear:      db 'clear',0
 k_bi_rect:       db 'rect',0
@@ -5804,6 +5819,9 @@ k_bi_last_tps:   db 'last_tps',0
 k_bi_strcpy:     db 'strcpy',0
 k_bi_strcmp:     db 'strcmp',0
 k_bi_memset:     db 'memset',0
+k_bi_mouse_x:    db 'mouse_x',0
+k_bi_mouse_y:    db 'mouse_y',0
+k_bi_mouse_b:    db 'mouse_b',0
 
 k_tc_pp_define:   db 'define',0
 k_tc_true:        db 'true',0
@@ -5814,6 +5832,7 @@ k_tc_fn_key:      db 'on_key',0
 k_tc_fn_tick:     db 'on_tick',0
 k_tc_fn_draw:     db 'on_draw',0
 k_tc_fn_main:     db 'main',0
+k_tc_fn_mouse:    db 'on_mouse',0
 
 k_tc_line_pre:    db 'Line ',0
 k_tc_colon_sp:    db ': ',0

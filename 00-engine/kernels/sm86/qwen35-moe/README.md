@@ -31,15 +31,24 @@ Decode reuses a persistent on-device graph with a single submission per token. C
 | Option | Behavior |
 | --- | --- |
 | `--kv-fp16`, `--kv-fp32` | Select the precision of the attention cache. FP16 is the default. |
-| `--max-seq N` | Allocate up to 65,536 positions. The default is 4,096. |
+| `--max-seq N` | Allocate up to 65,536 positions. The default is 4,096. If the attention cache does not fit, the error names the largest `--max-seq` that fits in the free VRAM. |
 | `--prefill-chunk N` | Set the maximum prompt chunk from 1 to 512 tokens. |
 | `--prefill-imma`, `--prefill-hmma` | Select the default packed Q8 path or the original floating-point projection path. |
+| `--no-kq-gemm` | SM86/SM89: run K-quant projections on the previous kernels, without the int8 GEMMs and GEMVs on the stored GGUF blocks, the combined alpha and beta projection, or the Q8_1 copy from general-width norms. For comparisons. |
 | `--temp T` | Zero selects device greedy argmax. Positive values enable sampling. |
 | `--top-k K`, `--top-p P` | Keep the highest K logits, then the shortest prefix whose mass reaches P. Defaults are 40 and 1. K=0 includes the entire vocabulary. |
 | `--seed N` | Repeat a sampling stream with a seed from 0 to 4,294,967,295. The unseeded sampler uses Linux `getrandom`. |
 | `--repeat-penalty R` | Apply a positive sign-aware penalty once per distinct ID in the last 64 committed tokens, including the prompt. The default is 1. |
 
 Chat accepts one user message per line. `/stats` prints the position, capacity, layer counts and allocated state bytes. `/clear` resets the conversation and recurrent state. `/quit` exits. The default template opens a reasoning block. `--no-think` closes it before generation. `--raw` accepts preformatted text and Qwen control tokens.
+
+## Greedy pipe lookahead
+
+Build with `SASS_DEFINES=-DABI_AHEAD`. The engine can submit one more
+greedy step before detokenizing and writing the current piece.
+It fences before processing any new command, including cancellation and
+EOF. Cancellation can waste one step. MTP and sampling stay synchronous.
+Run `python3 -B tests/test_serve_replay.py` for the host protocol test.
 
 ## Repeat a raw serving prompt
 
@@ -64,6 +73,30 @@ on an RTX 5060 Ti. The default build still uses C2 for the entire partial batch.
 
 Run `make test-wy-tail` with NumPy and nvdisasm to check the assembled kernels
 against the reference recurrence and verify the paired gate projection without a GPU.
+
+## Optional GPU top-2 sampling
+
+Build with `make SASS_DEFINES=-DRESIDENT_TOP2`. For CLI generation only, with
+top-k 2, top-p 1, repeat penalty 1 and temperatures from 2^-12 through
+2^12, two GPU passes replace decode argmax and also sample the first
+prompt logits. The device keeps the two best finite logits in host heap
+order, advances xorshift64* and writes only the selected ID to host memory.
+
+The draw uses the high 24 random bits and FP32 exponential. Within 2^-17
+of the cumulative mass boundary, the device returns a retry marker without
+advancing its state. The original FP64 host sampler then handles that draw
+and restores the advanced state to the device. Other distributions, the
+serving ABI and failed scratch allocation use the original path.
+
+`make test-resident-top2` exercises both assembled passes with NumPy and
+nvdisasm. For a model comparison, add `-DRESIDENT_TRACE` to the enabled
+build to report the first completed device draw on stderr. Compare stdout
+with a default build using identical arguments, for example:
+
+```sh
+build/qwen35 -m "$MODEL" --ple-gguf "$PLE" --gpu "$GPU" --no-mtp --kv-fp16 \
+  --max-seq 4096 --token 42 -n 2048 --temp 0.7 --top-k 2 --top-p 1 --seed 42
+```
 
 ## Diagnostics
 
@@ -110,3 +143,17 @@ For hardware verification, send the same greedy BEGIN twice in one process,
 consuming NEXT through END each time. Check the second READY for a full hit
 and compare every TOKEN frame with a stock cold run using identical MTP,
 context and prefill options.
+
+## Demand-backed KV planes
+
+Build with `SASS_DEFINES=-DPAGED_KV` and run with `--no-mtp`. Reserve the
+full virtual address range but populate K and V in 1 MiB increments before
+issuing a graph. The last mapping is rounded to 4 KiB. Chat /stats includes
+the mapped KV bytes. Mappings are retained across /clear; no eviction or
+cross-request sharing. Only active when MTP is **off**. With MTP the engine
+allocates the full cache at startup. Demand backing can instead run out of
+VRAM during prefill or generation: `fail_gpu` terminates the process before
+launching the next graph. The 1 MiB chunks use 4 KiB GPU pages, even for
+long contexts where eager allocation can use 2 MiB pages.
+
+Run `make test-kv-cover` on Linux x86-64 to check coverage and handle cleanup without a GPU.

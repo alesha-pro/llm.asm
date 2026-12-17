@@ -24,6 +24,9 @@ abi_remaining:      resq 1
 abi_req_id:         resq 1
 abi_pending_tok:    resd 1
 abi_prev_tok:       resd 1
+%ifdef ABI_AHEAD
+abi_inflight:       resd 1
+%endif
 abi_active:         resd 1
 abi_need_step:      resd 1
 abi_use_sample:     resd 1
@@ -39,6 +42,30 @@ serve_abi_loop:
     lea     rdi, [rel abi_hdr_rx]
     mov     esi, ABI_HEADER
     call    abi_read_exact
+%ifdef ABI_AHEAD
+.drain:
+    ; The request pipe can block while the device computes. Drain even
+    ; before CANCEL, a replacement BEGIN, a malformed header or EOF.
+    cmp     byte [abi_inflight], 0
+    je      .idle
+    push    rax
+    mov     rdi, [ctrl]
+    add     rdi, 0x2000
+    mov     rsi, [sequence]
+    call    gpu_wait_u64
+    mov     byte [abi_inflight], 0
+%ifdef SASS_SM120
+    mov     rdx, [ctrl]
+    mov     eax, [rdx+0x300c]
+%else
+    mov     rdx, [state_va]
+    mov     eax, [rdx+12]
+%endif
+    mov     [abi_pending_tok], eax
+    mov     dword [abi_need_step], 0
+    pop     rax
+.idle:
+%endif
     test    rax, rax
     jz      success
     js      .exit_err
@@ -237,6 +264,24 @@ serve_abi_loop:
     lea     rdx, [rel sample_history]
     mov     [rdx + rcx*4], eax
 .no_hist:
+%ifdef ABI_AHEAD
+    ; The GPU owns the next token, while the CPU renders and writes
+    ; the current one. Keep abi_pending_tok until the completion fence.
+    cmp     qword [abi_remaining], 1
+    jbe     .render
+    cmp     dword [abi_use_sample], 0
+    jne     .render
+    cmp     byte [mtp_ready], 0
+    jne     .render
+    mov     rdx, [position]
+    cmp     rdx, [max_seq]
+    jae     .render
+    mov     edi, eax
+    mov     byte [abi_inflight], 1
+    call    decode_step_and_head
+    mov     eax, [abi_pending_tok]
+.render:
+%endif
     mov     edi, eax
     call    decode_token_piece          ; returns rsi = merge_buf, rdx = len
     cmp     rdx, ABI_MAX_PIECE
@@ -247,7 +292,11 @@ serve_abi_loop:
     mov     rcx, [rel abi_req_id]
     call    abi_send_frame
     test    rax, rax
+%ifdef ABI_AHEAD
+    js      .drain                    ; preserve the write error across the fence
+%else
     js      .exit_err
+%endif
 
     mov     eax, [rel abi_pending_tok]
     mov     [rel abi_prev_tok], eax
@@ -280,6 +329,9 @@ serve_abi_loop:
     jmp     .cmd_lp
 
 .exit_err:
+%ifdef PAGED_KV
+    call kv_release
+%endif
     mov     edi, 1
     mov     eax, 231
     syscall
