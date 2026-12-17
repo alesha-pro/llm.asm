@@ -54,6 +54,22 @@ The process retains up to 128 KiB of raw prompt data. Use one process per
 trust boundary. Run `python3 -B tests/test_serve_replay.py` without a GPU
 to compare prefill IDs, encoder calls and reply bytes with the default path.
 
+## Optional GPU sampling shortlist
+
+Build with `make BUILD=build/sample SASS_DEFINES="-DGPU_SAMPLE"` (add
+`-DSASS_SM120` for Blackwell). For a vocabulary divisible by 64, the GPU
+ranks each group of 64 logits. The CPU picks the strongest groups and
+includes any group affected by the repeat penalty. A second launch copies
+these groups into cached host memory. The existing CPU sampler still
+applies the penalty, breaks ties by token ID, computes the nucleus and
+advances the RNG. K=0, a partial group or a shortlist covering all groups
+uses the dense streaming copy, as does a token veto gate. If allocation
+fails, all subsequent draws use the same dense fallback. Unlike a resident
+top-two reduction, this also supports larger K, top-p and repeat penalties.
+
+Run `make test-gpu-sample` without a GPU. For a separate audit, disassemble as in `tests/check_p20_prefill.py` for
+the target architecture and run `python3 tests/test_gpu_sample.py build/sample`.
+
 ## Optional SM120 DeltaNet tails
 
 Build with `make BUILD=build/wy-tail SASS_DEFINES="-DSASS_SM120 -DWY_MASK_TAIL"`

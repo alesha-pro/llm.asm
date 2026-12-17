@@ -103,11 +103,125 @@ sample_sift:
     mov [sample_heap+rax*8],rdx
     ret
 
+%ifdef GPU_SAMPLE
+extern k_sample_bounds,k_sample_gather
+; 262144 FP32 scores plus 4096 tile bounds (reused for the selected IDs).
+%define TILE_IDS (262144*4)
+section .bss
+sample_host: resq 1
+section .text
+
+; R12 = mapped host scores, R14D = number of tiles to retain.
+; Keep the K strongest unpenalized tiles and every tile touched by the
+; last 64 tokens. Each discarded tile loses to at least K distinct IDs,
+; even when the repeat penalty changes the order within a selected tile.
+sample_tiles:
+    mov rax,[qmd_pool]
+    mov [target_pool],rax
+    mov dword [grid_y],1
+    mov dword [grid_z],1
+    ARG64_AT 0,[logits]
+    lea rax,[r12+TILE_IDS]
+    mov [args+8],rax
+    mov esi,[vocab]
+    shr esi,6
+    OP_EX k_sample_bounds,rsi,32,16,1024
+    call flush_graph
+
+    mov r13d,[vocab]
+    shr r13d,6
+    xor ecx,ecx
+.bounds:
+    mov eax,[r12+TILE_IDS+rcx*4]
+    shl rax,32
+    or rax,rcx
+    not rax                         ; larger score, then lower tile ID
+    mov [sample_heap+rcx*8],rax
+    inc ecx
+    cmp ecx,r13d
+    jb .bounds
+    cmp dword [repeat_penalty],0x3f800000
+    je .rank
+    mov rcx,[position]
+    sub rcx,64
+    jnc .force
+    xor ecx,ecx
+.force:
+    cmp rcx,[position]
+    jae .rank
+    mov eax,[sample_history+rcx*4]
+    shr eax,6
+    mov dword [sample_heap+rax*8+4],-1
+    inc rcx
+    jmp .force
+.rank:
+    call sample_logits.make_heap
+    xor r15d,r15d
+.select:
+    mov eax,[sample_heap]
+    not eax
+    mov [r12+TILE_IDS+r15*4],eax
+    inc r15d
+    cmp r15d,r14d
+    je .gather
+    dec r8d
+    mov rdx,[sample_heap+r8*8]
+    xor eax,eax
+    call sample_sift
+    jmp .select
+.gather:
+    ARG64_AT 0,[logits]
+    lea rax,[r12+TILE_IDS]
+    mov [args+8],rax
+    mov [args+16],r12
+    OP_EX k_sample_gather,r14,32,16,1024
+    jmp flush_graph
+%endif
+
 sample_logits:
     push r12
     push r13
     push r14
     push r15
+%ifdef GPU_SAMPLE
+    xor r14d,r14d
+    cmp qword [sample_gate],0       ; vetoes may exhaust the shortlist
+    jne .dense
+    mov eax,[sample_k]
+    test eax,eax
+    jz .dense
+    test byte [vocab],63
+    jnz .dense
+    cmp dword [repeat_penalty],0x3f800000
+    je .size
+    add eax,64
+    jc .dense
+.size:
+    mov ecx,[vocab]
+    shr ecx,6
+    cmp eax,ecx
+    jae .dense
+    mov r12,[sample_host]
+    cmp r12,-1                     ; allocation failed on a previous draw
+    je .dense
+    mov r14d,eax
+    test r12,r12
+    jnz .allocated
+    mov edi,TILE_IDS+4096*4
+    mov esi,1|2|8|32                ; cached CPU/GPU shared system memory
+    call gpu_alloc
+    test rax,rax
+    jz .failed
+    mov [sample_host],rax
+    mov r12,rax
+.allocated:
+    call sample_tiles
+    jmp .scores
+.failed:
+    mov qword [sample_host],-1
+    xor r14d,r14d
+.dense:
+%endif
     mov rdi,[stage]
     mov rsi,[logits]
     mov rdx,[vocab]
@@ -137,6 +251,9 @@ sample_logits:
     jnz .copy
 .copy_done:
     lea r12,[sample_logit_buf]
+%ifdef GPU_SAMPLE
+.scores:
+%endif
     mov r13d,[vocab]
     cmp dword [repeat_penalty],0x3f800000
     je .heap
@@ -173,6 +290,15 @@ sample_logits:
     jmp .clear
 .heap:
     xor ecx,ecx
+%ifdef GPU_SAMPLE
+    xor edi,edi
+    xor r15d,r15d
+    test r14d,r14d
+    jz .key
+.tile:
+    mov ecx,[r12+TILE_IDS+r15*4]
+    shl ecx,6
+%endif
 .key:
     mov eax,[r12+rcx*4]
     cdq
@@ -182,21 +308,51 @@ sample_logits:
     mov edx,ecx
     not edx
     or rax,rdx
+%ifdef GPU_SAMPLE
+    mov [sample_heap+rdi*8],rax
+    inc ecx
+    inc edi
+    test ecx,63
+    jnz .in_tile
+    test r14d,r14d
+    jz .in_tile
+    inc r15d
+    cmp r15d,r14d
+    jb .tile
+    mov r13d,edi
+    jmp .build
+.in_tile:
+    cmp ecx,r13d
+    jb .key
+.build:
+    call .make_heap
+    jmp .ready
+.make_heap:
+%else
     mov [sample_heap+rcx*8],rax
     inc ecx
     cmp ecx,r13d
     jb .key
+%endif
     mov r8d,r13d
     mov r9d,r13d
     shr r9d,1
 .heapify:
     test r9d,r9d
+%ifdef GPU_SAMPLE
+    jz .built
+%else
     jz .ready
+%endif
     dec r9d
     mov eax,r9d
     mov rdx,[sample_heap+rax*8]
     call sample_sift
     jmp .heapify
+%ifdef GPU_SAMPLE
+.built:
+    ret
+%endif
 .ready:
     mov r14d,[sample_k]
     test r14d,r14d

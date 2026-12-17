@@ -48,9 +48,18 @@ verify: $(BUILD)/qwen35
 	wc -c $(BUILD)/sm86.bin $(BUILD)/qwen35
 
 .PHONY: test-emu
-test-emu:
+test-emu: test-gpu-sample
 	$(MAKE) -C ../dense build/kernels_sm86.o
 	python3 -B -m unittest -v tests/test_sass_emu.py
+
+.PHONY: test-gpu-sample
+test-gpu-sample: sample_dir = $(BUILD)/gpu-sample
+test-gpu-sample: $(BUILD)/math.o
+	$(MAKE) BUILD=$(sample_dir) SASS_DEFINES=-DGPU_SAMPLE $(sample_dir)/kernels.o
+	python3 -B tests/test_gpu_sample.py --object $(sample_dir)/kernels.o
+	$(ASM) -DGPU_SAMPLE -o $(sample_dir)/fallback.o tests/test_sample_fallback.asm
+	ld -z noexecstack -o $(sample_dir)/fallback $(sample_dir)/fallback.o $(BUILD)/math.o
+	$(sample_dir)/fallback
 
 .PHONY: test-decode-checks
 test-decode-checks:

@@ -891,6 +891,48 @@ ARGMAX k_argmax_tiles,0
 ARGMAX k_argmax_token,1
 %define F32_127 0x42fe0000
 %define F32_INV_127 0x3c010204
+%ifdef GPU_SAMPLE
+; One warp ranks a 64-token tile. Complement of the host heap's high
+; word: smaller wins. Integer ordering also preserves -0 versus +0.
+KERNEL k_sample_bounds
+    SPECIAL R0,SR_LANEID
+    SPECIAL R1,SR_CTAID_X
+    PTR R4,0                        ; logits
+    PTR R6,1                        ; tile bounds
+    ADDR R4,R4,R1,256
+    ADDR R4,R4,R0,8
+    LOAD R8,R4,0,S_LDG_E_64
+    S_ISETP_U32_I CMP_LT,P0,R8,0x80000000,CTRL_YLD(13)
+    S_ISETP_U32_I CMP_LT,P1,R9,0x80000000,CTRL_YLD(13)
+    S_LOP3_I R8,R8,0x7fffffff,LOP3_XOR,ALU,PRED_P0
+    S_LOP3_I R9,R9,0x7fffffff,LOP3_XOR,ALU,PRED_P1
+    S_IMIN_U32_R R8,R8,R9,ALU
+    REDUCE R8,R10,S_IMIN_U32_R
+    ADDR R6,R6,R1,4
+    S_ISETP_U32_I CMP_EQ,P0,R0,0,CTRL_YLD(13)
+    S_STG_E R6,0,R8,STORE,PRED_P0
+    S_NOP READY
+    FINISH
+
+; Copy only selected tiles to coherent host RAM, at their original
+; offsets so the CPU can apply the repeat penalty by absolute token ID.
+KERNEL k_sample_gather
+    SPECIAL R0,SR_LANEID
+    SPECIAL R1,SR_CTAID_X
+    PTR R4,0                        ; logits
+    PTR R6,1                        ; selected tile IDs
+    PTR R8,2                        ; sparse host logits
+    ADDR R6,R6,R1,4
+    LOAD R10,R6,0
+    S_IMAD_I R11,R10,32,R0,ALU
+    ADDR R4,R4,R11,8
+    ADDR R8,R8,R11,8
+    LOAD R12,R4,0,S_LDG_E_64
+    S_STG_E_64 R8,0,R12,STORE
+    S_NOP READY
+    FINISH
+%endif
+
 %include "kernels_decode.asm"
 %include "kernels_prefill.asm"
 %include "kernels_attention.asm"
