@@ -478,6 +478,28 @@ arm_rx_all:                             ; rbx = dev
     jb      .l
     ret
 
+; rx_restart: drop whatever is queued on bulk IN and queue all NRX buffers again. Transfers
+; that finished before the endpoint stopped are delivered by the xhci_poll in between, while
+; g_rx_lost still keeps ecm_cb from queuing their buffers a second time.
+rx_restart:
+    mov     eax, [rel g_rx_try]
+    inc     dword [rel g_rx_try]
+    test    eax, 0x3FF                  ; a controller that refuses is not asked on every call
+    jnz     .r
+    push    rbx
+    mov     rbx, [rel g_dev]
+    mov     rdi, rbx
+    xor     esi, esi
+    call    xhci_abort
+    test    eax, eax
+    jnz     .out
+    call    xhci_poll
+    mov     byte [rel g_rx_lost], 0
+    call    arm_rx_all
+.out:
+    pop     rbx
+.r: ret
+
 ; ---------------------------------------------------------------------------
 ; ecm_cb: rdi = dev, esi = endpoint index (0 IN, 1 OUT), edx = completion code, ecx = bytes,
 ;         r8 = the transfer's buffer
@@ -519,6 +541,8 @@ ecm_cb:
     xor     ecx, ecx                    ; goes back (as an empty frame)
     jmp     .ok
 .reset:
+    cmp     byte [rel g_rx_lost], 0
+    jne     .done                       ; usbnic_recv is going to queue everything again
     call    arm_rx_all                  ; error: the endpoint was reset, queue everything again
     jmp     .done
 .ok:
@@ -528,9 +552,9 @@ ecm_cb:
     mov     rdx, r8
     sub     rdx, rax
     cmp     rdx, NRX * BUFSZ
-    jae     .done
+    jae     .lost
     test    edx, BUFSZ - 1
-    jnz     .done
+    jnz     .lost
     cmp     r12d, 14                    ; shorter than an Ethernet header: nothing to keep
     jb      .rearm
     cmp     r12d, QSZ
@@ -555,11 +579,20 @@ ecm_cb:
     and     ecx, NQ - 1
     mov     [rel q_head], ecx
 .rearm:
+    cmp     byte [rel g_rx_lost], 0
+    jne     .done
     mov     rdi, rbx
     xor     esi, esi
     mov     rdx, r13
     mov     ecx, BUFSZ
     call    xhci_submit
+    jmp     .done
+.lost:
+    ; a transfer finished but the event does not say which buffer it used, so it cannot be
+    ; queued again by itself. usbnic_recv restarts the endpoint: not possible from in here,
+    ; a callback runs inside xhci_poll
+    mov     byte [rel g_rx_lost], 1
+    mov     dword [rel g_rx_try], 0
     jmp     .done
 .out:
     rdtsc                               ; TX is making progress
@@ -692,6 +725,10 @@ usbnic_recv:
     push    rdi
     push    rsi
     call    xhci_poll
+    cmp     byte [rel g_rx_lost], 0
+    je      .polled
+    call    rx_restart
+.polled:
     pop     rsi
     pop     rdi
     mov     ecx, [rel q_tail]
@@ -756,4 +793,6 @@ g_tx_pending:   resd 1
 q_head:         resd 1
 q_tail:         resd 1
 g_kick:         resd 1
+g_rx_try:       resd 1
 g_ready:        resb 1
+g_rx_lost:      resb 1
