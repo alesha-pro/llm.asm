@@ -8,7 +8,7 @@ Run these commands from this directory.
 
 ```sh
 python3 -B -m unittest discover -s .          # golden-corpus round-trip tests
-python3 -B isa.py golden.jsonl                # verify all 195 golden records
+python3 -B isa.py golden.jsonl                # verify all 204 golden records
 ```
 
 ```python
@@ -23,12 +23,23 @@ isa.decode([0xd5030100, 0x42020501])        # -> 'v_add_f32_e64 v0, |v1|, -v2'
 | --- | --- |
 | `isa.py` | Operand parser, encoder, and decoder for all 14 instruction formats (SOP1/SOP2/SOPC/SOPK/SOPP, SMEM, VOP1/VOP2/VOPC/VOP3/VOP3P, DS, MUBUF, FLAT). |
 | `tables.py` | Opcode tables extracted from the ISA manual: mnemonic and operand specs per format. |
-| `golden.jsonl` | 195-record verification corpus captured from `llvm-mc -mcpu=gfx1100`. Each record holds the canonical text, byte count, and the MSB-first hex machine word. |
+| `golden.jsonl` | 204-record verification corpus captured from `llvm-mc -mcpu=gfx1100`. Each record holds the canonical text, byte count, and the MSB-first hex machine word. |
 | `test_toolchain.py` | Unit tests: full-corpus round-trip, format coverage, hand-verified machine words, literal-constant encoding. |
 
 ## Verification
 
-Every golden record round-trips: decode the machine word to canonical text, re-encode, and require byte-identical output. The corpus covers all 14 instruction formats, 64-bit register pairs, f16 half selectors, VOP3 `|abs|`/`-neg` modifiers, literal constants, WMMA register groups, and the llvm-mc alias spellings (`s_andn2`, `v_mul_legacy`, `buffer_load_sbyte`, ...).
+Every golden record round-trips: decode the machine word to canonical text, re-encode, and require byte-identical output. The decoded text is also compared against the record's `canon`, the spelling `llvm-mc`/`llvm-objdump` prints. Checking only that `encode(decode(w)) == w` is not enough — a decoder and encoder that are wrong in the same way cancel out, and did: the FLAT store/load operand swap and a load destination read from `DATA` rather than `VDST` both survived until records with a non-zero destination register were added.
+
+The corpus covers all 14 instruction formats, 64-bit register pairs, f16 half selectors, VOP3 `|abs|`/`-neg` modifiers, literal constants, WMMA register groups, and the llvm-mc alias spellings (`s_andn2`, `v_mul_legacy`, `buffer_load_sbyte`, ...).
+
+FLAT global load and store spell their operands `vaddr, vdata`, but the roles swap between them and a load's destination is `VDST` (bits 63:56), not `DATA`:
+
+```text
+global_load_b64  v[8:9], v3, s[4:5]   -> VDST=8, ADDR=3, DATA=0
+global_store_b64 v3, v[8:9], s[4:5]   -> ADDR=3, DATA=8, VDST=0
+```
+
+Stores also need opcodes 27/28/29 (`global_store_b64/b96/b128`); they were missing, which is why the corpus had no multi-register store to expose the swap.
 
 ## Instruction syntax
 

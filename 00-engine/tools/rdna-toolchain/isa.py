@@ -864,16 +864,20 @@ def _enc_flat(op, ops, flags):
     for o in ops:
         if o[0] in ('offset', 'imm16'):
             offset = o[1]
-    # Loads place the data register at bits 47:40 and the address at 39:32;
-    # stores use the opposite order (data at 39:32, address at 47:40).
-    if op >= 24:  # global_store_*
-        w1 |= (data[1] & 0xFF) << 0
+    # llvm spells both as `vaddr, vdata`, but the roles are swapped between the
+    # two, and a load's destination is not DATA at all - it is VDST (bits
+    # 63:56), leaving DATA zero.  ADDR is bits 39:32 and DATA bits 47:40:
+    #   global_load_b64  v[8:9], v3, s[4:5] -> VDST=8, ADDR=3, DATA=0
+    #   global_store_b32 v8,     v3, s[4:5] -> ADDR=8, DATA=3, VDST=0
+    # Verified against llvm-mc -mcpu=gfx1100 -show-encoding.
+    if op >= 24:  # global_store_*: ops = (vaddr, vdata)
+        w1 |= (data[1] & 0xFF) << 0            # vaddr -> ADDR
         if addr_op[0] in ('v', 'vpair'):
-            w1 |= (addr_op[1] & 0xFF) << 8
-    else:
-        w1 |= (data[1] & 0xFF) << 8
+            w1 |= (addr_op[1] & 0xFF) << 8     # vdata -> DATA
+    else:         # global_load_*: ops = (destination, vaddr)
+        w1 |= (data[1] & 0xFF) << 24           # destination -> VDST
         if addr_op[0] in ('v', 'vpair'):
-            w1 |= (addr_op[1] & 0xFF) << 0
+            w1 |= (addr_op[1] & 0xFF) << 0     # vaddr -> ADDR
     if saddr[0] in ('s', 'spair'):
         w1 |= (saddr[1] & 0x7F) << 16   # SADDR[54:48]
     elif saddr[0] == 'null':
@@ -1296,24 +1300,32 @@ def _dec_flat(lsw, msw):
     off = lsw & 0x1FFF
     mn = _mem_name('FLAT', op)
     width = _mem_width(mn)
-    if op >= 24:  # global_store_*: data at bits 39:32, address at 47:40
-        data = msw & 0xFF
-        addr = (msw >> 8) & 0xFF
-    else:         # global_load_*: address at bits 39:32, data at 47:40
-        addr = msw & 0xFF
-        data = (msw >> 8) & 0xFF
+    # llvm spells both forms `vaddr, vdata`, but which operand is the register
+    # group differs, and a load's destination is VDST (bits 63:56) rather than
+    # DATA.  ADDR is bits 39:32 and DATA bits 47:40:
+    #   global_load_b64  v[8:9], v3, s[4:5] -> VDST=8, ADDR=3, DATA=0
+    #   global_store_b64 v3, v[8:9], s[4:5] -> ADDR=3, DATA=8, VDST=0
+    if op >= 24:  # store: ADDR holds the plain vaddr, DATA the group base
+        vaddr = msw & 0xFF
+        vdata = (msw >> 8) & 0xFF
+        first, second = f'v{vaddr}', _reg_pair(vdata, width)
+    else:         # load: VDST holds the destination group base, ADDR the vaddr
+        vaddr = msw & 0xFF
+        dst = (msw >> 24) & 0xFF
+        first, second = _reg_pair(dst, width), f'v{vaddr}'
     if saddr == 0x7F:
-        txt = f'{mn} {_reg_pair(data, width)}, v{addr}, null'
+        txt = f'{mn} {first}, {second}, null'
     else:
-        txt = f'{mn} {_reg_pair(data, width)}, v{addr}, s[{saddr}:{saddr + 1}]'
+        txt = f'{mn} {first}, {second}, s[{saddr}:{saddr + 1}]'
     if off:
         txt += f' offset:{off}'
+    # llvm-objdump's canonical order for FLAT is glc, slc, dlc.
+    if (lsw >> 14) & 1:
+        txt += ' glc'
     if (lsw >> 15) & 1:
         txt += ' slc'
     if (lsw >> 13) & 1:
         txt += ' dlc'
-    if (lsw >> 14) & 1:
-        txt += ' glc'
     return txt
 
 
@@ -1348,6 +1360,13 @@ def _golden_le_bytes(rec) -> bytes:
 def verify_golden(path: str = 'golden.jsonl', verbose: bool = False) -> dict:
     """Round-trip every golden record: decode words -> text -> re-encode -> compare.
 
+    The decoded text is also compared against the record's `canon`, which is the
+    spelling llvm-mc/llvm-objdump itself prints.  Checking only that
+    encode(decode(w)) == w would let a decoder and encoder that are wrong in the
+    same way cancel out: the FLAT store/load operand swap and the load
+    destination living in VDST rather than DATA both did exactly that, and both
+    survived until a record with a non-zero destination register was added.
+
     Returns a report dict with counts and a list of failures.
     """
     recs = load_golden(path)
@@ -1362,11 +1381,13 @@ def verify_golden(path: str = 'golden.jsonl', verbose: bool = False) -> dict:
         except Exception as e:
             fails.append((rec['canon'], f'exception: {e}'))
             continue
-        if re_bytes == orig_le:
-            ok += 1
-        else:
+        if text != rec['canon']:
+            fails.append((rec['canon'], f'decode disagrees with llvm-mc: got {text!r}'))
+        elif re_bytes != orig_le:
             fails.append((rec['canon'],
                           f'expected {orig_le.hex()} got {re_bytes.hex()} (decoded: {text})'))
+        else:
+            ok += 1
     report = {'total': len(recs), 'ok': ok, 'fail': len(fails), 'failures': fails}
     if verbose:
         for c, msg in fails:

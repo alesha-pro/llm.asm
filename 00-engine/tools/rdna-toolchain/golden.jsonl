@@ -101,7 +101,7 @@
 {"canon": "s_orn2_b64 s[0:1], s[2:3], s[4:5]", "nbytes": 4, "text": "s_or_not1_b64 s[0:1], s[2:3], s[4:5]", "word": "0000000092800402"}
 {"canon": "s_orn2_saveexec_b32 s0, s1", "nbytes": 4, "text": "s_or_not1_saveexec_b32 s0, s1", "word": "00000000be803201"}
 {"canon": "s_orn2_saveexec_b64 s[0:1], s[2:3]", "nbytes": 4, "text": "s_or_not1_saveexec_b64 s[0:1], s[2:3]", "word": "00000000be803302"}
-{"canon": "s_sendmsg 1", "nbytes": 4, "text": "s_sendmsg sendmsg(MSG_INTERRUPT)", "word": "00000000bfb60001"}
+{"canon": "s_sendmsg sendmsg(MSG_INTERRUPT)", "nbytes": 4, "text": "s_sendmsg sendmsg(MSG_INTERRUPT)", "word": "00000000bfb60001"}
 {"canon": "s_setpc_b64 s[0:1]", "nbytes": 4, "text": "s_setpc_b64 s[0:1]", "word": "00000000be804800"}
 {"canon": "s_setreg_b32 8, s1", "nbytes": 4, "text": "s_setreg_b32 hwreg(8, 0, 1), s1", "word": "00000000b9010008"}
 {"canon": "s_sleep 0x64", "nbytes": 4, "text": "s_sleep 0x64", "word": "00000000bf830064"}
@@ -193,3 +193,12 @@
 {"canon": "v_cvt_f32_f16_e32 v77, v57.l", "nbytes": 4, "text": "v_cvt_f32_f16 v77, v57.l", "word": "7e9a1739"}
 {"canon": "v_cvt_f32_f16_e32 v77, v57.h", "nbytes": 4, "text": "v_cvt_f32_f16 v77, v57.h", "word": "7e9a17b9"}
 {"canon": "v_cvt_f32_f16_e32 v77, s5", "nbytes": 4, "text": "v_cvt_f32_f16 v77, s5", "word": "7e9a1605"}
+{"canon": "global_store_b64 v3, v[8:9], s[4:5]", "nbytes": 8, "text": "global_store_b64 v3, v[8:9], s[4:5]", "word": "00040803DC6E0000"}
+{"canon": "global_store_b96 v3, v[8:10], s[4:5]", "nbytes": 8, "text": "global_store_b96 v3, v[8:10], s[4:5]", "word": "00040803DC720000"}
+{"canon": "global_store_b128 v3, v[8:11], s[4:5]", "nbytes": 8, "text": "global_store_b128 v3, v[8:11], s[4:5]", "word": "00040803DC760000"}
+{"canon": "global_store_b64 v0, v[2:3], s[0:1] offset:8", "nbytes": 8, "text": "global_store_b64 v0, v[2:3], s[0:1] offset:8", "word": "00000200DC6E0008"}
+{"canon": "global_store_b64 v0, v[2:3], s[0:1] slc", "nbytes": 8, "text": "global_store_b64 v0, v[2:3], s[0:1] slc", "word": "00000200DC6E8000"}
+{"canon": "global_store_b64 v0, v[2:3], s[0:1] glc dlc", "nbytes": 8, "text": "global_store_b64 v0, v[2:3], s[0:1] glc dlc", "word": "00000200DC6E6000"}
+{"canon": "global_store_b64 v2, v[0:1], s[0:1] glc dlc", "nbytes": 8, "text": "global_store_b64 v2, v[0:1], s[0:1] glc dlc", "word": "00000002DC6E6000"}
+{"canon": "global_load_b64 v[8:9], v3, s[4:5]", "nbytes": 8, "text": "global_load_b64 v[8:9], v3, s[4:5]", "word": "08040003DC560000"}
+{"canon": "global_load_b128 v[8:11], v3, s[4:5]", "nbytes": 8, "text": "global_load_b128 v[8:11], v3, s[4:5]", "word": "08040003DC5E0000"}

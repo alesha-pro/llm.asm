@@ -154,5 +154,57 @@ class KnownWordTests(unittest.TestCase):
             isa.encode('not_an_instruction v0')
 
 
+class FlatStoreLoadTests(unittest.TestCase):
+    """FLAT global load/store operand fields, verified against llvm-mc.
+
+    A store names its data register first and its address as a pair; a load
+    names its destination group first and takes a plain vaddr.  The two field
+    layouts are swapped, and a load's destination is VDST rather than DATA, so
+    a codec that gets either wrong still round-trips against itself.  Every
+    corpus record used v0 as the load destination, which is why the VDST bug
+    stayed hidden until a non-zero destination was added.
+    """
+
+    def test_store_and_load_field_layout(self):
+        cases = [
+            ('global_store_b32 v1, v2, s[4:5]', bytes.fromhex('00006adc01020400')),
+            ('global_store_b64 v3, v[8:9], s[4:5]', bytes.fromhex('00006edc03080400')),
+            ('global_store_b128 v3, v[8:11], s[4:5]', bytes.fromhex('000076dc03080400')),
+            ('global_load_b64 v[8:9], v3, s[4:5]', bytes.fromhex('000056dc03000408')),
+            ('global_load_b128 v[8:11], v3, s[4:5]', bytes.fromhex('00005edc03000408')),
+        ]
+        for text, expected in cases:
+            with self.subTest(text):
+                self.assertEqual(isa.encode(text), expected)
+                words = [int.from_bytes(expected[i * 4:(i + 1) * 4], 'little')
+                         for i in range(len(expected) // 4)]
+                self.assertEqual(isa.decode(words), text)
+
+    def test_store_cache_modifier_order(self):
+        # llvm-objdump prints FLAT modifiers as glc, slc, dlc.
+        text = isa.decode([0xDC6EE000, 0x00000002])
+        self.assertEqual(text, 'global_store_b64 v2, v[0:1], s[0:1] glc slc dlc')
+
+    def test_rdna3_smoke_kernel_words(self):
+        # The bare-metal drivers/amd_rdna3/rdna3_smoke.inc completion signal:
+        # the store must carry GLC *and* DLC so it reaches L2 rather than one
+        # WGP's L0, since the host CPU polls the value it writes.
+        words = [0x7E0002FF, 0xCAFEBABE, 0x7E0202FF, 0xDEADBEEF, 0x7E040280,
+                 0xDC6E6000, 0x00000002, 0xBF8903F7, 0xBFB00000]
+        self.assertEqual(isa.encode('v_mov_b32_e32 v0, 0xcafebabe'),
+                         bytes.fromhex('ff02007e' 'bebafeca'))
+        self.assertEqual(isa.encode('v_mov_b32_e32 v1, 0xdeadbeef'),
+                         bytes.fromhex('ff02027e' 'efbeadde'))
+        self.assertEqual(isa.encode('v_mov_b32_e32 v2, 0'),
+                         bytes.fromhex('8002047e'))
+        self.assertEqual(isa.encode('global_store_b64 v2, v[0:1], s[0:1] glc dlc'),
+                         bytes.fromhex('00606edc' '02000000'))
+        self.assertEqual(isa.encode('s_waitcnt vmcnt(0)'), bytes.fromhex('f70389bf'))
+        self.assertEqual(isa.encode('s_endpgm'), bytes.fromhex('0000b0bf'))
+        # Round-trip the whole image through the decoder.
+        self.assertEqual(isa.decode(words[5:7]),
+                         'global_store_b64 v2, v[0:1], s[0:1] glc dlc')
+
+
 if __name__ == '__main__':
     unittest.main()
