@@ -14,10 +14,14 @@
 ;   D  DMA copy: destination VA, bytes, FNV-1a of the bytes
 ;   S  submit: dword count, then the pushbuffer's dwords
 ;   H  at each submit, FNV-1a of each CPU-visible allocation up to 1 MiB
+;      (up to MAX_HASHED of them; one more stops the run with a message)
 ;   W  a wait nothing released (the fake GPU releases it)
 ;   L  16 bytes, then the QMD's 256 and its constant bank 0's first 768:
 ;      each launch along the DEPENDENT_QMD0 chain from SEND_PCAS_A
 ; gpu_sm_count reads TRACE_SM_COUNT (82, the RTX 3090's; nasm -D to change).
+; A full arena, a failed write to trace.bin or too many hashed allocations
+; stop the run (exit 3) with a message on stderr: a trace is never cut short
+; without saying so.
 bits 64
 default rel
 global gpu_init, gpu_alloc, gpu_submit_compute, gpu_submit_copy, gpu_wait_u64, gpu_dma_copy
@@ -27,6 +31,7 @@ extern gpu_sm_count
 %ifndef TRACE_SM_COUNT
 %define TRACE_SM_COUNT 82
 %endif
+%define MAX_HASHED 1024
 section .text
 gpu_init:
     push rbx
@@ -65,6 +70,9 @@ gpu_init:
 ; gpu_alloc(rdi = size, esi = flags) -> rax = va, rdx = handle
 gpu_alloc:
     push rbx
+    mov rax,ARENA_BYTES
+    cmp rdi,rax
+    ja .full
     mov rbx,0x1000
     test esi,1                        ; SYSMEM
     jnz .pg
@@ -82,6 +90,9 @@ gpu_alloc:
     not rdx
     and rcx,rdx
     lea rax,[rcx+rdi]
+    mov rdx,ARENA + ARENA_BYTES
+    cmp rax,rdx
+    ja .full
     mov [rel cur],rax
     ; CPU-visible (flags bit 1) and at most 1 MiB: hashed at each submit
     test esi,2
@@ -89,8 +100,8 @@ gpu_alloc:
     cmp rdi,1 << 20
     ja .nocpu
     mov eax,[rel ncpu]
-    cmp eax,64
-    jae .nocpu
+    cmp eax,MAX_HASHED
+    jae .many
     lea rdx,[rel cpu_tab]
     shl eax,4
     mov [rdx+rax],rcx
@@ -111,6 +122,14 @@ gpu_alloc:
     mov rdx,rax
     pop rbx
     ret
+.full:
+    lea rsi,[rel msg_full]
+    mov edx,msg_full_len
+    jmp die
+.many:
+    lea rsi,[rel msg_many]
+    mov edx,msg_many_len
+    jmp die
 
 ; gpu_dma_copy(rdi = dst, rsi = src, rdx = bytes)
 gpu_dma_copy:
@@ -322,15 +341,53 @@ walk:
     pop rbx
     ret
 
-; twrite(rsi = buf, edx = bytes)
+; twrite(rsi = buf, edx = bytes): all of them, or stop the run
 twrite:
+    push rbx
+    push r12
+    mov rbx,rsi
+    mov r12d,edx
+.w:
+    test r12,r12
+    jz .ok
     mov eax,1
     mov edi,[rel tfd]
+    mov rsi,rbx
+    mov rdx,r12
     syscall
+    cmp rax,-4                        ; EINTR
+    je .w
+    test rax,rax
+    jle .err
+    add rbx,rax
+    sub r12,rax
+    jmp .w
+.ok:
+    pop r12
+    pop rbx
     ret
+.err:
+    lea rsi,[rel msg_write]
+    mov edx,msg_write_len
+    ; fall through
+
+; die(rsi = message, edx = bytes): the message to stderr, exit 3
+die:
+    mov eax,1
+    mov edi,2
+    syscall
+    mov eax,231                       ; exit_group
+    mov edi,3
+    syscall
 
 section .data
 fname: db 'trace.bin',0
+msg_full: db 'trace_nvrm: the 64 GiB arena is full',10
+msg_full_len equ $ - msg_full
+msg_many: db 'trace_nvrm: more than 1024 CPU-visible allocations to hash',10
+msg_many_len equ $ - msg_many
+msg_write: db 'trace_nvrm: writing trace.bin failed',10
+msg_write_len equ $ - msg_write
 section .bss
 alignb 16
 rec: resb 32
@@ -338,4 +395,4 @@ cur: resq 1
 tfd: resd 1
 ncpu: resd 1
 alignb 8
-cpu_tab: resq 128
+cpu_tab: resq 2 * MAX_HASHED

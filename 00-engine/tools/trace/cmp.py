@@ -2,28 +2,41 @@
 """Compare two launch traces (trace_nvrm.asm) launch by launch, or list one.
 
   cmp.py OLD_BIN OLD_TRACE NEW_BIN NEW_TRACE [--all] [--max N] [--n N]
-         [--skip-old K] [--skip-new K] [--wshift]
+         [--skip-old K] [--skip-new K] [--wshift] [--hashes]
   cmp.py --list BIN TRACE [--all]
+  cmp.py --digest NAME BIN TRACE
 
 Each launch is compared on its kernel (the symbol at its program address in
 each binary), grid, block, registers, shared memory, carveout, prefetch size
 and the 64 parameter dwords at constant bank 0 + 0x160. Pointers need not be
 equal: they must map one to one between the traces, learned in launch order
 (weights: the same offset from each trace's weight allocation, the one most
-DMA bytes went to). The first submit is skipped unless --all: it is the
-load-time one.
+DMA bytes went to). Equal values are pointers too: a pointer that matches
+in value but not in the mapping (a buffer swapped for another one) is a
+difference. The first submit is skipped unless --all: it is the load-time
+one.
+
+--digest prints a stream's launch count, a digest of its launches (kernel,
+shape and parameters, pointers as allocation + offset) and its launches per
+kernel: the lines of baseline.txt.
 
   --all          include the first submit
   --max N        differences printed (30)
   --n N          compare the first N launches only
   --skip-old K / --skip-new K   drop the first K launches of a stream
   --wshift       the weights may sit at another, constant offset
+  --hashes       also compare the bytes the host wrote: each DMA copy (D) and,
+                 at each submit, each CPU-visible allocation's hash (H); the
+                 kernel images and the allocations that hold the QMDs and
+                 their constant banks are left out (the launches cover them)
 
-Exits 0 when the streams have the same launches with the same arguments.
+Exits 0 when the streams have the same launches with the same arguments
+(and, with --hashes, the same host-written bytes).
 """
 import argparse
 import bisect
 import collections
+import hashlib
 import struct
 import subprocess
 import sys
@@ -56,21 +69,28 @@ def load(binary, trace, all_submits):
     addrs = [a for a, _ in syms]
     b = open(trace, "rb").read()
     p = 0
-    allocs, dmas, subs = [], [], []
+    allocs, dmas, subs, hs, held = [], [], [], [], set()
     while p < len(b):
         t = chr(b[p])
         if t in "ADSWH":
-            x, y, _ = struct.unpack_from("<QQQ", b, p + 8)
+            x, y, z = struct.unpack_from("<QQQ", b, p + 8)
             p += 32
             if t == "A":
                 allocs.append((x, y))
             elif t == "D":
-                dmas.append((x, y))
+                dmas.append((x, y, z))
             elif t == "S":
                 subs.append([])
+                hs.append([])
                 p += 4 * x                       # the pushbuffer follows
+            elif t == "H":
+                hs[-1].append((x, y, z))
         elif t == "L":
-            subs[-1].append((b[p + 16:p + 272], b[p + 272:p + 1040]))
+            q = b[p + 16:p + 272]
+            held.add(struct.unpack_from("<Q", b, p + 8)[0])
+            d = struct.unpack_from("<64I", q)
+            held.add(d[32] | ((d[33] & 0x1ffff) << 32))
+            subs[-1].append((q, b[p + 272:p + 1040]))
             p += 1040
         else:
             sys.exit("cmp.py: %s: bad record %r at %d" % (trace, t, p))
@@ -83,7 +103,7 @@ def load(binary, trace, all_submits):
         return None
 
     dma_bytes = collections.Counter()
-    for d, n in dmas:
+    for d, n, _ in dmas:
         i = alloc_of(d)
         if i is not None:
             dma_bytes[i] += n
@@ -123,7 +143,56 @@ def load(binary, trace, all_submits):
                 (d[20] >> 8) & 0x1ff, d[17] & 0x3ffff, (d[17] >> 18) & 0x3f, (d[51] >> 9) & 0x7fff)
             params = struct.unpack_from("<64I", c[0x160:0x260].ljust(256, b"\0"))
             flat.append((kernel(q), shape, params))
-    return flat, alloc_of, allocs, weights, len(subs)
+    # What the host wrote, for --hashes: DMA copies and the H hashes, less
+    # the kernel images and the allocations holding QMDs and constant banks.
+    skip = {i for i in image_of if i is not None} | {alloc_of(v) for v in held}
+    host = {"dma": [(alloc_of(d), n, h) for d, n, h in dmas if alloc_of(d) not in skip],
+            "h": [[(alloc_of(v), n, h) for v, n, h in x if alloc_of(v) not in skip] for x in hs]}
+    return flat, alloc_of, allocs, weights, len(subs), host
+
+
+def canonical(params, alloc_of, allocs):
+    """A launch's parameter dwords with each pointer written as allocation +
+    offset (the pairing compare() uses: a pointer starts at an even dword)."""
+    out, i = [], 0
+    while i < 64:
+        if i % 2 == 0:
+            v = params[i] | (params[i + 1] << 32)
+            a = alloc_of(v) if v > 0x100000 else None
+            if a is not None:
+                out.append("a%d+%x" % (a, v - allocs[a][0]))
+                i += 2
+                continue
+        out.append("%x" % params[i])
+        i += 1
+    return out
+
+
+def compare_host(A, B, mx):
+    """Differences between two traces' host-written bytes (--hashes)."""
+    bad = []
+    da, db = A["dma"], B["dma"]
+    if len(da) != len(db):
+        bad.append("DMA copies: old %d, new %d" % (len(da), len(db)))
+    for k, (x, y) in enumerate(zip(da, db)):
+        if x[1:] != y[1:]:
+            bad.append("DMA %d (allocation %s/%s): %d bytes %016x vs %d bytes %016x"
+                       % (k, x[0], y[0], x[1], x[2], y[1], y[2]))
+    ha, hb = A["h"], B["h"]
+    if len(ha) != len(hb):
+        bad.append("submits: old %d, new %d" % (len(ha), len(hb)))
+    for k, (x, y) in enumerate(zip(ha, hb)):
+        if [n for _, n, _ in x] != [n for _, n, _ in y]:
+            bad.append("submit %d: CPU-visible allocations differ (old %d, new %d)" % (k, len(x), len(y)))
+            continue
+        for (ia, n, h1), (ib, _, h2) in zip(x, y):
+            if h1 != h2:
+                bad.append("submit %d: allocation %d/%d (%d bytes) hash %016x vs %016x" % (k, ia, ib, n, h1, h2))
+    for line in bad[:mx]:
+        print(line)
+    print("host-written differences: %d (DMA copies %d, hashed allocations %d)"
+          % (len(bad), len(da), sum(len(x) for x in ha)))
+    return len(bad)
 
 
 def main():
@@ -136,12 +205,27 @@ def main():
     ap.add_argument("--skip-old", type=int, default=0)
     ap.add_argument("--skip-new", type=int, default=0)
     ap.add_argument("--wshift", action="store_true")
+    ap.add_argument("--hashes", action="store_true")
+    ap.add_argument("--digest", action="store_true")
     a = ap.parse_args()
+
+    if a.digest:
+        if len(a.files) != 3:
+            ap.error("--digest takes NAME BIN TRACE")
+        name = a.files[0]
+        flat, aof, allocs, _, nsub, _ = load(a.files[1], a.files[2], a.all)
+        h = hashlib.sha256()
+        for k, shape, params in flat:
+            h.update(("%s %s %s\n" % (k, shape, " ".join(canonical(params, aof, allocs)))).encode())
+        print("%s launches %d submits %d digest %s" % (name, len(flat), nsub - (0 if a.all else 1), h.hexdigest()[:16]))
+        for k, c in sorted(collections.Counter(k for k, _, _ in flat).items()):
+            print("%s %6d %s" % (name, c, k))
+        return 0
 
     if a.list:
         if len(a.files) != 2:
             ap.error("--list takes BIN TRACE")
-        flat, _, allocs, _, nsub = load(a.files[0], a.files[1], a.all)
+        flat, _, allocs, _, nsub, _ = load(a.files[0], a.files[1], a.all)
         for i, (k, shape, _) in enumerate(flat):
             print("%6d %-40s %s" % (i, k, shape))
         kinds = collections.Counter(k for k, _, _ in flat)
@@ -151,8 +235,8 @@ def main():
 
     if len(a.files) != 4:
         ap.error("comparing takes OLD_BIN OLD_TRACE NEW_BIN NEW_TRACE")
-    A, aof, aal, aw, _ = load(a.files[0], a.files[1], a.all)
-    B, bof, bal, bw, _ = load(a.files[2], a.files[3], a.all)
+    A, aof, aal, aw, _, ah = load(a.files[0], a.files[1], a.all)
+    B, bof, bal, bw, _, bh = load(a.files[2], a.files[3], a.all)
     A, B = A[a.skip_old:], B[a.skip_new:]
     print("launches: old %d, new %d" % (len(A), len(B)))
     wshift = [None if a.wshift else 0]
@@ -190,7 +274,9 @@ def main():
             if i % 2 == 0:
                 vo = pa[i] | (pa[i + 1] << 32)
                 vn = pb[i] | (pb[i + 1] << 32)
-                r = ptr_ok(vo, vn) if vo != vn else True
+                # Equal values go through the mapping too: a buffer swapped
+                # for another one the traces share is a difference.
+                r = ptr_ok(vo, vn)
                 if r is True:
                     i += 2
                     continue
@@ -207,7 +293,8 @@ def main():
                 print("launch %d %s: %s" % (li, ka, "; ".join(bad)))
     print("launch differences: %d" % nd)
     same_count = len(A) == len(B) or a.n is not None and min(len(A), len(B)) >= a.n
-    return 0 if nd == 0 and same_count else 1
+    hd = compare_host(ah, bh, a.max) if a.hashes else 0
+    return 0 if nd == 0 and hd == 0 and same_count else 1
 
 
 if __name__ == "__main__":
