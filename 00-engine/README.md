@@ -106,6 +106,8 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
 ├── targets/                    # Plug-and-play hardware target manifests
 │   ├── nvidia-ga10x.mk         # Production: NVIDIA Ampere SM86 (RTX 3060–3090 Ti, A40, A4000–A6000)
 │   ├── nvidia-ad10x.mk         # Contributor scaffold: NVIDIA Ada Lovelace SM89 (RTX 4070–4090, L40S)
+│   ├── nvidia-gv100.mk         # Verified Linux-static: NVIDIA Volta SM70 (Tesla V100)
+│   ├── nvidia-gm107.mk         # Verified Linux-static: NVIDIA Maxwell SM50 (Quadro K2200, GTX 750 Ti / 750)
 │   ├── nvidia-gk210.mk         # In progress: NVIDIA Kepler SM37 (Tesla K80); kernel pack only (kernels/sm37/)
 │   └── template.mk             # Blank manifest template for Blackwell / AMD RDNA3 / Intel Arc
 ├── baremetal/                  # Zero-Linux UEFI Bootable Inference OS (llm.asm)
@@ -151,12 +153,14 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
 |---|---|---|---|---|---|
 | `nvidia-ga10x` | **RTX 3090 / 3090 Ti / 3080 Ti / 3080 / 3070 Ti / 3070 / 3060 Ti / 3060 / A40 / A4000–A6000** | `sm86` | Verified (RTX 3090) | Verified (RTX 3090) | **Production** |
 | `nvidia-ad10x` | **RTX 4090 / 4080 / 4070 / L40S** | `sm89` | Verified (RTX 4090) | SM86 pack (binary-compatible) | **Bare-metal verified on RTX 4090; other SKUs help wanted** |
+| `nvidia-gv100` | **Tesla V100 / Titan V** | `sm70` | — | Verified (Tesla V100-SXM2, [`kernels/sm70/dense/`](kernels/sm70/dense/README.md)) | **Bare-metal Help Wanted** |
+| `nvidia-gm107` | **Quadro K2200 / GTX 750 Ti / 750** | `sm50` | — | Verified (Quadro K2200, [`kernels/sm50/dense/`](kernels/sm50/dense/README.md)) | **Bare-metal Help Wanted** |
 | `nvidia-gk210` | **Tesla K80** | `sm37` | — | — (kernel pack and host programs build; no driver path yet) | **In progress** ([`kernels/sm37/`](kernels/sm37/README.md)) |
 | `nvidia-gb20x` | **RTX 5090 / 5080** | `sm120` | — | Verified (RTX 5090, `asm-llm-gpu`) | **Bare-metal Help Wanted** |
 | `amd-rdna3` | **RX 7900 XTX / XT (`gfx1100`)** | `rdna3` | — | Verified (RX 7900 XTX: dense Qwen3 and Qwen4-35B-A3B, [`kernels/gfx1100/`](kernels/gfx1100/README.md)) | **Bare-metal Help Wanted** |
 | `intel-xe` | **Intel Arc (`Xe-HPG`)** | `xe` | — | — | **Help Wanted** |
 
-For **AMD Radeon AI PRO R9700** on Linux, build the standalone [`gfx1201` dense Qwen3 engine](kernels/gfx1201/README.md) with `make -C kernels/gfx1201` from this directory. It runs on one GPU through KFD.
+For **AMD Radeon RX 6600** (`gfx1032`, RDNA 2) and **AMD Radeon AI PRO R9700** (`gfx1201`, RDNA 4) on Linux, build the standalone [`gfx1032`](kernels/gfx1032/README.md) (`make -C kernels/gfx1032`) or [`gfx1201`](kernels/gfx1201/README.md) (`make -C kernels/gfx1201`) engines from this directory. Both run through Linux KFD.
 
 Want to boot `llm.asm` on your RTX 4090, RTX 5090, AMD RDNA3, or Intel Arc?  
 Read **[`PORTING_GPU.md`](PORTING_GPU.md)** — adding a new GPU family only requires implementing 1 target manifest, 8 HAL functions in `baremetal/drivers/<vendor_arch>/`, and an ISA kernel pack under `kernels/<isa>/`. The entire UEFI boot loader, >4 GiB BlockIO GGUF streamer, auto-VRAM context sizer, and `1280x800` TUI + `nvtop` HUD work out of the box.
