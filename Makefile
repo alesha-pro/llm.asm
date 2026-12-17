@@ -586,6 +586,11 @@ $(BUILD)/test_bpe_os.so: $(OS_BUILD)/tokenizer.o $(BUILD)/test_bpe_bind.o
 bpe-check: $(BUILD)/test_bpe_host.so $(BUILD)/test_bpe_os.so
 	python3 scripts/test_bpe.py $^
 
+# Host test of shared/fs/fat32.asm (nasm, ld, python3; also mtools if installed)
+.PHONY: test-fat32
+test-fat32:
+	python3 shared/fs/test_fat32.py
+
 # Parser fuzzers for the network stack (shared/net/fuzz/): the real netstack.asm, dhcp.asm and
 # tokxfer.asm are linked into a shared object with a stand-in for the card, and fuzz_net.py drives
 # them through ctypes. `fuzz-net` replays the committed seeds (the CI gate); `fuzz-net-run`
