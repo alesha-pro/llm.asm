@@ -10,8 +10,9 @@ LD        := ld
 SHARED    := ../../../shared
 SM86      := ../../kernels/sm86
 DENSE     := $(SM86)/dense
+Q35       := $(SM86)/qwen35-moe
 BUILD     := build
-NASMFLAGS := -Werror -f elf64 -I./ -Ifamilies/ -I$(DENSE)/ -I$(SHARED)/
+NASMFLAGS := -Werror -f elf64 -I./ -Ifamilies/ -I$(DENSE)/ -I$(Q35)/ -I$(SHARED)/
 LDFLAGS   := -static -nostdlib --gc-sections -s -z noexecstack
 
 # the dense engine's objects (its Makefile's default build: -DQ4K_VEC
@@ -48,7 +49,7 @@ $(BUILD)/prog.o: prog.asm ops.inc | $(BUILD)
 $(BUILD)/graph.o: graph.asm ops.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
-$(BUILD)/tok.o: tok.asm $(SHARED)/constants.inc $(DENSE)/gguf_consts.inc | $(BUILD)
+$(BUILD)/tok.o: tok.asm $(SHARED)/constants.inc $(DENSE)/gguf_consts.inc $(Q35)/host_tokenizer.asm | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
 $(BUILD)/programs.o: families/programs.asm $(wildcard families/*.asm) opg.inc | $(BUILD)
