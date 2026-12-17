@@ -202,6 +202,7 @@ OS_BUILD   := $(BUILD)/os$(OS_SUFFIX)
 OS_ELF64   := $(OS_BUILD)/asm-llm-os.elf64
 OS_ELF     := $(BUILD)/asm-llm-os$(OS_SUFFIX).elf
 OS_ISO     := $(BUILD)/asm-llm-os$(OS_SUFFIX).iso
+OS_AFLAGS  := -f elf64 -DBARE_METAL -DFAST_Q8=$(FAST_Q8) -DAVX1=$(AVX1) -DAVX_VNNI=$(AVX_VNNI) -DSSE2=$(SSE2) -DMAX_CHAT_SESSIONS=$(CHAT_SESSIONS) -DTLOG=$(TLOG) -DNET=$(NET) -I$(SHARED_DIR)/ -I$(P2_DIR)/
 ifeq ($(UEFI_TP_SELFTEST),1)
 OS_AFLAGS += -DTP_RUN_SELFTEST=1
 endif
@@ -291,7 +292,6 @@ test-avx-vnni:
 	$(MAKE) --no-print-directory BUILD=$(BUILD)/vnni-k352 AVX_VNNI=1 TEST_K=352 REQUIRE_AVX_VNNI=1 test-math
 	python3 scripts/test_math.py $(BUILD)/vnni-k352/test_math $(BUILD)/avx2-k352/test_math 352
 
-OS_AFLAGS  := -f elf64 -DBARE_METAL -DFAST_Q8=$(FAST_Q8) -DAVX1=$(AVX1) -DAVX_VNNI=$(AVX_VNNI) -DSSE2=$(SSE2) -DMAX_CHAT_SESSIONS=$(CHAT_SESSIONS) -DTLOG=$(TLOG) -DNET=$(NET) -I$(SHARED_DIR)/ -I$(P2_DIR)/
 # Exercise callback coverage, per-thread IDs, pool reuse and empty ranges.
 .PHONY: test-tp-run
 test-tp-run: $(BUILD)/test_tp_run
