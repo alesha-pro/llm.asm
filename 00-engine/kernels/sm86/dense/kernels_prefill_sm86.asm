@@ -3155,7 +3155,7 @@ k_causal_gqa_batch:
     S_F2I_S32_RN        R4,  R4,  CTRL_WR(0, 1)
     S_F2I_S32_RN        R5,  R5,  CTRL_WR(1, 1)
     S_F2I_S32_RN        R6,  R6,  CTRL_WR(2, 1)
-    S_F2I_S32_RN        R7,  R7,  CTRL_WR(4, 1)
+    S_F2I_S32_RN        R7,  R7,  CTRL_WR(4, 2)
     S_IMAX_S32_I        R4, R4, -127, CTRL_WAIT(23, 1)
     S_IMAX_S32_I        R5, R5, -127, CTRL_ALU(1)
     S_IMAX_S32_I        R6, R6, -127, CTRL_ALU(1)
@@ -3168,7 +3168,7 @@ k_causal_gqa_batch:
     S_F2I_S32_RN        R8,  R8,  CTRL_WR(0, 1)
     S_F2I_S32_RN        R9,  R9,  CTRL_WR(1, 1)
     S_F2I_S32_RN        R10, R10, CTRL_WR(2, 1)
-    S_F2I_S32_RN        R11, R11, CTRL_WR(4, 1)
+    S_F2I_S32_RN        R11, R11, CTRL_WR(4, 2)
     S_IMAX_S32_I        R8,  R8,  -127, CTRL_WAIT(23, 1)
     S_IMAX_S32_I        R9,  R9,  -127, CTRL_ALU(1)
     S_IMAX_S32_I        R10, R10, -127, CTRL_ALU(1)
@@ -3712,7 +3712,7 @@ k_causal_gqa_hmma_batch:
         %assign _j 0
         %rep 8
             S_STG_E R6, (_tile*2048+(_j>>1)*512+(_j&1)*4), (R40+_j), CTRL_RD(5,1), PRED_P5
-            S_STG_E R6, (_tile*2048+(_j>>1)*512+(_j&1)*4+8), (R48+_j), CTRL_RD(5,1), PRED_P6
+            S_STG_E R6, (_tile*2048+(_j>>1)*512+(_j&1)*4+8), (R48+_j), CTRL_RD(5,1+(_j==7)), PRED_P6
             %assign _j _j+1
         %endrep
         %assign _tile _tile+1
