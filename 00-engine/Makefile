@@ -26,6 +26,11 @@ LINUX_BINS := $(filter-out $(addprefix $(BIN)/,$(UNPORTED_BINS)),$(LINUX_BINS))
 else
 LINUX_BINS :=
 endif
+# The op runtime (runtime/ops) with the sm86 kernel pack: SM86 SASS (GA10x;
+# AD10x runs it too). Files no graph program serves run the engines above.
+ifeq ($(GPU_KERNEL_DIR)$(findstring SASS_SM120,$(SASS_DEFINES)),sm86)
+LINUX_BINS += $(BIN)/asm-llm-ops
+endif
 
 # Only targets backed by the loader.asm/r610_rpc.asm bare-metal driver build bin/BOOTX64.EFI
 # (GB20x uses its separate bmb/m3hw/m5hw targets in baremetal/Makefile). A target whose
@@ -71,6 +76,11 @@ $(BIN)/qwen35: FORCE | $(BIN)
 $(BIN)/multi-arch: FORCE | $(BIN)
 	$(MAKE) -C $(KERNELS)/multi-arch
 	cp -f $(KERNELS)/multi-arch/build/multi-arch $@
+
+# (after asm-llm-gpu: both build kernels/sm86/dense's objects)
+$(BIN)/asm-llm-ops: FORCE | $(BIN) $(filter $(BIN)/asm-llm-gpu,$(LINUX_BINS))
+	$(MAKE) -C $(RUNTIME)/ops
+	cp -f $(RUNTIME)/ops/build/asm-llm-ops $@
 
 $(BIN)/asm-llm-server: FORCE | $(BIN)
 	$(MAKE) -C $(RUNTIME)/http-server
@@ -131,7 +141,7 @@ test-trace:
 	$(MAKE) -C tools/trace test
 
 clean:
-	rm -rf $(BIN)
+	rm -rf $(BIN) $(RUNTIME)/ops/build
 ifdef KERNEL_PACK
 	rm -rf $(RUNTIME)/cli/$(CLI_BUILD)
 	$(MAKE) -C $(KERNELS) clean
