@@ -23,6 +23,9 @@ LINUX_BINS := \
 	$(BIN)/llm-asm \
 	$(BIN)/asm-llm-gpu-os
 LINUX_BINS := $(filter-out $(addprefix $(BIN)/,$(UNPORTED_BINS)),$(LINUX_BINS))
+# A kernel-pack target's own engine is a Linux binary too, so `make linux`
+# builds it and `make verify-static` checks it (amd-rdna3 -> asm-llm-rdna3).
+LINUX_BINS += $(if $(PACK_ENGINE),$(BIN)/$(PACK_ENGINE))
 else
 LINUX_BINS :=
 endif
@@ -37,7 +40,7 @@ HAS_BAREMETAL ?= $(or $(BAREMETAL_EFI),$(wildcard baremetal/drivers/$(or $(GPU_D
 # A kernel-pack target may name the engine its pack's Makefile produces
 # (amd-rdna3 -> asm-llm-rdna3). It is copied into the target's bin/ like the
 # SASS engine rules below do for the packs built into this tree.
-CORE_BINS := $(LINUX_BINS) $(if $(HAS_BAREMETAL),$(BIN)/BOOTX64.EFI) $(if $(PACK_ENGINE),$(BIN)/$(PACK_ENGINE))
+CORE_BINS := $(LINUX_BINS) $(if $(HAS_BAREMETAL),$(BIN)/BOOTX64.EFI)
 
 # The SASS that verify-sass checks. A target whose kernel pack has its own
 # Makefile names it in KERNEL_PACK (nvidia-gk210); the others check the SASS
@@ -92,9 +95,11 @@ $(BIN)/llm-asm: FORCE | $(BIN)
 	cp -f $(RUNTIME)/cli/$(CLI_BUILD)/llm-asm $@
 
 ifdef PACK_ENGINE
-# The engine a kernel pack's own Makefile produces (see amd-rdna3.mk).
-$(BIN)/$(PACK_ENGINE): FORCE | $(BIN)
-	$(MAKE) -C $(KERNELS)
+# The engine a kernel pack's own Makefile produces (see amd-rdna3.mk). It
+# depends on kernel-pack instead of running a second recursive make of the same
+# directory: under `make -j`, `engine` also depends on kernel-pack, and two
+# submakes could then assemble or link the same outputs at once.
+$(BIN)/$(PACK_ENGINE): FORCE kernel-pack | $(BIN)
 	cp -f $(KERNELS)/build/$(PACK_ENGINE) $@
 endif
 
@@ -122,8 +127,8 @@ extra: engine
 	$(MAKE) -C baremetal/boot-legacy/boot-studio
 endif
 
-verify-static: linux $(if $(PACK_ENGINE),$(BIN)/$(PACK_ENGINE))
-	@set -e; for b in $(LINUX_BINS) $(if $(PACK_ENGINE),$(BIN)/$(PACK_ENGINE)); do \
+verify-static: linux
+	@set -e; for b in $(LINUX_BINS); do \
 		echo "Checking $$b"; \
 		headers=$$(readelf -lW "$$b"); \
 		if echo "$$headers" | grep -q INTERP; then exit 1; fi; \
