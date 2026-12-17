@@ -108,10 +108,15 @@ rd_reg_write:
 
 ; ----------------------------------------------------------------------------
 ; rd_reg_rmw(edi = index, esi = BASE_IDX, edx = IP slot,
-;            r8d = clear mask, r9d = set value)
+;            r8d = preserve mask, r9d = set value)  ->  reg = (reg & mask) | value
 ;
 ; REG_SET_FIELD() in C, minus the shift: the caller passes an already shifted
 ; value, which is how every amdgpu call site reads.
+;
+; The second argument is the mask the old value is ANDed with, so it *keeps* the
+; bits it has set. Clearing a field therefore means passing the complement of
+; that field, ~(...), not the field itself - passing the field would preserve the
+; very bit being cleared and drop every unrelated bit.
 ; ----------------------------------------------------------------------------
 rd_reg_rmw:
     push rbx
@@ -138,7 +143,7 @@ rd_reg_rmw:
 ; --- Call-site sugar --------------------------------------------------------
 ; RLOAD R_GRBM_STATUS              -> eax = GRBM_STATUS
 ; RSTORE R_GRBM_GFX_CNTL, val      -> GRBM_GFX_CNTL = val
-; RRMW R_RLC_CP_SCHEDULERS, m, val -> reg = (reg & m) | val
+; RRMW R_RLC_CP_SCHEDULERS, m, val -> reg = (reg & m) | val   (m = bits to keep)
 ;
 ; The argument is the *whole* symbol stem, so the paste is %{1}_I rather than
 ; R_%1_I; nasm resolves the braced form to the concatenated name.

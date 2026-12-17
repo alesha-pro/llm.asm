@@ -147,7 +147,8 @@ rd_gfxhub_identity:
     RSTORE R_GCVM_L2_PROTECTION_FAULT_DEFAULT_ADDR_HI32,0
     ; PTE read retry + retry interrupt enable (gfxhub_v3_0 uses
     ; GCVM_L2_PROTECTION_FAULT_CNTL2 for exactly these two fields).
-    RRMW R_GCVM_L2_PROTECTION_FAULT_CNTL2,0, \
+    RRMW R_GCVM_L2_PROTECTION_FAULT_CNTL2, \
+         ~((1 << F_GCVM_FAULT_CNTL2_PTE_READ_RETRY) | (1 << F_GCVM_FAULT_CNTL2_RETRY_INT_EN)), \
          ((1 << F_GCVM_FAULT_CNTL2_PTE_READ_RETRY) | (1 << F_GCVM_FAULT_CNTL2_RETRY_INT_EN))
 
     ; --- init_tlb_regs ----------------------------------------------------
@@ -284,7 +285,8 @@ rd_mmhub_identity:
     RSTORE R_MMMC_VM_SYSTEM_APERTURE_DEFAULT_ADDR_MSB,0
     RSTORE R_MMVM_L2_PROTECTION_FAULT_DEFAULT_ADDR_LO32,0
     RSTORE R_MMVM_L2_PROTECTION_FAULT_DEFAULT_ADDR_HI32,0
-    RRMW R_MMVM_L2_PROTECTION_FAULT_CNTL2,0,(1 << F_GCVM_FAULT_CNTL2_PTE_READ_RETRY)
+    RRMW R_MMVM_L2_PROTECTION_FAULT_CNTL2,~(1 << F_GCVM_FAULT_CNTL2_PTE_READ_RETRY), \
+         (1 << F_GCVM_FAULT_CNTL2_PTE_READ_RETRY)
 
     ; MMVM_L2_CNTL / MX_L1_TLB_CNTL use the same field positions as GC.
     mov ecx,(1 << F_GCMC_L1_TLB_ENABLE) | \

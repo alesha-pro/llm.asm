@@ -324,15 +324,15 @@ rd_queue_init:
     call rd_hdp_flush
 
     ; --- NBIO: let BAR2 doorbell writes reach the internal bus ------------
-    RRMW R_RCC_DEV0_EPF0_0_RCC_DOORBELL_APER_EN,(1 << F_RCC_DOORBELL_APER_EN), \
+    RRMW R_RCC_DEV0_EPF0_0_RCC_DOORBELL_APER_EN,~(1 << F_RCC_DOORBELL_APER_EN), \
          (1 << F_RCC_DOORBELL_APER_EN)
 
     ; --- MEC: take ME1 out of halt (gfx_v11_0_cp_compute_enable) ----------
     RRMW R_CP_MEC_CNTL, \
-         ((1 << F_CP_MEC_CNTL_MEC_ME1_HALT) | (1 << F_CP_MEC_CNTL_MEC_ME2_HALT)),0
+         ~((1 << F_CP_MEC_CNTL_MEC_ME1_HALT) | (1 << F_CP_MEC_CNTL_MEC_ME2_HALT)),0
 
     ; --- WPTR polling off: this queue is doorbell driven ------------------
-    RRMW R_CP_PQ_WPTR_POLL_CNTL,(1 << F_CP_PQ_WPTR_POLL_CNTL_EN),0
+    RRMW R_CP_PQ_WPTR_POLL_CNTL,~(1 << F_CP_PQ_WPTR_POLL_CNTL_EN),0
 
     ; --- GC MEC doorbell range (gfx_v11_0_cp_set_doorbell_range) ----------
     mov ecx,DOORBELL_RANGE_LOWER_VAL
@@ -365,7 +365,7 @@ rd_queue_init:
     RSTORE R_GRBM_GFX_CNTL,ecx
 
     ; --- hqd_load_v11: VMID 0 means tag RLC_CP_SCHEDULERS.scheduler1 ------
-    RRMW R_RLC_CP_SCHEDULERS,0x0000FF00, \
+    RRMW R_RLC_CP_SCHEDULERS,~0x0000FF00, \
          (((1 << 5) | (0 << 3) | 0 | 0x80) << 8)
 
     ; --- the contiguous HQD block, CP_MQD_BASE_ADDR .. CP_HQD_PQ_WPTR_HI --
@@ -409,7 +409,7 @@ rd_queue_init:
     RSTORE R_GRBM_GFX_CNTL,ecx
 
     ; --- global doorbell enable (gfx_v11_0_kiq_init_register tail) --------
-    RRMW R_CP_PQ_STATUS,(1 << F_CP_PQ_STATUS_DOORBELL_ENABLE), \
+    RRMW R_CP_PQ_STATUS,~(1 << F_CP_PQ_STATUS_DOORBELL_ENABLE), \
          (1 << F_CP_PQ_STATUS_DOORBELL_ENABLE)
 
     mov byte [rd_queue_ready],1
