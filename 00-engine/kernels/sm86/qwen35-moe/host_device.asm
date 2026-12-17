@@ -639,13 +639,10 @@ submit_decode_and_wait:
     mov rdi,[ctrl]
     add rdi,0x1000
     mov dword [rdi],NVM_HDR(1,NVC7C0_INV_SHADER_CACHES_NO_WFI,1)
-    mov eax,NVC7C0_INV_GLOBAL_DATA_VAL
-    cmp byte [dec_inv_all],0
-    je .inv_ok
+    ; GB10: always INV_ALL on decode submit. GLOBAL_DATA-only left rare late
+    ; greedy flips (token 8 2014 vs 27382) and occasional early wild tokens.
     mov byte [dec_inv_all],0
-    mov eax,NVC7C0_INV_ALL_CACHES_VAL
-.inv_ok:
-    mov [rdi+4],eax
+    mov dword [rdi+4],NVC7C0_INV_ALL_CACHES_VAL
     mov dword [rdi+8],NVM_HDR(1,NVC7C0_INVALIDATE_SKED_CACHES,1)
     mov dword [rdi+12],0
     mov dword [rdi+16],NVM_HDR(1,NVC7C0_SEND_PCAS_A,1)

@@ -2,9 +2,16 @@ BASE := ../dense
 SHARED := ../../../../shared
 BUILD := build
 LD ?= ld
+PYTHON ?= python3
+OBJCOPY ?= objcopy
 # make SASS_DEFINES=-DSASS_SM120 builds for the RTX 5090 (see ../../../PORTING_SM120.md).
 ASM := nasm $(ASMFLAGS) $(SASS_DEFINES) -Werror -f elf64 -I./ -I$(BUILD)/ -I../../../runtime/http-server/ -I$(BASE)/ -I$(SHARED)/
 DISASM ?= nvdisasm
+ifeq ($(findstring SASS_SM120,$(SASS_DEFINES)),SASS_SM120)
+DISASM_ARCH := SM120
+else
+DISASM_ARCH := SM86
+endif
 OBJS := $(addprefix $(BUILD)/,main.o kernels.o nvrm.o math.o syscalls.o tokenizer.o pretok.o)
 .PHONY: all verify clean FORCE
 all: $(BUILD)/qwen35
@@ -39,37 +46,37 @@ $(BUILD)/syscalls.o: $(SHARED)/syscalls.asm $(SHARED)/constants.inc | $(BUILD)
 $(BUILD)/qwen35: $(OBJS)
 	$(LD) -static -nostdlib -z noexecstack -o $@ $^
 verify: $(BUILD)/qwen35
-	objcopy -O binary -j .rodata $(BUILD)/kernels.o $(BUILD)/sm86.bin
-	$(DISASM) -b SM86 $(BUILD)/sm86.bin >$(BUILD)/sm86.dis
-	python3 tests/verify_sass.py $(BUILD)/sm86.bin $(BUILD)/sm86.dis
+	$(OBJCOPY) -O binary -j .rodata $(BUILD)/kernels.o $(BUILD)/sm86.bin
+	$(DISASM) -b $(DISASM_ARCH) $(BUILD)/sm86.bin >$(BUILD)/sm86.dis
+	$(PYTHON) tests/verify_sass.py $(BUILD)/sm86.bin $(BUILD)/sm86.dis
 	! readelf -l $(BUILD)/qwen35 | grep INTERP
 	wc -c $(BUILD)/sm86.bin $(BUILD)/qwen35
 
 .PHONY: test-emu
 test-emu:
-	$(MAKE) -C ../dense build/kernels_sm86.o
-	python3 -B -m unittest -v tests/test_sass_emu.py
+	$(MAKE) -C ../dense build/kernels_sm86.o SASS_DEFINES=
+	$(PYTHON) -B -m unittest -v tests/test_sass_emu.py
 
 .PHONY: test-decode-checks
 test-decode-checks:
-	python3 -m py_compile tests/check_d*_decode.py
+	$(PYTHON) -m py_compile tests/check_d*_decode.py
 
 .PHONY: test-prefill-ref
 test-prefill-ref:
-	python3 -m py_compile tests/check_p2*_prefill.py tests/sim_moe_hmma_sm120.py tests/test_delta_wy.py
-	python3 tests/test_delta_wy.py
-	python3 tests/sim_moe_hmma_sm120.py
+	$(PYTHON) -m py_compile tests/check_p2*_prefill.py tests/sim_moe_hmma_sm120.py tests/test_delta_wy.py
+	$(PYTHON) tests/test_delta_wy.py
+	$(PYTHON) tests/sim_moe_hmma_sm120.py
 
 # Requires NumPy and nvdisasm, but no GPU.
 .PHONY: test-wy-tail
 test-wy-tail: wy_dir = $(BUILD)/wy-tail
 test-wy-tail:
 	$(MAKE) BUILD=$(wy_dir) SASS_DEFINES="-DSASS_SM120 -DWY_MASK_TAIL" all
-	objcopy -O binary -j .rodata $(wy_dir)/kernels.o $(wy_dir)/k.bin
+	$(OBJCOPY) -O binary -j .rodata $(wy_dir)/kernels.o $(wy_dir)/k.bin
 	$(DISASM) -b SM120 -raw $(wy_dir)/k.bin > $(wy_dir)/k.dis
 	nm -n $(wy_dir)/kernels.o > $(wy_dir)/k.syms
-	python3 -B tests/test_delta_wy.py $(wy_dir)
-	python3 -B tests/check_p20_prefill.py $(wy_dir) ab
+	$(PYTHON) -B tests/test_delta_wy.py $(wy_dir)
+	$(PYTHON) -B tests/check_p20_prefill.py $(wy_dir) ab
 
 .PHONY: test-pdl
 $(BUILD)/libpdl_test.so: tests/native_pdl_test.asm host_pdl.inc pdl_whitelist.inc | $(BUILD)

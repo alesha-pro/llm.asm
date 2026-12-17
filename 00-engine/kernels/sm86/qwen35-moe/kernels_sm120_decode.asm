@@ -926,6 +926,7 @@ KERNEL k_attn_merge_stripes_q8_1
 ;   Exact same c0[0x160..0x1a7] ABI as k_conv4_l2_fused!
 ; ============================================================================
 KERNEL k_conv4_l2_dec
+    S_CCTL_IVALL                                            ; SM120: hist/x reuse across decode steps
     S_S2R               R0, SR_LANEID,  CTRL_WR(0, 1)
     S_S2R               R1, SR_CTAID_X, CTRL_WR(1, 1)
     S_MOV_C0            R4,  0x160, CTRL_ALU(1)             ; x_va
@@ -947,10 +948,11 @@ KERNEL k_conv4_l2_dec
     S_IMAD_WIDE_U32_I   R6, R3, 64, R6, CTRL_ALU(1)         ; &taps[grp4*4, 0]
     S_IMAD_WIDE_U32_I   R8, R3, 48, R8, CTRL_ALU(6)         ; &hist[grp4*4, 0]
 
-    S_LDG_E_128         R16, R4, 0,  CTRL_WR(0, 1)          ; x0..3
-    S_LDG_E_128         R20, R8, 0,  CTRL_WR(1, 1)          ; h0.0, h0.1, h0.2, h1.0
-    S_LDG_E_128         R24, R8, 16, CTRL_WR(1, 1)          ; h1.1, h1.2, h2.0, h2.1
-    S_LDG_E_128         R28, R8, 32, CTRL_WR(1, 1)          ; h2.2, h3.0, h3.1, h3.2
+    ; GB10: x/hist reused across decode steps — L2-only loads (bypass L1).
+    S_LDG_E_128_STRONG_GPU R16, R4, 0,  CTRL_WR(0, 1)      ; x0..3
+    S_LDG_E_128_STRONG_GPU R20, R8, 0,  CTRL_WR(1, 1)      ; h0.0, h0.1, h0.2, h1.0
+    S_LDG_E_128_STRONG_GPU R24, R8, 16, CTRL_WR(1, 1)      ; h1.1, h1.2, h2.0, h2.1
+    S_LDG_E_128_STRONG_GPU R28, R8, 32, CTRL_WR(1, 1)      ; h2.2, h3.0, h3.1, h3.2
     S_LDG_E_128         R32, R6, 0,  CTRL_WR(2, 1)          ; t0.0..3
     S_LDG_E_128         R36, R6, 16, CTRL_WR(2, 1)          ; t1.0..3
     S_LDG_E_128         R40, R6, 32, CTRL_WR(3, 1)          ; t2.0..3
@@ -1002,9 +1004,9 @@ KERNEL k_conv4_l2_dec
     S_MOV_R             R41, R30, CTRL_ALU(1)
     S_MOV_R             R42, R31, CTRL_ALU(1)
     S_MOV_R             R43, R19, CTRL_ALU(5)
-    S_STG_E_128         R8, 0,  R32, CTRL_ALU(1)
-    S_STG_E_128         R8, 16, R36, CTRL_ALU(1)
-    S_STG_E_128         R8, 32, R40, CTRL_ALU(1)
+    S_STG_E_128         R8, 0,  R32, CTRL_RD(RB120(4), 1)
+    S_STG_E_128         R8, 16, R36, CTRL_RD(RB120(4), 1)
+    S_STG_E_128         R8, 32, R40, CTRL_RD(RB120(4), 1)
 
     ; 4x parallel SiLU
     S_FMUL_I            R20, R48, F32_NEG_LOG2E, CTRL_ALU(1)
@@ -1063,25 +1065,25 @@ KERNEL k_conv4_l2_dec
     S_IMAD_WIDE_U32_I   R8,  R3,  12, R8,  CTRL_ALU(1)
     S_IMAD_WIDE_U32_I   R10, R13, 4,  R10, CTRL_ALU(6)
 
-    S_LDG_E_128         R16, R6, 0, CTRL_WR(0, 1)
-    S_LDG_E             R20, R8, 0, CTRL_WR(1, 1)
-    S_LDG_E             R21, R8, 4, CTRL_WR(1, 1)
-    S_LDG_E             R22, R8, 8, CTRL_WR(1, 1)
-    S_LDG_E             R23, R4, 0, CTRL_WR(2, 2)
+    S_LDG_E_128         R16, R6, 0, CTRL_WR(0, 1)           ; taps (weights)
+    S_LDG_E_STRONG_GPU  R20, R8, 0, CTRL_WR(1, 1)          ; hist (cross-step)
+    S_LDG_E_STRONG_GPU  R21, R8, 4, CTRL_WR(1, 1)
+    S_LDG_E_STRONG_GPU  R22, R8, 8, CTRL_WR(1, 1)
+    S_LDG_E_STRONG_GPU  R23, R4, 0, CTRL_WR(2, 2)          ; x (prior QMD)
 
     S_FMUL_R            R24, R16, R20, CTRL_WAIT(3, 4)
     S_FFMA_R            R24, R17, R21, R24, CTRL_ALU(4)
     S_FFMA_R            R24, R18, R22, R24, CTRL_ALU(4)
     S_FFMA_R            R24, R19, R23, R24, CTRL_WAIT(4, 6)
-    S_STG_E             R8,  0, R21, CTRL_ALU(1)
-    S_STG_E             R8,  4, R22, CTRL_ALU(1)
-    S_STG_E             R8,  8, R23, CTRL_ALU(1)
+    S_STG_E             R8,  0, R21, CTRL_RD(RB120(4), 1)
+    S_STG_E             R8,  4, R22, CTRL_RD(RB120(4), 1)
+    S_STG_E             R8,  8, R23, CTRL_RD(RB120(4), 1)
     S_FMUL_I            R25, R24, F32_NEG_LOG2E, CTRL_ALU(6)
     S_MUFU              MUFU_EX2, R25, R25, CTRL_WR(0, 2)
     S_FADD_I            R25, R25, F32_ONE, CTRL_WAIT(1, 6)
     S_MUFU              MUFU_RCP, R25, R25, CTRL_WR(0, 2)
     S_FMUL_R            R24, R24, R25, CTRL_WAIT(1, 6)
-    S_STG_E             R10, 0, R24, CTRL_ALU(6)
+    S_STG_E             R10, 0, R24, CTRL_RD(RB120(4), 6)
     FINISH
 
 ; ============================================================================
@@ -1533,6 +1535,10 @@ KERNEL k_moe_down_q5k_shared_accum
 ;   c0[0x160..0x1b3] as k_delta128_fast (T is ignored, must be 1)
 ; ============================================================================
 KERNEL k_delta128_dec
+    ; Match k_delta128_fast's SM120 load/store schedule (PORTING_SM120 3.5/3.8).
+    ; The one-burst schedule was run-to-run nondeterministic on GB10 for 0.8B decode
+    ; while re-prefill of the same prefix stayed bit-identical.
+    S_CCTL_IVALL
     S_S2R               R0, SR_TID_X, CTRL_WR(0, 1)
     S_S2R               R1, SR_CTAID_X, CTRL_WR(1, 1)
     S_MOV_C0            R4,  0x160, CTRL_ALU(1)         ; sq_va
@@ -1576,16 +1582,19 @@ KERNEL k_delta128_dec
     S_IMAD_I            R25, R1, 128, R24, CTRL_ALU(6)  ; v_idx*128 + lane*4
     S_IMAD_WIDE_U32_I   R14, R25, 4, R14, CTRL_ALU(6)   ; state_ptr
 
-    ; One burst: S, A, dt, k, q, alpha, beta, v (k_delta128_fast's barrier map).
-    S_LDG_E_128         R32, R14, 0, CTRL_WR(0, 1)      ; S[0..3] (bar 0)
+    ; Phase 1: S + A/dt (same as k_delta128_fast), wait before address reuse.
+    ; GB10: S/q/k/v/alpha/beta are producer outputs — L2-only (bypass L1).
+    S_LDG_E_128_STRONG_GPU R32, R14, 0, CTRL_WR(0, 1)  ; S[0..3] (bar 0)
     S_LDG_E             R22, R42, 0, CTRL_WR(5, 1)      ; A_val (bar 5)
-    S_LDG_E             R23, R44, 0, CTRL_WR(5, 1)      ; dt_bias (bar 5)
-    S_LDG_E_128         R24, R6,  0, CTRL_WR(1, 1)      ; k[0..3] (bar 1)
-    S_LDG_E_128         R28, R4,  0, CTRL_WR(2, 1)      ; q[0..3] (bar 2)
-    S_LDG_E             R36, R10, 0, CTRL_WR(3, 1)      ; alpha (bar 3)
-    S_LDG_E             R37, R12, 0, CTRL_WR(3, 1)      ; beta (bar 3)
-    S_LDG_E             R38, R8,  0, CTRL_WR(4, 1)      ; v (bar 4)
-    S_ISETP_U32_I       CMP_EQ, P5, R0, 0, CTRL_YLD(13) ; P5 = (lane == 0)
+    S_LDG_E             R23, R44, 0, CTRL_WR(5, 2)      ; dt_bias (bar 5)
+    S_ISETP_U32_I       CMP_EQ, P5, R0, 0, CTRL_WAIT(WB120(32), 2)
+
+    ; Phase 2: per-token k/q/alpha/beta/v
+    S_LDG_E_128_STRONG_GPU R24, R6,  0, CTRL_WR(1, 1)  ; k[0..3] (bar 1)
+    S_LDG_E_128_STRONG_GPU R28, R4,  0, CTRL_WR(2, 1)  ; q[0..3] (bar 2)
+    S_LDG_E_STRONG_GPU  R36, R10, 0, CTRL_WR(3, 1)      ; alpha (bar 3)
+    S_LDG_E_STRONG_GPU  R37, R12, 0, CTRL_WR(3, 1)      ; beta (bar 3)
+    S_LDG_E_STRONG_GPU  R38, R8,  0, CTRL_WR(4, 2)      ; v (bar 4)
 
     ; Exact softplus(alpha + dt_bias) -> g = exp(A * softplus) (wait bar 3+5 = mask 40)
     S_FADD_R            R36, R36, R23, CTRL_WAIT(40, 4)
@@ -1641,7 +1650,6 @@ KERNEL k_delta128_dec
     S_FFMA_R            R40, R30, R34, R40, CTRL_ALU(1)
     S_FFMA_R            R41, R31, R35, R41, CTRL_ALU(4)
     S_FADD_R            R40, R40, R41, CTRL_ALU(4)
-    S_STG_E_128         R14, 0, R32, CTRL_ALU(1)        ; state write leaves early
     %assign _d 16
     %rep 5
         S_SHFL_BFLY     R41, R40, _d, CTRL_WR(0, 4)
@@ -1650,7 +1658,8 @@ KERNEL k_delta128_dec
     %endrep
 
     S_FMUL_I            R40, R40, F32_INV_SQRT128, CTRL_ALU(6)
-    S_STG_E             R16, 0, R40, CTRL_ALU(6), PRED_P5
+    S_STG_E             R16, 0, R40, CTRL_RD(0, 2), PRED_P5
+    S_STG_E_128         R14, 0, R32, CTRL_ALU(6)        ; state after out (as k_delta128_fast)
     FINISH
 
 ; ============================================================================
