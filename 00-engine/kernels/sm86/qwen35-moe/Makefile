@@ -2,7 +2,7 @@ BASE := ../dense
 SHARED := ../../../../shared
 BUILD := build
 # make SASS_DEFINES=-DSASS_SM120 builds for the RTX 5090 (see ../../../PORTING_SM120.md).
-ASM := nasm $(ASMFLAGS) $(SASS_DEFINES) -Werror -f elf64 -I./ -I$(BUILD)/ -I../../../runtime/http-server/ -I$(BASE)/ -I$(SHARED)/
+ASM = nasm $(ASMFLAGS) $(SASS_DEFINES) -Werror -f elf64 -I./ -I$(BUILD)/ -I../../../runtime/http-server/ -I$(BASE)/ -I$(SHARED)/
 DISASM ?= nvdisasm
 OBJS := $(addprefix $(BUILD)/,main.o kernels.o nvrm.o math.o syscalls.o tokenizer.o pretok.o)
 .PHONY: all verify clean FORCE
@@ -53,7 +53,7 @@ test-emu:
 	python3 -B -m unittest -v tests/test_sass_emu.py
 
 .PHONY: test-decode-checks
-test-decode-checks:
+test-decode-checks: test-ngram
 	python3 -m py_compile tests/check_d*_decode.py
 
 .PHONY: test-prefill-ref
@@ -92,3 +92,24 @@ test-long-prefill: $(BUILD)/qwen35
 	python3 tests/test_long_prefill.py $(BUILD)/qwen35 "$(MODEL)" --gpu $(GPU) $(if $(PLE),--ple-gguf "$(PLE)")
 test-max-seq-hint: $(BUILD)/qwen35
 	python3 tests/test_max_seq_hint.py $(BUILD)/qwen35 "$(MODEL)" --gpu $(GPU) $(if $(PLE),--ple-gguf "$(PLE)")
+
+.PHONY: test-ngram
+test-ngram: override SASS_DEFINES += -DSPEC_NGRAM
+test-ngram: $(filter-out $(BUILD)/main.o,$(OBJS))
+	@set -e; for k in 1 2 3; do \
+	    $(filter-out -DMTP_K% -DSPEC_NGRAM%,$(ASM)) -DMTP_K=$$k -o $(BUILD)/test_ngram.o tests/test_ngram.asm; \
+	    ld -static -nostdlib -z noexecstack -e test_start -o $(BUILD)/test_ngram $(BUILD)/test_ngram.o $^; \
+	    $(BUILD)/test_ngram; \
+	    t="$(BUILD)/test_ngram -m fixture --gpu 0"; \
+	    $$t --ngram --token 99 -n 7 --stats > $(BUILD)/ngram.out; \
+	    grep -q '^position = 7 .*ngram_acc = 0 / 1, ngram_single = 6$$' $(BUILD)/ngram.out; \
+	    $$t --token 99 -n 7 > $(BUILD)/ngram.out; \
+	    test "$$(grep -cx 99 $(BUILD)/ngram.out)" = 7; \
+	    if $$t --ngram --no-mtp --token 99 -n 7 > $(BUILD)/ngram.out; then exit 1; fi; \
+	    grep -q '^qwen35 ' $(BUILD)/ngram.out; \
+	    $$t --token 99 -n 7 --no-mtp > $(BUILD)/ngram.out; \
+	    test "$$(grep -cx 99 $(BUILD)/ngram.out)" = 7; \
+	    printf '/stats\n/quit\n' | $$t --ngram --chat > $(BUILD)/ngram.out; \
+	    grep -q '^position = 0 .*ngram_acc = 0 / 0, ngram_single = 0$$' $(BUILD)/ngram.out; \
+	    echo "SPEC_NGRAM K=$$k passed"; \
+	done

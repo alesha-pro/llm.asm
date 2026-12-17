@@ -54,6 +54,31 @@ The process retains up to 128 KiB of raw prompt data. Use one process per
 trust boundary. Run `python3 -B tests/test_serve_replay.py` without a GPU
 to compare prefill IDs, encoder calls and reply bytes with the default path.
 
+## Qwen4 prompt lookup
+
+Build with `make SASS_DEFINES="-DSPEC_NGRAM -DMTP_K=3"` and pass
+`--ngram` for greedy lookup on a 40-layer Qwen4 trunk. No draft weights
+are required. Without `--ngram` the trained MTP path remains available;
+`--no-mtp` still selects single-token decode. Combining the two switches
+or using lookup with `--serve-abi` is rejected. Sampling bypasses lookup.
+This experimental mode targets repetitive text. For code, check token IDs
+against `--no-mtp` before relying on parity.
+
+The host indexes consumed tokens in a 32 KiB table. Each lookup checks one
+previous occurrence of the last four token IDs for an exact match. A miss,
+a collision or insufficient context space selects single-token decode.
+The trunk verifies K tokens at once and keeps only the matching prefix.
+If fewer than half match, lookup pauses for the next eight input positions.
+K is fixed at build time (1 by default, 2 or 3 optional).
+
+Use `--stats` after one-shot generation or `/stats` in chat. With lookup
+enabled, `ngram_acc = A / R` counts accepted tokens and verification rounds.
+The acceptance rate is A / (K × R) when R is nonzero. `ngram_single` counts
+greedy steps that bypassed verification. `/clear` resets history and counters.
+
+Run `make test-ngram` on Linux x86-64 for host and CLI tests at all three
+draft lengths. GPU results are simulated.
+
 ## Optional SM120 DeltaNet tails
 
 Build with `make BUILD=build/wy-tail SASS_DEFINES="-DSASS_SM120 -DWY_MASK_TAIL"`

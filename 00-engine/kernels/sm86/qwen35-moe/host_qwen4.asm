@@ -64,6 +64,11 @@ q4_mtp_hcu:     db 'blk.40.nextn.hc_head_up.weight',0
 %else
 %define HC_PREFER_4W 0
 %endif
+%ifdef SPEC_NGRAM
+%if MTP_K < 1 || MTP_K > 3
+%error "SPEC_NGRAM requires MTP_K in 1..3"
+%endif
+%endif
 %define MTP_VERIFY_QMDS 4096        ; launch_ex rejects more pending QMDs
 
 section .bss
@@ -298,6 +303,10 @@ qwen4_init_meta:
 
     ; Optional in-file MTP layer (blk.40.nextn.*)
     mov byte [mtp_ready],0
+%ifdef SPEC_NGRAM
+    cmp byte [ngram_mode],0
+    jne .no_mtp
+%endif
     cmp byte [mtp_disabled],0
     jne .no_mtp
     cmp qword [mtp_n_layers],1
@@ -515,7 +524,7 @@ qwen4_alloc:
     mov [s_ple_emb],rax
 
     ; MTP (blk.40) scratch + exact zero-replay rollback snapshots
-    cmp byte [mtp_ready],0
+    cmp byte [VERIFY_READY],0
     je .no_mtp_alloc
     xor r12d,r12d
     ; s_mtp_eh: [MTP_CHUNK * 4, 2 * dim] f32
@@ -618,6 +627,12 @@ qwen4_clear_state:
     mov dword [mtp_q_tail],0
     mov qword [mtp_draft_rounds],0
     mov qword [mtp_draft_acc],0
+%ifdef SPEC_NGRAM
+    cmp byte [ngram_mode],0
+    je .no_lookup
+    call ngram_clear
+.no_lookup:
+%endif
     mov rax,[hc_dim]
     imul rax,36
     mov rdi,[stage]
@@ -1754,7 +1769,7 @@ build_mtp_verify_graph:
     mov byte [mtp_verify_snap],1
     mov rdi,[token_ids_va]
     call emit_forward_layers
-%ifndef SASS_SM120
+%ifndef MTP_DECODE_MATH
     mov byte [mtp_verify_snap],0
 %endif
     mov rdi,[s_mtp_R_snap]
@@ -1777,7 +1792,7 @@ build_mtp_verify_graph:
     xor r8d,r8d
     xor r9d,r9d
     call emit_fast_gemv
-%ifdef SASS_SM120
+%ifdef MTP_DECODE_MATH
     mov byte [mtp_verify_snap],0    ; after the head GEMV: it takes the verify path too
 %endif
     xor ebx,ebx
@@ -1838,7 +1853,14 @@ build_mtp_graphs:
     jb .bmg_rst
 
     ; 3. Bake mtp_draft_pool0 & mtp_draft_pool1
+%ifdef SPEC_NGRAM
+    cmp byte [mtp_ready],0
+    je .no_draft
+%endif
     call build_mtp_draft_graphs
+%ifdef SPEC_NGRAM
+.no_draft:
+%endif
 
     mov rax,[qmd_pool]
     mov [target_pool],rax
@@ -1895,7 +1917,19 @@ mtp_run_static_draft:
 ; ============================================================================
 ; MTP Speculative Decode: EDI = input token ID -> EAX = next greedy token ID.
 ; ============================================================================
+%ifdef SPEC_NGRAM
+%include "host_ngram.inc"
+%endif
 mtp_decode_step_and_head:
+%ifdef SPEC_NGRAM
+    cmp byte [ngram_mode],0
+    je .queue
+    mov rdx,[position]
+    cmp rdx,[max_seq]
+    jae decode_step_and_head.capacity
+    call ngram_record
+.queue:
+%endif
     ; 1. Fast queue check (zero GPU launches on accepted drafts!)
     mov eax,[mtp_q_head]
     cmp eax,[mtp_q_tail]
@@ -1914,9 +1948,16 @@ mtp_decode_step_and_head:
     pop rdi
 
 .mtp_need_round:
+%ifdef SPEC_NGRAM
+    cmp byte [ngram_mode],0
+    jne .check_space
+%endif
     ; Fallback to single-token decode if mtp_has_R == 0 or near max_seq
     cmp byte [mtp_has_R],0
     je .mtp_single_fb
+%ifdef SPEC_NGRAM
+.check_space:
+%endif
     mov rax,[position]
     add rax,MTP_K+2
     cmp rax,[max_seq]
@@ -1931,6 +1972,13 @@ mtp_decode_step_and_head:
     jae .mtp_single_fb
 .mtp_round:
 %endif
+%ifdef SPEC_NGRAM
+    cmp byte [ngram_mode],0
+    je .start_round
+    call ngram_draft
+    jnc .mtp_single_fb
+.start_round:
+%endif
 
     push rbx
     push rbp
@@ -1941,6 +1989,10 @@ mtp_decode_step_and_head:
 
     mov [mtp_vtoks],edi             ; vtoks[0] = tok_0
 
+%ifdef SPEC_NGRAM
+    cmp byte [ngram_mode],0
+    jne .verify
+%endif
     ; 2. Draft MTP_K tokens via pre-baked blk.40 pools (zero QMD rebuild!)
     mov edi,[mtp_vtoks+0]
     mov rsi,[mtp_pos]
@@ -1964,6 +2016,9 @@ mtp_decode_step_and_head:
     mov [mtp_vtoks+12],eax          ; d3
 %endif
 
+%ifdef SPEC_NGRAM
+.verify:
+%endif
     ; 3. Record ple_prev snapshots before staging PLE for [tok_0, d1..dK]
     mov eax,[ple_prev+4]
     mov [ple_prev_snap+0],eax
@@ -2029,6 +2084,16 @@ mtp_decode_step_and_head:
 .mtp_acc_done:
     inc qword [mtp_draft_rounds]
     add [mtp_draft_acc],rbx
+%ifdef SPEC_NGRAM
+    cmp byte [ngram_mode],0
+    je .confident
+    cmp ebx,(MTP_K+1)/2
+    jae .confident
+    mov eax,[position]
+    add eax,9
+    mov [ngram_resume],eax
+.confident:
+%endif
 
     ; 6. Finalize GPU state at slot n_acc (0..K) via pre-baked mtp_rst_pools[n_acc]!
     cmp ebx,MTP_K
@@ -2043,8 +2108,15 @@ mtp_decode_step_and_head:
     call run_static_pool
 
     ; 7. Advance mtp_pos by 1 + n_acc and populate verified lookahead queue!
+%ifdef SPEC_NGRAM
+    cmp byte [ngram_mode],0
+    jne .enqueue
+%endif
     lea rax,[rbx+1]
     add [mtp_pos],rax
+%ifdef SPEC_NGRAM
+.enqueue:
+%endif
     mov dword [mtp_q_head],0
     mov [mtp_q_tail],ebx
     mov [mtp_q_in+0],r12d
@@ -2067,6 +2139,13 @@ mtp_decode_step_and_head:
     ret
 
 .mtp_single_fb:
+%ifdef SPEC_NGRAM
+    cmp byte [ngram_mode],0
+    je .learned
+    inc qword [ngram_single]
+    jmp decode_step_and_head.single
+.learned:
+%endif
     ; Single-token decode fallback (keeps MTP KV & s_mtp_R_last aligned!)
     push rbx
     push r12
