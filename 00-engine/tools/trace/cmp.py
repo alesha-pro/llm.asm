@@ -43,7 +43,9 @@ import sys
 
 # Symbols that bracket a kernel image an engine uploads.
 IMAGES = {"sass_kernels_start": "sass_kernels_end",   # dense/kernels_sm86.asm
-          "sass_begin": "sass_end"}                   # qwen35-moe/kernels.asm
+          "sass_begin": "sass_end",                   # qwen35-moe/kernels.asm
+          "q35_sass_begin": "q35_sass_end"}           # its copy in asm-llm-ops
+PREFIX = "q35_"                                        # (that copy's symbols)
 
 
 def symbols(binary):
@@ -132,6 +134,8 @@ def load(binary, trace, all_submits):
         a = symd[image_of[i]] + pa - allocs[i][0]
         j = bisect.bisect_right(addrs, a) - 1
         name, off = syms[j][1], a - syms[j][0]
+        if name.startswith(PREFIX):
+            name = name[len(PREFIX):]
         return name if off == 0 else "%s+%x" % (name, off)
 
     flat = []

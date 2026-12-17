@@ -184,8 +184,9 @@ encoder.
 `make -C 00-engine/runtime/ops test-trace` (CI, engine job) links
 `asm-llm-ops` against `tools/trace`'s tracing NVRM and compares its launch
 stream with `asm-llm-gpu --kv-fp16` on the same synthetic Qwen3-4B Q4_K_M
-file: kernel, grid, block, registers, shared memory, carveout, prefetch and
-every constant-bank dword, pointers mapped one to one; and checks that the runs it does not take give their
-engine's own trace: a Qwen3-0.6B Q8_0 file (asm-llm-gpu), Qwen3-4B without
-`--kv-fp16` (asm-llm-gpu, FP32 KV), a Qwen3.5 file without `--kv-fp16` and
-with `--temp` (qwen35).
+file, and with `qwen35` on a synthetic Qwen3.5-0.8B Q8_0 file (`--bench`
+too): kernel, grid, block, registers, shared memory, carveout, prefetch and
+every constant-bank dword, pointers mapped one to one; and checks that the
+runs it does not take give their engine's own trace: a Qwen3-0.6B Q8_0 file
+(asm-llm-gpu), Qwen3-4B without `--kv-fp16` (asm-llm-gpu, FP32 KV), the
+Qwen3.5 file with `--kv-fp32` (qwen35).

@@ -4,12 +4,15 @@
 #  1. Qwen3-4B Q4_K_M, asm-llm-ops vs asm-llm-gpu --kv-fp16: a short prompt
 #     (one chunk) and a long one (two chunks), 8 tokens each; --bench-pp 513
 #     --bench-tg 4 (a one-token last chunk). cmp.py: no difference.
-#  2. Runs the op runtime does not take go to the file's engine, and the
+#  2. Qwen3.5-0.8B Q8_0, asm-llm-ops vs qwen35 (whose KV cache is FP16 by
+#     default): the short and the long prompt, 8 tokens each, a one-token
+#     prompt, and --bench. cmp.py: no difference.
+#  3. Runs the op runtime does not take go to the file's engine, and the
 #     traces are that engine's own, byte for byte: Qwen3-0.6B Q8_0 (no
 #     program serves it: asm-llm-gpu); Qwen3-4B without --kv-fp16
-#     (asm-llm-gpu, FP32 KV); Qwen3.5-0.8B without --kv-fp16 and with --temp 0
-#     after and before -m (an option asm-llm-ops does not take: still qwen35,
-#     by the file's architecture).
+#     (asm-llm-gpu, FP32 KV); Qwen3.5-0.8B with --kv-fp32 after and before -m
+#     (an option asm-llm-ops does not take: qwen35, by the file's
+#     architecture).
 # make -C 00-engine/runtime/ops test-trace (needs python3).
 set -eu
 ops=$(cd "$(dirname "$0")/.." && pwd)
@@ -54,19 +57,30 @@ same dense-long ops-long
 run dense-tail "$dense" -m "$m4" --gpu 0 --kv-fp16 --bench-pp 513 --bench-tg 4
 run ops-tail "$me" -m "$m4" --gpu 0 --kv-fp16 --bench-pp 513 --bench-tg 4
 same dense-tail ops-tail
-# 2. the fallbacks
-m06=$tr/build/qwen3-0.6b.gguf
+# 2. Qwen3.5 (the engine fallback disabled: a fallback by mistake fails)
 m35=$tr/build/qwen35-0.8b.gguf
+pair() {
+	n=$1; shift
+	run q35-$n "$q35" "$@"
+	h=$LLM_OPS_HYBRID; LLM_OPS_HYBRID=/nonexistent
+	run ops35-$n "$me" "$@"
+	LLM_OPS_HYBRID=$h
+	same q35-$n ops35-$n
+}
+pair short -m "$m35" --gpu 0 --raw --tokens -n 8 -p "$short"
+pair long -m "$m35" --gpu 0 --raw --tokens -n 8 -p "$long"
+pair one -m "$m35" --gpu 0 --raw --tokens -n 4 -p "x"
+pair bench -m "$m35" --gpu 0 --bench
+# 3. the fallbacks
+m06=$tr/build/qwen3-0.6b.gguf
 run dense-06 "$dense" -m "$m06" --gpu 0 --kv-fp16 --raw --tokens -n 8 -p "$short"
 run ops-06 "$me" -m "$m06" --gpu 0 --kv-fp16 --raw --tokens -n 8 -p "$short"
 run dense-fp32 "$dense" -m "$m4" --gpu 0 --raw --tokens -n 8 -p "$short"
 run ops-fp32 "$me" -m "$m4" --gpu 0 --raw --tokens -n 8 -p "$short"
-run q35 "$q35" -m "$m35" --gpu 0 --raw -n 8 -p "$short"
-run ops-q35 "$me" -m "$m35" --gpu 0 --raw -n 8 -p "$short"
-run q35-temp "$q35" -m "$m35" --gpu 0 --temp 0 --raw -n 8 -p "$short"
-run ops-q35-temp "$me" -m "$m35" --gpu 0 --kv-fp16 --temp 0 --raw -n 8 -p "$short"
-run q35-first "$q35" --temp 0 -m "$m35" --gpu 0 --raw -n 8 -p "$short"
-run ops-q35-first "$me" --temp 0 -m "$m35" --gpu 0 --kv-fp16 --raw -n 8 -p "$short"
+run q35-fp32 "$q35" -m "$m35" --gpu 0 --kv-fp32 --raw -n 8 -p "$short"
+run ops-q35-fp32 "$me" -m "$m35" --gpu 0 --kv-fp32 --raw -n 8 -p "$short"
+run q35-first "$q35" --kv-fp32 -m "$m35" --gpu 0 --raw -n 8 -p "$short"
+run ops-q35-first "$me" --kv-fp32 -m "$m35" --gpu 0 --raw -n 8 -p "$short"
 nf="no graph program serves this file"
 kv="the op runtime keeps the KV cache in FP16 (--kv-fp16)"
 opt="an option the op runtime does not take"
@@ -79,9 +93,8 @@ while IFS='|' read -r a b why; do
 done <<EOT
 dense-06|ops-06|$nf
 dense-fp32|ops-fp32|$kv
-q35|ops-q35|$kv
-q35-temp|ops-q35-temp|$opt
+q35-fp32|ops-q35-fp32|$opt
 q35-first|ops-q35-first|$opt
 EOT
-[ "$rc" = 0 ] && echo "test_trace: asm-llm-ops traces as asm-llm-gpu --kv-fp16; the others ran their engines"
+[ "$rc" = 0 ] && echo "test_trace: asm-llm-ops traces as asm-llm-gpu --kv-fp16 and qwen35; the others ran their engines"
 exit $rc
