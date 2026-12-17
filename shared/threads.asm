@@ -51,7 +51,9 @@ extern q8b_n
 extern quantize_x_q8_0
 extern gqa_attn_range
 %if !AVX1 && !SSE2 && AVX_VNNI
+%ifndef Q1_CPU
 extern matmul_init_cpu_features
+%endif
 %endif
 %endif
 
@@ -114,7 +116,9 @@ tp_init:
     call    sys_detect_cpus
     mov     r13, rax                    ; avail_cpus
 %if FAST_Q8 && !AVX1 && !SSE2 && AVX_VNNI
+%ifndef Q1_CPU
     call    matmul_init_cpu_features
+%endif
 %endif
 
     test    r12, r12
