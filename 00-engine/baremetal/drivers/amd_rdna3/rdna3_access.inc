@@ -263,19 +263,26 @@ rd_vram_read:
     add r14,rax
 .mm_tail:
     ; Anything past visible_vram_size needs the MM window, and that path needs
-    ; both the offset and the length dword aligned.
+    ; both the offset and the length dword aligned.  rd_mm_vram_read takes
+    ; (rdi = vram offset, rsi = CPU pointer, edx = length): the CPU pointer is
+    ; the caller's buffer advanced by what the aperture already copied, not the
+    ; remaining length. Passing the length in rsi made the window read write to
+    ; address <length>, which for discovery's four-byte signature read is
+    ; address 4 rather than rd_sig_tmp.
     cmp r14,r13
     jae .done
-    mov rsi,r13
-    sub rsi,r14
+    mov r9,r13
+    sub r9,r14                              ; remaining bytes
     jz .done
     mov rdi,rbx
-    add rdi,r14
+    add rdi,r14                             ; vram offset of the tail
     test edi,3
     jnz .done
-    test esi,3
+    test r9d,3
     jnz .done
-    mov edx,esi
+    mov rsi,r12
+    add rsi,r14                             ; cpu dst of the tail
+    mov edx,r9d
     call rd_mm_vram_read
     add r14,rdx
 .done:
@@ -324,20 +331,26 @@ rd_vram_write:
     add r14,rax
     call rd_hdp_flush
 .mm_tail:
+    ; Same argument shape as the read tail: rsi is the caller's source advanced
+    ; by whatever the aperture already pushed, edx is the remaining length.
     cmp r14,r13
     jae .done
-    mov rsi,r13
-    sub rsi,r14
+    mov r9,r13
+    sub r9,r14                              ; remaining bytes
     jz .done
     mov rdi,rbx
-    add rdi,r14
+    add rdi,r14                             ; vram offset of the tail
     test edi,3
     jnz .done
-    test esi,3
+    test r9d,3
     jnz .done
-    mov edx,esi
+    mov rsi,r12
+    add rsi,r14                             ; cpu src of the tail
+    mov edx,r9d
     call rd_mm_vram_write
-    add r14,rdx
+    ; rd_mm_vram_write flushes the HDP on the way out, and the flush runs through
+    ; rd_reg_read, which clobbers rdx. Take the count back in eax instead.
+    add r14,rax
 .done:
     mov eax,r14d
     pop r15
