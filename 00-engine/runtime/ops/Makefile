@@ -20,7 +20,7 @@ DENSE_OBJS := $(addprefix $(DENSE)/build/,kernels_sm86.o gguf_loader.o tokenizer
 	nvrm.o syscalls.o tokenizer.o pretok.o math.o)
 OPS_OBJS := $(addprefix $(BUILD)/,main.o prog.o graph.o tok.o programs.o qmd3.o ops_pack.o)
 
-.PHONY: all clean dense-objs q4k-check test-programs test-probe FORCE
+.PHONY: all clean dense-objs q4k-check test-programs test-probe test-trace FORCE
 
 all: $(BUILD)/asm-llm-ops
 
@@ -73,6 +73,20 @@ test-programs:
 # each run goes to, without a GPU.
 test-probe: $(BUILD)/asm-llm-ops
 	sh tests/test_probe.sh
+
+# The launch stream against the dense engine's, without a GPU: the program
+# linked against the tracing NVRM (../../tools/trace; symbols kept for cmp.py)
+# and tests/test_trace.sh.
+TRACE := ../../tools/trace
+
+$(BUILD)/trace_nvrm.o: $(TRACE)/trace_nvrm.asm | $(BUILD)
+	$(NASM) -Werror -f elf64 -o $@ $<
+
+$(BUILD)/asm-llm-ops-trace: $(BUILD)/trace_nvrm.o $(OPS_OBJS) $(DENSE_OBJS) | q4k-check
+	$(LD) -static -nostdlib -z noexecstack -z muldefs -o $@ $(BUILD)/trace_nvrm.o $(OPS_OBJS) $(DENSE_OBJS)
+
+test-trace: $(BUILD)/asm-llm-ops-trace
+	sh tests/test_trace.sh
 
 clean:
 	rm -rf $(BUILD)
