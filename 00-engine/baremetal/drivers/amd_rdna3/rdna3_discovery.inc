@@ -190,7 +190,12 @@ rd_discovery_load:
     ; the header.
     ;
     ; die_offset is table data, so the die_header is bounded before it is read.
-    movzx ecx,word [rbp+IDH_DIE_INFO+r15*4]         ; die_info[i].die_offset
+    ; Each die_info entry is {u16 die_id, u16 die_offset}, so the stride is 4 but
+    ; the offset lives at +2. Reading the first u16 instead handed back the die id,
+    ; and a first die id of zero - the normal case - pointed the die_header at the
+    ; start of the binary, where BH_BINARY_SIZE became num_ips and the parse walked
+    ; the binary header as if it were IP records.
+    movzx ecx,word [rbp+IDH_DIE_INFO+r15*4+2]       ; die_info[i].die_offset
     lea r11,[rd_disc_buf+rcx+DIE_HEADER_SIZE]
     cmp r11,r10
     ja .fail
@@ -256,10 +261,16 @@ rd_discovery_load:
 .base32:
     mov eax,[r12+IPH_BASE_ADDR+rcx*4]
 .base_store:
+    ; edx holds this die's num_ips, the .ip loop bound, and rd_ip_base_set takes
+    ; the base address in edx. Handing it over without saving ended the die after
+    ; the first published base, because the next .ip test compared the ip index
+    ; against a register holding an MMIO base.
     mov edi,r9d
     mov esi,ecx
     mov edx,eax
+    push rdx
     call rd_ip_base_set
+    pop rdx
     inc ecx
     jmp .base_loop
 
