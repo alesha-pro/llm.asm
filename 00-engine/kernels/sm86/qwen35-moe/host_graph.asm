@@ -1018,10 +1018,38 @@ graph_alloc:
     mov esi,2|16                    ; BAR-mapped WC VRAM for fast GPU RoPE reads + NT burst writes
     call alloc_checked
     mov [rope_va],rax
+%ifdef Q4_MIXED
+    call allocate_history
+    jmp graph_alloc_frequencies
+allocate_history:
+%endif
+%ifdef Q4_BLOCKS
+%ifdef SASS_SM120
+    %error Q4_BLOCKS requires SM86/89
+%endif
+%ifdef PAGED_KV
+    %error Choose one KV allocator
+%endif
+    call kv_setup
+%endif
     xor r12d,r12d
     lea r13,[layers]
     lea r14,[state_ptrs]
 .layer:
+%ifdef Q4_BLOCKS
+    cmp qword [r13+QKV],0
+    jne .recurrent
+    call kv_slot
+    mov rdx,[kv_table+rax*8]
+    mov rax,r12
+    shl rax,12
+    add rax,rdx
+    mov [r14],rax
+    add rax,2048
+    mov [r14+8],rax
+    jmp .allocated
+.recurrent:
+%endif
     mov rdi,[kv_bytes]
     mov r15,rdi
     cmp qword [r13+QKV],0
@@ -1034,6 +1062,9 @@ graph_alloc:
     mov rdi,r15
     call alloc_state
     mov [r14+8],rax
+%ifdef Q4_BLOCKS
+.allocated:
+%endif
     inc r12
     add r13,320
     add r14,16
@@ -1042,6 +1073,10 @@ graph_alloc:
     add rax,rcx
     cmp r12,rax
     jb .layer
+%ifdef Q4_MIXED
+    ret
+graph_alloc_frequencies:
+%endif
     ; Cache inverse frequencies for partial RoPE.
     xor ecx,ecx
 .freq:
@@ -1074,6 +1109,11 @@ graph_alloc:
     jmp build_decode_graph
 
 clear_state:
+%ifdef Q4_BLOCKS
+    call kv_slot
+    mov edi,eax
+    call kv_release
+%endif
     mov qword [position],0
     mov rdi,[stage]
     xor eax,eax
@@ -4899,6 +4939,20 @@ emit_one_layer:
     jne .fa_attn_dec
     cmp qword [batch],16
     jb .fa_attn_dec
+%ifdef Q4_BLOCKS
+    ; A one-block prefill can still use the unmodified flash kernels.
+    mov rax,[position]
+    add rax,[batch]
+    cmp rax,256
+    ja .fa_vector
+    sfence
+    mov rax,[r14]
+    mov rcx,[rax]
+    mov [args+8],rcx
+    mov rax,[r14+8]
+    mov rcx,[rax]
+    mov [args+16],rcx
+%endif
     ARG32_AT 0x40,[batch]
     mov eax,[batch]
     add eax,15
@@ -6516,6 +6570,24 @@ emit_project_head:
     mov rcx,[out_hc_up]
     xor r8d,r8d
     mov r9,[snorm]
+%ifdef Q4_BATCH_HEAD
+    cmp byte [slots_on],0
+    je .normal
+    cmp byte [use_imma],0
+    je .normal
+    mov rax,[lm_head]
+    cmp dword [rax+tensor.type],14
+    jne .normal
+    test dword [rax+tensor.k],255
+    jnz .normal
+    mov rax,[target_pool]
+    cmp rax,[dec_pool]
+    jne .normal
+    call emit_slot_head_input
+    mov rdi,[lm_head]
+    jmp .project
+.normal:
+%endif
     call emit_hc_read
     jmp .ph_lm
 .ph_q35:
@@ -6526,6 +6598,9 @@ emit_project_head:
 .ph_lm:
     mov rdi,[lm_head]
     mov rsi,[snorm]
+%ifdef Q4_BATCH_HEAD
+.project:
+%endif
     mov rdx,[logits]
     xor ecx,ecx
     xor r8d,r8d
@@ -6672,6 +6747,12 @@ decode_step_and_head:
     inc rcx
     cmp rcx,[max_seq]
     ja .capacity
+%ifdef Q4_BLOCKS
+    push rax
+    mov rdi,rcx
+    call kv_blocks_cover
+    pop rax
+%endif
     mov rdx,[state_va]
     mov [rdx],eax                   ; state[0] = token_id
     mov ecx,[position]
@@ -6692,6 +6773,12 @@ decode_step_and_head:
     mov edi,1                       ; run full forward + head + argmax!
     call run_decode_pool
     inc qword [position]
+%ifdef Q4_MIXED
+%ifndef SASS_SM120
+    cmp byte [pair_hold],0
+    jne .pair_deferred
+%endif
+%endif
     mov rax,[sx]
     cmp byte [is_qwen4],0
     je .dec_hi
@@ -6704,6 +6791,9 @@ decode_step_and_head:
 %else
     mov rdx,[state_va]
     mov eax,[rdx+12]                ; winning token ID from GPU!
+%endif
+%ifdef Q4_MIXED
+.pair_deferred:
 %endif
     ret
 .capacity:
@@ -6741,6 +6831,14 @@ forward:
     add rax,rdx
     cmp rax,[max_seq]
     ja .capacity
+%ifdef Q4_BLOCKS
+    push rsi
+    push rdx
+    mov rdi,rax
+    call kv_blocks_cover
+    pop rdx
+    pop rsi
+%endif
 
     cmp byte [is_qwen4],0
     je .fwd_no_ple
@@ -7090,3 +7188,7 @@ d3_router_emit:
 %endif
 %endif
 %include "host_qwen4.asm"
+
+%ifdef Q4_BLOCKS
+%include "kv_blocks.inc"
+%endif

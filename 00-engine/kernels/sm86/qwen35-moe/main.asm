@@ -1,6 +1,11 @@
 bits 64
 default rel
 %define CHUNK 512
+%ifdef Q4_HTTP
+%ifndef Q4_MIXED
+%error Q4_HTTP requires Q4_MIXED
+%endif
+%endif
 %include "p20_flags.inc"
 %include "nvrm_consts.inc"
 extern gpu_init,gpu_alloc,gpu_fill_qmd_base,gpu_submit_compute,gpu_wait_u64,gpu_dma_copy
@@ -147,6 +152,9 @@ usage: db 'qwen35 -m MODEL --gpu N [-p TEXT | --chat | --token ID | --input-ids 
     db '  [--raw] [--no-think] [--tokens] [--max-seq N] [--kv-fp16 | --kv-fp32]',10
     db '  [--prefill-chunk N] [--prefill-imma | --prefill-hmma] [--no-kq-gemm]',10
     db '  [--temp T] [--top-k K] [--top-p P] [--seed N] [--repeat-penalty R]',10
+%ifdef Q4_MIXED
+    db '  [--slot-stream [--slots N] [--slot-trace]]',10
+%endif
     db '  [--inspect | --upload | --tokenize | --detokenize | --dump-logits | --bench]',10,0
 hmma_opt: db '--prefill-hmma',0
 nokq_opt: db '--no-kq-gemm',0
@@ -233,6 +241,14 @@ _start:
     OPTION model_opt,.model
     OPTION ple_gguf_opt,.ple_gguf
     OPTION no_mtp_opt,.no_mtp
+%ifdef Q4_MIXED
+    OPTION slots_opt,.slots
+    OPTION slot_count_opt,.slot_count
+    OPTION slot_trace_opt,.slot_trace
+%ifdef Q4_HTTP
+    OPTION slot_http_opt,.slot_http
+%endif
+%endif
     OPTION serve_abi_opt,.serve_abi
     OPTION gpu_opt,.gpu
     OPTION inspect_opt,.inspect
@@ -364,6 +380,24 @@ _start:
 .no_mtp:
     mov byte [mtp_disabled],1
     jmp .options
+%ifdef Q4_MIXED
+%ifdef Q4_HTTP
+.slot_http:
+    mov byte [slots_on],2
+    jmp .no_mtp
+%endif
+.slots:
+    mov byte [slots_on],1
+    jmp .no_mtp
+.slot_count:
+    call next_option
+    call number
+    call slot_set_count
+    jmp .options
+.slot_trace:
+    mov byte [slot_trace],1
+    jmp .options
+%endif
 .serve_abi:
     mov byte [serve_abi_mode],1
     jmp .options
@@ -379,6 +413,9 @@ _start:
     mov byte [inspect],2
     jmp .options
 .run:
+%ifdef Q4_MIXED
+    call slot_check_options
+%endif
     mov rdi,[model_path]
     test rdi,rdi
     jz usage_error
@@ -427,6 +464,10 @@ _start:
 .allocate:
     call init_sampling
     call graph_alloc
+%ifdef Q4_MIXED
+    cmp byte [slots_on],0
+    jne slot_loop
+%endif
     cmp byte [dump_mode],1
     je dump_logits
     cmp byte [bench_mode],1
@@ -501,3 +542,6 @@ fatal:
 %include "host_chat.asm"
 %include "host_sampling.asm"
 %include "serve_abi.inc"
+%ifdef Q4_MIXED
+%include "host_slots.inc"
+%endif

@@ -1,3 +1,11 @@
+%ifdef Q4_BATCH_HEAD
+%ifndef Q4_MIXED
+    %error Q4_BATCH_HEAD requires Q4_MIXED
+%endif
+%ifdef SASS_SM120
+    %error Q4_BATCH_HEAD requires SM86 or SM89
+%endif
+%endif
 section .rodata
 bad_gpu: db 'GPU selection, initialization or VRAM allocation failed',10,0
 bad_seq_head: db 'VRAM allocation failed: the attention cache for --max-seq ',0
@@ -520,6 +528,19 @@ run_decode_pool:
     call qmd5_sync
 %else
     mov [rbx+104],rax
+%ifdef Q4_MIXED
+    cmp byte [pair_hold],0
+    jne .queue
+    cmp dword [slot_queued],0
+    je .solo
+.queue:
+    mov rdi,rbx
+    call slot_queue_decode
+    pop r12
+    pop rbx
+    ret
+.solo:
+%endif
     sfence
 %endif
     mov rdi,[dec_pool]
