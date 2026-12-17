@@ -4,6 +4,22 @@ bad_seq_head: db 'VRAM allocation failed: the attention cache for --max-seq ',0
 bad_seq_mid: db ' does not fit in free GPU memory. Try --max-seq ',0
 bad_seq_tail: db ' or lower.',10,0
 section .bss
+%ifdef Q4_PERSIST_TRACE
+%ifndef Q4_PERSIST
+    %error Q4_PERSIST_TRACE requires Q4_PERSIST
+%endif
+persist_trace: resb 1              ; 0 off, 1 selected, 2 submitted, 3 complete
+alignb 8
+%macro PERSIST_LOG 1
+    mov edi,2
+    lea rsi,[rel %%msg]
+    mov edx,%%end-%%msg
+    call sys_write_all
+    jmp %%end
+%%msg: db 'Q4_PERSIST ',%1,10
+%%end:
+%endmacro
+%endif
 ctrl: resq 1
 qmd_pool: resq 1
 dec_pool: resq 1
@@ -520,10 +536,35 @@ run_decode_pool:
     call qmd5_sync
 %else
     mov [rbx+104],rax
+%ifdef Q4_PERSIST_TRACE
+    cmp byte [persist_trace],1
+    jne .submit
+    ; First full replay only. Give the penultimate QMD a separate release.
+    mov rax,[ctrl]
+    add rax,0x2040
+    mov qword [rax],0
+    mov [rbx-1024+96],eax
+    shr rax,32
+    or eax,QMD_REL0_FLAGS_64B
+    mov [rbx-1024+100],eax
+    mov qword [rbx-1024+104],1
+    mov byte [persist_trace],2
+    PERSIST_LOG 'first decode submit'
+.submit:
+%endif
     sfence
 %endif
     mov rdi,[dec_pool]
     call submit_decode_and_wait
+%ifdef Q4_PERSIST_TRACE
+    cmp byte [persist_trace],2
+    jne .complete
+    mov dword [rbx-1024+100],0
+    sfence
+    mov byte [persist_trace],3
+    PERSIST_LOG 'first decode completed'
+.complete:
+%endif
     pop r12
     pop rbx
     ret
@@ -660,6 +701,16 @@ submit_decode_and_wait:
     sfence
     mov esi,8
     call gpu_submit_compute
+%ifdef Q4_PERSIST_TRACE
+    cmp byte [persist_trace],2
+    jne .wait_tail
+    mov rdi,[ctrl]
+    add rdi,0x2040
+    mov esi,1
+    call gpu_wait_u64
+    PERSIST_LOG 'first Q6_K rows completed'
+.wait_tail:
+%endif
     mov rdi,[ctrl]
     add rdi,0x2000
     mov rsi,[sequence]

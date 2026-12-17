@@ -6598,6 +6598,88 @@ emit_head_argmax:
     jmp emit_argmax
 %endif
 
+%ifdef Q4_PERSIST
+extern k_q6_persistent
+; Use only for CLI greedy decode. Dynamic ABI temperature, sampling and
+; the paired head need materialized logits or their own graph tails.
+emit_persistent_head:
+    cmp byte [is_qwen4],0
+    je .plain
+    cmp byte [dump_mode],0
+    jne .plain
+    cmp byte [mtp_disabled],0
+    je .plain
+    cmp byte [serve_abi_mode],0
+    jne .plain
+%ifdef Q4_MIXED
+    cmp byte [slots_on],0
+    jne .plain
+%endif
+    cmp byte [mtp_ready],0
+    jne .plain
+    cmp dword [temperature],0
+    jne .plain
+    cmp byte [use_imma],0
+    je .plain
+    mov rax,[lm_head]
+    cmp dword [rax+tensor.type],14
+    jne .plain
+    cmp dword [rax+tensor.k],2048
+    jne .plain
+    cmp dword [rax+tensor.row],1680
+    jne .plain
+    cmp dword [rax+tensor.n],248320
+    jne .plain
+    mov qword [batch],1
+    mov dword [grid_y],1
+    mov dword [grid_z],1
+    mov rsi,[out_hc_norm]
+    mov rdx,[out_hc_down]
+    mov rcx,[out_hc_up]
+    xor r8d,r8d
+    mov r9,[snorm]
+    call emit_hc_read
+    mov qword [decode_q_input],0
+    mov rdi,[snorm]
+    mov rax,[lm_head]
+    mov ecx,[rax+tensor.k]
+    call emit_decode_quant
+    mov dword [grid_y],1
+    mov dword [grid_z],1
+    ARG64_AT 0x00,[logits]
+    WEIGHT_VA 0x08,[lm_head]
+    ARG64_AT 0x10,[imma_q]
+    mov rax,[lm_head]
+    mov ecx,[rax+tensor.n]
+    mov [args+0x18],ecx             ; M (vocab)
+    mov ecx,[rax+tensor.k]
+    mov [args+0x1c],ecx             ; K
+    mov ecx,[rax+tensor.row]
+    mov [args+0x20],ecx             ; row_stride
+    mov dword [args+0x24],0
+    ARG64_AT 0x28,[imma_sc]
+    ARG64_AT 0x30,[logits]          ; scratch for the per-CTA winners
+    mov dword [args+0x48],1024
+    OP_EX k_q6_persistent,1024,128,64,1024  ; R55 plus SM86 register margin
+%ifdef Q4_PERSIST_TRACE
+    cmp byte [persist_trace],0
+    jne .traced
+    mov byte [persist_trace],1
+    PERSIST_LOG 'graph Q6_K grid=1024'
+.traced:
+%endif
+    ARG64_AT 0,[logits]
+    mov rax,[state_va]
+    add rax,12
+    mov [args+8],rax
+    mov dword [args+0x10],1024
+    OP_EX k_argmax_fast_p2,1,128,32,1024
+    ret
+.plain:
+    call emit_project_head
+    jmp emit_argmax
+%endif
+
 emit_argmax:
 %ifdef SASS_SM120
     mov rdi,[ctrl]
@@ -6640,7 +6722,9 @@ build_decode_graph:
     je .bdg_hi
     mov rdi,[sR]                    ; Qwen4: 4-stream residual at [sR]
 .bdg_hi:
-%ifdef SASS_SM120
+%ifdef Q4_PERSIST
+    call emit_persistent_head
+%elifdef SASS_SM120
     call emit_head_argmax
 %else
     call emit_project_head

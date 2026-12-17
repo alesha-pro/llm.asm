@@ -921,6 +921,20 @@ global k_swiglu_quant_q8_batch
 %define LOP3_NOTA_AND_B 0x0c
 global k_quant_q8_1_vec,k_matvec_q6_k_q8_1
 %include "decode_quant.inc"
+%ifdef Q4_PERSIST
+%ifdef SASS_SM120
+    %error Q4_PERSIST targets SM86 and SM89
+%endif
+; One FP32 winner and ID per CTA; a second kernel reduces the grid.
+KERNEL k_q6_persistent
+%include "persistent_rows.inc"
+    S_S2R               R1, SR_CTAID_X, CTRL_WR(0, 1)
+    S_MOV_C0            R6, 0x190, CTRL_ALU(1)
+    S_MOV_C0            R7, 0x194, CTRL_ALU(6)
+    S_IMAD_WIDE_U32_I   R20, R1, 8, R6, CTRL_WAIT(1, 6)
+    S_STG_E_64          R20, 0, R10, CTRL_ALU(6)
+    FINISH
+%endif
 %include "kernels_dp4a.asm"
 %undef S_Q4K_PAD_256
 %include "kernels_qwen4.asm"

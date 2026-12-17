@@ -111,3 +111,21 @@ For hardware verification, send the same greedy BEGIN twice in one process,
 consuming NEXT through END each time. Check the second READY for a full hit
 and compare every TOKEN frame with a stock cold run using identical MTP,
 context and prefill options.
+
+## Persistent output rows (SM86/89)
+
+Build with `make BUILD=rows SASS_DEFINES=-DQ4_PERSIST verify`. On Qwen4
+greedy CLI decode with `--no-mtp`, Q8 activations and a packed Q6_K
+output matrix (248320 rows of 2048 weights, 1680 bytes per row),
+1024 CTAs loop over vocabulary rows. The eight Q6_K blocks use fixed
+load offsets in the same accumulation order. Each CTA writes its best (score, ID)
+pair; the last reduction reads only those pairs. The host still submits
+one decode graph per token. Prefill, sampling and the serving ABI keep
+their usual heads.
+
+Add `-DQ4_PERSIST_TRACE` to log graph selection, the first full decode
+submission, the row kernel release and final reduction completion on stderr.
+Only the first full replay uses an extra release semaphore. The first chat
+token comes from the ordinary prompt head. Request at least two tokens.
+Run `nm -n rows/kernels.o > rows/syms` and
+`python3 -B tests/test_persistent.py rows` to check the assembled reductions.
