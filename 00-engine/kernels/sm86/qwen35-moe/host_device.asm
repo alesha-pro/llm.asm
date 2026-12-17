@@ -1,3 +1,11 @@
+%ifdef Q4_BATCH_HEAD
+%ifndef Q4_MIXED
+    %error Q4_BATCH_HEAD requires Q4_MIXED
+%endif
+%ifdef SASS_SM120
+    %error Q4_BATCH_HEAD requires SM86 or SM89
+%endif
+%endif
 section .rodata
 bad_gpu: db 'GPU selection, initialization or VRAM allocation failed',10,0
 bad_seq_head: db 'VRAM allocation failed: the attention cache for --max-seq ',0
@@ -520,6 +528,53 @@ run_decode_pool:
     call qmd5_sync
 %else
     mov [rbx+104],rax
+%ifdef Q4_MIXED
+    cmp byte [pair_hold],0
+    je .check_pair
+    mov rax,[dec_pool]
+    mov [pair_root],rax
+    mov [pair_tail],rbx
+    pop r12
+    pop rbx
+    ret
+.check_pair:
+    mov rdi,[pair_root]
+    test rdi,rdi
+    jz .solo
+%ifdef Q4_BATCH_HEAD
+    cmp qword [batch_head_pool],0
+    je .chain
+    call submit_batch_head
+    jmp .paired
+.chain:
+%endif
+    mov rbx,[pair_tail]
+    mov dword [rbx+100],0
+    mov rax,[dec_pool]
+    shr rax,8
+    mov [rbx+QMD_DEP0_PTR_OFF],eax
+    or dword [rbx+QMD_DEP0_CTRL_OFF],QMD_DEP0_LINK
+    sfence
+    mov byte [dec_inv_all],1
+    call submit_decode_and_wait
+    and dword [rbx+QMD_DEP0_CTRL_OFF],~QMD_DEP0_LINK
+    mov dword [rbx+44],QMD_DW11_SYSMEMBAR
+    mov rax,[ctrl]
+    add rax,0x2000
+    shr rax,32
+    or eax,QMD_REL0_FLAGS_64B
+    mov [rbx+100],eax
+%ifdef Q4_BATCH_HEAD
+.paired:
+%endif
+    mov qword [pair_root],0
+    mov byte [dec_inv_all],1
+    sfence
+    pop r12
+    pop rbx
+    ret
+.solo:
+%endif
     sfence
 %endif
     mov rdi,[dec_pool]
