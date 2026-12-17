@@ -452,6 +452,16 @@ class Cta:
             res = (a * b + c) & np.uint64(MASK32)
         self.setr(w, o[0], res.astype(U32), g)
 
+    def op_IDP(self, w, m, o, g, mask, ins):
+        if m != ["4A", "S8", "S8"]:
+            raise NotImplementedError(ins.text)
+
+        def signed_bytes(reg):
+            return self.src(w, reg).view(np.int8).reshape(WARP, 4).astype(np.int32)
+
+        dot = (signed_bytes(o[1]) * signed_bytes(o[2])).sum(axis=1, dtype=np.int32)
+        self.setr(w, o[0], dot.view(U32) + self.src(w, o[3]), g)
+
     def op_IADD3(self, w, m, o, g, mask, ins):
         # IADD3[.X] Rd, [Pc0[, Pc1],] Ra, Rb, Rc [, Pcin0[, Pcin1]]
         i = 1
