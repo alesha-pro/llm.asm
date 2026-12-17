@@ -12,6 +12,9 @@ section .text
 ; What host_sampling.asm expects from the engine around it
 gpu_dma_copy:
     ret
+gpu_alloc:                              ; no system memory buffer: sample_logits falls back to [stage]
+    xor eax,eax
+    ret
 next_option:
 parse_f32:
 usage_error:
