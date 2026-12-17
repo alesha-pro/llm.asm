@@ -642,7 +642,8 @@ SOPP = {
 # keyed by the AMD OP field bits[25:16] (VOP3) / bits[23:16] (VOP3P).
 
 VOP3_EXTRA = {
-    257: ('v_cndmask_b32_e64', ['v1', 'v1', 'v1']),
+    # llvm-mc requires all four operands: the condition mask is SRC2.
+    257: ('v_cndmask_b32_e64', ['v1', 'v1', 'v1', 'v1']),
     # v_add3_u32 / v_permlane16_b32 (llvm-mc gfx1100, OP bits[25:16]).
     # v_permlane16_b32 takes a SEL source: Src 128 (0) or Src 129 (1).
     597: ('v_add3_u32', ['v1', 'v1', 'v1', 'v1']),

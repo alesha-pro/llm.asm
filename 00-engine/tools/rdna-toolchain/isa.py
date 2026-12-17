@@ -79,8 +79,14 @@ import tables
 REG_RE = re.compile(r'^(v|s)\[(\d+):(\d+)\]$')
 V_RE = re.compile(r'^v(\d+)(\.([lh]))?$')
 S_RE = re.compile(r'^s(\d+)$')
+TTMP_RE = re.compile(r'^ttmp(\d+)$')
+TTMP_PAIR_RE = re.compile(r'^ttmp\[(\d+):(\d+)\]$')
+# A leading minus makes this a signed constant, not a VOP3 neg modifier: llvm
+# spells the hardwired constant -1 as "-1" and negation of a register as "-v1".
+NUM_RE = re.compile(r'^-?(0x[0-9a-fA-F]+|\d+)$')
 HEX_RE = re.compile(r'^(0x[0-9a-fA-F]+|\d+)$')
-OFFSET_RE = re.compile(r'^offset:(0x[0-9a-fA-F]+|\d+)$')
+# SMEM prints a negative OFFSET as `offset:-0x4`, so the sign is part of it.
+OFFSET_RE = re.compile(r'^offset:(-?0x[0-9a-fA-F]+|-?\d+)$')
 
 
 def parse_operand(tok: str):
@@ -122,8 +128,21 @@ def parse_operand(tok: str):
         return ('s', int(m.group(1)))
     if tok.startswith('|') and tok.endswith('|'):
         return ('abs', parse_operand(tok[1:-1]))
+    if tok.startswith('-') and NUM_RE.match(tok):
+        # "-1" is the hardwired constant, not a negation.  Only "-v1"/"-s2"
+        # (and "|v1|") are VOP3 operand modifiers.
+        v = int(tok, 0)
+        # Keep the value signed: SMEM reads it as a 21-bit signed offset, and
+        # every other user masks to 32 bits when it packs the field.
+        return ('lit', v) if v > 0xFFFF or v < -0xFFFF else ('imm16', v)
     if tok.startswith('-'):
         return ('neg', parse_operand(tok[1:]))
+    m = TTMP_PAIR_RE.match(tok)
+    if m:
+        return ('spair', int(m.group(1)) + 108, int(m.group(2)) + 108)
+    m = TTMP_RE.match(tok)
+    if m:
+        return ('s', int(m.group(1)) + 108)
     m = re.match(r'^hwreg\((.+)\)$', tok)
     if m:
         return ('hwreg', m.group(1))
@@ -193,6 +212,23 @@ def parse_operands(text: str):
 # Source-operand encoding (9-bit Src fields)
 # ---------------------------------------------------------------------------
 
+# GCN hardwires 81 small integers into the Src field itself, so most small
+# constants need no literal word: 0..64 occupy 128..192 and -1..-16 occupy
+# 193..208.  Anything else is the literal encoding (255) with the value in the
+# following word.  Both ranges were confirmed entry by entry against
+# llvm-mc -mcpu=gfx1100, encoding and then disassembling each value.
+#
+# This matters because a Src field below 128 is an SGPR: encoding the constant
+# 8 as 8 rather than 136 assembles cleanly and silently reads SGPR 8.
+def const_src(value):
+    """Src field for a hardwired constant, or None if it needs a literal."""
+    if 0 <= value <= 64:
+        return 128 + value
+    if -16 <= value <= -1:
+        return 192 - value
+    return None
+
+
 def enc_src(op) -> int:
     kind = op[0]
     if kind == 'v':
@@ -217,21 +253,101 @@ def enc_src(op) -> int:
         return 107
     if kind == 'null':
         return 124
-    if kind == 'imm16' and op[1] == 0:
-        return 128  # constant 0
-    if kind == 'imm16' and op[1] == 1:
-        return 129  # constant 1
+    if kind == 'imm16':
+        c = const_src(op[1])
+        if c is not None:
+            return c
     raise ValueError(f'cannot encode as Src: {op}')
+
+
+def src_field(op):
+    """(Src field value, literal word or None) for a source operand.
+
+    A hardwired constant needs no literal word; anything else is 255 plus the
+    value in the following dword.
+    """
+    if op[0] == 'imm16':
+        c = const_src(op[1])
+        if c is not None:
+            return c, None
+        return 255, op[1] & 0xFFFFFFFF
+    if op[0] == 'lit':
+        return 255, op[1] & 0xFFFFFFFF
+    return enc_src(op), None
+
+
+def dec_ssrc(v: int, width: int = 1) -> str:
+    """Render a scalar Src field the way llvm-mc spells it.
+
+    The same 8-bit field means different things depending on the operand width:
+    a 64-bit operand renders the pair registers (vcc, exec, ttmp[n:n+1]) and has
+    no vcc_hi/m0/exec_hi form, while a 32-bit operand renders the halves.  A
+    value below 128 is an SGPR, so this must never be used to print a hardwired
+    constant as a register -- that is the bug this whole path exists to fix.
+
+    Raises for values llvm has no spelling for, rather than inventing one.
+    """
+    if v <= 105:
+        return _sreg_pair(v, width)
+    if v == 106:
+        return 'vcc' if width == 2 else 'vcc_lo'
+    if v == 107:
+        if width == 2:
+            raise ValueError('vcc_hi is not a valid 64-bit Src')
+        return 'vcc_hi'
+    if 108 <= v <= 123:
+        if width == 2:
+            return f'ttmp[{v - 108}:{v - 107}]'
+        return f'ttmp{v - 108}'
+    if v == 124:
+        return 'null'
+    if v == 125:
+        if width == 2:
+            raise ValueError('m0 is not a valid 64-bit Src')
+        return 'm0'
+    if v == 126:
+        return 'exec' if width == 2 else 'exec_lo'
+    if v == 127:
+        if width == 2:
+            raise ValueError('exec_hi is not a valid 64-bit Src')
+        return 'exec_hi'
+    if 128 <= v <= 192:
+        return str(v - 128)
+    if 193 <= v <= 208:
+        return str(192 - v)
+    if v == 253:
+        return 'src_scc'
+    raise ValueError(f'no canonical spelling for Src {v}')
+
+
+def dec_ssrc_lit(v: int, width: int, words, pos):
+    """Render a scalar Src, consuming a literal word when the field is 255.
+
+    Returns (text, next_position).  SOP2 and SOPC place their literal words
+    after the instruction in source order, so the caller threads `pos` through.
+    """
+    if v != 255:
+        return dec_ssrc(v, width), pos
+    if pos >= len(words):
+        raise ValueError('truncated instruction: literal word missing')
+    # llvm prints a literal with no zero padding: 0x1234, not 0x00001234.
+    return f'0x{words[pos]:x}', pos + 1
 
 
 def dec_src(v: int, f16: bool = False) -> str:
     """Decode a 9-bit Src field.  For f16 ops the VGPR half selector (bit 7)
-    is rendered as a .l/.h suffix."""
+    is rendered as a .l/.h suffix.
+
+    Bit 7 is only a half selector for f16 operands.  For everything else it is
+    the top bit of the VGPR index, so masking it off would decode v128 as v0.
+    """
     if 256 <= v <= 511:
         n = v - 256
-        if f16 and (n & 0x80):
+        if not f16:
+            return f'v{n}'
+        if n & 0x80:
             return f'v{n & 0x7F}.h'
-        return f'v{n & 0x7F}' + ('.l' if f16 else '')
+        return f'v{n & 0x7F}.l'
     if v == 255:
         return 'literal'
     if v == 253:
@@ -244,12 +360,16 @@ def dec_src(v: int, f16: bool = False) -> str:
         return 'vcc_hi'
     if v == 124:
         return 'null'
-    if v == 128:
-        return '0'
-    if v == 129:
-        return '1'
     if v == 127:
         return 'exec_hi'
+    # The hardwired constants (see const_src). Rendering these as a bare number
+    # is what makes the round-trip honest: 136 has to come back as 8, because
+    # encoding 8 gives 136 again. Emitting "136" would re-encode as a literal
+    # and the test would pass while the meaning changed.
+    if 128 <= v <= 192:
+        return str(v - 128)
+    if 193 <= v <= 208:
+        return str(192 - v)
     if v <= 105:
         return f's{v}'
     return str(v)
@@ -519,7 +639,7 @@ def encode(text: str) -> bytes:
     if fmt == 'SOPP':
         return _enc_sopp(op, ops)
     if fmt == 'SMEM':
-        return _enc_smem(op, ops)
+        return _enc_smem(op, ops, flags)
     if fmt == 'VOP1':
         return _enc_vop1(op, ops)
     if fmt == 'VOP2':
@@ -535,7 +655,7 @@ def encode(text: str) -> bytes:
     if fmt == 'MUBUF':
         return _enc_mubuf(op, ops, flags)
     if fmt == 'FLAT':
-        return _enc_flat(op, ops, flags)
+        return _enc_flat(canon, op, ops, flags)
     raise ValueError(f'unhandled format {fmt}')
 
 
@@ -543,42 +663,51 @@ def _enc_sop2(op, ops):
     # SOP2: SSRC0[7:0], SSRC1[15:8], SDST[22:16], OP[29:23], ENC[31:30]=10
     # Table operand order: dst, src0, src1.  SSRC0 is the low byte.
     dst, src0, src1 = ops
-    w = (0b10 << 30) | (op << 23) | (dst[1] << 16) | (src1[1] << 8) | src0[1]
-    return _words_to_bytes([w])
+    s0, lit0 = src_field(src0)
+    s1, lit1 = src_field(src1)
+    w = (0b10 << 30) | (op << 23) | (dst[1] << 16) | (s1 << 8) | s0
+    words = [w]
+    if lit0 is not None:
+        words.append(lit0)
+    if lit1 is not None:
+        words.append(lit1)
+    return _words_to_bytes(words)
 
 
 def _enc_sop1(op, ops):
     # SOP1: SSRC0[7:0], OP[15:8], SDST[22:16], ENC[31:23]=0x17D
     # Text operand order: dst, src.  A 32-bit literal source goes in the second word.
-    if op in (71, 72):  # s_getpc_b64 / s_setpc_b64: single dst operand
+    if op == 71:  # s_getpc_b64 sdst: the pair is the destination (SDST).
         dst = ops[0]
         w = (0x17D << 23) | (dst[1] << 16) | (op << 8)
         return _words_to_bytes([w])
-    if op == 73:  # s_swappc_b64: (dst, src)
+    if op == 72:  # s_setpc_b64 ssrc: the pair is the *source* (SSRC0); SDST
+        # stays zero.  Putting it in SDST jumps through s[0:1] instead.
+        src = ops[0]
+        w = (0x17D << 23) | (op << 8) | src[1]
+        return _words_to_bytes([w])
+    if op == 73:  # s_swappc_b64 sdst, ssrc
         dst, src = ops
-        w = (0x17D << 23) | (dst[1] << 16) | (enc_src(src) << 8) | op
+        w = (0x17D << 23) | (dst[1] << 16) | (op << 8) | src[1]
         return _words_to_bytes([w])
     dst, src = ops
-    if src[0] == 'lit':
-        w = (0x17D << 23) | (dst[1] << 16) | (op << 8) | 255
-        return _words_to_bytes([w, src[1] & 0xFFFFFFFF])
-    if src[0] == 'imm16':
-        # A 16-bit immediate in the source slot is a literal constant,
-        # except zero, which encodes as the constant-0 Src (128).
-        if src[1] == 0:
-            w = (0x17D << 23) | (dst[1] << 16) | (op << 8) | 128
-            return _words_to_bytes([w])
-        w = (0x17D << 23) | (dst[1] << 16) | (op << 8) | 255
-        return _words_to_bytes([w, src[1] & 0xFFFF])
-    w = (0x17D << 23) | (dst[1] << 16) | (op << 8) | (enc_src(src) & 0xFF)
-    return _words_to_bytes([w])
+    s, lit = src_field(src)
+    w = (0x17D << 23) | (dst[1] << 16) | (op << 8) | s
+    return _words_to_bytes([w] if lit is None else [w, lit])
 
 
 def _enc_sopc(op, ops):
     # SOPC: SSRC0[7:0], SSRC1[15:8], OP[22:16], ENC[31:23]=0x17E
     src0, src1 = ops
-    w = (0x17E << 23) | (op << 16) | (src1[1] << 8) | src0[1]
-    return _words_to_bytes([w])
+    s0, lit0 = src_field(src0)
+    s1, lit1 = src_field(src1)
+    w = (0x17E << 23) | (op << 16) | (s1 << 8) | s0
+    words = [w]
+    if lit0 is not None:
+        words.append(lit0)
+    if lit1 is not None:
+        words.append(lit1)
+    return _words_to_bytes(words)
 
 
 def _enc_sopk(op, ops):
@@ -614,34 +743,88 @@ def _enc_sopp(op, ops):
     elif ops[0][0] == 'sendmsg':
         simm = _SENDMSG[ops[0][1]]
     elif ops[0][0] == 'imm16':
-        simm = ops[0][1]
+        # Branch displacements are signed: s_branch -1 loops to itself.  A
+        # silent zero here turns a backward branch into a forward one.
+        v = ops[0][1]
+        if not -0x8000 <= v <= 0xFFFF:
+            raise ValueError(f'SOPP SIMM16 out of range: {v}')
+        simm = v & 0xFFFF
     else:
-        simm = 0
+        raise ValueError(f'unsupported SOPP operand: {ops[0]}')
     if op == 53:  # s_setprio: SIMM16 is the priority value
         simm = ops[0][1] & 0xFFFF if ops else 0
     w = (0x17F << 23) | (op << 16) | simm
     return _words_to_bytes([w])
 
 
-def _enc_smem(op, ops):
-    # SMEM: SBASE[5:0], SDATA[12:6], DLC[14], GLC[16], OP[25:18], ENC[31:26]=0x3D
+# SMEM OFFSET is a 21-bit *signed* field.  llvm-mc says so directly ("expected
+# a 21-bit signed offset") and the bounds are exactly signed 21-bit: it accepts
+# -0x100000 and 0xFFFFF and refuses 0x100000 and -0x100004.  Masking instead of
+# range-checking turns an out-of-range offset into a silent zero, which loads
+# from the wrong address.
+_SMEM_OFF_MIN = -0x100000
+_SMEM_OFF_MAX = 0xFFFFF
+
+
+def _smem_offset(op):
+    """The 21-bit signed OFFSET for an SMEM third operand, or 0 if it has none."""
+    if op[0] in ('imm16', 'offset', 'lit'):
+        v = op[1]
+        if not _SMEM_OFF_MIN <= v <= _SMEM_OFF_MAX:
+            raise ValueError(f'SMEM offset {v} does not fit the 21-bit signed field')
+        return v
+    return 0
+
+
+def _smem_off_text(v: int) -> str:
+    """Render SMEM OFFSET the way llvm prints it: hex, sign-extended."""
+    if v & 0x100000:
+        v -= 0x200000
+    if v < 0:
+        return f'-0x{-v:x}'
+    return f'0x{v:x}'
+
+
+def _enc_smem(op, ops, flags):
+    # SMEM: SBASE[5:0], SDATA[12:6], DLC[13], GLC[14], OP[25:18], ENC[31:26]=0x3D
     #       OFFSET[52:32], SOFFSET[63:57]
     # s_load_bN sdst, sbase, soffset|offset|null
-    dst, base, third = ops
+    # The third operand is a scalar register, `null`, a bare offset, or a
+    # register followed by `offset:N`.
+    dst, base = ops[0], ops[1]
+    third = ops[2] if len(ops) > 2 else ('null',)
+    extra = ops[3] if len(ops) > 3 else None
+    if extra is not None and extra[0] not in ('offset', 'imm16', 'lit'):
+        raise ValueError(f'unexpected SMEM operand: {extra}')
+    if extra is not None and _smem_offset(third):
+        raise ValueError('SMEM takes only one OFFSET')
     w0 = (0x3D << 26) | (op << 18)
     w0 = _put(w0, 0, 5, base[1] >> 1)       # SBASE = SGPR-pair index
     w0 = _put(w0, 6, 12, dst[1])            # SDATA = destination SGPR
-    w1 = 0
-    if third[0] == 'null':
-        w1 = _put(w1, 25, 31, 0x7C)         # SOFFSET = NULL
-    elif third[0] in ('imm16', 'offset'):
-        w1 = _put(w1, 0, 20, third[1] & 0x1FFFFF)  # OFFSET[52:32]
-        w1 = _put(w1, 25, 31, 0x7C)         # SOFFSET = NULL
-    elif third[0] in ('s', 'spair'):
-        w1 = _put(w1, 25, 31, third[1] & 0x7F)     # SOFFSET
+    # llvm-mc accepts glc/dlc on s_load_* only; s_store_* has no cache modifier
+    # and slc is not an SMEM modifier at all.
+    if 'slc' in flags:
+        raise ValueError('slc is not valid on an SMEM instruction')
+    if flags and not tables.MEM['SMEM'].get(op, '').startswith('s_load'):
+        raise ValueError(f'cache modifiers are not valid on {tables.MEM["SMEM"].get(op)}')
+    off = _smem_offset(third) or (_smem_offset(extra) if extra else 0)
+    w1 = _put(0, 0, 20, off & 0x1FFFFF)  # OFFSET[52:32]
+    if third[0] in ('s', 'spair', 'vcc_lo', 'vcc_hi', 'scc', 'exec'):
+        w1 = _put(w1, 25, 31, enc_src(third))   # SOFFSET is a Src field
     else:
-        w1 = _put(w1, 25, 31, 0x7C)
+        w1 = _put(w1, 25, 31, 0x7C)             # SOFFSET = NULL
+    # llvm-mc puts DLC in bit 13 and GLC in bit 14 of the first word; the CDNA
+    # layout (14/16) is not what RDNA3 encodes.
+    if 'dlc' in flags:
+        w0 = _put(w0, 13, 13, 1)
+    if 'glc' in flags:
+        w0 = _put(w0, 14, 14, 1)
     return _words_to_bytes([w0, w1])
+
+
+# v_cvt_f16_f32_e32 is the only VOP1 whose destination carries an f16 half
+# selector (VDST bit 7, i.e. bit 24).  Its opcode comes from tables.ALU['VOP1'].
+_VOP1_F16_DEST_HALF = 10
 
 
 def _enc_vop1(op, ops):
@@ -650,10 +833,21 @@ def _enc_vop1(op, ops):
     if not ops:  # v_nop: no operands
         return _words_to_bytes([(0x3F << 25) | (op << 9)])
     dst, src = ops
-    w = (0x3F << 25) | (dst[1] << 17) | (op << 9) | enc_src(src)
-    if src[0] == 'lit':
-        return _words_to_bytes([w, src[1] & 0xFFFFFFFF])
-    return _words_to_bytes([w])
+    s, lit = src_field(src)
+    d = dst[1]
+    if op == _VOP1_F16_DEST_HALF:
+        # v_cvt_f16_f32_e32 writes one f16 and leaves the other half alone, so
+        # its destination carries a half selector in VDST bit 7 (bit 24).
+        # Dropping it would overwrite the wrong half of the register.  The
+        # selector costs the op its high VGPRs: llvm-mc refuses v128 here even
+        # though every other VOP1 takes VDST as a full 8-bit index.
+        if d > 0x7F:
+            raise ValueError(
+                f'v_cvt_f16_f32_e32 takes a .l/.h half of v0..v127, not v{d}')
+        if dst[0] == 'vsel':
+            d |= 0x80 if dst[2] else 0
+    w = (0x3F << 25) | (d << 17) | (op << 9) | s
+    return _words_to_bytes([w] if lit is None else [w, lit])
 
 
 def _enc_vop2(op, ops):
@@ -662,19 +856,21 @@ def _enc_vop2(op, ops):
     if len(ops) == 4 and ops[3][0] in ('vcc_lo', 'vcc_hi'):
         ops = ops[:3]          # vcc is implied by the e32 form, never encoded
     dst, src0, src1 = ops
-    w = (dst[1] << 17) | (_vsrcreg(src1) << 9) | enc_src(src0) | (op << 25)
-    if src0[0] == 'lit':
-        return _words_to_bytes([w, src0[1] & 0xFFFFFFFF])
-    return _words_to_bytes([w])
+    s0, lit = src_field(src0)
+    w = (dst[1] << 17) | (_vsrcreg(src1) << 9) | s0 | (op << 25)
+    return _words_to_bytes([w] if lit is None else [w, lit])
 
 
 def _vsrcreg(op) -> int:
-    """VGPR number for the 8-bit VSRC1 field (half selector lives in bit 7)."""
+    """VGPR number for the 8-bit VSRC1 field (half selector lives in bit 7).
+
+    A vpair contributes its low register, and llvm-mc keeps odd low registers
+    as written (v[133:134] encodes 133), so nothing is masked off here.
+    """
     if op[0] == 'vsel':
         return op[1] | (0x80 if op[2] else 0)
     if op[0] == 'vpair':
-        # 64-bit compare: the field holds the pair's low (even) register.
-        return op[1] & 0x7E
+        return op[1]
     return op[1]
 
 
@@ -683,31 +879,52 @@ def _enc_vopc(op, ops):
     # Text operand order: vcc dst, src0, src1.  VCC is implied (vcc_lo only).
     # A literal src0 becomes a second word.
     _dst, src0, src1 = ops
-    # 64-bit compares: the field holds the pair's low (even) register number.
-    s0 = enc_src(src0)
-    if src0[0] == 'vpair':
-        s0 = 256 + (src0[1] & 0x7E)
+    # SRC0 is a nine-bit Src: it can name an SGPR, a hardwired constant or a
+    # literal, so it goes through the shared scalar-source encoder.
+    s0, lit = src_field(src0)
     s1 = _vsrcreg(src1)
     w = (0x3E << 25) | (op << 17) | (s1 << 9) | s0
-    if src0[0] == 'lit':
-        return _words_to_bytes([w, src0[1] & 0xFFFFFFFF])
-    return _words_to_bytes([w])
+    return _words_to_bytes([w] if lit is None else [w, lit])
+
+
+def _vdst_field(op) -> int:
+    """VDST field (8 bits) for a VOP3 destination.
+
+    A compare destination may be a special register (null, m0, an EXEC half or
+    a TTMP), which parse_operand folds into an SGPR index; only the kinds with
+    no index of their own need mapping here.
+    """
+    kind = op[0]
+    if kind == 'v':
+        return op[1]
+    if kind == 'vsel':
+        return op[1] | (0x80 if op[2] else 0)
+    if kind == 'vpair':
+        return op[1]
+    if kind == 's':
+        return op[1]
+    if kind == 'spair':
+        return op[1]
+    if kind == 'vcc_lo':
+        return 106
+    if kind == 'vcc_hi':
+        return 107
+    if kind == 'null':
+        return 124
+    if kind == 'exec':
+        return 126
+    raise ValueError(f'cannot encode as VDST: {op}')
 
 
 def _enc_vop3(op, ops, mnem=None):
     # VOP3: VDST[7:0], ABS[10:8], OPSEL[14:11], CLMP[15], OP[25:16], ENC[31:26]=0x35
     # word1: SRC0[40:32], SRC1[49:41], SRC2[58:50], OMOD[60:59], NEG[63:61]
-    dst = ops[0]
-    if dst[0] == 'vcc_lo':
-        dst = ('v', 106)
-    elif dst[0] == 'vcc_hi':
-        dst = ('v', 107)
-    if mnem == 'v_cndmask_b32_e64':
-        # V_CNDMASK_B32 takes SRC2 = src_scc (encoded as Src 253).
-        ops = list(ops)
-        while len(ops) < 4:
-            ops.append(('imm16', 0))
-        ops[3] = ('scc',)
+    if mnem == 'v_cndmask_b32_e64' and len(ops) < 4:
+        # V_CNDMASK_B32 needs a condition mask in SRC2.  llvm-mc requires it to
+        # be spelled out, so only default it when the caller left it off --
+        # overwriting an explicit `vcc_lo` would silently change which lanes
+        # the select uses.
+        ops = list(ops) + [('scc',)]
     srcs = ops[1:]
     abs_bits = 0
     neg_bits = 0
@@ -720,19 +937,18 @@ def _enc_vop3(op, ops, mnem=None):
             neg_bits |= 1 << i
             o = o[1]
         clean.append(o)
-    w0 = (0x35 << 26) | (op << 16) | dst[1]
+    w0 = (0x35 << 26) | (op << 16) | _vdst_field(ops[0])
     w0 = _put(w0, 8, 10, abs_bits)
     w1 = 0
-    lit = None
+    lits = []
     for i in range(3):
         o = clean[i] if i < len(clean) else ('imm16', 0)  # unused slots = constant 0
-        w1 |= (enc_src(o) & 0x1FF) << (9 * i)
-        if o[0] == 'lit':
-            lit = o[1]
+        s, lit = src_field(o)
+        w1 |= (s & 0x1FF) << (9 * i)
+        if lit is not None:
+            lits.append(lit)
     w1 |= (neg_bits & 0x7) << 29
-    if lit is not None:
-        return _words_to_bytes([w0, w1, lit & 0xFFFFFFFF])
-    return _words_to_bytes([w0, w1])
+    return _words_to_bytes([w0, w1] + lits)
 
 
 def _enc_vop3p(op, ops, mnem=None):
@@ -756,16 +972,20 @@ def _enc_vop3p(op, ops, mnem=None):
     w0 = _put(w0, 8, 10, abs_bits)    # NEG_HI
     w0 = _put(w0, 14, 14, 1)          # OPSEL_HI2 (constant for packed ops)
     w1 = 0
+    lits = []
     for i in range(3):
         o = clean[i] if i < len(clean) else ('imm16', 0)  # unused slots = constant 0
-        w1 |= (enc_src(o) & 0x1FF) << (9 * i)
+        s, lit = src_field(o)
+        w1 |= (s & 0x1FF) << (9 * i)
+        if lit is not None:
+            lits.append(lit)
     w1 |= 0b11 << 27                  # OPSEL_HI (constant for packed ops)
     if mnem == 'v_dot4_i32_i8':
         # The signed i8 dot product is the same VOP3P op as v_dot4_i32_iu8
         # with NEG bits 61/62 set (llvm-mc gfx1100 verified).
         neg_bits |= 0b011
     w1 |= (neg_bits & 0x7) << 29
-    return _words_to_bytes([w0, w1])
+    return _words_to_bytes([w0, w1] + lits)
 
 
 def _enc_ds(mnem, op, ops):
@@ -811,12 +1031,45 @@ def _enc_ds(mnem, op, ops):
     return _words_to_bytes([w0, w1])
 
 
+def _srsrc_field(op) -> int:
+    """SRSRC[52:48]: the SGPR-group index of a 4-register buffer descriptor.
+
+    The field counts groups of four, so s[4:7] is 1 and ttmp[4:7] is 28 because
+    TTMPs are SGPRs 108..123.  31 is the null descriptor.
+    """
+    if op[0] == 'null':
+        return 31
+    if op[0] == 'spair':
+        return op[1] >> 2
+    if op[0] == 's':
+        return op[1] >> 2
+    raise ValueError(f'cannot use {op} as a buffer descriptor')
+
+
+def _srsrc_text(f: int) -> str:
+    if f == 31:
+        return 'null'
+    base = f * 4
+    if base >= 108:
+        return f'ttmp[{base - 108}:{base - 105}]'
+    return f's[{base}:{base + 3}]'
+
+
 def _enc_mubuf(op, ops, flags):
     # MUBUF: OFFSET[11:0], SLC[12], DLC[13], GLC[14], OP[25:18], ENC[31:26]=0x38
     #        VADDR[39:32], VDATA[47:40], SRSRC[52:48], TFE[53], OFFEN[54], IDXEN[55]
     #        SOFFSET[63:56]
-    # buffer_load_bN vdata, vaddr|off, srsrc, soffset [, offset:N] [slc]
-    # buffer_store_bN vdata, vaddr|off, srsrc, soffset [, offset:N] [slc]
+    # buffer_load_bN vdata, vaddr|off, srsrc, soffset [, offset:N] [offen] [slc]
+    # buffer_store_bN vdata, vaddr|off, srsrc, soffset [, offset:N] [offen] [slc]
+    #
+    # SOFFSET is a full Src field, not just an SGPR: llvm-mc accepts vcc_lo,
+    # m0, exec_lo and ttmp3 there and prints them back under those names.
+    # OFFEN/IDXEN select how VADDR is used, so dropping either one silently
+    # changes the address the instruction computes.
+    if 'tfe' in flags:
+        # llvm-mc has no tfe spelling for gfx1100 MUBUF at all; encoding the
+        # bit from a flag it never accepts would invent an instruction.
+        raise ValueError('tfe is not accepted on a gfx1100 MUBUF instruction')
     w0 = (0x38 << 26) | (op << 18)
     w1 = 0
     data = ops[0]
@@ -825,17 +1078,20 @@ def _enc_mubuf(op, ops, flags):
     soffset = ops[3] if len(ops) > 3 else ('null',)
     offset = 0
     for o in ops:
-        if o[0] in ('offset', 'imm16'):
+        if o[0] in ('offset', 'imm16', 'lit'):
             offset = o[1]
+    if offset & ~0xFFF:
+        raise ValueError(f'MUBUF offset {offset} does not fit the 12-bit field')
     w1 |= (data[1] & 0xFF) << 8         # VDATA[47:40]
     if addr_op[0] in ('v', 'vpair'):
         w1 |= (addr_op[1] & 0xFF) << 0  # VADDR[39:32]
-    if srsrc[0] in ('s', 'spair'):
-        w1 |= ((srsrc[1] >> 2) & 0x1F) << 16   # SRSRC[52:48]
-    if soffset[0] in ('s', 'spair'):
-        w1 |= (soffset[1] & 0xFF) << 24        # SOFFSET[63:56]
-    elif soffset[0] == 'null':
-        w1 |= 0xFC << 24
+    elif addr_op[0] != 'off':
+        raise ValueError(f'cannot use {addr_op} as a MUBUF address')
+    w1 = _put(w1, 16, 20, _srsrc_field(srsrc))   # SRSRC[52:48]
+    if soffset[0] == 'null':
+        w1 = _put(w1, 24, 31, 0x7C)              # SOFFSET = NULL
+    else:
+        w1 = _put(w1, 24, 31, enc_src(soffset))  # SOFFSET is a Src field
     w0 = _put(w0, 0, 11, offset & 0xFFF)
     if 'slc' in flags:
         w0 = _put(w0, 12, 12, 1)
@@ -843,6 +1099,18 @@ def _enc_mubuf(op, ops, flags):
         w0 = _put(w0, 13, 13, 1)
     if 'glc' in flags:
         w0 = _put(w0, 14, 14, 1)
+    # OFFEN/IDXEN together select a 64-bit address held in a VGPR pair; either
+    # one alone selects the single VGPR; neither means the address is `off`.
+    # llvm-mc enforces exactly that, so a pair with one flag or a lone VGPR
+    # with both is rejected rather than silently reinterpreted.
+    both = 'offen' in flags and 'idxen' in flags
+    if addr_op[0] == 'vpair' and not both:
+        raise ValueError('a VGPR pair address needs both offen and idxen')
+    if addr_op[0] == 'v' and both:
+        raise ValueError('offen and idxen together address a VGPR pair, not v%d'
+                         % addr_op[1])
+    if addr_op[0] == 'off' and flags & {'offen', 'idxen'}:
+        raise ValueError('off addresses the descriptor only, with no OFFEN/IDXEN')
     if 'offen' in flags:
         w1 = _put(w1, 22, 22, 1)
     if 'idxen' in flags:
@@ -850,7 +1118,7 @@ def _enc_mubuf(op, ops, flags):
     return _words_to_bytes([w0, w1])
 
 
-def _enc_flat(op, ops, flags):
+def _enc_flat(mnem, op, ops, flags):
     # FLAT: OFFSET[12:0], DLC[13], GLC[14], SLC[15], SEG[17:16], OP[24:18],
     #       ENC[31:26]=0x37, ADDR[39:32], DATA[47:40], SADDR[54:48], SVE[55], VDST[63:56]
     # global_load_bN vdata, vaddr, saddr [, offset:N] [slc]
@@ -870,14 +1138,14 @@ def _enc_flat(op, ops, flags):
     #   global_load_b64  v[8:9], v3, s[4:5] -> VDST=8, ADDR=3, DATA=0
     #   global_store_b32 v8,     v3, s[4:5] -> ADDR=8, DATA=3, VDST=0
     # Verified against llvm-mc -mcpu=gfx1100 -show-encoding.
-    if op >= 24:  # global_store_*: ops = (vaddr, vdata)
-        w1 |= (data[1] & 0xFF) << 0            # vaddr -> ADDR
-        if addr_op[0] in ('v', 'vpair'):
-            w1 |= (addr_op[1] & 0xFF) << 8     # vdata -> DATA
-    else:         # global_load_*: ops = (destination, vaddr)
+    if _flat_is_load(mnem):   # ops = (destination group, vaddr)
         w1 |= (data[1] & 0xFF) << 24           # destination -> VDST
         if addr_op[0] in ('v', 'vpair'):
             w1 |= (addr_op[1] & 0xFF) << 0     # vaddr -> ADDR
+    else:                     # store or atomic: ops = (vaddr, data)
+        w1 |= (data[1] & 0xFF) << 0            # vaddr -> ADDR
+        if addr_op[0] in ('v', 'vpair'):
+            w1 |= (addr_op[1] & 0xFF) << 8     # vdata -> DATA
     if saddr[0] in ('s', 'spair'):
         w1 |= (saddr[1] & 0x7F) << 16   # SADDR[54:48]
     elif saddr[0] == 'null':
@@ -947,6 +1215,18 @@ def _mem_width(mn: str) -> int:
     return 1
 
 
+def _flat_is_load(mn: str) -> bool:
+    """True for the FLAT ops whose first operand is a destination group.
+
+    Opcode order cannot answer this: the global_load_d16 variants (30..35) sit
+    between the stores (24..29) and the d16_hi stores (36..37), so an
+    `opcode >= 24` test reads a load as a store and swaps its fields.  Atomics
+    take the store layout -- llvm writes their result back through DATA, not
+    VDST -- so only the global_load spellings are loads.
+    """
+    return mn.startswith('global_load')
+
+
 def decode(words) -> str:
     """Disassemble from 32-bit words (LSW first).  Returns canonical text."""
     lsw = words[0]
@@ -956,16 +1236,16 @@ def decode(words) -> str:
     if (lsw >> 28) & 0xF == 0xB:
         top5 = (lsw >> 23) & 0x1F
         if top5 == 0x1D:
-            return _dec_sop1(lsw, msw)
+            return _dec_sop1(lsw, msw, words)
         if top5 == 0x1E:
-            return _dec_sopc(lsw, msw)
+            return _dec_sopc(lsw, msw, words)
         if top5 == 0x1F:
             return _dec_sopp(lsw, msw)
         return _dec_sopk(lsw, msw)
     if (lsw >> 30) & 0x3 == 0b10:
-        return _dec_sop2(lsw, msw)
+        return _dec_sop2(lsw, msw, words)
     if (lsw >> 26) & 0x3F == 0x35:
-        return _dec_vop3(lsw, msw)
+        return _dec_vop3(lsw, msw, words)
     if (lsw >> 24) & 0xFF == 0xCC:
         return _dec_vop3p(lsw, msw)
     if (lsw >> 25) & 0x7F == 0x3F:
@@ -985,44 +1265,70 @@ def decode(words) -> str:
     raise ValueError(f'unknown encoding {lsw:08x}')
 
 
-def _dec_sop2(lsw, msw):
+def dec_sdst(v: int, width: int = 1) -> str:
+    """Render an SDST field.  Same special registers as a source, minus the
+    constants and the 64-bit-only spellings."""
+    if v <= 105:
+        return _sreg_pair(v, width)
+    if v == 106:
+        return 'vcc' if width == 2 else 'vcc_lo'
+    if v == 107:
+        if width == 2:
+            raise ValueError('vcc_hi is not a valid 64-bit destination')
+        return 'vcc_hi'
+    if 108 <= v <= 123:
+        return f'ttmp[{v - 108}:{v - 107}]' if width == 2 else f'ttmp{v - 108}'
+    if v == 124:
+        return 'null'
+    if v == 125:
+        if width == 2:
+            raise ValueError('m0 is not a valid 64-bit destination')
+        return 'm0'
+    if v == 126:
+        return 'exec' if width == 2 else 'exec_lo'
+    if v == 127:
+        if width == 2:
+            raise ValueError('exec_hi is not a valid 64-bit destination')
+        return 'exec_hi'
+    raise ValueError(f'no canonical spelling for SDST {v}')
+
+
+def _dec_sop2(lsw, msw, words):
     op = (lsw >> 23) & 0x7F
     mn = _fmt_name(op, 'SOP2')
     dst, s0, s1 = (lsw >> 16) & 0x7F, lsw & 0xFF, (lsw >> 8) & 0xFF
     width = 2 if '_b64' in mn else 1
-    return f'{mn} {_sreg_pair(dst, width)}, {_sreg_pair(s0, width)}, {_sreg_pair(s1, width)}'
+    t0, pos = dec_ssrc_lit(s0, width, words, 1)
+    t1, pos = dec_ssrc_lit(s1, width, words, pos)
+    return f'{mn} {dec_sdst(dst, width)}, {t0}, {t1}'
 
 
-def _dec_sop1(lsw, msw):
+def _dec_sop1(lsw, msw, words):
     op = (lsw >> 8) & 0xFF
     dst = (lsw >> 16) & 0x7F
     src = lsw & 0xFF
     mn = _fmt_name(op, 'SOP1')
-    if op in (71, 72):  # s_getpc_b64 / s_setpc_b64
-        return f'{mn} s[{dst}:{dst + 1}]'
-    if src == 255:
-        if dst == 125:
-            return f'{mn} m0, 0x{msw:x}'
-        return f'{mn} s{dst}, 0x{msw:x}'
-    if src == 128:
-        if dst == 125:
-            return f'{mn} m0, 0'
-        return f'{mn} s{dst}, 0'
-    if src == 253:
-        return f'{mn} s{dst}, src_scc'
-    if src == 126:
-        width = 2 if '_b64' in mn else 1
-        return f'{mn} {_sreg_pair(dst, width)}, exec'
+    # s_getpc_b64 writes the pair named by SDST; s_setpc_b64 reads the pair
+    # named by SSRC0 and leaves SDST zero.  They are not the same field.
+    if op == 71:
+        return f'{mn} {_sreg_pair(dst, 2)}'
+    if op == 72:
+        return f'{mn} {_sreg_pair(src, 2)}'
+    if op == 73:  # s_swappc_b64 sdst, ssrc
+        return f'{mn} {_sreg_pair(dst, 2)}, {_sreg_pair(src, 2)}'
     width = 2 if '_b64' in mn else 1
-    return f'{mn} {_sreg_pair(dst, width)}, {_sreg_pair(src, width)}'
+    txt, _ = dec_ssrc_lit(src, width, words, 1)
+    return f'{mn} {dec_sdst(dst, width)}, {txt}'
 
 
-def _dec_sopc(lsw, msw):
+def _dec_sopc(lsw, msw, words):
     op = (lsw >> 16) & 0x7F
     mn = _fmt_name(op, 'SOPC')
     s0, s1 = lsw & 0xFF, (lsw >> 8) & 0xFF
     width = 2 if '_u64' in mn else 1
-    return f'{mn} {_sreg_pair(s0, width)}, {_sreg_pair(s1, width)}'
+    t0, pos = dec_ssrc_lit(s0, width, words, 1)
+    t1, pos = dec_ssrc_lit(s1, width, words, pos)
+    return f'{mn} {t0}, {t1}'
 
 
 def _dec_sopk(lsw, msw):
@@ -1076,11 +1382,22 @@ def _dec_smem(lsw, msw):
     width = _mem_width(mn)
     dst = _sreg_pair(sdata, width)
     base = f's[{sbase * 2}:{sbase * 2 + 1}]'
-    if off:
-        return f'{mn} {dst}, {base}, {off}'
+    # SOFFSET is a Src field, so beyond an SGPR it can be vcc, m0, exec or a
+    # TTMP; only 0x7C has no spelling as a register.  llvm prints a bare
+    # constant offset as `0x8` and, when SOFFSET names a register, as
+    # `offset:0x8` after it.
     if soff == 0x7C:
-        return f'{mn} {dst}, {base}, null'
-    return f'{mn} {dst}, {base}, s{soff}'
+        third = 'null' if not off else _smem_off_text(off)
+    else:
+        third = f'{dec_ssrc(soff)} offset:{_smem_off_text(off)}' if off \
+            else dec_ssrc(soff)
+    txt = f'{mn} {dst}, {base}, {third}'
+    # llvm prints glc before dlc; RDNA3 keeps them in bits 14 and 13.
+    if (lsw >> 14) & 1:
+        txt += ' glc'
+    if (lsw >> 13) & 1:
+        txt += ' dlc'
+    return txt
 
 
 def _dec_vop1(lsw, msw):
@@ -1092,8 +1409,13 @@ def _dec_vop1(lsw, msw):
     if not specs:  # v_nop: no operands
         return mn
     dst_s = f's{dst}' if specs and specs[0] == 's1' else f'v{dst}'
+    if op == _VOP1_F16_DEST_HALF:
+        # Bit 7 of VDST selects which f16 half this convert writes, so it is a
+        # selector here rather than the top index bit; llvm-mc spells it out.
+        dst_s = f'v{dst & 0x7F}' + ('.h' if dst & 0x80 else '.l')
     if src == 255:
-        return f'{mn} {dst_s}, 0x{msw:08x}'
+        # llvm prints a literal with no zero padding: 0x1234, not 0x00001234.
+        return f'{mn} {dst_s}, 0x{msw:x}'
     if mn == 'v_cvt_f32_f16_e32' and 256 <= src <= 511:
         # The only VOP1 whose VGPR source carries the f16 half selector in
         # bit 7 (llvm-mc requires it spelled out on gfx1100). Every other
@@ -1112,11 +1434,13 @@ def _dec_vop2(lsw, msw, _unused=None):
     # Packed-f16 converts (v_cvt_pk*) take plain f32 sources: no half selector.
     f16 = _is16(mn) and not mn.startswith('v_cvt_pk')
     u64 = 'u64' in mn
+    # SRC0 is a nine-bit Src (it can name an SGPR or a constant); VSRC1 is an
+    # eight-bit VGPR-only field.  They are not interchangeable.
     if src0 == 255:
-        s0 = f'0x{msw:08x}'
+        s0 = f'0x{msw:x}'
     else:
         s0 = _dec_vsrc(src0, f16, u64)
-    s1 = _dec_vsrc(src1, f16, u64)
+    s1 = dec_vsrc1(src1, f16)
     return f'{mn} v{dst}, {s0}, {s1}'
 
 
@@ -1131,23 +1455,57 @@ def _is16(mn: str) -> bool:
     return False
 
 
+def dec_vsrc1(v: int, f16: bool = False, u64: bool = False) -> str:
+    """Render an 8-bit VSRC1 field.
+
+    VSRC1 is always a VGPR index -- it has no SGPR, constant or literal form --
+    so a value like 1 must never be read back as s1.  Bit 7 is the f16 half
+    selector only for 16-bit ops; otherwise it is the top index bit, so masking
+    it off would decode v128 as v0.
+    """
+    if u64:
+        # 64-bit compare: the field holds the pair's low (even) register.
+        return f'v[{v}:{v + 1}]'
+    if f16:
+        return f'v{v & 0x7F}' + ('.h' if v & 0x80 else '.l')
+    return f'v{v}'
+
+
 def _dec_vsrc(v: int, f16: bool, u64: bool) -> str:
-    """Render a VOP2/VOPC source: VGPR with optional half selector or 64-bit pair."""
+    """Render a nine-bit Src field (VOP2/VOPC SRC0, VOP3 SRC0/1/2)."""
     if 256 <= v <= 511:
         n = v - 256
         if u64:
-            # 64-bit compare: the field holds the pair's odd register number.
-            return f'v[{n & 0x7F}:{(n & 0x7F) + 1}]'
-        if f16 and (n & 0x80):
-            return f'v{n & 0x7F}.h'
-        return f'v{n & 0x7F}' + ('.l' if f16 else '')
-    if f16 and 128 <= v <= 255:
-        # VSRC1 (8-bit) half-selector form: bit 7 selects the high half.
-        return f'v{v & 0x7F}.h'
+            # 64-bit compare: the field holds the pair's low register.
+            return f'v[{n}:{n + 1}]'
+        if not f16:
+            return f'v{n}'
+        return f'v{n & 0x7F}' + ('.h' if n & 0x80 else '.l')
+    if v == 255:
+        return 'literal'
+    if v == 253:
+        return 'src_scc'
+    if v == 126:
+        return 'exec_lo'
+    if v == 127:
+        return 'exec_hi'
+    if v == 106:
+        return 'vcc_lo'
+    if v == 107:
+        return 'vcc_hi'
+    if v == 124:
+        return 'null'
+    if v == 125:
+        return 'm0'
+    if 108 <= v <= 123:
+        return f'ttmp{v - 108}'
+    if 128 <= v <= 192:
+        return str(v - 128)
+    if 193 <= v <= 208:
+        return str(192 - v)
     if v <= 105:
-        # 8-bit VSRC1 field: plain VGPR index (not an SGPR).
-        return f'v{v}' + ('.l' if f16 else '')
-    return dec_src(v)
+        return f's{v}'
+    raise ValueError(f'no canonical spelling for Src {v}')
 
 
 def _dec_vopc(lsw, msw):
@@ -1157,17 +1515,14 @@ def _dec_vopc(lsw, msw):
     mn = _fmt_name(op, 'VOPC')
     f16 = _is16(mn)
     u64 = 'u64' in mn
-    if u64:
-        # 64-bit compares: each field holds the pair's low (even) register.
-        s0 = f'v[{src0 & 0x7F}:{(src0 & 0x7F) + 1}]'
-        s1 = f'v[{src1 & 0x7F}:{(src1 & 0x7F) + 1}]'
-    else:
-        s0 = _dec_vsrc(src0, f16, u64)
-        s1 = _dec_vsrc(src1, f16, u64)
+    # 64-bit compares: SRC0 is a nine-bit Src and VSRC1 is eight-bit, and each
+    # holds the pair's low (even) register.
+    s0 = _dec_vsrc(src0, f16, u64)
+    s1 = dec_vsrc1(src1, f16, u64)
     return f'{mn} vcc_lo, {s0}, {s1}'
 
 
-def _dec_vop3(lsw, msw):
+def _dec_vop3(lsw, msw, words):
     op = (lsw >> 16) & 0x3FF
     dst = lsw & 0xFF
     abs_bits = (lsw >> 8) & 0x7
@@ -1181,32 +1536,40 @@ def _dec_vop3(lsw, msw):
     # Packed-f16 converts (v_cvt_pk*) take plain f32 sources: no half selector.
     f16 = _is16(mn) and not mn.startswith('v_cvt_pk')
     u64 = 'u64' in mn
-    srcs = [src0, src1, src2][:nops - 1]
+
+    # The destination's spelling depends on the operand type: a compare (c1)
+    # writes a scalar destination (vcc_lo, m0, s5, ...), while a plain v1
+    # destination is always a VGPR and never renders as VCC.
+    dst_spec = specs[0] if specs else 'v1'
+    if dst_spec == 's1':
+        dst_s = f's{dst}'
+    elif dst_spec == 'c1':
+        # A compare writes a 32-bit mask, so even the 64-bit compares render
+        # the VCC low half rather than a register pair.
+        dst_s = dec_sdst(dst, 1)
+    else:
+        dst_s = f'v{dst}'
+
+    pos = 2  # literal words follow the two instruction words, in source order
     parts = []
-    for i, s in enumerate(srcs):
+    for i, s in enumerate([src0, src1, src2][:nops - 1]):
+        spec = specs[i + 1] if specs and i + 1 < len(specs) else 'v1'
         if s == 255:
-            txt = f'0x{msw:08x}'  # literal (value would be in a third word)
-        elif specs and i + 1 < len(specs) and specs[i + 1] == 's1' and s <= 105:
-            # SGPR-typed source (e.g. v_readlane_b32 lane id).
-            txt = f's{s}'
+            if pos >= len(words):
+                raise ValueError('truncated instruction: literal word missing')
+            txt = f'0x{words[pos]:x}'
+            pos += 1
+        elif 256 <= s <= 511:
+            # Only 256..511 name a VGPR; everything else is an SGPR, a special
+            # register or a hardwired constant.
+            txt = _dec_vsrc(s, f16, u64 or spec == 'q2')
         else:
-            txt = _dec_vsrc(s, f16, u64)
+            txt = dec_ssrc(s, 2 if spec == 'q2' else 1)
         if (abs_bits >> i) & 1:
             txt = '|' + txt + '|'
         elif (neg_bits >> i) & 1:
             txt = '-' + txt
         parts.append(txt)
-    if specs and specs[0] == 's1':
-        dst_s = f's{dst}'
-    elif dst == 106:
-        dst_s = 'vcc_lo'
-    elif dst == 107:
-        dst_s = 'vcc_hi'
-    else:
-        dst_s = f'v{dst}'
-    if mn == 'v_cndmask_b32_e64':
-        # V_CNDMASK_B32 always takes SRC2 = src_scc; render it explicitly.
-        parts = parts + ['src_scc']
     return f'{mn} {dst_s}, ' + ', '.join(parts)
 
 
@@ -1277,20 +1640,38 @@ def _dec_mubuf(lsw, msw):
     vdata = (msw >> 8) & 0xFF
     srsrc = (msw >> 16) & 0x1F
     soff = (msw >> 24) & 0xFF
+    offen = (msw >> 22) & 1
+    idxen = (msw >> 23) & 1
     off = lsw & 0xFFF
     mn = _mem_name('MUBUF', op)
     width = _mem_width(mn)
-    base = f's[{srsrc * 4}:{srsrc * 4 + 3}]'
-    addr = 'off' if vaddr == 0 else f'v{vaddr}'
-    txt = f'{mn} {_reg_pair(vdata, width)}, {addr}, {base}, s{soff}'
+    base = _srsrc_text(srsrc)
+    # The address comes from the OFFEN/IDXEN bits, not from VADDR being zero:
+    # v0 is a perfectly good address register.  Neither bit set means the
+    # descriptor alone, one bit means the single VGPR, both mean a VGPR pair.
+    if not offen and not idxen:
+        addr = 'off'
+    elif offen and idxen:
+        addr = f'v[{vaddr}:{vaddr + 1}]'
+    else:
+        addr = f'v{vaddr}'
+    # SOFFSET is a Src field, so it can name vcc, m0, exec or a TTMP.
+    so = 'null' if soff == 0x7C else dec_ssrc(soff)
+    txt = f'{mn} {_reg_pair(vdata, width)}, {addr}, {base}, {so}'
+    # llvm prints idxen ahead of offen when both are set.
+    if idxen:
+        txt += ' idxen'
+    if offen:
+        txt += ' offen'
     if off:
         txt += f' offset:{off}'
+    # llvm prints glc before slc before dlc.
+    if (lsw >> 14) & 1:
+        txt += ' glc'
     if (lsw >> 12) & 1:
         txt += ' slc'
     if (lsw >> 13) & 1:
         txt += ' dlc'
-    if (lsw >> 14) & 1:
-        txt += ' glc'
     return txt
 
 
@@ -1305,7 +1686,7 @@ def _dec_flat(lsw, msw):
     # DATA.  ADDR is bits 39:32 and DATA bits 47:40:
     #   global_load_b64  v[8:9], v3, s[4:5] -> VDST=8, ADDR=3, DATA=0
     #   global_store_b64 v3, v[8:9], s[4:5] -> ADDR=3, DATA=8, VDST=0
-    if op >= 24:  # store: ADDR holds the plain vaddr, DATA the group base
+    if not _flat_is_load(mn):  # store: ADDR holds the plain vaddr, DATA the group base
         vaddr = msw & 0xFF
         vdata = (msw >> 8) & 0xFF
         first, second = f'v{vaddr}', _reg_pair(vdata, width)
