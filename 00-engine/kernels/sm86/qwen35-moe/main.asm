@@ -426,6 +426,9 @@ _start:
     jmp success
 .allocate:
     call init_sampling
+%ifdef RESIDENT_TOP2
+    call init_resident_top2
+%endif
     call graph_alloc
     cmp byte [dump_mode],1
     je dump_logits

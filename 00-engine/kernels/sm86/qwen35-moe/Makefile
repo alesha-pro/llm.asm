@@ -26,7 +26,7 @@ $(BUILD)/swiglu_q8.inc: $(BASE)/kernels_prefill_sm86.asm Makefile | $(BUILD)
 # The dense pack's K-quant IMMA prefill GEMM core and its GGUF-block loaders.
 $(BUILD)/kq_imma.inc: $(BASE)/q4k/kernels_kq_imma_sm86.inc $(BASE)/q4k/kernels_kq_gguf_sm86.inc $(BASE)/q4k/kernels_mv_gguf_sm86.inc Makefile | $(BUILD)
 	cat $(BASE)/q4k/kernels_kq_imma_sm86.inc $(BASE)/q4k/kernels_kq_gguf_sm86.inc $(BASE)/q4k/kernels_mv_gguf_sm86.inc | awk '{ if ($$0 == "align 256") print "KERNEL_ALIGN"; else print; if ($$0 ~ /^k_[a-z0-9_]*:$$/) print "    L2_ENTRY" }' > $@
-$(BUILD)/kernels.o: kernels.asm $(BUILD)/sass.flags $(BUILD)/kq_imma.inc $(BUILD)/swiglu_q8.inc $(BUILD)/decode_quant.inc kernels_dp4a.asm $(BUILD)/q8_imma.inc kernels_decode.asm kernels_mtp_pair.asm conv4_output.inc kernels_prefill.asm kernels_attention.asm kernels_qwen4.asm kernels_sm120_prefill.asm kernels_sm120_decode.asm sass_qwen35_ext.inc p20_flags.inc $(BASE)/sass_sm86.inc | $(BUILD)
+$(BUILD)/kernels.o: kernels.asm resident_top2.inc resident_lists.inc $(BUILD)/sass.flags $(BUILD)/kq_imma.inc $(BUILD)/swiglu_q8.inc $(BUILD)/decode_quant.inc kernels_dp4a.asm $(BUILD)/q8_imma.inc kernels_decode.asm kernels_mtp_pair.asm conv4_output.inc kernels_prefill.asm kernels_attention.asm kernels_qwen4.asm kernels_sm120_prefill.asm kernels_sm120_decode.asm sass_qwen35_ext.inc p20_flags.inc $(BASE)/sass_sm86.inc | $(BUILD)
 	$(ASM) -o $@ $<
 $(BUILD)/nvrm.o: $(BASE)/nvrm.asm $(BUILD)/sass.flags $(BASE)/nvrm_consts.inc $(BASE)/qmd_v5_table.inc | $(BUILD)
 	$(ASM) -o $@ $<
@@ -92,3 +92,23 @@ test-long-prefill: $(BUILD)/qwen35
 	python3 tests/test_long_prefill.py $(BUILD)/qwen35 "$(MODEL)" --gpu $(GPU) $(if $(PLE),--ple-gguf "$(PLE)")
 test-max-seq-hint: $(BUILD)/qwen35
 	python3 tests/test_max_seq_hint.py $(BUILD)/qwen35 "$(MODEL)" --gpu $(GPU) $(if $(PLE),--ple-gguf "$(PLE)")
+
+.PHONY: test-resident-top2
+test-resident-top2: top2_dir = $(BUILD)/top2
+test-resident-top2:
+	$(MAKE) BUILD=$(top2_dir) SASS_DEFINES=-DRESIDENT_TOP2 verify
+	nm -n $(top2_dir)/kernels.o > $(top2_dir)/syms
+	python3 -B tests/test_resident_top2.py $(top2_dir)
+
+.PHONY: test-resident-lists
+test-resident-lists: list_dir = $(BUILD)/lists
+test-resident-lists:
+	$(MAKE) BUILD=$(list_dir) SASS_DEFINES="-DRESIDENT_TOP2 -DRESIDENT_LISTS" verify
+	nm -n $(list_dir)/kernels.o > $(list_dir)/syms
+	python3 -B tests/test_resident_lists.py $(list_dir)
+	$(MAKE) BUILD=$(list_dir) SASS_DEFINES="-DRESIDENT_TOP2 -DRESIDENT_LISTS" $(list_dir)/check_list_draw
+	$(list_dir)/check_list_draw
+
+$(BUILD)/check_list_draw: tests/check_list_draw.asm $(OBJS)
+	$(ASM) -o $@.o $<
+	ld -static -nostdlib -z noexecstack --wrap=gpu_dma_copy -e check_list_draw -o $@ $@.o $(filter-out $(BUILD)/main.o,$(OBJS))

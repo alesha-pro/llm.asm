@@ -1084,6 +1084,9 @@ KERNEL k_gemm_q4k_hmma_sm86
 KERNEL k_profile_marker
     FINISH
 %endif
+%ifdef RESIDENT_TOP2
+%include "resident_top2.inc"
+%endif
 sass_end:
 
 ; ----------------------------------------------------------------------------

@@ -147,6 +147,12 @@ run_turn:
     jae .full
 %if %1
     call project_head
+%ifdef RESIDENT_TOP2
+    cmp qword [resident_pairs],0
+    je .no_draw
+    call emit_resident_top2
+.no_draw:
+%endif
     call flush_graph
     call sample_logits
 %else

@@ -66,6 +66,30 @@ on an RTX 5060 Ti. The default build still uses C2 for the entire partial batch.
 Run `make test-wy-tail` with NumPy and nvdisasm to check the assembled kernels
 against the reference recurrence and verify the paired gate projection without a GPU.
 
+## Optional GPU top-2 sampling
+
+Build with `make SASS_DEFINES=-DRESIDENT_TOP2`. For CLI generation only, with
+top-k 2, top-p 1, repeat penalty 1 and temperatures from 2^-12 through
+2^12, two GPU passes replace decode argmax and also sample the first
+prompt logits. The device keeps the two best finite logits in host heap
+order, advances xorshift64* and writes only the selected ID to host memory.
+
+The draw uses the high 24 random bits and FP32 exponential. Within 2^-17
+of the cumulative mass boundary, the device returns a retry marker without
+advancing its state. The original FP64 host sampler then handles that draw
+and restores the advanced state to the device. Other distributions, the
+serving ABI and failed scratch allocation use the original path.
+
+`make test-resident-top2` exercises both assembled passes with NumPy and
+nvdisasm. For a model comparison, add `-DRESIDENT_TRACE` to the enabled
+build to report the first completed device draw on stderr. Compare stdout
+with a default build using identical arguments, for example:
+
+```sh
+build/qwen35 -m "$MODEL" --ple-gguf "$PLE" --gpu "$GPU" --no-mtp --kv-fp16 \
+  --max-seq 4096 --token 42 -n 2048 --temp 0.7 --top-k 2 --top-p 1 --seed 42
+```
+
 ## Diagnostics
 
 ```sh
@@ -111,3 +135,22 @@ For hardware verification, send the same greedy BEGIN twice in one process,
 consuming NEXT through END each time. Check the second READY for a full hit
 and compare every TOKEN frame with a stock cold run using identical MTP,
 context and prefill options.
+
+## Bounded GPU top-k and nucleus sampling (SM86/89)
+
+Use `make BUILD=lists SASS_DEFINES="-DRESIDENT_TOP2 -DRESIDENT_LISTS" verify`
+and CLI flags such as `--no-mtp --temp 0.7 --top-k 40 --top-p 0.9 --seed 42`.
+For `1 <= k <= min(64, vocab)`, 512 warps rank up to 512 logits each
+by score then ID. Sixteen warps merge 32 sorted lists each.
+A final warp emits k pairs of score bits and token ID. The host reads
+only these pairs (320 bytes at k=40), recovers each FP32 score and uses
+the existing FP64 temperature, nucleus and seeded draw code. The three
+passes run in the decode graph. Add `-DRESIDENT_TRACE` to log the
+first prompt's separate passes. This changes first-token timing.
+
+The serving ABI, repeat penalties and unsupported k values use the
+host path. The temperature limits above apply. If the scratch allocation
+fails, the CLI continues with host sampling.
+
+Run `make test-resident-lists` to check device list ordering and compare
+host draws and RNG state with full-vocabulary sampling for k=1..64.
