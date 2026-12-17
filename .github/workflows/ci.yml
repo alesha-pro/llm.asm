@@ -138,6 +138,8 @@ jobs:
         run: |
           make -C 00-engine verify-static verify-sass
           make -C 00-engine/kernels/sm86/dense test-prompt-file
+      - name: Record and compare SM86 launch traces on synthetic GGUFs (no GPU)
+        run: make -C 00-engine test-trace
       - name: Build static Linux targets and verify Volta SM70 kernels and CPU tests
         run: |
           make -C 00-engine TARGET=nvidia-gv100 TARGET_BIN=bin/nvidia-gv100 verify-static verify-sass

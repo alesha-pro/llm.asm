@@ -40,6 +40,12 @@ $(BUILD)/syscalls.o: $(SHARED)/syscalls.asm $(SHARED)/constants.inc | $(BUILD)
 	$(ASM) -o $@ $<
 $(BUILD)/qwen35: $(OBJS)
 	ld -static -nostdlib -z noexecstack -o $@ $^
+# The engine linked against the tracing NVRM (../../../tools/trace), which
+# records its launch stream without a GPU.
+$(BUILD)/trace_nvrm.o: ../../../tools/trace/trace_nvrm.asm | $(BUILD)
+	nasm -Werror -f elf64 -o $@ $<
+$(BUILD)/qwen35-trace: $(BUILD)/trace_nvrm.o $(OBJS)
+	ld -static -nostdlib -z noexecstack -z muldefs -o $@ $^
 verify: $(BUILD)/qwen35
 	objcopy -O binary -j .rodata $(BUILD)/kernels.o $(BUILD)/sm86.bin
 	$(DISASM) -b SM86 $(BUILD)/sm86.bin >$(BUILD)/sm86.dis
