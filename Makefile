@@ -202,7 +202,6 @@ OS_BUILD   := $(BUILD)/os$(OS_SUFFIX)
 OS_ELF64   := $(OS_BUILD)/asm-llm-os.elf64
 OS_ELF     := $(BUILD)/asm-llm-os$(OS_SUFFIX).elf
 OS_ISO     := $(BUILD)/asm-llm-os$(OS_SUFFIX).iso
-OS_AFLAGS  := -f elf64 -DBARE_METAL -DFAST_Q8=$(FAST_Q8) -DAVX1=$(AVX1) -DSSE2=$(SSE2) -DMAX_CHAT_SESSIONS=$(CHAT_SESSIONS) -DTLOG=$(TLOG) -DNET=$(NET) -I$(SHARED_DIR)/ -I$(P2_DIR)/
 ifeq ($(UEFI_TP_SELFTEST),1)
 OS_AFLAGS += -DTP_RUN_SELFTEST=1
 endif
