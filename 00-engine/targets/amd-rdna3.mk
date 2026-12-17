@@ -1,6 +1,6 @@
 # Target profile: AMD RDNA 3 (gfx1100)
-# Target SKUs: RX 7900 XTX / XT (gfx1100), RX 7900 GRE (gfx1101), RX 7800 XT /
-#              7700 XT (gfx1103), RX 7600 and Steam Deck OLED (gfx1102).
+# Target SKUs: RX 7900 XTX / XT / GRE (gfx1100, Navi 31), RX 7800 XT / 7700 XT
+#              (gfx1101, Navi 32), RX 7600 and Steam Deck OLED (gfx1102, Navi 33).
 # Mode: Linux Static ELF over raw amdkfd ioctls (zero libc, zero ROCr/libhsakmt).
 # Status: LINUX STATIC VERIFIED on RX 7900 XTX (see kernels/gfx1100/README.md
 #         for the measured GEMV bandwidth and tok/s, and the greedy-token parity
