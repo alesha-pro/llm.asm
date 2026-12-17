@@ -18,9 +18,18 @@ sample_mass:    resq 262144
 sample_ids:     resd 262144
 sample_history: resd 65536
 sample_seen:    resd 8192
+%ifdef BAREMETAL_BRIDGE
 alignb 64
 sample_logit_buf: resd 262144           ; host-RAM copy of the logits (see sample_logits)
+%else
+sample_logit_sys: resq 1                ; cached sysmem logits buffer, allocated on first use
+%endif
 section .text
+
+%ifndef BAREMETAL_BRIDGE
+; gpu_alloc flags (dense/nvrm.asm): sysmem | CPU mapping at the GPU VA | low VA | cached.
+SAMPLE_SYS_FLAGS equ 1|2|8|32
+%endif
 
 sampling_decimal:
     call next_option
@@ -108,6 +117,26 @@ sample_logits:
     push r13
     push r14
     push r15
+%ifndef BAREMETAL_BRIDGE
+    ; The copy engine writes the logits straight into cached system memory, so the
+    ; CPU reads them from RAM. Reading them back through the PCIe BAR ([stage]) cost
+    ; ~7 ms per token on Qwen4 (248320 logits), more than the decode step itself.
+    mov rdi,[sample_logit_sys]
+    test rdi,rdi
+    jnz .dma
+    mov rdi,[vocab]
+    shl rdi,2
+    mov esi,SAMPLE_SYS_FLAGS
+    call alloc_checked
+    mov [sample_logit_sys],rax
+    mov rdi,rax
+.dma:
+    mov rsi,[logits]
+    mov rdx,[vocab]
+    shl rdx,2
+    call gpu_dma_copy
+    mov r12,[sample_logit_sys]
+%else
     mov rdi,[stage]
     mov rsi,[logits]
     mov rdx,[vocab]
@@ -137,6 +166,7 @@ sample_logits:
     jnz .copy
 .copy_done:
     lea r12,[sample_logit_buf]
+%endif
     mov r13d,[vocab]
     cmp dword [repeat_penalty],0x3f800000
     je .heap
