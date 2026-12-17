@@ -657,6 +657,12 @@ k_matvec_swiglu_q4_k_q8_1:
 %endmacro
 
 %macro EMIT_Q6K_DP4A_LD_X 0
+%ifdef Q6K_PAIR
+    Q6K_LDG_X           R44, R48, 0,  CTRL_WR_RD_WAIT(3, 0, 0, 1)
+    Q6K_LDG_X           R45, R48, 64, CTRL_WR_RD_WAIT(3, 0, 0, 1)
+    Q6K_LDG_X           R46, R50, 0,  CTRL_WR_RD_WAIT(4, 0, 0, 1)
+    Q6K_LDG_X           R47, R50, 16, CTRL_WR_RD_WAIT(4, 0, 0, 1)
+%endif
     Q6K_LDG_X           R25, R8,  0,  CTRL_WR_RD_WAIT(3, 0, 0, 1)
     Q6K_LDG_X           R26, R8,  64, CTRL_WR_RD_WAIT(3, 0, 0, 1)
     Q6K_LDG_X           R27, R22, 0,  CTRL_WR_RD_WAIT(4, 0, 0, 1)
@@ -670,6 +676,10 @@ k_matvec_swiglu_q4_k_q8_1:
     S_IMAD_WIDE_U32_I   R14, R28, (Q6K_BLOCK_BYTES * %2), R14, CTRL_ALU(1)
     S_IMAD_WIDE_U32_I   R8,  R28, (256 * %2),             R8,  CTRL_ALU(1)
     S_IMAD_WIDE_U32_I   R22, R28, (64  * %2),             R22, CTRL_ALU(1)
+%ifdef Q6K_PAIR
+    S_IMAD_WIDE_U32_I   R48, R28, 256, R48, CTRL_ALU(1)
+    S_IMAD_WIDE_U32_I   R50, R28, 64,  R50, CTRL_ALU(1)
+%endif
 %if %2 == 1
     S_IADD3_I           %1, %1, -1, RZ, CTRL_ALU(PAD120(4, 1))
     S_ISETP_U32_I       CMP_NE, P1, %1, 0, CTRL_YLD(13)
@@ -705,6 +715,18 @@ k_matvec_swiglu_q4_k_q8_1:
     S_LOP3_3I           R40, R40, 0x1f1f1f1f, R38, LOP3_AB_OR_C, CTRL_ALU(1) ; q6_lo - 32 (s8)
     S_LOP3_3I           R41, R41, 0x1f1f1f1f, R39, LOP3_AB_OR_C, CTRL_ALU(6) ; q6_hi - 32 (s8)
 
+%ifdef Q6K_PAIR
+    ; Reuse the decoded weights and scales before row 0 overwrites R40..43.
+    S_IDP4A_S8          R44, R40, R44, RZ, CTRL_WAIT(8, 1)
+    S_IDP4A_S8          R45, R41, R45, RZ, CTRL_ALU(6)
+    S_I2F_S32           R44, R44, CTRL_ALU(1)
+    S_I2F_S32           R45, R45, CTRL_ALU(6)
+    S_FMUL_R            R46, R42, R46, CTRL_WAIT(16, 1)
+    S_FMUL_R            R47, R43, R47, CTRL_ALU(6)
+    S_FMUL_R            R44, R44, R46, CTRL_ALU(6)
+    S_FFMA_R            R44, R45, R47, R44, CTRL_ALU(6)
+    S_FFMA_R            R52, %7,  R44, R52, CTRL_ALU(1)
+%endif
     ; Wait X bar 3 (mask=8, R25/R26): 2x 1-cycle dp4a!
     S_IDP4A_S8          R40, R40, R25, RZ, CTRL_WAIT(8, 1)
     S_IDP4A_S8          R41, R41, R26, RZ, CTRL_ALU(6)
@@ -746,8 +768,21 @@ k_matvec_swiglu_q4_k_q8_1:
 ; KERNEL 6: k_matvec_q6_k_q8_1 (1-Warp/Row, 2-Stage Ping-Pong dp4a Q6_K GEMV)
 ;   grid = ((M+3)/4, 1, 1), block = 128, regs = 48, shmem = 0x400
 ; ============================================================================
+%assign q6_variants 1
+%ifdef Q4_BATCH_HEAD
+%ifndef SASS_SM120
+    %assign q6_variants 2
+%endif
+%endif
+%rep q6_variants
 align 256
+%ifdef Q6K_PAIR
+; Two independent rows, flags = 0, 56 registers. Same reduction as the single head.
+global k_gemm_q6_k_q8_1_b2
+k_gemm_q6_k_q8_1_b2:
+%else
 k_matvec_q6_k_q8_1:
+%endif
     S_S2R               R0, SR_TID_X, CTRL_WR(0, 4)
     S_S2R               R1, SR_CTAID_X, CTRL_WR(1, 4)
     S_MOV_C0            R2,  0x178, CTRL_ALU(1)             ; M
@@ -799,12 +834,23 @@ k_matvec_q6_k_q8_1:
     S_IMAD_I            R20, R16, 4,   R17, CTRL_ALU(6)
     S_IMAD_WIDE_U32_I   R22, R20, 8,   R22, CTRL_ALU(2)
 
+%ifdef Q6K_PAIR
+    ; Quantizing 2*K contiguous values places row 1 at Xq+K and Xds+K/4.
+    S_SHF_R_U32_I       R4, R3, 2, CTRL_ALU(1)
+    S_IMAD_WIDE_U32_I   R48, R3, 1, R8, CTRL_ALU(6)
+    S_IMAD_WIDE_U32_I   R50, R4, 1, R22, CTRL_ALU(1)
+    S_MOV_I             R52, F32_ZERO, CTRL_ALU(4)
+%endif
     S_SHF_R_U32_I       R3, R3, 8, CTRL_ALU(6)              ; n_blks
 
     EMIT_Q6K_DP4A_LOOP  R3, 1, q6d1
 
     %assign _d 16
     %rep 5
+%ifdef Q6K_PAIR
+        S_SHFL_BFLY     R21, R52, _d, CTRL_WR(2, 4)
+        S_FADD_R        R52, R52, R21, CTRL_WAIT(4, 6)
+%endif
         S_SHFL_BFLY     R20, R29, _d, CTRL_WR(1, 4)
         S_FADD_R        R29, R29, R20, CTRL_WAIT(2, 6)
         %assign _d (_d >> 1)
@@ -822,10 +868,18 @@ k_matvec_q6_k_q8_1:
     S_LDG_E             R20, R6, 0, CTRL_WR(1, 4)
     S_FADD_R            R29, R29, R20, CTRL_WAIT(2, 6)
 .q6d1_st:
+%ifdef Q6K_PAIR
+    S_IMAD_WIDE_U32_I   R8, R2, 4, R6, CTRL_ALU(6)
+    S_STG_E             R8, 0, R52, CTRL_ALU(1)
+%endif
     S_STG_E             R6, 0, R29, CTRL_ALU(6)
     S_EXIT              PRED_PT, CTRL_ALU(5)
     S_END_KERNEL
     S_Q4K_PAD_256
+    %define Q6K_PAIR
+%endrep
+%undef Q6K_PAIR
+%undef q6_variants
 
 ; ============================================================================
 ; KERNEL 7: k_matvec_q6_k_q8_1_4w (4-Warp/Row, 2-Stage Ping-Pong dp4a Q6_K GEMV)
