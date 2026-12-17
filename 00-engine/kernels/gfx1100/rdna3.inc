@@ -384,6 +384,14 @@
     dd 0xDC000000 | ((%1) << 18) | (2 << 16) | (1 << 14) | ((%5) & 0x1FFF)
     dd ((%4) << 16) | ((%3) << 8) | (%2)
 %endmacro
+; The same with GLC *and* DLC (bit 13 on GFX11).  L0 vector caches are not
+; coherent across WGPs, so a store that some other agent polls has to reach L2
+; (and the HDP) rather than sit in one WGP's L0.  GLC alone is not enough: it
+; only bypasses L0 on the write-back path, DLC is what invalidates the L0 line.
+%macro G_STOREX_GLC_DLC 5
+    dd 0xDC000000 | ((%1) << 18) | (2 << 16) | (1 << 14) | (1 << 13) | ((%5) & 0x1FFF)
+    dd ((%4) << 16) | ((%3) << 8) | (%2)
+%endmacro
 ; G_ATOMIC_GLC op, vdst, vaddr, vdata, saddr(even sgpr pair), imm_offset
 %macro G_ATOMIC_GLC 6
     dd 0xDC000000 | ((%1) << 18) | (2 << 16) | (1 << 14) | ((%6) & 0x1FFF)

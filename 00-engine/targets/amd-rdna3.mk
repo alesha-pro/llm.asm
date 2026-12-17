@@ -26,8 +26,9 @@
 #     VMID 0 gfxhub+mmhub system aperture (rdna3_gmc.inc), an MEC HQD compute
 #     queue built from a v11_compute_mqd image exactly as hqd_load_v11 writes it
 #     plus the NBIO doorbell aperture and CP_MEC_DOORBELL_RANGE window
-#     (rdna3_queue.inc), and a 64-byte AQL dispatch of a 256-byte
-#     amd_kernel_code_t smoke kernel (rdna3_smoke.inc). Not implemented: PSP /
+#     (rdna3_queue.inc), and a 64-byte AQL dispatch of a smoke kernel whose
+#     descriptor and machine code come from the kernel pack's rdna3.inc rather
+#     than a second copy in the driver (rdna3_smoke.inc). Not implemented: PSP /
 #     SMU / ME-MEC-RLC microcode load and SDMA - both return the documented
 #     failure value rather than touching an unverified register. The copy path
 #     is CPU-side over the BAR0 aperture with an HDP flush. Only registers whose
@@ -39,8 +40,8 @@
 #     GSP_FIRMWARE and ships an empty FAT manifest. tests/extract_amd_rdna3_blobs.py
 #     pins each blob by decompressed SHA-256 against linux-firmware.
 #   - Verified on this host under QEMU 11.1.4 q35/KVM + OVMF with no AMD card:
-#     the image boots, reports `no RDNA3 (1002:744c) found` and drops to m0>,
-#     so the negative path is confirmed. The positive path (aperture, HQD,
+#     the image boots, reports `GPU: no AMD RDNA3 device in pci_ids.inc found`
+#     and drops to m0>, so the negative path is confirmed. The positive path (aperture, HQD,
 #     doorbell, dispatch) has never executed anywhere: it needs an RDNA3 card,
 #     and this host has none. Treat every RDNA3-specific behaviour as unverified
 #     until it is seen on silicon.
@@ -70,7 +71,11 @@ UNPORTED_BINS     := asm-llm-gpu qwen35 multi-arch asm-llm-gpu-os
 
 # Machine code for this target is checked with llvm-mc, not nvdisasm.
 # Recursive (=) on purpose: KERNELS is only defined after this file is included.
-ISA_VERIFY        = $(MAKE) -C $(KERNELS) verify-isa
+# The bare-metal smoke kernel is checked the same way as the pack's kernels:
+# its driver package shares the descriptor macros with the pack, so a wrong
+# descriptor layout has to fail here rather than on the first silicon run.
+ISA_VERIFY        = $(MAKE) -C $(KERNELS) verify-isa && \
+                    baremetal/tests/rdna3_smoke_isa.sh
 
 # --- Bare-metal UEFI image -------------------------------------------------
 # The driver package has no r610_rpc.asm, so the top-level Makefile cannot

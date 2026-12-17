@@ -896,63 +896,14 @@ AQL_DISPATCH_HDR_AGENT            equ AQL_TYPE_DISPATCH | AQL_BARRIER | AQL_ACQ_
 AQL_SETUP_1D                      equ (1 << 16)     ; setup dims = 1, bound = 0
 
 ; ----------------------------------------------------------------------------
-; amd_kernel_code_t (kern.h).  Offsets derived by compiling the real header:
-; sizeof is 256, not 232, because control_directives is 128 bytes and the
-; struct is AMD_ISA_ALIGN_BYTES = 256 aligned.  The CP reads the header at
-; prog_va + 0 and jumps to prog_va + kernel_code_entry_byte_offset.
+; The kernel descriptor is *not* defined here.  gfx1100 consumes the modern
+; 64-byte descriptor, which ../kernels/gfx1100/rdna3.inc emits with AMD_KD and
+; which rdna3_smoke.inc now uses.  This file used to carry the offsets and
+; field constants of the legacy 256-byte HSAIL amd_kernel_code_t; that layout
+; is the wrong one for gfx1100, so keeping a second copy here only invited the
+; two to disagree.  What the driver still needs to know is that the CP reads
+; the descriptor at prog_va + 0 and jumps to prog_va + the qword at +0x10.
 ; ----------------------------------------------------------------------------
-KCS_OFF_MAJOR                     equ 0x00    ; dd
-KCS_OFF_MINOR                     equ 0x04    ; dd
-KCS_OFF_MACHINE_KIND              equ 0x08    ; dw
-KCS_OFF_MACHINE_VER_MAJOR         equ 0x0A    ; dw
-KCS_OFF_MACHINE_VER_MINOR         equ 0x0C    ; dw
-KCS_OFF_MACHINE_VER_STEPPING      equ 0x0E    ; dw
-KCS_OFF_ENTRY_BYTE_OFFSET         equ 0x10    ; dq
-KCS_OFF_PREFETCH_OFFSET           equ 0x18    ; dq
-KCS_OFF_PREFETCH_SIZE             equ 0x20    ; dq
-KCS_OFF_MAX_SCRATCH               equ 0x28    ; dq
-KCS_OFF_PGM_RSRC1                 equ 0x30    ; dd
-KCS_OFF_PGM_RSRC2                 equ 0x34    ; dd
-KCS_OFF_CODE_PROPERTIES           equ 0x38    ; dd  (u32, not two u16s)
-KCS_OFF_WORKITEM_PRIVATE_SEG      equ 0x3C    ; dd
-KCS_OFF_WORKGROUP_GROUP_SEG       equ 0x40    ; dd
-KCS_OFF_GDS_SEG                   equ 0x44    ; dd
-KCS_OFF_KERNARG_SEG_SIZE          equ 0x48    ; dq
-KCS_OFF_FBARRIER                  equ 0x50    ; dd
-KCS_OFF_WAVEFRONT_SGPR_COUNT      equ 0x54    ; dw
-KCS_OFF_WORKITEM_VGPR_COUNT       equ 0x56    ; dw
-KCS_OFF_KERNARG_SEG_ALIGN         equ 0x64    ; db
-KCS_OFF_GROUP_SEG_ALIGN           equ 0x65    ; db
-KCS_OFF_PRIVATE_SEG_ALIGN         equ 0x66    ; db
-KCS_OFF_WAVEFRONT_SIZE            equ 0x67    ; db  (log2)
-KCS_OFF_CALL_CONVENTION           equ 0x68    ; db
-KCS_OFF_RUNTIME_LOADER_SYMBOL     equ 0x78    ; dq
-KCS_OFF_CONTROL_DIRECTIVES        equ 0x80    ; 128 bytes
-KCS_SIZE                          equ 256
-
-; AMD_MACHINE_KIND_AMDGPU == 1 (kern.h enum _amd_machine_kind).
-KCS_MACHINE_KIND_AMDGPU           equ 1
-; compute_pgm_rsrc1: VGPRS shift 0 (blocks of 8 in Wave32), SGPRS shift 6,
-; FLOAT_MODE shift 0xc.  RDNA3 always allocates the full SGPR set per wave, so
-; SGPRS stays 0 exactly as kfd_mqd_manager_v11 / the ROCm producer does.
-F_KCS_RSRC1_VGPRS                 equ 0x0
-F_KCS_RSRC1_SGPRS                 equ 0x6
-F_KCS_RSRC1_FLOAT_MODE            equ 0xc
-KCS_RSRC1_WAVE32_8VGPR            equ (0xC0 << F_KCS_RSRC1_FLOAT_MODE)
-; compute_pgm_rsrc2: USER_SGPR_COUNT shift 1 (width 5), ENABLE_SGPR_WORKGROUP_ID_X
-; shift 7.  2 SGPRs reserves s[0:1] for the kernarg segment pointer.
-F_KCS_RSRC2_USER_SGPR             equ 0x1
-F_KCS_RSRC2_EN_WG_ID_X            equ 0x7
-KCS_RSRC2_KERNARG_PTR             equ (2 << F_KCS_RSRC2_USER_SGPR) | \
-                                      (1 << F_KCS_RSRC2_EN_WG_ID_X)
-; kernel_code_properties: ENABLE_SGPR_KERNARG_SEGMENT_PTR bit 3,
-; ENABLE_WAVEFRONT_SIZE32 bit 10.
-F_KCS_PROP_EN_KERNARG_PTR         equ 0x3
-F_KCS_PROP_EN_WAVE32              equ 0xa
-KCS_PROP_WAVE32_KERNARG_PTR       equ (1 << F_KCS_PROP_EN_KERNARG_PTR) | \
-                                      (1 << F_KCS_PROP_EN_WAVE32)
-KCS_WAVEFRONT_SIZE_LOG2           equ 5       ; Wave32
-KCS_KERNARG_ALIGN_LOG2            equ 4       ; 16 bytes
 
 ; ----------------------------------------------------------------------------
 ; v11_compute_mqd field offsets, in *dwords* from the head of the MQD image

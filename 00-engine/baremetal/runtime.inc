@@ -45,15 +45,19 @@ install_descriptors:
     ret
 align 16
 vectors:
-%assign V 0
+; VEC, not V: the RDNA3 kernel macros (../kernels/gfx1100/rdna3.inc, included
+; for GPU_TARGET_RDNA3) define V(n) as the VGPR-number form, and NASM rejects a
+; name defined both with and without parameters.  This is a preprocessor-only
+; counter, so the emitted IDT is unchanged.
+%assign VEC 0
 %rep 256
-%if V!=8 && V!=10 && V!=11 && V!=12 && V!=13 && V!=14 && V!=17 && V!=21 && V!=29 && V!=30
+%if VEC!=8 && VEC!=10 && VEC!=11 && VEC!=12 && VEC!=13 && VEC!=14 && VEC!=17 && VEC!=21 && VEC!=29 && VEC!=30
     push byte 0
 %endif
-    push strict dword V
+    push strict dword VEC
     jmp near exception
     align 16, db 0x90
-%assign V V+1
+%assign VEC VEC+1
 %endrep
 exception:
     cld

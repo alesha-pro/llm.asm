@@ -47,5 +47,10 @@ fw_sections:
 ; ring rdna3_queue allocates, and the smoke kernel before the probe tail that
 ; calls it.
 %include "drivers/amd_rdna3/rdna3_queue.inc"
+; The kernel object comes from the kernel pack rather than a second copy here.
+; NASM resolves %include relative to the primary file (baremetal/loader.asm),
+; which is the same way data.inc reaches ../kernels/sm86/dense/sass_sm86.inc.
+; rdna3.inc is self-contained and defines no name this package already uses.
+%include "../kernels/gfx1100/rdna3.inc"
 %include "drivers/amd_rdna3/rdna3_smoke.inc"
 %include "drivers/amd_rdna3/rdna3_hal.inc"
