@@ -43,6 +43,15 @@ q4_mtp_hcn:     db 'blk.40.nextn.hc_head_norm.weight',0
 q4_mtp_hcd:     db 'blk.40.nextn.hc_head_down.weight',0
 q4_mtp_hcu:     db 'blk.40.nextn.hc_head_up.weight',0
 
+%ifdef ADAPTIVE_MTP
+%ifndef MTP_K
+%define MTP_K 2
+%endif
+%if MTP_K != 2
+%error "ADAPTIVE_MTP needs two snapshot slots (MTP_K=2)"
+%endif
+%include "mtp_policy.inc"
+%endif
 %ifndef MTP_K
 %define MTP_K 1
 %endif
@@ -618,6 +627,9 @@ qwen4_clear_state:
     mov dword [mtp_q_tail],0
     mov qword [mtp_draft_rounds],0
     mov qword [mtp_draft_acc],0
+%ifdef ADAPTIVE_MTP
+    call mtp_policy_reset
+%endif
     mov rax,[hc_dim]
     imul rax,36
     mov rdi,[stage]
@@ -1384,6 +1396,12 @@ mtp_run_block40:
 
     ; 1. Embedding lookup -> sx [n, dim]
     mov rdi,[token_ids_va]
+%ifdef ADAPTIVE_MTP
+    call .emit
+    jmp .head
+; R12 = predecessor residuals, R14 = batch, RDI = device token IDs.
+.emit:
+%endif
     call emit_embed
 
     ; 2. enorm(sx) -> sx_norm [n, dim]
@@ -1441,6 +1459,10 @@ mtp_run_block40:
     lea r14,[state_ptrs+rax]
     call emit_one_layer
 
+%ifdef ADAPTIVE_MTP
+    ret
+.head:
+%endif
     ; 7. Optional draft head + argmax -> [state_va + 0x20]
     test ebx,ebx
     jz .mtp_b40_flush
@@ -1484,6 +1506,9 @@ mtp_run_block40:
 ; Sync/rollback any unconsumed speculative queue before forward() or mismatched decode.
 ; ============================================================================
 mtp_sync_before_forward:
+%ifdef ADAPTIVE_MTP
+    call mtp_policy_restart
+%endif
     mov eax,[mtp_q_head]
     cmp eax,[mtp_q_tail]
     jae .sync_done
@@ -1742,6 +1767,36 @@ build_mtp_draft_graphs:
     pop rbx
     ret
 
+%ifdef ADAPTIVE_MTP
+; Append the full-accept commit to the verifier. Save R[K] before block 40
+; reuses sR. Slot position+i pairs R[i] with d[i+1], so the verifier's
+; RoPE and start_pos already match. Rejected KV rows lie past mtp_pos and
+; are overwritten by the next draft. Partial accepts restore R from a snap.
+mtp_emit_verified_kv:
+    push r12
+    push r13
+    push r14
+    mov r14d,[mtp_width]
+    mov rax,[hc_dim]
+    imul rax,r14
+    mov rsi,[sR]
+    lea rsi,[rsi+rax*4]
+    mov rdi,[s_mtp_R_last]
+    mov edx,[hc_dim]
+    call emit_vram_copy
+    mov [batch],r14
+    mov r12,[s_mtp_R_snap]
+    mov rdi,[token_ids_va]
+    add rdi,4
+    mov byte [mtp_kv_only],1
+    call mtp_run_block40.emit
+    mov byte [mtp_kv_only],0
+    pop r14
+    pop r13
+    pop r12
+    ret
+%endif
+
 build_mtp_verify_graph:
     push rbx
     push qword [batch]
@@ -1750,19 +1805,35 @@ build_mtp_verify_graph:
     mov rax,[mtp_verify_pool]
     mov [target_pool],rax
     mov qword [pending],0
+%ifdef ADAPTIVE_MTP
+    mov eax,[mtp_width]
+    inc eax
+    mov [batch],rax
+%else
     mov qword [batch],MTP_K+1
+%endif
     mov byte [mtp_verify_snap],1
     mov rdi,[token_ids_va]
     call emit_forward_layers
-%ifndef SASS_SM120
+%ifndef MTP_DECODE_MATH
     mov byte [mtp_verify_snap],0
 %endif
     mov rdi,[s_mtp_R_snap]
     mov rsi,[sR]
     mov edx,[hc_dim]
+%ifdef ADAPTIVE_MTP
+    imul edx,[mtp_width]
+%else
     imul edx,MTP_K
+%endif
     call emit_vram_copy
+%ifdef ADAPTIVE_MTP
+    mov eax,[mtp_width]
+    inc eax
+    mov [batch],rax
+%else
     mov qword [batch],MTP_K+1
+%endif
     mov rdi,[sR]
     mov rsi,[out_hc_norm]
     mov rdx,[out_hc_down]
@@ -1777,7 +1848,7 @@ build_mtp_verify_graph:
     xor r8d,r8d
     xor r9d,r9d
     call emit_fast_gemv
-%ifdef SASS_SM120
+%ifdef MTP_DECODE_MATH
     mov byte [mtp_verify_snap],0    ; after the head GEMV: it takes the verify path too
 %endif
     xor ebx,ebx
@@ -1790,8 +1861,17 @@ build_mtp_verify_graph:
     lea rdi,[rdi+0x20+rbx*4]
     call emit_argmax_from
     inc ebx
+%ifdef ADAPTIVE_MTP
+    cmp ebx,[batch]
+%else
     cmp ebx,MTP_K+1
+%endif
     jb .bmg_am
+%ifdef ADAPTIVE_MTP
+    mov eax,[mtp_width]
+    mov [mtp_baked_width],eax
+    call mtp_emit_verified_kv
+%endif
     mov rdi,[mtp_verify_pool]
     call bake_static_pool
     mov [mtp_verify_cnt],rax
@@ -1807,15 +1887,18 @@ build_mtp_graphs:
     push rbx
     push qword [batch]
 
-    ; 1. Bake mtp_verify_pool (batch=4 trunk + snapshots + R_snap + batched head + 4 argmaxes)
     call build_mtp_verify_graph
 
-    ; 2. Bake mtp_rst_pools[0..2] (restore snap[slot]) and mtp_rst_pools[3] (sR[3] -> s_mtp_R_last)
+    ; Rollback pools restore the prefix ending at the accepted row.
     xor ebx,ebx
 .bmg_rst:
     mov rax,[mtp_rst_pools+rbx*8]
     mov [target_pool],rax
     mov qword [pending],0
+%ifdef ADAPTIVE_MTP
+    mov edi,ebx
+    call mtp_emit_restore_snap
+%else
     cmp ebx,MTP_K
     jae .bmg_rst_all
     mov edi,ebx
@@ -1830,12 +1913,18 @@ build_mtp_graphs:
     mov edx,[hc_dim]
     call emit_vram_copy
 .bmg_rst_bake:
+%endif
     mov rdi,[mtp_rst_pools+rbx*8]
     call bake_static_pool
     mov [mtp_rst_cnts+rbx*8],rax
     inc ebx
+%ifdef ADAPTIVE_MTP
+    cmp ebx,MTP_K
+    jb .bmg_rst
+%else
     cmp ebx,MTP_K+1
     jb .bmg_rst
+%endif
 
     ; 3. Bake mtp_draft_pool0 & mtp_draft_pool1
     call build_mtp_draft_graphs
@@ -1906,6 +1995,15 @@ mtp_decode_step_and_head:
     inc eax
     mov [mtp_q_head],eax
     inc qword [position]
+%ifdef ADAPTIVE_MTP
+    cmp eax,[mtp_q_tail]
+    jne .queued
+    push rcx
+    lea edi,[rax+1]
+    call mtp_policy_observe
+    pop rcx
+.queued:
+%endif
     mov eax,ecx
     ret
 .mtp_q_mismatch:
@@ -1918,7 +2016,18 @@ mtp_decode_step_and_head:
     cmp byte [mtp_has_R],0
     je .mtp_single_fb
     mov rax,[position]
+%ifdef ADAPTIVE_MTP
+    cmp rax,STRIPE_POSITION
+    setae cl
+    cmp cl,[mtp_verify_long]
+    je .geometry_ready
+    call mtp_policy_restart
+.geometry_ready:
+    mov ecx,[mtp_width]
+    lea rax,[rax+rcx+2]
+%else
     add rax,MTP_K+2
+%endif
     cmp rax,[max_seq]
     ja .mtp_single_fb
 %ifdef SASS_SM120
@@ -1926,7 +2035,11 @@ mtp_decode_step_and_head:
     mov rax,[position]
     cmp rax,STRIPE_POSITION
     jae .mtp_round
+%ifdef ADAPTIVE_MTP
+    add rax,rcx                     ; active width, not the maximum
+%else
     add rax,MTP_K
+%endif
     cmp rax,STRIPE_POSITION
     jae .mtp_single_fb
 .mtp_round:
@@ -1941,6 +2054,10 @@ mtp_decode_step_and_head:
 
     mov [mtp_vtoks],edi             ; vtoks[0] = tok_0
 
+%ifdef ADAPTIVE_MTP
+    call sys_clock_ns
+    mov [mtp_started_ns],rax
+%endif
     ; 2. Draft MTP_K tokens via pre-baked blk.40 pools (zero QMD rebuild!)
     mov edi,[mtp_vtoks+0]
     mov rsi,[mtp_pos]
@@ -1948,6 +2065,10 @@ mtp_decode_step_and_head:
     call mtp_run_static_draft
     mov [mtp_vtoks+4],eax           ; d1
 %if MTP_K >= 2
+%ifdef ADAPTIVE_MTP
+    cmp dword [mtp_width],1
+    je .draft_done
+%endif
     mov edi,eax
     mov rsi,[mtp_pos]
     inc rsi
@@ -1964,6 +2085,9 @@ mtp_decode_step_and_head:
     mov [mtp_vtoks+12],eax          ; d3
 %endif
 
+%ifdef ADAPTIVE_MTP
+.draft_done:
+%endif
     ; 3. Record ple_prev snapshots before staging PLE for [tok_0, d1..dK]
     mov eax,[ple_prev+4]
     mov [ple_prev_snap+0],eax
@@ -1981,26 +2105,52 @@ mtp_decode_step_and_head:
 %endif
 
     lea rsi,[mtp_vtoks]
+%ifdef ADAPTIVE_MTP
+    mov edx,[mtp_width]
+    inc edx
+%else
     mov edx,MTP_K+1
+%endif
     call qwen4_ple_stage
 
-    ; 4. Trunk verify batch = K + 1 (= 4) via pre-baked mtp_verify_pool (ONE doorbell ring!)
+    ; 4. Verify the input and all proposals in one submission.
     ; Rebake verify pool once if position crosses 512 (activates 8-way split-K stripes!)
     cmp qword [position],STRIPE_POSITION
     setae al
+%ifdef ADAPTIVE_MTP
+    cmp al,[mtp_verify_long]
+    jne .rebake_verify
+    mov eax,[mtp_width]
+    cmp eax,[mtp_baked_width]
+    je .mtp_ver_ready
+.rebake_verify:
+%else
     cmp al,[mtp_verify_long]
     je .mtp_ver_ready
+%endif
     call build_mtp_verify_graph
 .mtp_ver_ready:
     mov rdi,[token_ids_va]
     lea rsi,[mtp_vtoks]
+%ifdef ADAPTIVE_MTP
+    mov ecx,[mtp_width]
+    inc ecx
+    mov [batch],rcx
+    rep movsd
+%else
     mov ecx,MTP_K+1
     rep movsd
     mov qword [batch],MTP_K+1
+%endif
     mov rdx,[state_va]
     mov eax,[position]
     mov [rdx+4],eax
+%ifdef ADAPTIVE_MTP
+    mov eax,[batch]
+    mov [rdx+8],eax
+%else
     mov dword [rdx+8],MTP_K+1
+%endif
     call compute_rope_angles
     mov rdi,[mtp_verify_pool]
     mov rsi,[mtp_verify_cnt]
@@ -2010,13 +2160,26 @@ mtp_decode_step_and_head:
     mov rdx,[state_va]
     mov r12d,[rdx+0x20]             ; p0
     mov r13d,[rdx+0x24]             ; p1
+%ifdef ADAPTIVE_MTP
+    xor r14d,r14d
+    xor r15d,r15d
+    cmp dword [mtp_width],1
+    je .predictions_ready
+    mov r14d,[rdx+0x28]
+.predictions_ready:
+%else
     mov r14d,[rdx+0x28]             ; p2
     mov r15d,[rdx+0x2c]             ; p3
+%endif
     xor ebx,ebx                     ; n_acc = 0
     cmp r12d,[mtp_vtoks+4]
     jne .mtp_acc_done
     mov ebx,1
 %if MTP_K >= 2
+%ifdef ADAPTIVE_MTP
+    cmp dword [mtp_width],1
+    je .mtp_acc_done
+%endif
     cmp r13d,[mtp_vtoks+8]
     jne .mtp_acc_done
     mov ebx,2
@@ -2030,9 +2193,14 @@ mtp_decode_step_and_head:
     inc qword [mtp_draft_rounds]
     add [mtp_draft_acc],rbx
 
-    ; 6. Finalize GPU state at slot n_acc (0..K) via pre-baked mtp_rst_pools[n_acc]!
+    ; 6. Restore the last committed snapshot on rejection.
+%ifdef ADAPTIVE_MTP
+    cmp ebx,[mtp_width]
+    jae .round_done
+%else
     cmp ebx,MTP_K
     jae .mtp_rst_go
+%endif
     mov eax,[ple_prev_snap+rbx*8]
     mov [ple_prev],eax
     mov eax,[ple_prev_snap+rbx*8+4]
@@ -2041,6 +2209,19 @@ mtp_decode_step_and_head:
     mov rdi,[mtp_rst_pools+rbx*8]
     mov rsi,[mtp_rst_cnts+rbx*8]
     call run_static_pool
+%ifdef ADAPTIVE_MTP
+.round_done:
+    call sys_clock_ns
+    sub rax,[mtp_started_ns]
+    mov [mtp_elapsed_ns],rax
+    mov eax,[mtp_width]
+    add [mtp_proposals],rax
+    test ebx,ebx
+    jnz .queue
+    mov edi,1
+    call mtp_policy_observe
+.queue:
+%endif
 
     ; 7. Advance mtp_pos by 1 + n_acc and populate verified lookahead queue!
     lea rax,[rbx+1]

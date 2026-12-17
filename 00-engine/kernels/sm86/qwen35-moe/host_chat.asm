@@ -282,7 +282,11 @@ chat_loop:
     call sys_print_u64
     lea rdi,[stats_slash]
     call sys_write_str
+%ifdef ADAPTIVE_MTP
+    mov rdi,[mtp_proposals]
+%else
     mov rdi,[mtp_draft_rounds]
+%endif
     call sys_print_u64
 .stats_nl:
     lea rdi,[newline]

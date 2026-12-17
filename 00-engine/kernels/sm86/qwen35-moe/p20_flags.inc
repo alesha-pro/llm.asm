@@ -125,6 +125,11 @@
 %ifdef NO_P21_ROUTER_F16X
 %define NO_P23_ROUTER_NOSK
 %endif
+%ifdef SASS_SM120
+%define MTP_DECODE_MATH
+%elifdef ADAPTIVE_MTP
+%define MTP_DECODE_MATH
+%endif
 ; Shared by the Linux host (host_device.asm) and the M5 bare-metal device layer.
 ; Decode attention switches to split-K stripes at this position.
 %define STRIPE_POSITION 512

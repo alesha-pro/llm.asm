@@ -111,3 +111,23 @@ For hardware verification, send the same greedy BEGIN twice in one process,
 consuming NEXT through END each time. Check the second READY for a full hit
 and compare every TOKEN frame with a stock cold run using identical MTP,
 context and prefill options.
+
+## Adaptive Qwen4 MTP (opt-in)
+
+Build with `make SASS_DEFINES="-DADAPTIVE_MTP"` for SM86/89 or add
+`-DSASS_SM120` for SM120. Adaptive drafting runs only on greedy decode,
+requires an in-model MTP layer and reserves two rollback slots. `--no-mtp` disables drafting.
+
+After at least 14 hits in 16 K=1 rounds, try K=2 for up to eight rounds.
+Compare total elapsed time divided by committed tokens, including graph
+rebuilds and rollback. K=2 must save 5% to continue. Return to K=1 on a
+3% regression, or after 128 more rounds to refresh the baseline. A losing
+probe delays the next baseline by 128 rounds. Forward calls and crossing
+the 512-position attention boundary start a fresh comparison.
+
+`/stats` reports `mtp_acc = accepted / proposals` since the last `/clear`.
+Run `make test-adaptive-mtp` for deterministic host tests with simulated
+GPU results and timing, including rollback and a 2048-token decode.
+On hardware, compare greedy IDs against alternating single-token runs with
+the same model and KV precision. For the SM120 parity suite use
+`make SASS_DEFINES="-DSASS_SM120 -DADAPTIVE_MTP" test-mtp MODEL=... PLE=... GPU=0`.
