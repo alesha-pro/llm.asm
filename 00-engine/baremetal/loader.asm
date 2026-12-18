@@ -602,6 +602,7 @@ check_model:
 %include "net/udp_dhcp.inc"
 %include "net/tcp.inc"
 %define HTTP_HAS_FB 1
+%define HTTP_HAS_CONSOLE 1             ; GET /log, POST /cmd (console.inc)
 %include "net/http_openai.inc"
 %include "drivers/nvidia_ga10x/r610_rpc.asm"
 %include "drivers/nvidia_ga10x/radix3.asm"
