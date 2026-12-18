@@ -565,6 +565,13 @@ net_tcp_rx:
     jmp .chk_rx_data
 
 .chk_ack_data:
+    ; RFC 793 (SEGMENT ARRIVES, ESTABLISHED and later): an ACK for data not
+    ; yet sent (ack > snd_nxt) is answered with an ACK and the segment is
+    ; dropped. Taking it would free unacked bytes the peer never received.
+    mov eax,[rsp+12]
+    sub eax,[rbx+TCB_SND_NXT]
+    jg .send_dup_ack
+
     ; --- 2. Advance snd_una & slide TX retransmit window ---
     mov eax,[rsp+12]                    ; incoming ack
     sub eax,[rbx+TCB_SND_UNA]           ; acked_bytes (signed 32-bit delta)
