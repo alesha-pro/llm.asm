@@ -180,6 +180,31 @@ _start:
     inc rdx
     dec ecx
     jnz .utf8
+    ; an ASCII byte cuts a pending sequence: C3 'A' B3 shows 'A' only
+    mov dword [chat_log_head],0
+    mov dword [chat_log_count],0
+    mov qword [chat_log_seq],0
+    lea rdi,[k_utf8_cut]
+    call wm_chat_puts
+    cmp dword [chat_log_head],2
+    FAIL_UNLESS e,20
+    cmp word [chat_log_buf],'A'
+    FAIL_UNLESS e,20
+    cmp byte [chat_log_buf+2],'.'
+    FAIL_UNLESS e,20
+    ; scrolled back, a decoded letter is logged but not drawn
+    mov dword [chat_view_off],1
+    mov ebx,[cursor_x]
+    mov ebp,[cursor_y]
+    lea rdi,[k_utf8_hid]
+    call wm_chat_puts
+    mov dword [chat_view_off],0
+    cmp [cursor_x],ebx
+    FAIL_UNLESS e,21
+    cmp [cursor_y],ebp
+    FAIL_UNLESS e,21
+    cmp dword [chat_log_head],5
+    FAIL_UNLESS e,21
     mov dword [chat_log_head],0
     mov dword [chat_log_count],0
     mov qword [chat_log_seq],0
@@ -444,6 +469,8 @@ k_utf8_b:           db 0xB3,'n ',0xC2,0xBF,'Qu',0xC3,0xA9,'? '   ; n, inverted ?
                     db 0xF0,0x9F,0x98,0x80,'!',0                ; emoji (dropped)
 k_utf8_want:        db 'infecci',0x82,'n ',0x8D,'Qu',0x80,'? "x"...a!'
 K_UTF8_WANT_LEN     equ $ - k_utf8_want
+k_utf8_cut:         db 0xC3,'A',0xB3,'.',0                       ; cut sequence, stray byte
+k_utf8_hid:         db 'x',0xC3,0xB1,'y',0                         ; x, n-tilde, y
 %include "os/os_data.inc"
 
 section .bss

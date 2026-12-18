@@ -218,9 +218,12 @@ wm_chat_hi:
     mov [wm_utf_need],dl
     jmp .out
 
-; wm_chat_gop(al = glyph): wm_chat_emit without COM1 (the bytes went there)
+; wm_chat_gop(al = glyph): wm_chat_emit without COM1 (the bytes went there);
+; while the chat is scrolled back it is only logged, like wm_chat_emit
 wm_chat_gop:
     call wm_chat_log_push
+    cmp dword [chat_view_off],0
+    jne .ret
     cmp byte [draw_enabled],0
     je .ret
     push rax
@@ -260,6 +263,9 @@ wm_chat_puts:
     inc rbx
     test al,al
     jz .done
+    cmp al,0x80
+    jae .hi
+    mov byte [wm_utf_need],0            ; ASCII ends any pending UTF-8 sequence
     cmp al,10
     je .nl
     cmp al,13
@@ -270,8 +276,8 @@ wm_chat_puts:
     jb .lp
     cmp al,126
     jbe .ok
-    cmp al,127
-    je .lp                              ; DEL
+    jmp .lp                             ; DEL
+.hi:
     call wm_chat_hi
     jmp .lp
 .tab:
@@ -302,6 +308,9 @@ wm_chat_putn:
     movzx eax,byte [rbx]
     inc rbx
     dec r12
+    cmp al,0x80
+    jae .hi
+    mov byte [wm_utf_need],0            ; ASCII ends any pending UTF-8 sequence
     cmp al,10
     je .nl
     cmp al,13
@@ -312,8 +321,8 @@ wm_chat_putn:
     jb .lp
     cmp al,126
     jbe .ok
-    cmp al,127
-    je .lp                              ; DEL
+    jmp .lp                             ; DEL
+.hi:
     call wm_chat_hi
     jmp .lp
 .tab:
