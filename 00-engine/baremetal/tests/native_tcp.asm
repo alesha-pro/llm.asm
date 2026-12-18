@@ -1,7 +1,7 @@
 ; net_tcp_rx must ignore an ACK for data not yet sent (ack > snd_nxt, RFC 793):
 ; answer it with an ACK and keep the unacked bytes. An in-range ACK still
-; slides the window. Exits 0 on success, else the number of the failing
-; check (1 = first require in the file).
+; slides the window, also across the signed 32-bit boundary. Exits 0 on
+; success, else the number of the failing check (1 = first require in the file).
 bits 64
 default rel
 global _start
@@ -86,6 +86,34 @@ _start:
     cmp dword [TCB+TCB_SND_UNA],1100
     require je
     cmp byte [TCB+TCB_STATE],TCP_ESTABLISHED
+    require je
+
+    ; the same across the signed boundary: 0x7fffff00..0x80000020 in flight
+    mov dword [TCB+TCB_SND_UNA],0x7fffff00
+    mov dword [TCB+TCB_SND_NXT],0x80000020
+    mov dword [TCB+TCB_TX_UNACKED],0x120
+    ; ack 0x80000030 > snd_nxt: ignored, answered with an ACK
+    mov edi,0x80000030
+    call rx_ack
+    cmp dword [TCB+TCB_TX_UNACKED],0x120
+    require je
+    cmp dword [tx_seen],1
+    require je
+    ; ack 0x7ffffff0: 0xf0 bytes acknowledged
+    mov edi,0x7ffffff0
+    call rx_ack
+    cmp dword [TCB+TCB_TX_UNACKED],0x30
+    require je
+    cmp dword [TCB+TCB_SND_UNA],0x7ffffff0
+    require je
+    cmp dword [tx_seen],0
+    require je
+    ; ack 0x80000010, past 2^31: 0x20 more
+    mov edi,0x80000010
+    call rx_ack
+    cmp dword [TCB+TCB_TX_UNACKED],0x10
+    require je
+    cmp dword [TCB+TCB_SND_UNA],0x80000010
     require je
 
     xor edi,edi
