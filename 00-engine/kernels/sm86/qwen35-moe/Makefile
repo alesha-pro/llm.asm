@@ -52,6 +52,12 @@ test-emu:
 	$(MAKE) -C ../dense build/kernels_sm86.o
 	python3 -B -m unittest -v tests/test_sass_emu.py
 
+.PHONY: test-gguf-ple
+test-gguf-ple: tests/test_gguf_ple.asm gguf_qwen35.asm | $(BUILD)
+	$(ASM) -o $(BUILD)/gguf-ple.o $<
+	ld -z noexecstack $(BUILD)/gguf-ple.o -o $(BUILD)/gguf-ple
+	timeout 10 $(BUILD)/gguf-ple
+
 .PHONY: test-decode-checks test-kv-cover
 test-kv-cover: tests/test_kv_cover.asm kv_cover.inc | $(BUILD)
 	$(ASM) -o $(BUILD)/kv-cover.o $<
