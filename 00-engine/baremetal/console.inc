@@ -37,6 +37,8 @@ serial_init:
     out dx,al
 .no_uart:
     ret
+%define FONT_LAST 0x8E                  ; font8x8.inc: ASCII, then 16 Latin letters
+
 ; Emit preserves all integer registers. The exception path uses UART alone.
 emit_serial_only:
     cmp byte [serial_present],0
@@ -232,7 +234,7 @@ glyph:
     je .lf
     cmp al,32
     jb .done
-    cmp al,126
+    cmp al,FONT_LAST
     ja .done
     movzx esi,al
     sub esi,32
@@ -303,7 +305,7 @@ CHAT_FONT_LARGE  equ 2                 ; 16x16 cell, 18 px lines (the old chat f
     je .bs2
     cmp al,32
     jb .done
-    cmp al,126
+    cmp al,FONT_LAST
     ja .done
     push rbx
     push r12
