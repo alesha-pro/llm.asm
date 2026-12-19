@@ -1,6 +1,6 @@
 """CPU tests. Set NVDISASM to a CUDA 12+ executable for independent decode.
 For the Kepler forms, set NVDISASM_SM37 and PTXAS_SM37 to CUDA 11.4's nvdisasm
-and ptxas."""
+and ptxas, and for the Maxwell forms NVDISASM_SM50 and PTXAS_SM50."""
 import os
 from pathlib import Path
 import random
@@ -15,7 +15,9 @@ from hazards import audit
 from images import Image, read_image
 from isa import FORMS, SPECIAL
 import kepler
-from sass import differential
+import maxwell
+import maxwell_hazards
+from sass import differential, verify
 
 
 def findings(source, arch="SM86"):
@@ -607,6 +609,246 @@ class AuditTests(unittest.TestCase):
                     f"{r2p.format(mask='0xff')} | wr=0\n{p2r.format(mask='0xff')}", arch="SM70"), arch="SM70")))
                 self.assertEqual([(f.code, f.detail) for f in raw_all],
                                  [("scoreboard-RAW", "B0: P0,P1,P2,P3,P4,P5,P6")])
+
+
+def maxwell_samples(seed, per_form):
+    """Random encodings of every SM50 form. NaNs are left out: nvdisasm drops their payload."""
+    rng = random.Random(seed)
+    words = []
+    for f in maxwell.FORMS:
+        for _ in range(per_form):
+            pc = maxwell.slot_pc(len(words))
+            w = f.base
+            if f.guarded:
+                w |= maxwell.GUARD.insert(rng.randrange(16))
+            for key in f.keys:
+                field = maxwell.FIELDS[key]
+                if field.kind == "special":
+                    v = rng.choice(list(SPECIAL))
+                elif field.kind == "target":
+                    v = rng.randrange(-(1 << 18), 1 << 18) * 8
+                    if (pc + 8 + v) % 32 == 8:
+                        v -= 8
+                    v %= 1 << 24
+                else:
+                    v = rng.choice([0, (1 << field.bits) - 1, rng.randrange(1 << field.bits)])
+                    exponent = {"fimm": 11, "f32": 23}.get(field.kind)
+                    if exponent and v >> exponent & 255 == 255:
+                        v &= ~(1 << exponent)
+                w |= field.insert(v)
+            words.append(w)
+    return words
+
+
+def maxwell_image(words, sched=0x7e0):
+    words = words + [maxwell.NOP] * (-len(words) % maxwell.BUNDLE)
+    control = maxwell.bundle_control([sched] * maxwell.BUNDLE)
+    return code_bytes(w for i in range(0, len(words), maxwell.BUNDLE)
+                      for w in [control] + words[i:i+maxwell.BUNDLE])
+
+
+# Forms that only hand-written kernels use: ptxas picks other instructions.
+NOT_FROM_PTXAS = {
+    "IADD {D}, {A}, {I}", "LOP.AND {D}, {A}, {I}", "LOP.OR {D}, {A}, {I}", "LOP.XOR {D}, {A}, {I}",
+    "XMAD {D}, {A}.H1, {B}, {C}", "XMAD.MRG {D}, {A}, {B}, {C}", "XMAD.PSL {D}, {A}, {I16}, {C}",
+    "XMAD.CBCC {D}, {A}, {B}, {C}",
+    "ISETP.LT.AND {P}, {Q}, {A}, {B}, {R}", "ISETP.LT.AND {P}, {Q}, {A}, {I}, {R}",
+    "ISETP.EQ.AND {P}, {Q}, {A}, {B}, {R}", "ISETP.EQ.AND {P}, {Q}, {A}, {I}, {R}",
+}
+
+
+class MaxwellTests(unittest.TestCase):
+    def test_compare_codes(self):
+        """ISETP keeps the condition in bits 49..51 and signedness in bit 48."""
+        codes = {"LT": 1, "EQ": 2, "LE": 3, "GT": 4, "NE": 5, "GE": 6}
+        forms = [f for f in maxwell.FORMS if f.name.startswith("ISETP.")]
+        self.assertTrue(forms)
+        for f in forms:
+            self.assertEqual(codes[f.name.split(".")[1]], f.base >> 49 & 7, f.name)
+            self.assertEqual(".U32" not in f.name, bool(f.base >> 48 & 1), f.name)
+
+    def test_nvidia_text(self):
+        # Words and their text as CUDA 11.4 nvdisasm prints them.
+        for word, text in (
+                (0x5cc00a0001070c08, "IADD3 R8, R12, R16, R20"),
+                (0x5cc20a0001070c08, "IADD3 R8, R12, R16, -R20"),
+                (0x5cc00a2001070c08, "IADD3.RS R8, R12, R16, R20"),
+                (0xef4e100001070c08, "LDS.U.128 R8, [R12+0x10]"),
+                (0x4c10800002070c08, "IADD R8.CC, R12, c[0x0][0x80]"),
+                (0x5b300a1801070c08, "XMAD.PSL.CBCC R8, R12.H1, R16.H1, R20"),
+                (0x5b000a2801070c08, "XMAD.MRG R8, R12, R16.H1, R20"),
+                (0x5cb0018000771a09, "F2I.S32.F32.TRUNC R9, R7"),
+                (0xeed420000007ff05, "LDG.E R5, [RZ]"),
+                (0xeed420000087ff05, "LDG.E R5, [0x8]"),
+                (0x4bd7000000870505, "LEA R5, R5, c[0x0][0x20]"),
+                (0xf0a81b8000070000, "BAR.SYNC 0x0"),
+                (0x1c0ffffffff71212, "IADD32I R18, R18, -0x1"),
+                (0x1e03dcccccd70c08, "FMUL32I R8, R12, 0.10000000149011611938"),
+                (0xe290000001800000, "SSY 0x20")):
+            with self.subTest(text=text):
+                self.assertEqual(maxwell.decode(word).text().partition(" | ")[0], text)
+                self.assertEqual(maxwell.encode(text, 0, {}), word)
+        with self.assertRaises(ValueError):
+            maxwell.encode("@P0 SSY 0x20", 0, {})
+
+    def test_every_form_roundtrip(self):
+        code = maxwell_image(maxwell_samples(0, per_form=16))
+        ops = list(maxwell.instructions(code))
+        self.assertEqual(maxwell.assemble("\n".join(op.text() for op in ops)), code)
+        for bits in (0x7fc00000, 0xffc00000, 0x7f800001, 0xffedb000, 0x7f800000, 0xff800000, 0x80000000):
+            self.assertEqual(maxwell.float_bits(maxwell.float_text(bits)), bits)
+
+    @unittest.skipUnless(os.environ.get("NVDISASM_SM50"), "set NVDISASM_SM50 to CUDA 11.4 nvdisasm")
+    def test_nvidia_sm50(self):
+        # NVIDIA must decode every sample of every form and print our text for it.
+        for seed in (1, 2, 3):
+            maxwell.differential(maxwell_image(maxwell_samples(seed, per_form=16)),
+                                 f"forms-{seed}.bin", os.environ["NVDISASM_SM50"])
+
+    @unittest.skipUnless(os.environ.get("PTXAS_SM50"), "set PTXAS_SM50 to CUDA 11.4 ptxas")
+    def test_ptxas_sm50_reference(self):
+        # The source of the SM50 inference kernels and the other forms: every kernel must
+        # decode, assemble back to its own bytes and pass the scheduling audit. With
+        # NVDISASM_SM50 set, NVIDIA must agree on each instruction.
+        here = Path(__file__).resolve().parent
+        nv = os.environ.get("NVDISASM_SM50")
+        seen = set()
+        for ptx in (here.parents[1] / "kernels/sm37/kernels_sm37.ptx", here / "sm50_reference.ptx"):
+            with tempfile.TemporaryDirectory() as tmp:
+                cubin = Path(tmp) / "reference.cubin"
+                subprocess.run([os.environ["PTXAS_SM50"], "-arch=sm_50", ptx, "-o", cubin],
+                               check=True, capture_output=True)
+                kernels = cubin_text_sections(cubin.read_bytes())
+            self.assertTrue(kernels)
+            for name, code in sorted(kernels.items()):
+                with self.subTest(kernel=name):
+                    ops = list(maxwell.instructions(code))
+                    seen |= {f"{op.form.name} {op.form.template}" for op in ops}
+                    self.assertEqual(maxwell.assemble("\n".join(op.text() for op in ops)), code)
+                    self.assertEqual(maxwell_hazards.audit(ops), [])
+                    if nv:
+                        maxwell.differential(code, f"{name}.bin", nv)
+        self.assertEqual({f"{f.name} {f.template}" for f in maxwell.FORMS} - seen, NOT_FROM_PTXAS)
+
+    def test_hazard_audit(self):
+        def codes(*lines):
+            return {f.code for f in maxwell_hazards.audit(list(maxwell.instructions(maxwell.assemble("\n".join(lines)))))}
+        load = "LDG.E R4, [R6+0x0] | sched=0x00712"          # wr=0
+        self.assertEqual(set(), codes(load, "MOV R6, R4 | sched=0x00ff6", "EXIT | sched=0x007ff"))
+        # 0x017f6 waits on SB1, not SB0.
+        self.assertEqual({"scoreboard-RAW", "scoreboard-WAR"},
+                         codes(load, "MOV R6, R4 | sched=0x017f6", "EXIT | sched=0x007ff"))
+        # The address register is replaced while the load may still read it.
+        self.assertEqual({"scoreboard-WAR"}, codes(load, "MOV R6, RZ | sched=0x007f6", "EXIT | sched=0x007ff"))
+        self.assertEqual({"fixed-latency"},
+                         codes("ISETP.EQ.AND P0, PT, R0, RZ, PT | sched=0x007f6", "@P0 EXIT | sched=0x007ff"))
+        # Stall 13 reaches its full length only with yield (bit 4 clear).
+        setp = "ISETP.EQ.AND P0, PT, R0, RZ, PT | sched="
+        self.assertEqual({"fixed-latency"}, codes(setp + "0x007fd", "@P0 EXIT | sched=0x007ff"))
+        self.assertEqual(set(), codes(setp + "0x007ed", "@P0 EXIT | sched=0x007ff"))
+        self.assertEqual({"scoreboard-RAW"},
+                         codes("I2F.F32.S32 R2, R2 | sched=0x007f6", "FMUL R4, R2, R3 | sched=0x007f6"))
+
+    def audit_codes(self, *lines, **options):
+        ops = list(maxwell.instructions(maxwell.assemble("\n".join(lines))))
+        return {f.code for f in maxwell_hazards.audit(ops, **options)}
+
+    def test_hazard_audit_skipped_instructions(self):
+        # A guarded instruction may be skipped, and then settles nothing.
+        exit_, use = "EXIT | sched=0x007ff", "MOV R8, R4 | sched=0x007f6"
+        load = "LDS.U.32 R4, [R6] | sched=0x007f2"
+        for guard, expected in (("", set()), ("@P0 ", {"scoreboard-RAW"}), ("@!PT ", {"scoreboard-RAW"})):
+            with self.subTest(guard=guard):
+                self.assertEqual(expected, self.audit_codes(
+                    load, guard + "BAR.SYNC 0x0 | sched=0x007f6", use, exit_))
+                # The second load's SB0 covers the first one only if it runs.
+                self.assertEqual(expected, self.audit_codes(
+                    load, guard + "LDS.U.32 R5, [R7] | sched=0x00712",
+                    "MOV R8, R4 | sched=0x00ff6", exit_))
+        # The wait mask in the schedule applies even to a skipped instruction.
+        self.assertEqual(set(), self.audit_codes(
+            "LDS.U.32 R4, [R6] | sched=0x00712", "@!PT BAR.SYNC 0x0 | sched=0x00ff6", use, exit_))
+
+    def test_hazard_audit_sync(self):
+        # SYNC goes to the join point saved on the path, wherever it is laid out.
+        for use, expected in (("0x007f6", {"scoreboard-RAW"}), ("0x00ff6", set())):
+            self.assertEqual(expected, self.audit_codes(
+                "SSY joined | sched=0x007f6", "BRA body | sched=0x007ff",
+                "joined:", "LDG.E R4, [R6] | sched=0x00712", f"MOV R8, R4 | sched={use}",
+                "EXIT | sched=0x007ff", "body:", "SYNC | sched=0x007ff"))
+        # The join point itself lies before its SSY.
+        self.assertEqual({"scoreboard-RAW"}, self.audit_codes(
+            "BRA start | sched=0x007ff",
+            "joined:", "LDG.E R4, [R6] | sched=0x00712", "MOV R8, R4 | sched=0x007f6",
+            "EXIT | sched=0x007ff", "start:", "SSY joined | sched=0x007f6", "SYNC | sched=0x007ff"))
+        # Nested regions: the inner SYNC must not go to the outer join point.
+        self.assertEqual({"scoreboard-RAW"}, self.audit_codes(
+            "SSY outer | sched=0x007f6", "SSY inner | sched=0x007f6", "SYNC | sched=0x007ff",
+            "inner:", "LDG.E R4, [R6] | sched=0x00712", "SYNC | sched=0x007ff",
+            "outer:", "MOV R8, R4 | sched=0x007f6", "EXIT | sched=0x007ff"))
+        self.assertEqual({"branch-target"}, self.audit_codes(
+            "SSY 0x1000 | sched=0x007f6", "EXIT | sched=0x007ff"))
+        self.assertEqual({"sync-target"}, self.audit_codes("SYNC | sched=0x007ff"))
+        # One join point may be on the stack twice: repeat, middle, repeat, end.
+        self.assertEqual({"scoreboard-RAW"}, self.audit_codes(
+            "SSY end | sched=0x007f6", "SSY repeat | sched=0x007f6",
+            "SSY middle | sched=0x007f6", "SSY repeat | sched=0x007f6", "SYNC | sched=0x007ff",
+            "repeat:", "LDS.U.32 R4, [R6] | sched=0x007f2", "SYNC | sched=0x007ff",
+            "middle:", "BAR.SYNC 0x0 | sched=0x007f6", "SYNC | sched=0x007ff",
+            "end:", "MOV R8, R4 | sched=0x007f6", "EXIT | sched=0x007ff"))
+        # A loop that pushes without ever syncing still terminates.
+        self.assertEqual(set(), self.audit_codes(
+            "again:", "SSY done | sched=0x007f6", "BRA again | sched=0x007ff",
+            "done:", "EXIT | sched=0x007ff"))
+
+    def test_hazard_audit_never_executed(self):
+        # @!PT leaves only the schedule: no branch, no SYNC, no register access.
+        exit_ = "EXIT | sched=0x007ff"
+        for line in ("SYNC", "BRA 0x1000", "BRA dead", "LDG.E R4, [R6]", "MOV R6, R4"):
+            with self.subTest(line=line):
+                self.assertEqual(set(), self.audit_codes(
+                    "LDG.E R4, [R6] | sched=0x007f2", f"@!PT {line} | sched=0x007f6", exit_,
+                    "dead:", "SYNC | sched=0x007ff"))
+        # @P0 may execute each of them.
+        self.assertEqual({"sync-target"}, self.audit_codes("@P0 SYNC | sched=0x007ff", exit_))
+        self.assertEqual({"branch-target"}, self.audit_codes("@P0 BRA 0x1000 | sched=0x007ff", exit_))
+
+    def test_raw_image_entries(self):
+        # A raw image may hold several kernels: the second one is audited too.
+        code = maxwell.assemble("\n".join((
+            "EXIT | sched=0x007ff", "NOP | sched=0x007e0", "NOP | sched=0x007e0",
+            "LDG.E R4, [R6] | sched=0x00712", "MOV R8, R4 | sched=0x007f6", "EXIT | sched=0x007ff")))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "two.bin"
+            path.write_bytes(code)
+            self.assertEqual({"scoreboard-RAW": 1}, verify(read_image(path), "SM50")["counts"])
+
+    def test_no_overlapping_forms(self):
+        for i, a in enumerate(maxwell.FORMS):
+            for b in maxwell.FORMS[i+1:]:
+                both = a.mask & b.mask
+                self.assertNotEqual(
+                    a.base & both, b.base & both,
+                    f"SM50 forms overlap: {a.name} ({a.template}) vs {b.name} ({b.template})")
+
+    def test_round_trip_and_bundles(self):
+        src = """
+start:
+    MOV R1, c[0x0][0x20] | sched=0x0007f6
+    S2R R0, SR_TID.X | sched=0x00071f
+    ISETP.GE.U32.AND P0, PT, R0, c[0x0][0x150], PT | sched=0x000fed
+    @P0 BRA done | sched=0x0007f0
+    FFMA R2, R0, R0, c[0x0][0x148] | sched=0x0007f1
+    STG.E [R4+0x0], R2 | sched=0x0007f5
+done:
+    EXIT | sched=0x0007ff
+    BRA done | sched=0x0007ff
+"""
+        code = maxwell.assemble(src)
+        self.assertEqual(len(code) % 32, 0)
+        ops = list(maxwell.instructions(code))
+        re = maxwell.assemble("\n".join(op.text() for op in ops))
+        self.assertEqual(re, code)
 
 
 if __name__ == "__main__":

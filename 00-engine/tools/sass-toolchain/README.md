@@ -89,6 +89,16 @@ python3 -B sm86_macros.py ../../kernels/sm86/dense/build/kernels_sm86.o 0 0x100 
 
 `dense/audit_emu.py` runs the dense prompt kernels (the Q4_K and Q6_K IMMA GEMMs with and without stream-K, RMSNorm + quantization, Q/K norm + RoPE + KV store, causal attention, SwiGLU + quantization) on small shapes with their CTAs in launch order and in reverse, and fails if the outputs differ or a kernel has more hazard sites than its `KNOWN` entry. `--strict-mem` drops the 20-cycle memory-source window those kernels rely on; `--int-lat 6` gives every integer-pipe result 6 cycles.
 
+## SM50: Maxwell GM107 (Quadro K2200)
+
+`maxwell.py` encodes and decodes the 64-bit Maxwell instructions and their 32-byte bundles (one control word, three instructions). Every instruction carries its 21-bit schedule: `stall[3:0] | noyield << 4 | wr << 5 | rd << 8 | wait << 11 | reuse << 17`, so a wait on SB0 is `0x000ff6` and `0x0017f6` waits on SB1.
+
+`verify --arch SM50` disassembles each image, reassembles it to the same bytes and runs `maxwell_hazards.py`, a scheduling audit that follows branches: scoreboard RAW/WAR/WAW, fixed-latency results used too early, and barriers set on instructions that never signal them. `--nvdisasm` (CUDA 11.4, which still knows SM50) also requires NVIDIA's text of every instruction to be the disassembler's own, and to encode to the same word. Two things differ on purpose: the operand-reuse marks stay in the schedule, and a NaN with a payload prints as hex because `nvdisasm` drops the payload.
+
+With `NVDISASM_SM50` and `PTXAS_SM50` set to the CUDA 11.4 tools, the tests check random encodings of every form against `nvdisasm`, then compile `sm50_reference.ptx` and `../../kernels/sm37/kernels_sm37.ptx` with `ptxas -arch=sm_50` and check every instruction of the result the same way.
+
+On a Quadro K2200 a predicate is ready after 12 cycles. Stalls 12 to 15 are long enough with yield (bit 4 clear); without yield, 13 and 14 are too short. A `SETP` right before the instruction that uses its predicate therefore takes `0x0007ed`, not `0x0007fd`, and the audit reports the latter.
+
 ## SM37: Kepler GK210 (Tesla K80)
 
 `--arch SM37` assembles, disassembles and verifies Kepler GK210 code, the first step towards a Tesla K80 target. Kepler code is a series of 64-byte groups: one scheduling control word, then seven 64-bit instructions. That layout has its own codec, `kepler.py`, with 944 instruction forms. They cover the instruction classes that token-decoding kernels need (`FFMA`, `FMUL`, `FADD`, `MUFU`, global and shared loads and stores, `SHFL`, `BAR`, `ISETP`, `BRA`, `EXIT`, `S2R`, `IMAD`, `ISCADD`) and every instruction CUDA 11.4 `ptxas` emits for the reference kernels in `sm37_reference.ptx` and the emulator's test kernels in `sm37_semantics.ptx`. `hello_sm37.sass` is a smoke kernel, `out[i] = i * 3 + base`, as `ptxas` compiles it; it assembles to the same 128 bytes.

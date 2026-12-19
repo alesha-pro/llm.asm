@@ -241,7 +241,7 @@ jobs:
         working-directory: 00-engine/kernels/sm86/dense
         run: make -j2 BUILD=build/sm120 SASS_DEFINES=-DSASS_SM120 verify-sse2
 
-  # Check the SM37 (Tesla K80) SASS toolchain against a pinned CUDA 11.4
+  # Check the SM37 (Tesla K80) and SM50 (Maxwell) SASS toolchains against a pinned CUDA 11.4
   # nvdisasm and ptxas. Archive checksums come from NVIDIA's
   # redistrib_11.4.4.json. These tools are test-only; no GPU is needed.
   engine-sm37:
@@ -284,6 +284,12 @@ jobs:
           NVDISASM_SM37: ${{ runner.temp }}/cuda114/nvdisasm
           PTXAS_SM37: ${{ runner.temp }}/cuda114/ptxas
         run: python3 -B -m unittest -v test_toolchain.KeplerTests
+      - name: Test the SM50 codec against nvdisasm, and the reference kernels against ptxas
+        working-directory: 00-engine/tools/sass-toolchain
+        env:
+          NVDISASM_SM50: ${{ runner.temp }}/cuda114/nvdisasm
+          PTXAS_SM50: ${{ runner.temp }}/cuda114/ptxas
+        run: python3 -B -m unittest -v test_toolchain.MaxwellTests
       - name: Test the SM37 emulator on SASS that ptxas compiles, against NumPy
         working-directory: 00-engine/tools/sass-toolchain
         env:
