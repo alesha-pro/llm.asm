@@ -9,6 +9,7 @@ default rel
 global dhcp_fuzz_init, dhcp_fuzz_run
 global cz_dhcp, cz_udptx, net_tx_max, net_tx_count
 %define IP_PROTO_UDP 17                 ; mirrors net/ipv4_icmp.inc
+%define NET_DNS 1                       ; the DNS server option (6) is parsed too
 
 section .data
 k_eth_bcast: db 0xff,0xff,0xff,0xff,0xff,0xff   ; mirrors net/net_data.inc
@@ -31,6 +32,8 @@ dhcp_offered_ip:   resd 1
 dhcp_server_ip:    resd 1
 dhcp_offered_mask: resd 1
 dhcp_offered_gw:   resd 1
+dhcp_offered_dns:  resd 1
+net_dns:           resd 1
 alignb 64
 net_tx_max:        resq 1
 net_tx_count:      resq 1
@@ -62,6 +65,7 @@ net_now_ms:
     ret
 net_poll_rx_only:
 net_arp_announce:
+net_dns_rx:                    ; net_udp_rx is not entered here
     ret
 
 %include "net/udp_dhcp.inc"

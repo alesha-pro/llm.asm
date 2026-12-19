@@ -1,0 +1,10 @@
+# DNS header flags, a question for example.com, and record headers
+resp="\x81\x80"
+nxdomain="\x81\x83"
+one_q="\x00\x01"
+question="\x07example\x03com\x00\x00\x01\x00\x01"
+ptr_q="\xc0\x0c"
+type_a="\x00\x01\x00\x01"
+type_cname="\x00\x05\x00\x01"
+rdlen4="\x00\x04"
+dot="."

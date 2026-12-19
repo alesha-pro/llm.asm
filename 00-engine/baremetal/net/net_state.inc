@@ -87,6 +87,19 @@ http_req_tc_none:   resb 1              ; tool_choice "none"
 http_json_trunc:    resb 1              ; json_parse_string dropped bytes at dst_cap
 resb 1
 http_tc_name:       resb 128
+%ifdef NET_DNS
+; net/dns.inc
+net_dns:            resd 1              ; DNS server from DHCP option 6 (NBO), 0 = none
+dhcp_offered_dns:   resd 1
+dns_server:         resd 1              ; the server the query in flight went to
+dns_ip:             resd 1
+dns_id:             resw 1
+dns_port:           resw 1
+dns_state:          resb 1
+dns_result:         resb 1
+resb 2
+dns_buf:            resb 512
+%endif
 net_fmt_buf:        resb 64
 http_json_key:      resb 64
 http_json_val:      resb 64

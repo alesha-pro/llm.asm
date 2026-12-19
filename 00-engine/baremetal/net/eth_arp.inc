@@ -777,6 +777,18 @@ net_print_status:
     call net_fmt_ip
     lea rdi,[net_fmt_buf]
     call puts
+%ifdef NET_DNS
+    say k_net_st_dns
+    lea rdi,[net_fmt_buf]
+    mov esi,[net_dns]
+    test esi,esi
+    jnz .dns
+    mov esi,[net_gw]                    ; what dns_resolve falls back to
+.dns:
+    call net_fmt_ip
+    lea rdi,[net_fmt_buf]
+    call puts
+%endif
     lea rdi,[k_net_dhcp_tag]
     cmp byte [net_dhcp_ok],0
     jne .dt
