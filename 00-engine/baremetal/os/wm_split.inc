@@ -151,6 +151,103 @@ wm_chat_emit:
     jne emit_serial_only
     jmp emit
 
+; wm_chat_hi(al = byte >= 0x80): the raw byte to COM1 / GET /log, and once a
+; UTF-8 sequence is complete its glyph (or ASCII stand-in) to the chat.
+wm_chat_hi:
+    call emit_serial_only
+    push rax
+    push rcx
+    push rdx
+    movzx eax,al
+    cmp eax,0xC0
+    jae .lead
+    cmp byte [wm_utf_need],0
+    je .out                             ; stray continuation byte
+    mov ecx,[wm_utf_cp]
+    shl ecx,6
+    and eax,0x3F
+    or ecx,eax
+    mov [wm_utf_cp],ecx
+    dec byte [wm_utf_need]
+    jnz .out
+    xor eax,eax
+    sub ecx,0xA0
+    jb .out
+    cmp ecx,0x60
+    jae .punct
+    lea rdx,[wm_latin1_map]
+    mov al,[rdx+rcx]
+    jmp .put
+.punct:
+    sub ecx,0x2010-0xA0
+    jb .out
+    cmp ecx,0x2026-0x2010
+    ja .out
+    lea rdx,[wm_punct_map]
+    mov al,[rdx+rcx]
+.put:
+    cmp al,1
+    ja .one
+    jb .out
+    mov al,'.'                          ; ellipsis
+    call wm_chat_gop
+    call wm_chat_gop
+.one:
+    call wm_chat_gop
+.out:
+    pop rdx
+    pop rcx
+    pop rax
+    ret
+.lead:
+    mov ecx,eax
+    mov dl,1
+    and ecx,0x1F
+    cmp eax,0xE0
+    jb .set
+    mov ecx,eax
+    mov dl,2
+    and ecx,0x0F
+    cmp eax,0xF0
+    jb .set
+    mov ecx,eax
+    mov dl,3
+    and ecx,0x07
+.set:
+    mov [wm_utf_cp],ecx
+    mov [wm_utf_need],dl
+    jmp .out
+
+; wm_chat_gop(al = glyph): wm_chat_emit without COM1 (the bytes went there);
+; while the chat is scrolled back it is only logged, like wm_chat_emit
+wm_chat_gop:
+    call wm_chat_log_push
+    cmp dword [chat_view_off],0
+    jne .ret
+    cmp byte [draw_enabled],0
+    je .ret
+    push rax
+    push rcx
+    push rdx
+    push rdi
+    push rsi
+    push r8
+    push r9
+    push r10
+    push r11
+    call glyph
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rsi
+    pop rdi
+    pop rdx
+    pop rcx
+    pop rax
+.ret:
+    ret
+
 wm_chat_nl:
     mov al,13
     call emit
@@ -166,6 +263,9 @@ wm_chat_puts:
     inc rbx
     test al,al
     jz .done
+    cmp al,0x80
+    jae .hi
+    mov byte [wm_utf_need],0            ; ASCII ends any pending UTF-8 sequence
     cmp al,10
     je .nl
     cmp al,13
@@ -176,7 +276,9 @@ wm_chat_puts:
     jb .lp
     cmp al,126
     jbe .ok
-    call emit_serial_only
+    jmp .lp                             ; DEL
+.hi:
+    call wm_chat_hi
     jmp .lp
 .tab:
     mov al,' '
@@ -206,6 +308,9 @@ wm_chat_putn:
     movzx eax,byte [rbx]
     inc rbx
     dec r12
+    cmp al,0x80
+    jae .hi
+    mov byte [wm_utf_need],0            ; ASCII ends any pending UTF-8 sequence
     cmp al,10
     je .nl
     cmp al,13
@@ -216,7 +321,9 @@ wm_chat_putn:
     jb .lp
     cmp al,126
     jbe .ok
-    call emit_serial_only
+    jmp .lp                             ; DEL
+.hi:
+    call wm_chat_hi
     jmp .lp
 .tab:
     mov al,' '

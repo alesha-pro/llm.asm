@@ -2,7 +2,8 @@
 ; wm_mouse_event (pane focus, launcher rows, wheel) and the app API (mouse_x(),
 ; mouse_y(), mouse_b(), on_mouse(b)) with a real tiny-C app, drawing into a RAM
 ; framebuffer. The xHCI driver is not here: the test writes xhci_mouse_* as the
-; driver would. Exit code 0 = pass, else the number of the failed check.
+; driver would. It also checks the chat's UTF-8 decoding (wm_chat_puts).
+; Exit code 0 = pass, else the number of the failed check.
 bits 64
 default rel
 global _start
@@ -157,6 +158,57 @@ _start:
     mov dword [height],800
     mov byte [draw_enabled],1
     mov byte [xhci_mouse],1
+
+    ; UTF-8 in the chat log: the Latin letters land on their glyphs
+    ; (0x7F..0x8E), other Latin-1 and punctuation on ASCII, the ellipsis on
+    ; '...', anything else nowhere; a sequence split across two calls (a
+    ; token boundary) still decodes
+    lea rdi,[k_utf8_a]
+    call wm_chat_puts
+    lea rdi,[k_utf8_b]
+    call wm_chat_puts
+    cmp dword [chat_log_head],K_UTF8_WANT_LEN
+    FAIL_UNLESS e,18
+    lea rsi,[chat_log_buf]
+    lea rdx,[k_utf8_want]
+    mov ecx,K_UTF8_WANT_LEN
+.utf8:
+    mov al,[rsi]
+    cmp al,[rdx]
+    FAIL_UNLESS e,19
+    add rsi,2
+    inc rdx
+    dec ecx
+    jnz .utf8
+    ; an ASCII byte cuts a pending sequence: C3 'A' B3 shows 'A' only
+    mov dword [chat_log_head],0
+    mov dword [chat_log_count],0
+    mov qword [chat_log_seq],0
+    lea rdi,[k_utf8_cut]
+    call wm_chat_puts
+    cmp dword [chat_log_head],2
+    FAIL_UNLESS e,20
+    cmp word [chat_log_buf],'A'
+    FAIL_UNLESS e,20
+    cmp byte [chat_log_buf+2],'.'
+    FAIL_UNLESS e,20
+    ; scrolled back, a decoded letter is logged but not drawn
+    mov dword [chat_view_off],1
+    mov ebx,[cursor_x]
+    mov ebp,[cursor_y]
+    lea rdi,[k_utf8_hid]
+    call wm_chat_puts
+    mov dword [chat_view_off],0
+    cmp [cursor_x],ebx
+    FAIL_UNLESS e,21
+    cmp [cursor_y],ebp
+    FAIL_UNLESS e,21
+    cmp dword [chat_log_head],5
+    FAIL_UNLESS e,21
+    mov dword [chat_log_head],0
+    mov dword [chat_log_count],0
+    mov qword [chat_log_seq],0
+
     call app_fs_init
     lea rdi,[k_app_name]
     mov esi,K_APP_NAME_LEN
@@ -410,6 +462,15 @@ k_app_src:          db '#include <os.h>',10
                     db '  if(py<0 && (mouse_y()>=0 || mouse_y()!=-1)) bad=bad+1; }',10
                     db 'void on_draw(){ clear(0x00102030); rect(px,py,4,4,0x00a00000+bad*65536+n*256+pb); }',10
 K_APP_SRC_LEN       equ $ - k_app_src
+k_utf8_a:           db 'infecci',0xC3,0                         ; o-acute split here
+k_utf8_b:           db 0xB3,'n ',0xC2,0xBF,'Qu',0xC3,0xA9,'? '   ; n, inverted ?, e-acute
+                    db 0xE2,0x80,0x9C,'x',0xE2,0x80,0x9D        ; curly quotes
+                    db 0xE2,0x80,0xA6,0xC3,0xA0                 ; ellipsis, a-grave
+                    db 0xF0,0x9F,0x98,0x80,'!',0                ; emoji (dropped)
+k_utf8_want:        db 'infecci',0x82,'n ',0x8D,'Qu',0x80,'? "x"...a!'
+K_UTF8_WANT_LEN     equ $ - k_utf8_want
+k_utf8_cut:         db 0xC3,'A',0xB3,'.',0                       ; cut sequence, stray byte
+k_utf8_hid:         db 'x',0xC3,0xB1,'y',0                         ; x, n-tilde, y
 %include "os/os_data.inc"
 
 section .bss

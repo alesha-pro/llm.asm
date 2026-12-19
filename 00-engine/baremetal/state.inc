@@ -326,6 +326,8 @@ hud_idle_pm:    resd 1
 hud_uptime_ticks: resq 1
 hud_wait_busy:  resq 1
 hud_wait_tot:   resq 1
+wm_utf_cp:      resd 1              ; UTF-8 code point being decoded (chat)
+wm_utf_need:    resb 1              ; continuation bytes still to come
 hud_gpu_hist:   resb 40
 hud_tps_hist:   resb 32
 hud_str_buf:    resb 32

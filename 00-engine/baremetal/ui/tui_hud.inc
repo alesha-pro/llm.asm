@@ -219,7 +219,7 @@ fb_glyph1x:
     push r11
     cmp al,32
     jb .done
-    cmp al,126
+    cmp al,FONT_LAST
     ja .done
     cmp edi,0
     jl .done
@@ -352,7 +352,7 @@ fb_text2x:
     jz .done
     cmp al,32
     jb .next
-    cmp al,126
+    cmp al,FONT_LAST
     ja .next
     cmp r13d,0
     jl .next
