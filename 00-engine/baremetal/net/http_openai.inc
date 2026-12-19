@@ -3976,14 +3976,10 @@ http_try_handle:
     call http_slice_eq
     test eax,eax
     jz .chk_chat
+    mov rdi,rbx
     test ebp,HTTP_AUTHORIZED
     jz .unauthorized
-    mov rsi,r12
-    add rsi,[rsp+40]                    ; body_ptr
-    mov ecx,[rsp+32]                    ; body_len
-    mov rdi,rbx
-    call http_queue_cmd
-    jmp .finish_conn
+    jmp .post_body                      ; whole body first, like the chat route
 %endif
 .chk_chat:
     ; POST /v1/chat/completions
@@ -3999,6 +3995,7 @@ http_try_handle:
     jz .unauthorized
     test ebp,HTTP_CT_JSON
     jz .unsupported_media
+.post_body:
     test ebp,HTTP_SEEN_LENGTH
     jz .bad_req
     mov rax,[rsp+40]
@@ -4016,6 +4013,21 @@ http_try_handle:
     jmp .wait
 .body_ready:
     or byte [rbx+TCB_FLAGS],TCB_F_HTTP_DONE
+%ifdef HTTP_HAS_CONSOLE
+    mov rdi,[rsp+16]
+    mov esi,[rsp+24]
+    lea rdx,[k_p_cmd]
+    call http_slice_eq
+    mov rdi,rbx
+    test eax,eax
+    jz .chat_body
+    mov rsi,r12
+    add rsi,[rsp+40]                    ; body_ptr
+    mov ecx,[rsp+32]                    ; body_len
+    call http_queue_cmd
+    jmp .finish_conn
+.chat_body:
+%endif
     mov rsi,r12
     add rsi,[rsp+40]                    ; body_ptr
     mov edx,[rsp+32]                    ; body_len
