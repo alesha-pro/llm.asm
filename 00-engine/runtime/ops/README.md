@@ -43,11 +43,13 @@ file is not a GGUF the probe can read (a truncated or malformed one: the
 engine reports it), or when the command line has anything else (`--chat`,
 `--serve-abi`, sampling, `--kv-fp32`, `-n 0`, ...): `asm-llm-gpu` (qwen2,
 qwen3, llama and anything else), `qwen35` (qwen35, qwen35moe) or `multi-arch`
-(qwen3moe) by the file's `general.architecture`, with the same arguments,
-from `$LLM_OPS_DENSE`, `$LLM_OPS_HYBRID` or `$LLM_OPS_MULTI`, else beside
-`asm-llm-ops`, else in its build directory. A GPU timeout ends the run (exit
-1), `--bench-tg` included. `make -C 00-engine/runtime/ops test-probe` checks
-the probe on malformed GGUFs and the engine it picks.
+(qwen3moe) by the file's `general.architecture` (`-m` is found wherever it
+is on the command line, also after options the op runtime does not take),
+with the same arguments, from `$LLM_OPS_DENSE`, `$LLM_OPS_HYBRID` or
+`$LLM_OPS_MULTI`, else beside `asm-llm-ops`, else in its build directory. A
+GPU timeout ends the run (exit 1), `--bench-tg` included. `make -C
+00-engine/runtime/ops test-probe` checks the probe on malformed GGUFs and the
+engine it picks.
 
 `asm-llm-ops` is built with the dense engine's default kernels: with
 `Q4K_VEC=0` (another Q4_K row layout) `make linux` leaves it out.

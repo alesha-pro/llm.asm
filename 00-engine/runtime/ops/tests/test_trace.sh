@@ -8,8 +8,8 @@
 #     traces are that engine's own, byte for byte: Qwen3-0.6B Q8_0 (no
 #     program serves it: asm-llm-gpu); Qwen3-4B without --kv-fp16
 #     (asm-llm-gpu, FP32 KV); Qwen3.5-0.8B without --kv-fp16 and with --temp 0
-#     (an option asm-llm-ops does not take: still qwen35, by the file's
-#     architecture).
+#     after and before -m (an option asm-llm-ops does not take: still qwen35,
+#     by the file's architecture).
 # make -C 00-engine/runtime/ops test-trace (needs python3).
 set -eu
 ops=$(cd "$(dirname "$0")/.." && pwd)
@@ -65,6 +65,8 @@ run q35 "$q35" -m "$m35" --gpu 0 --raw -n 8 -p "$short"
 run ops-q35 "$me" -m "$m35" --gpu 0 --raw -n 8 -p "$short"
 run q35-temp "$q35" -m "$m35" --gpu 0 --temp 0 --raw -n 8 -p "$short"
 run ops-q35-temp "$me" -m "$m35" --gpu 0 --kv-fp16 --temp 0 --raw -n 8 -p "$short"
+run q35-first "$q35" --temp 0 -m "$m35" --gpu 0 --raw -n 8 -p "$short"
+run ops-q35-first "$me" --temp 0 -m "$m35" --gpu 0 --kv-fp16 --raw -n 8 -p "$short"
 nf="no graph program serves this file"
 kv="the op runtime keeps the KV cache in FP16 (--kv-fp16)"
 opt="an option the op runtime does not take"
@@ -79,6 +81,7 @@ dense-06|ops-06|$nf
 dense-fp32|ops-fp32|$kv
 q35|ops-q35|$kv
 q35-temp|ops-q35-temp|$opt
+q35-first|ops-q35-first|$opt
 EOT
 [ "$rc" = 0 ] && echo "test_trace: asm-llm-ops traces as asm-llm-gpu --kv-fp16; the others ran their engines"
 exit $rc

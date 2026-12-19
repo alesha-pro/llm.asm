@@ -17,7 +17,8 @@
 ; --chat, --serve-abi, sampling, -n 0, ...) the file's engine runs instead,
 ; with the same arguments: asm-llm-gpu (qwen2, qwen3, llama, anything else),
 ; qwen35 (qwen35, qwen35moe) or multi-arch (qwen3moe), by the file's
-; general.architecture (the probe reads it whatever the options). Each is
+; general.architecture (the probe reads it whatever the options, before or
+; after -m: the command line is read to its end). Each is
 ; looked for in $LLM_OPS_DENSE / $LLM_OPS_HYBRID / $LLM_OPS_MULTI, beside
 ; this program, then in its build directory.
 ; ============================================================================
@@ -107,6 +108,22 @@ o_tokens:       db "--tokens", 0
 o_kv16:         db "--kv-fp16", 0
 o_bench_pp:     db "--bench-pp", 0
 o_bench_tg:     db "--bench-tg", 0
+
+; the engines' options (asm-llm-gpu, qwen35, multi-arch) not in opt_table
+; that take a value: the scan for -m skips it
+align 8
+val_opts:
+    dq v_temp, v_top_k, v_top_p, v_seed, v_repeat, v_input_ids, v_token
+    dq v_chunk, v_ple, 0
+v_temp:         db "--temp", 0
+v_top_k:        db "--top-k", 0
+v_top_p:        db "--top-p", 0
+v_seed:         db "--seed", 0
+v_repeat:       db "--repeat-penalty", 0
+v_input_ids:    db "--input-ids", 0
+v_token:        db "--token", 0
+v_chunk:        db "--prefill-chunk", 0
+v_ple:          db "--ple-gguf", 0
 
 ; the engines a file falls back to: environment variable, program name,
 ; its build directory from runtime/ops/build
@@ -219,7 +236,7 @@ _start:
 .value:
     inc rbx
     cmp rbx,r12
-    jae .other                          ; (the engine says what is missing)
+    jae .bad_value                      ; (the engine says what is missing)
     mov rdi,[r13+rbx*8]
     cmp eax,2
     je .string
@@ -239,13 +256,31 @@ _start:
 .file:
     call load_text_file
     test rax,rax
-    jz .other
+    jz .bad_value
     mov [rbp],rax
 .next:
     inc rbx
     jmp .arg
 .other:
+    ; an option the op runtime does not take: the file's engine runs. The
+    ; scan goes on, so -m is found wherever it is (the engine is picked by
+    ; the file); an engine's option that takes a value skips it.
     mov byte [rel fallback],1
+    lea r15,[rel val_opts]
+.vo:
+    mov rsi,[r15]
+    test rsi,rsi
+    jz .next
+    mov rdi,r14
+    call str_eq
+    add r15,8
+    test eax,eax
+    jz .vo
+    inc rbx
+    jmp .next
+.bad_value:                             ; a value missing or a file unread
+    mov byte [rel fallback],1
+    jmp .next
 .args_done:
     cmp qword [rel cfg_model],0
     jne .model
