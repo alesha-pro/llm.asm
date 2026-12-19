@@ -3057,7 +3057,12 @@ QK_NORM_ROPE_KV k_qk_norm_rope_kv_half, 2
     S_F16_TO_F32_H0     %1, %1, CTRL_ALU(6)
 %endmacro
 
-%macro ATTN_GATE_DECODE 3-4 0
+%ifdef SM86_EARLY_DECODE
+%ifndef SASS_SM120
+%define SM86_VECTOR_PREFETCH
+%endif
+%endif
+%macro ATTN_GATE_DECODE 3-5 0, 0
 KERNEL %1
     S_S2R               R0, SR_TID_X, CTRL_WR(0, 1)
     S_S2R               R2, SR_CTAID_X, CTRL_WR(1, 1)   ; q_h
@@ -3141,6 +3146,10 @@ KERNEL %1
     S_IMAD_WIDE_U32_I   R4, R18, 1, R4, CTRL_ALU(1)
     S_IMAD_WIDE_U32_I   R6, R18, 1, R6, CTRL_ALU(6)
 
+%if %5
+    ; Keep the baked graph geometry. Only the vector loop looks ahead.
+    S_ISETP_U32_I       CMP_GE, P2, R9, STRIPE_POSITION, CTRL_YLD(13)
+%endif
 %%kv_lp:
     KV_LOAD4            R16, R4, 0, CTRL_WR_RD_WAIT(1, 0, 0, 1), %3
 %if %2 == 256
@@ -3150,6 +3159,9 @@ KERNEL %1
     KV_LOAD4            R24, R6, 0, CTRL_WR_RD_WAIT(2, 0, 0, 1+(%2 != 256)), %3
 %if %2 == 256
     KV_LOAD4            R28, R6, 512, CTRL_WR_RD_WAIT(2, 0, 0, 2), %3
+%endif
+%if %5
+%%kv_loaded:
 %endif
     S_IMAD_WIDE_U32_R   R4, R15, R14, R4, CTRL_WAIT(1, 1)
     S_IMAD_WIDE_U32_R   R6, R15, R14, R6, CTRL_ALU(1)
@@ -3165,6 +3177,16 @@ KERNEL %1
 %if %2 == 256
     KV_EXPAND4 R28, 0
 %endif
+%endif
+%if %5
+    ; Overlap the next four FP16 loads with this score and online update.
+    ; P1 is warp-uniform and excludes keys past the current causal limit.
+    S_BRA               %%no_prefetch, PRED_NP2, CTRL_ALU(5)
+    S_LDG_E_64          R48, R4, 0,   CTRL_WR_RD_WAIT(5, 0, 0, 1), PRED_P1
+    S_LDG_E_64          R50, R4, 256, CTRL_WR_RD_WAIT(5, 0, 0, 1), PRED_P1
+    S_LDG_E_64          R52, R6, 0,   CTRL_WR_RD_WAIT(5, 0, 0, 1), PRED_P1
+    S_LDG_E_64          R54, R6, 256, CTRL_WR_RD_WAIT(5, 0, 0, 2), PRED_P1
+%%no_prefetch:
 %endif
     ; Wait bar 1 (mask=2, K[t]): compute dot(Q, K)
     S_FMUL_R            R16, R16, R32, CTRL_WAIT(2, 1)
@@ -3220,9 +3242,26 @@ KERNEL %1
 %else
     S_NOP               CTRL_ALU(4)
 %endif
+%if %5
+    S_BRA               %%merge, PRED_NP1, CTRL_ALU(5)
+    S_BRA               %%kv_lp, PRED_NP2, CTRL_ALU(5)
+    S_MOV_R             R16, R48, CTRL_WAIT(32, 1)
+    S_MOV_R             R17, R49, CTRL_ALU(1)
+    S_MOV_R             R20, R50, CTRL_ALU(1)
+    S_MOV_R             R21, R51, CTRL_ALU(1)
+    S_MOV_R             R24, R52, CTRL_ALU(1)
+    S_MOV_R             R25, R53, CTRL_ALU(1)
+    S_MOV_R             R28, R54, CTRL_ALU(1)
+    S_MOV_R             R29, R55, CTRL_ALU(4)
+    S_BRA               %%kv_loaded, PRED_PT, CTRL_ALU(5)
+%else
     S_BRA               %%kv_lp, PRED_P1, CTRL_ALU(5)
+%endif
 
 %%merge:
+%if %5
+    S_NOP               CTRL_WAIT(33, 1)
+%endif
 %if %4
     ; Each of 32 warps publishes its online numerator and normalizer.
     ; Support batch >= 1 via bh = b * nhead + q_h (R3 = b, R2 = q_h).
@@ -3372,7 +3411,11 @@ KERNEL %1
 ATTN_GATE_DECODE k_attn_gate_128, 128, 4
 ATTN_GATE_DECODE k_attn_gate_256, 256, 4
 ATTN_GATE_DECODE k_attn_gate_128_half, 128, 2
+%ifdef SM86_VECTOR_PREFETCH
+ATTN_GATE_DECODE k_attn_gate_256_half, 256, 2, 0, 1
+%else
 ATTN_GATE_DECODE k_attn_gate_256_half, 256, 2
+%endif
 ATTN_GATE_DECODE k_attn_gate_256_stripes, 256, 2, 1
 
 ; ============================================================================
