@@ -29,6 +29,7 @@ section .text
 ; gpu_alloc flags (dense/nvrm.asm): sysmem | CPU mapping at the GPU VA | low VA | cached.
 SAMPLE_SYS_FLAGS equ 1|2|8|32
 %endif
+SAMPLE_TOPK_MAX equ 256                 ; larger k: the full heap
 
 sampling_decimal:
     call next_option
@@ -109,6 +110,53 @@ sample_sift:
     jmp sample_sift
 .store:
     mov [sample_heap+rax*8],rdx
+    ret
+
+; The same keys in a min heap: the k best tokens seen so far, the worst at
+; [sample_heap]. Same registers as sample_sift.
+sample_sift_min:
+    lea ecx,[rax*2+1]
+    cmp ecx,r8d
+    jae .store
+    mov rsi,[sample_heap+rcx*8]
+    lea edi,[rcx+1]
+    cmp edi,r8d
+    jae .child
+    cmp rsi,[sample_heap+rdi*8]
+    cmova ecx,edi
+    mov rsi,[sample_heap+rcx*8]
+.child:
+    cmp rdx,rsi
+    jbe .store
+    mov [sample_heap+rax*8],rsi
+    mov eax,ecx
+    jmp sample_sift_min
+.store:
+    mov [sample_heap+rax*8],rdx
+    ret
+
+; Offer token r9d (logits at r12) to the min heap of r14d keys; xmm2 = the
+; heap's worst logit in all four lanes, updated when the heap changes.
+sample_topk_offer:
+    mov eax,[r12+r9*4]
+    cdq
+    or edx,0x80000000
+    xor eax,edx
+    shl rax,32
+    mov edx,r9d
+    not edx
+    or rax,rdx
+    cmp rax,[sample_heap]
+    jbe .out
+    mov rdx,rax
+    xor eax,eax
+    mov r8d,r14d
+    call sample_sift_min
+    mov eax,[sample_heap]
+    not eax
+    movss xmm2,[r12+rax*4]
+    shufps xmm2,xmm2,0
+.out:
     ret
 
 %ifdef RESIDENT_TOP2
@@ -425,6 +473,82 @@ sample_logits:
     inc r10
     jmp .clear
 .heap:
+    ; Without a gate at most k tokens are drawn from: keep only the k best in
+    ; one pass (a heap of the whole vocabulary cost Qwen4 ~1.5 ms a token),
+    ; then order them like the full heap would. Same tokens, same draw.
+    cmp qword [sample_gate],0
+    jne .full_heap
+    mov r14d,[sample_k]
+    test r14d,r14d
+    jz .full_heap
+    cmp r14d,SAMPLE_TOPK_MAX
+    ja .full_heap
+    cmp r14d,r13d
+    jae .full_heap
+    xor ecx,ecx
+.tk_key:
+    mov eax,[r12+rcx*4]
+    cdq
+    or edx,0x80000000
+    xor eax,edx
+    shl rax,32
+    mov edx,ecx
+    not edx
+    or rax,rdx
+    mov [sample_heap+rcx*8],rax
+    inc ecx
+    cmp ecx,r14d
+    jb .tk_key
+    mov r8d,r14d
+    mov r9d,r14d
+    shr r9d,1
+.tk_heapify:
+    test r9d,r9d
+    jz .tk_scan
+    dec r9d
+    mov eax,r9d
+    mov rdx,[sample_heap+rax*8]
+    call sample_sift_min
+    jmp .tk_heapify
+.tk_scan:
+    mov eax,[sample_heap]
+    not eax
+    movss xmm2,[r12+rax*4]
+    shufps xmm2,xmm2,0
+    mov r9d,r14d
+.tk_vec:
+    ; four logits at a time: a lane below the worst kept one cannot enter
+    ; (not-less-than also passes NaN and ties to the exact key compare)
+    lea eax,[r9+4]
+    cmp eax,r13d
+    ja .tk_tail
+    movups xmm0,[r12+r9*4]
+    cmpnltps xmm0,xmm2
+    movmskps eax,xmm0
+    test eax,eax
+    jnz .tk_four
+    add r9d,4
+    jmp .tk_vec
+.tk_four:
+    lea r10d,[r9+4]
+.tk_four_one:
+    call sample_topk_offer
+    inc r9d
+    cmp r9d,r10d
+    jb .tk_four_one
+    jmp .tk_vec
+.tk_tail:
+    cmp r9d,r13d
+    jae .tk_done
+    call sample_topk_offer
+    inc r9d
+    jmp .tk_tail
+.tk_done:
+    mov r8d,r14d                        ; the k keys become a max heap
+    mov r9d,r14d
+    shr r9d,1
+    jmp .heapify
+.full_heap:
     xor ecx,ecx
 %ifdef GPU_SAMPLE
     xor edi,edi
