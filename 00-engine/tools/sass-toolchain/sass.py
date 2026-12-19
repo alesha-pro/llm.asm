@@ -73,7 +73,7 @@ def verify_maxwell(image, oracle=None):
     findings = []
     for i, (start, name) in enumerate(image.entries):
         stop = image.entries[i+1][0] if i+1 < len(image.entries) else len(image.data)
-        for f in maxwell_hazards.audit([op for op in ops if start <= op.pc < stop]):
+        for f in maxwell_hazards.audit([op for op in ops if start <= op.pc < stop], image.raw):
             findings.append(dict(kernel=name, **asdict(f)))
     return dict(path=str(image.path), kernels=len(image.entries), slots=len(ops),
                 roundtrip_bytes=len(image.data), nvdisasm=bool(oracle),
