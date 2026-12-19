@@ -401,6 +401,11 @@ build/native_sample_gate: tests/native_sample_gate.asm $(SAMPLER_DIR)/host_sampl
 	nasm -Werror -f elf64 -I../../shared/ ../../shared/math.asm -o build/native_sample_math.o
 	ld -z noexecstack -o $@ build/native_sample_gate.o build/native_sample_math.o
 
+build/native_sample_topk: tests/native_sample_topk.asm $(SAMPLER_DIR)/host_sampling.asm ../../shared/math.asm | build
+	nasm -Werror -f elf64 -I$(SAMPLER_DIR)/ $< -o build/native_sample_topk.o
+	nasm -Werror -f elf64 -I../../shared/ ../../shared/math.asm -o build/native_sample_topk_math.o
+	ld -z noexecstack -o $@ build/native_sample_topk.o build/native_sample_topk_math.o
+
 build/test_rtl8168h: tests/native_rtl8168h.asm $(NET_DEPS) | build
 	nasm -Werror -f elf64 $< -o build/native_rtl8168h.o
 	ld -z noexecstack -o $@ build/native_rtl8168h.o
@@ -418,7 +423,7 @@ test-net: build/test_rtl8168h build/test_arp build/test_tcp
 	build/test_arp
 	build/test_tcp
 
-verify: build/libgpu.so build/native build/test_tiny_c build/test_mouse build/native_http_sec build/native_json_gate build/native_sample_gate test-net
+verify: build/libgpu.so build/native build/test_tiny_c build/test_mouse build/native_http_sec build/native_json_gate build/native_sample_gate build/native_sample_topk test-net
 	build/native "$(FIRMWARE)"
 	PYTHONDONTWRITEBYTECODE=1 python3 tests/verify.py "$(FIRMWARE)" "$(NVIDIA)" "$(TARGET)"
 	PYTHONDONTWRITEBYTECODE=1 python3 tests/test_tiny_c.py build/test_tiny_c
@@ -426,6 +431,7 @@ verify: build/libgpu.so build/native build/test_tiny_c build/test_mouse build/na
 	PYTHONDONTWRITEBYTECODE=1 python3 tests/test_http_security.py build/native_http_sec
 	PYTHONDONTWRITEBYTECODE=1 python3 tests/test_json_gate.py build/native_json_gate
 	build/native_sample_gate
+	build/native_sample_topk
 
 # ---- Parser fuzzers (host libFuzzer; see tests/fuzz/README.md) ------------------
 # Build the REAL HTTP and DHCP parsers host-side and drive them with a PROT_NONE guard-page
