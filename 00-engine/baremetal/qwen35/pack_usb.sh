@@ -2,9 +2,15 @@
 set -euo pipefail
 # Pack a real-hardware bootable UEFI GPT USB/SSD disk image:
 #   - Protective MBR + Primary/Backup GPT
-#   - Partition 1 (1..101 MiB): FAT32 EFI System Partition (/EFI/BOOT/BOOTX64.EFI + /GSP.DAT)
-#   - Partition 2 (104 MiB..end): ASMLGGUF superblock (4 KiB) + GGUF + optional PLE GGUF,
-#     then any further models (--add), each a GGUF + optional PLE GGUF
+#   - LLM_ASM_ESP  (1..101 MiB): FAT32 EFI System Partition (/EFI/BOOT/BOOTX64.EFI + /GSP.DAT)
+#   - LLM_ASM_DATA (from 104 MiB, --data-mib MiB long, 256 unless given): an empty FAT
+#     volume for what the OS saves (apps, in /LLMASM). The OS never writes to the
+#     partition it boots from when this one is there. --data-mib 0 leaves it out.
+#   - LLM_ASM_GGUF (after it, to the end): ASMLGGUF superblock (4 KiB) + GGUF + optional
+#     PLE GGUF, then any further models (--add), each a GGUF + optional PLE GGUF
+# The loader and the OS find the partitions by these names in the GPT, so the size of
+# the data partition is a matter of this script alone. Without a data partition the
+# models start at 104 MiB, where images made before had them.
 #
 # Superblock (little-endian), read by drivers/nvidia_ga10x/ga10x_qwen35.inc:
 #   0    "ASMLGGUF", then the first model: gguf_size, gguf_off, ple_size, ple_off (u64 each)
@@ -15,9 +21,14 @@ set -euo pipefail
 # Write directly to a physical USB flash drive or SSD:
 #   sudo dd if=llm-asm-usb.img of=/dev/sdX bs=4M status=progress conv=fsync
 
+DATA_MIB=256
+DATA_MIB_MIN=16                                # under this mkfs.fat has little to work with
+DATA_MIB_MAX=2097152                           # 2 TiB: the most a FAT volume of 512-byte sectors holds
+
 usage() {
     echo "Usage: $0 <model.gguf> <out.img> [BOOTX64_QWEN35.EFI] [GSP.DAT] [ple.gguf]" >&2
     echo "          [--name <menu name>] [--add <model.gguf> <ple.gguf or ''> <menu name>]..." >&2
+    echo "          [--data-mib <MiB for saved apps: 0 for none, or 16 to $DATA_MIB_MAX; default $DATA_MIB>]" >&2
     exit 1
 }
 
@@ -48,6 +59,10 @@ while (( $# )); do
                 [[ -f "$2" ]] || { echo "Missing GGUF: $2" >&2; exit 1; }
                 [[ -z "$3" || -f "$3" ]] || { echo "Missing PLE GGUF: $3" >&2; exit 1; }
                 M_GGUF+=("$2"); M_PLE+=("$3"); M_NAME+=("$4"); shift 4 ;;
+        --data-mib)
+                [[ $# -ge 2 && "$2" =~ ^[0-9]+$ ]] && (( 10#$2 == 0 || (10#$2 >= DATA_MIB_MIN && 10#$2 <= DATA_MIB_MAX) )) \
+                    || { echo "--data-mib takes 0 or a whole number of MiB from $DATA_MIB_MIN to $DATA_MIB_MAX" >&2; exit 1; }
+                DATA_MIB=$((10#$2)); shift 2 ;;
         *) usage ;;
     esac
 done
@@ -80,7 +95,8 @@ mmd -i "$ESP_IMG" ::/EFI ::/EFI/BOOT
 mcopy -i "$ESP_IMG" "$EFI_BIN" ::/EFI/BOOT/BOOTX64.EFI
 mcopy -i "$ESP_IMG" "$GSP_BIN" ::/GSP.DAT
 
-SUPER_OFF=$((104 * 1024 * 1024))
+DATA_OFF=$((104 * 1024 * 1024))
+SUPER_OFF=$((DATA_OFF + DATA_MIB * 1024 * 1024))
 # Lay the models out back to back, every file on a 4 KiB boundary.
 MANIFEST="$TMPDIR_USB/manifest"                # one line per model: gguf_size gguf_off ple_size ple_off name
 DATA_END=$((SUPER_OFF + 4096))
@@ -110,8 +126,31 @@ truncate -s "$TOTAL_BYTES" "$OUT_IMG"
 # 1. Write FAT32 ESP at 1 MiB (LBA 2048)
 dd if="$ESP_IMG" of="$OUT_IMG" bs=1M seek=1 conv=notrunc status=none
 
-# 2. Write 4 KiB ASMLGGUF superblock at 104 MiB (LBA 212992)
-python3 - "$OUT_IMG" "$SUPER_OFF" "$MANIFEST" "$TOTAL_BYTES" <<'PY'
+# 2. An empty FAT volume for the data partition: FAT32 from 64 MiB, FAT16 under that, where
+#    FAT32 has too few clusters to be valid (the OS reads both). Only what mkfs.fat writes
+#    is stored; the rest of the image stays a hole.
+if (( DATA_MIB )); then
+    # Pick sectors-per-cluster explicitly from DATA_MIB: mkfs.fat --offset otherwise
+    # chooses cluster size from the whole disk image size, which drops 64..256 MiB FAT32
+    # volumes below the 65,525-cluster FAT32 minimum when a large model sits after it.
+    if (( DATA_MIB < 64 )); then
+        fat_bits=16; fat_spc=4
+    elif (( DATA_MIB < 256 )); then
+        fat_bits=32; fat_spc=1
+    elif (( DATA_MIB < 512 )); then
+        fat_bits=32; fat_spc=4
+    elif (( DATA_MIB < 16384 )); then
+        fat_bits=32; fat_spc=8
+    else
+        fat_bits=32; fat_spc=16
+    fi
+    # (it warns that the file is longer than the volume, which is the point)
+    mkfs_out=$(mkfs.fat -F "$fat_bits" -s "$fat_spc" -n LLMASM_DATA --offset $((DATA_OFF / 512)) "$OUT_IMG" $((DATA_MIB * 1024)) 2>&1) \
+        || { echo "$mkfs_out" >&2; echo "mkfs.fat could not make the $DATA_MIB MiB data partition" >&2; exit 1; }
+fi
+
+# 3. Write the partition table, and the 4 KiB ASMLGGUF superblock at the start of the model partition
+python3 - "$OUT_IMG" "$SUPER_OFF" "$MANIFEST" "$TOTAL_BYTES" "$DATA_OFF" "$DATA_MIB" <<'PY'
 import struct, sys, uuid, zlib
 
 out_img = sys.argv[1]
@@ -121,13 +160,14 @@ for line in open(sys.argv[3], encoding="utf-8"):
     g_sz, g_off, p_sz, p_off, name = line.rstrip("\n").split(" ", 4)
     models.append((int(g_sz), int(g_off), int(p_sz), int(p_off), name))
 total_bytes = int(sys.argv[4])
+data_off, data_mib = int(sys.argv[5]), int(sys.argv[6])
 
 LBA = 512
 total_lbas = total_bytes // LBA
 last_usable = total_lbas - 34
 esp_start = 2048                               # 1 MiB
 esp_end = esp_start + (100 * 1024 * 1024 // LBA) - 1
-p2_start = super_off // LBA                    # 104 MiB (212992)
+p2_start = super_off // LBA
 p2_end = last_usable
 
 def guid_le(s):
@@ -148,7 +188,11 @@ def put_part(idx, type_guid, start, end, name):
                      guid_le(type_guid), part_guid, start, end, 0, name_u16)
 
 put_part(0, "C12A7328-F81F-11D2-BA4B-00A0C93EC93B", esp_start, esp_end, "LLM_ASM_ESP")
-put_part(1, "0FC63DAF-8483-4772-8E79-3D69D8477DE4", p2_start, p2_end, "LLM_ASM_GGUF")
+n = 1
+if data_mib:                                   # "basic data": other systems mount it, to read and edit the apps
+    put_part(n, "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7", data_off // LBA, p2_start - 1, "LLM_ASM_DATA")
+    n += 1
+put_part(n, "0FC63DAF-8483-4772-8E79-3D69D8477DE4", p2_start, p2_end, "LLM_ASM_GGUF")
 entries_crc = zlib.crc32(entries) & 0xFFFFFFFF
 disk_guid = uuid.uuid4().bytes_le
 
@@ -185,7 +229,7 @@ with open(out_img, "r+b") as f:
     f.write(bak_hdr)
 PY
 
-# 3. Stream each GGUF (and optional PLE GGUF) into place
+# 4. Stream each GGUF (and optional PLE GGUF) into place
 for i in "${!M_GGUF[@]}"; do
     dd if="${M_GGUF[i]}" of="$OUT_IMG" bs=4096 seek=$((M_GOFF[i] / 4096)) conv=notrunc status=none
     if [[ -n "${M_PLE[i]}" ]]; then
@@ -193,5 +237,6 @@ for i in "${!M_GGUF[@]}"; do
     fi
 done
 
-echo "Built UEFI GPT USB image $OUT_IMG ($((TOTAL_BYTES / 1024 / 1024)) MiB): ESP(1..101 MiB) + ${#M_GGUF[@]} model(s):"
+if (( DATA_MIB )); then DATA_NOTE="data partition ($DATA_MIB MiB)"; else DATA_NOTE="no data partition"; fi
+echo "Built UEFI GPT USB image $OUT_IMG ($((TOTAL_BYTES / 1024 / 1024)) MiB): ESP(1..101 MiB) + $DATA_NOTE + ${#M_GGUF[@]} model(s) from $((SUPER_OFF / 1024 / 1024)) MiB:"
 awk '{n=$5; for(i=6;i<=NF;i++) n=n" "$i; printf "  %d. %s: GGUF=%d MiB @ %s, PLE=%d MiB @ %s\n", NR, n, $1/1048576, $2, $3/1048576, $4}' "$MANIFEST"

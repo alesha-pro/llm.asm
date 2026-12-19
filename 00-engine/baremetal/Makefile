@@ -21,7 +21,7 @@ USB_OUT ?= build/llm-asm-$(TARGET)-usb.img
 NVIDIA ?= build/open-gpu-kernel-modules-610.43.02
 NVPROBE := build/nvprobe
 
-.PHONY: all qwen35-efi iso usb-img media boot verify test-net clean fuzz fuzz-replay nvprobe nvprobe-audit bmnet bmnet-test netprobe netprobe-test bmload test-bmload bmload-test bmb-media bmb-blobs-test bmb bmb-audit bmb-audit-all bmb-sim-m1 bmb-sim-m2 ehsim ehsim-test m3blob m3sim m3hw m3hw-audit m5blob m5sim m5sim-test m5hw m5hw-audit
+.PHONY: all qwen35-efi iso usb-img pack-usb-test data-part-test media boot verify test-net clean fuzz fuzz-replay nvprobe nvprobe-audit bmnet bmnet-test netprobe netprobe-test bmload test-bmload bmload-test bmb-media bmb-blobs-test bmb bmb-audit bmb-audit-all bmb-sim-m1 bmb-sim-m2 ehsim ehsim-test m3blob m3sim m3hw m3hw-audit m5blob m5sim m5sim-test m5hw m5hw-audit
 
 NET_DEPS := $(wildcard hal/*.inc drivers/net_*/*.inc drivers/usb_xhci/*.inc net/*.inc)
 
@@ -101,8 +101,12 @@ iso: build/BOOTX64_QWEN35.EFI
 	bash qwen35/pack_iso.sh "$(GGUF)" "$(ISO_OUT)" build/BOOTX64_QWEN35.EFI build/GSP.DAT "$(PLE_GGUF)"
 
 usb-img: build/BOOTX64_QWEN35.EFI
-	@if [ -z "$(GGUF)" ]; then echo "Usage: make usb-img GGUF=/path/to/model.gguf [PLE_GGUF=/path/to/ple.gguf] [TARGET=nvidia-ga10x] [USB_OUT=out-usb.img]"; exit 1; fi
-	bash qwen35/pack_usb.sh "$(GGUF)" "$(USB_OUT)" build/BOOTX64_QWEN35.EFI build/GSP.DAT "$(PLE_GGUF)"
+	@if [ -z "$(GGUF)" ]; then echo "Usage: make usb-img GGUF=/path/to/model.gguf [PLE_GGUF=/path/to/ple.gguf] [TARGET=nvidia-ga10x] [USB_OUT=out-usb.img] [DATA_MIB=256]"; exit 1; fi
+	bash qwen35/pack_usb.sh "$(GGUF)" "$(USB_OUT)" build/BOOTX64_QWEN35.EFI build/GSP.DAT "$(PLE_GGUF)" $(if $(DATA_MIB),--data-mib $(DATA_MIB))
+
+# The layout of the USB image (partition table, data partition, model area), from stand-in files.
+pack-usb-test: tests/test_pack_usb.py qwen35/pack_usb.sh
+	python3 tests/test_pack_usb.py
 
 # TARGET_DEFINES selects the target's GSP signature section in radix3.asm; the chip stamp
 # rebuilds these objects when TARGET switches between GA102 and AD102.
@@ -412,6 +416,12 @@ build/test_arp: tests/native_arp.asm $(NET_DEPS) | build
 build/test_tcp: tests/native_tcp.asm $(NET_DEPS) | build
 	nasm -Werror -f elf64 $< -o build/native_tcp.o
 	ld -z noexecstack -o $@ build/native_tcp.o
+
+# The data partition in QEMU: images packed here with several --data-mib sizes must boot
+# (the loader finds the models behind the data partition).
+data-part-test: build/BOOTX64_QWEN35.EFI tests/data_part_qemu_test.py qwen35/pack_usb.sh
+	@if [ -z "$(GGUF)" ]; then echo "Usage: make data-part-test GGUF=/path/to/model.gguf"; exit 1; fi
+	python3 tests/data_part_qemu_test.py "$(GGUF)" build/BOOTX64_QWEN35.EFI build/GSP.DAT build/qemu_data
 
 test-net: build/test_rtl8168h build/test_arp build/test_tcp
 	build/test_rtl8168h
