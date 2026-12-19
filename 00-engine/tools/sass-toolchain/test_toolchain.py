@@ -17,7 +17,7 @@ from isa import FORMS, SPECIAL
 import kepler
 import maxwell
 import maxwell_hazards
-from sass import differential
+from sass import differential, verify
 
 
 def findings(source, arch="SM86"):
@@ -748,6 +748,61 @@ class MaxwellTests(unittest.TestCase):
         self.assertEqual(set(), codes(setp + "0x007ed", "@P0 EXIT | sched=0x007ff"))
         self.assertEqual({"scoreboard-RAW"},
                          codes("I2F.F32.S32 R2, R2 | sched=0x007f6", "FMUL R4, R2, R3 | sched=0x007f6"))
+
+    def audit_codes(self, *lines, **options):
+        ops = list(maxwell.instructions(maxwell.assemble("\n".join(lines))))
+        return {f.code for f in maxwell_hazards.audit(ops, **options)}
+
+    def test_hazard_audit_skipped_instructions(self):
+        # A guarded instruction may be skipped, and then settles nothing.
+        exit_, use = "EXIT | sched=0x007ff", "MOV R8, R4 | sched=0x007f6"
+        load = "LDS.U.32 R4, [R6] | sched=0x007f2"
+        for guard, expected in (("", set()), ("@P0 ", {"scoreboard-RAW"}), ("@!PT ", {"scoreboard-RAW"})):
+            with self.subTest(guard=guard):
+                self.assertEqual(expected, self.audit_codes(
+                    load, guard + "BAR.SYNC 0x0 | sched=0x007f6", use, exit_))
+                # The second load's SB0 covers the first one only if it runs.
+                self.assertEqual(expected, self.audit_codes(
+                    load, guard + "LDS.U.32 R5, [R7] | sched=0x00712",
+                    "MOV R8, R4 | sched=0x00ff6", exit_))
+        # The wait mask in the schedule applies even to a skipped instruction.
+        self.assertEqual(set(), self.audit_codes(
+            "LDS.U.32 R4, [R6] | sched=0x00712", "@!PT BAR.SYNC 0x0 | sched=0x00ff6", use, exit_))
+
+    def test_hazard_audit_sync(self):
+        # SYNC goes to the join point saved on the path, wherever it is laid out.
+        for use, expected in (("0x007f6", {"scoreboard-RAW"}), ("0x00ff6", set())):
+            self.assertEqual(expected, self.audit_codes(
+                "SSY joined | sched=0x007f6", "BRA body | sched=0x007ff",
+                "joined:", "LDG.E R4, [R6] | sched=0x00712", f"MOV R8, R4 | sched={use}",
+                "EXIT | sched=0x007ff", "body:", "SYNC | sched=0x007ff"))
+        # The join point itself lies before its SSY.
+        self.assertEqual({"scoreboard-RAW"}, self.audit_codes(
+            "BRA start | sched=0x007ff",
+            "joined:", "LDG.E R4, [R6] | sched=0x00712", "MOV R8, R4 | sched=0x007f6",
+            "EXIT | sched=0x007ff", "start:", "SSY joined | sched=0x007f6", "SYNC | sched=0x007ff"))
+        # Nested regions: the inner SYNC must not go to the outer join point.
+        self.assertEqual({"scoreboard-RAW"}, self.audit_codes(
+            "SSY outer | sched=0x007f6", "SSY inner | sched=0x007f6", "SYNC | sched=0x007ff",
+            "inner:", "LDG.E R4, [R6] | sched=0x00712", "SYNC | sched=0x007ff",
+            "outer:", "MOV R8, R4 | sched=0x007f6", "EXIT | sched=0x007ff"))
+        self.assertEqual({"branch-target"}, self.audit_codes(
+            "SSY 0x1000 | sched=0x007f6", "EXIT | sched=0x007ff"))
+        self.assertEqual({"sync-target"}, self.audit_codes("SYNC | sched=0x007ff"))
+        # A loop that pushes without ever syncing still terminates.
+        self.assertEqual(set(), self.audit_codes(
+            "again:", "SSY done | sched=0x007f6", "BRA again | sched=0x007ff",
+            "done:", "EXIT | sched=0x007ff"))
+
+    def test_raw_image_entries(self):
+        # A raw image may hold several kernels: the second one is audited too.
+        code = maxwell.assemble("\n".join((
+            "EXIT | sched=0x007ff", "NOP | sched=0x007e0", "NOP | sched=0x007e0",
+            "LDG.E R4, [R6] | sched=0x00712", "MOV R8, R4 | sched=0x007f6", "EXIT | sched=0x007ff")))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "two.bin"
+            path.write_bytes(code)
+            self.assertEqual({"scoreboard-RAW": 1}, verify(read_image(path), "SM50")["counts"])
 
     def test_no_overlapping_forms(self):
         for i, a in enumerate(maxwell.FORMS):

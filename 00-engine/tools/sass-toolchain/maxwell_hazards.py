@@ -67,8 +67,52 @@ def effects(ins):
     return pipe, reads, writes
 
 
-def audit(insns):
-    """Findings for one kernel; `insns` are consecutive decoded instructions."""
+def guard_of(ins):
+    """7 always executes; any other guard may skip the instruction."""
+    return GUARD.extract(ins.word) if ins.form.guarded else 7
+
+
+def target_pc(ins):
+    delta, bits = FIELDS["T"].extract(ins.word), FIELDS["T"].bits
+    return ins.pc + 8 + delta - (delta >> (bits - 1) << bits)
+
+
+def sync_targets(insns, targets, entries):
+    """Where each reachable SYNC goes: SSY pushes a join point, SYNC pops it.
+
+    Returns {index of SYNC: join points}, None among them for an empty stack.
+    """
+    joins = {}
+    work = [(n, ()) for n in entries]
+    seen = set(work)
+    while work:
+        n, stack = work.pop()
+        name = insns[n].form.name
+        follow = []
+        if name == "SYNC":
+            top = stack[-1] if stack else None
+            joins.setdefault(n, set()).add(top)
+            if top is not None:
+                follow.append((top, stack[:-1]))
+        elif name == "BRA" and targets[n] is not None:
+            follow.append((targets[n], stack))
+        if (name not in ("BRA", "EXIT", "SYNC") or guard_of(insns[n]) != 7) and n + 1 < len(insns):
+            if name == "SSY" and targets[n] is not None:
+                # One entry per join point, so a loop that never syncs stays finite.
+                stack = tuple(t for t in stack if t != targets[n]) + (targets[n],)
+            follow.append((n + 1, stack))
+        for state in follow:
+            if state not in seen:
+                seen.add(state)
+                work.append(state)
+    return joins
+
+
+def audit(insns, all_entries=False):
+    """Findings for one kernel; `insns` are consecutive decoded instructions.
+
+    For raw concatenated images `all_entries` seeds every instruction.
+    """
     base = insns[0].pc - 8
     index = {}
     for i, ins in enumerate(insns):
@@ -80,32 +124,27 @@ def audit(insns):
     def report(ins, code, detail, level="error"):
         found.add(Finding(ins.pc, level, code, detail))
 
-    def join(n):
-        """SYNC goes to the target of the innermost SSY region around it."""
-        for m in range(n, -1, -1):
-            if insns[m].form.name == "SSY":
-                target = index[FIELDS["T"].extract(insns[m].word) + insns[m].pc + 8]
-                if target > n:
-                    return [target]
-        return []
+    entries = range(len(insns)) if all_entries else (0,)
+    targets = [None] * len(insns)
+    for n, ins in enumerate(insns):
+        if ins.form.name in ("BRA", "SSY"):
+            targets[n] = index.get(target_pc(ins))
+            if targets[n] is None:
+                report(ins, "branch-target", f"outside kernel: {target_pc(ins):#x}")
+    joins = sync_targets(insns, targets, entries)
 
     edges = []
     for n, ins in enumerate(insns):
-        guard = GUARD.extract(ins.word) if ins.form.guarded else 7
+        guard = guard_of(ins)
         name = ins.form.name
         out = []
-        if name == "BRA":
-            delta = FIELDS["T"].extract(ins.word)
-            bits = FIELDS["T"].bits
-            if delta >> (bits - 1):
-                delta -= 1 << bits
-            target = index.get(ins.pc + 8 + delta)
-            if target is None:
-                report(ins, "branch-target", f"outside kernel: {ins.pc + 8 + delta:#x}")
-            else:
-                out.append(target)
+        if name == "BRA" and targets[n] is not None:
+            out.append(targets[n])
         elif name == "SYNC":
-            out += join(n)
+            out += sorted(t for t in joins.get(n, ()) if t is not None)
+            # A raw image is also entered in the middle of its SSY regions.
+            if None in joins.get(n, ()) and not all_entries:
+                report(ins, "sync-target", "reached with no SSY active")
         if (name not in ("BRA", "EXIT", "SYNC") or guard != 7) and n + 1 < len(insns):
             out.append(n + 1)
         edges.append(out)
@@ -126,17 +165,21 @@ def audit(insns):
     # each (unit, "R" or "W", registers, barriers that prove it done), and, for
     # each remaining issue cycle, the fixed-latency results still pending.
     incoming = [None] * len(insns)
-    incoming[0] = (frozenset(), (0,) * HORIZON)
-    queue = deque([0])
+    for n in entries:
+        incoming[n] = (frozenset(), (0,) * HORIZON)
+    queue = deque(entries)
     while queue:
         n = queue.popleft()
         ins = insns[n]
         pipe, reads, writes = fx[n]
+        # The schedule's waits always apply. What the instruction itself settles
+        # counts only if it cannot be skipped.
+        always = guard_of(ins) == 7
         wait = ins.sched >> 11 & 63
-        if ins.form.name == "DEPBAR.LE":
+        if ins.form.name == "DEPBAR.LE" and always:
             wait |= 32  # SB5 down to all but the youngest; treat as a full wait
         flight = {a for a in incoming[n][0] if not a[3] & wait}
-        if ins.form.name == "BAR.SYNC":  # passes once shared memory is settled
+        if ins.form.name == "BAR.SYNC" and always:  # passes once shared memory is settled
             flight = {a for a in flight if a[0] != "shared"}
         fixed = list(incoming[n][1])
 
@@ -155,14 +198,15 @@ def audit(insns):
                 what = reg_list(bits & reads & ~CC) or "CC"
                 report(ins, "fixed-latency", f"{what} ready {left} cycle(s) later")
 
-        if GUARD.extract(ins.word) == 7:  # this result replaces older ones
+        if always:  # this result replaces older ones
             fixed = [bits & ~writes for bits in fixed]
         if pipe:
             wr, rd = ins.sched >> 5 & 7, ins.sched >> 8 & 7
             done = 1 << wr if wr < 6 else 0
             read = done | (1 << rd if rd < 6 else 0)
-            flight = {(u, k, r, b | (read if k == "R" else done)) if u == pipe else (u, k, r, b)
-                      for u, k, r, b in flight}
+            if always:
+                flight = {(u, k, r, b | (read if k == "R" else done)) if u == pipe else (u, k, r, b)
+                          for u, k, r, b in flight}
             sources = reads & ((1 << 256) - 1)
             if sources:
                 flight.add((pipe, "R", sources, read))
