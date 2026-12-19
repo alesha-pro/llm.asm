@@ -119,13 +119,20 @@ engine_child:
     close_fd from_engine+4
     close_fd listener
     close_fd epfd
+%ifndef Q4_HTTP
     cmp dword [is_mock], 0
     jne mock_worker
+%endif
     mov rdi, [engine_path]
     mov [child_argv], rdi
+%ifdef Q4_HTTP
+    mov qword [child_argv+8], q4_option
+    mov qword [child_argv+16], q4_no_think
+%else
     mov qword [child_argv+8], opt_model
     mov rax, [model]
     mov [child_argv+16], rax
+%endif
     xor ecx, ecx
     mov r8, [engine_extra_count]
 .extra_lp:
@@ -194,6 +201,7 @@ stop_child:
 .ret:
     ret
 
+%ifndef Q4_HTTP
 begin_inference:
     mov eax, 201                       ; Unix time in the OpenAI envelope
     xor edi, edi
@@ -239,6 +247,9 @@ engine_command:
     mov rax, [current_id]
     mov [ipc_tx+8], rax
     add edx, ABI_HEADER
+%else
+engine_send:
+%endif
     mov [tx_size], rdx
     mov qword [tx_offset], 0
 engine_write:
@@ -301,6 +312,11 @@ engine_read:
     jmp engine_read
 .reply:
     mov qword [rx_count], 0
+%ifdef Q4_HTTP
+    jmp q4_reply
+.ret:
+    ret
+%else
     mov rax, [current_id]
     cmp rax, [ipc_rx+8]
     jne fatal
@@ -381,3 +397,4 @@ engine_read:
 .bad_gateway:
     mov eax, 502
     jmp http_error
+%endif

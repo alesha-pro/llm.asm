@@ -78,3 +78,72 @@ make test
 The suite starts ephemeral loopback servers, checks ELF program headers and undefined symbols, exercises curl and Python clients, and verifies all listeners and child PIDs disappear at teardown. It checks templates, stop sequences across token boundaries, UTF-8 splits, chunked input, keep-alive, pipelining, malformed inputs, cache accounting, 25 sequential completions, 96 mixed concurrent completions with 16 clients, and recovery after a TCP reset. The overload test holds 48 keep-alive connections, checks large and stalled POSTs for 503 and a retry delay, and verifies completion recovery when one slot opens. A gated external adapter withholds its second token until the first has reached the client and a separate health request completes. Other cases cover a 60 KB pipe command, short pipe writes, multi-megabyte output, a stalled reader and backend errors before and after SSE headers.
 
 On 2026-12-01 the CPU-only rig run passed. The server held seven file descriptors before and after stress. Across five 256-byte mock streams, median time to HTTP headers was 0.267 ms, median time to first content was 0.288 ms, and median delivery rate after first content was 52,277 byte tokens/s. The ELF had an RW GNU stack and no interpreter, dynamic segment or undefined symbols.
+
+## Qwen4 two-slot completions
+
+The separate `q4-server` target binds only to 127.0.0.1. One resident
+Qwen4 child shares weights across two independent histories. The HTTP
+loop admits, steps and cancels requests between mixed scheduler rounds.
+Each slot reserves about 56 MiB in `.bss` for raw and JSON-escaped
+output (about 112 MiB total). These are virtual reservations, not a
+measure of resident memory.
+The server requires a slot-capable child (see the pipe format below).
+The stock single-request engine cannot serve this protocol. With the
+companion Qwen4 slot changes applied, from the root on Linux x86-64
+with GPU ordinal `GPU` and
+GGUF paths `MODEL` and `PLE`:
+
+```sh
+K=00-engine/kernels/sm86/qwen35-moe
+H=00-engine/runtime/http-server
+make -C "$K" SASS_DEFINES="-DQ4_MIXED -DQ4_HTTP" all
+make -C "$H" q4
+"$H/build/q4-server" --model qwen4 --port 8080 --engine "$K/build/qwen35" \
+  --engine-arg -m --engine-arg "$MODEL" \
+  --engine-arg --ple-gguf --engine-arg "$PLE" \
+  --engine-arg --gpu --engine-arg "$GPU"
+```
+
+```sh
+curl http://127.0.0.1:8080/v1/completions -H 'Content-Type: application/json' \
+  -d '{"model":"qwen4","prompt":"Count from 1 to 100.","max_tokens":16,"temperature":0}'
+```
+
+The prompt is one nonempty user turn without NUL bytes. The engine applies
+its no-thinking template. Generation is greedy, with `max_tokens` 1–2048
+(default 64), optional `temperature: 0` and optional `stream: false`.
+Chat, streaming, stop strings, other fields, duplicate keys and requests
+exceeding the engine context return HTTP 400. A mismatched model returns
+404. A TCP reset cancels active work after the current command drains.
+A write-half close still permits delivery. Wait for `q4_ready 1` in
+`/metrics` before benchmarking.
+
+Run the smoke client **instead of** starting the server manually:
+
+```sh
+python3 "$H/q4_smoke.py" --server "$H/build/q4-server" --engine "$K/build/qwen35" \
+  --model "$MODEL" --ple-gguf "$PLE" --gpu "$GPU"
+make -C "$H" test-q4  # test peer, no GPU or model
+```
+
+The client launches and stops the server, checks an invalid request,
+sends concurrent 16- and 24-token requests, resets a live request and
+checks deterministic reuse. It prints JSON lines with command, replies,
+SHA-256 of text, elapsed times and combined output tokens/s. Add
+`--dry-run` to print only the command. `paired_steps` is the increase in
+`q4_paired_steps_total`: rounds where both slots returned a token before
+the same ACK. This measures scheduler overlap, not simultaneous GPU
+kernel execution. Non-streaming responses have no client-visible TTFT.
+
+### Slot pipe format
+
+The server injects `--slot-http --no-think` and forwards `--engine-arg`
+values. The separate `--slot-stream` protocol still returns token IDs.
+Slot HTTP uses little-endian (operation, slot, byte count) u32 triples.
+BEGIN (1) adds a u32 generation limit followed by the counted prompt.
+STEP (2) advances all live slots; CANCEL (3) releases one. Both have
+zero byte count. Replies reuse the 16-byte header from engine ABI v1:
+TOKEN has the slot index as ID and one decoded piece as payload.
+An ACK at startup and after each command carries the live bitmask as ID.
+Only BEGIN ACK has a payload: u32 prompt tokens, zero for context overflow.
+The parent waits for ACK before issuing another command.
