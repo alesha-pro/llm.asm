@@ -1123,7 +1123,7 @@ q35_dump:
     test r12,r12
     jz q35_bad_prompt
     cmp r12,[rel ctx_max]
-    ja q35_main.full
+    ja context_full                     ; (stderr, exit 1: no logits)
     mov rdi,[rel ids]
     mov rsi,r12
     call [rel ops+LO_PREFILL]
