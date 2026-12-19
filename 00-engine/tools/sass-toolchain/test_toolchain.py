@@ -1,6 +1,6 @@
 """CPU tests. Set NVDISASM to a CUDA 12+ executable for independent decode.
 For the Kepler forms, set NVDISASM_SM37 and PTXAS_SM37 to CUDA 11.4's nvdisasm
-and ptxas."""
+and ptxas, and for the Maxwell forms NVDISASM_SM50 and PTXAS_SM50."""
 import os
 from pathlib import Path
 import random
@@ -15,6 +15,8 @@ from hazards import audit
 from images import Image, read_image
 from isa import FORMS, SPECIAL
 import kepler
+import maxwell
+import maxwell_hazards
 from sass import differential
 
 
@@ -636,10 +638,55 @@ class AuditTests(unittest.TestCase):
                                  [("scoreboard-RAW", "B0: P0,P1,P2,P3,P4,P5,P6")])
 
 
+def maxwell_samples(seed, per_form):
+    """Random encodings of every SM50 form. NaNs are left out: nvdisasm drops their payload."""
+    rng = random.Random(seed)
+    words = []
+    for f in maxwell.FORMS:
+        for _ in range(per_form):
+            pc = maxwell.slot_pc(len(words))
+            w = f.base
+            if f.guarded:
+                w |= maxwell.GUARD.insert(rng.randrange(16))
+            for key in f.keys:
+                field = maxwell.FIELDS[key]
+                if field.kind == "special":
+                    v = rng.choice(list(SPECIAL))
+                elif field.kind == "target":
+                    v = rng.randrange(-(1 << 18), 1 << 18) * 8
+                    if (pc + 8 + v) % 32 == 8:
+                        v -= 8
+                    v %= 1 << 24
+                else:
+                    v = rng.choice([0, (1 << field.bits) - 1, rng.randrange(1 << field.bits)])
+                    exponent = {"fimm": 11, "f32": 23}.get(field.kind)
+                    if exponent and v >> exponent & 255 == 255:
+                        v &= ~(1 << exponent)
+                w |= field.insert(v)
+            words.append(w)
+    return words
+
+
+def maxwell_image(words, sched=0x7e0):
+    words = words + [maxwell.NOP] * (-len(words) % maxwell.BUNDLE)
+    control = maxwell.bundle_control([sched] * maxwell.BUNDLE)
+    return code_bytes(w for i in range(0, len(words), maxwell.BUNDLE)
+                      for w in [control] + words[i:i+maxwell.BUNDLE])
+
+
+# Forms that only hand-written kernels use: ptxas picks other instructions.
+NOT_FROM_PTXAS = {
+    "IADD {D}, {A}, {I}", "LOP.AND {D}, {A}, {I}", "LOP.OR {D}, {A}, {I}", "LOP.XOR {D}, {A}, {I}",
+    "XMAD {D}, {A}.H1, {B}, {C}", "XMAD.MRG {D}, {A}, {B}, {C}", "XMAD.PSL {D}, {A}, {I16}, {C}",
+    "XMAD.CBCC {D}, {A}, {B}, {C}",
+    "ISETP.LT.AND {P}, {Q}, {A}, {B}, {R}", "ISETP.LT.AND {P}, {Q}, {A}, {I}, {R}",
+    "ISETP.EQ.AND {P}, {Q}, {A}, {B}, {R}", "ISETP.EQ.AND {P}, {Q}, {A}, {I}, {R}",
+}
+
+
 class MaxwellTests(unittest.TestCase):
     def test_compare_codes(self):
         """ISETP keeps the condition in bits 49..51 and signedness in bit 48."""
-        import maxwell
         codes = {"LT": 1, "EQ": 2, "LE": 3, "GT": 4, "NE": 5, "GE": 6}
         forms = [f for f in maxwell.FORMS if f.name.startswith("ISETP.")]
         self.assertTrue(forms)
@@ -647,12 +694,72 @@ class MaxwellTests(unittest.TestCase):
             self.assertEqual(codes[f.name.split(".")[1]], f.base >> 49 & 7, f.name)
             self.assertEqual(".U32" not in f.name, bool(f.base >> 48 & 1), f.name)
 
-    def test_hazard_audit(self):
-        import maxwell
-        from maxwell_hazards import audit
+    def test_nvidia_text(self):
+        # Words and their text as CUDA 11.4 nvdisasm prints them.
+        for word, text in (
+                (0x5cc00a0001070c08, "IADD3 R8, R12, R16, R20"),
+                (0x5cc20a0001070c08, "IADD3 R8, R12, R16, -R20"),
+                (0x5cc00a2001070c08, "IADD3.RS R8, R12, R16, R20"),
+                (0xef4e100001070c08, "LDS.U.128 R8, [R12+0x10]"),
+                (0x4c10800002070c08, "IADD R8.CC, R12, c[0x0][0x80]"),
+                (0x5b300a1801070c08, "XMAD.PSL.CBCC R8, R12.H1, R16.H1, R20"),
+                (0x5b000a2801070c08, "XMAD.MRG R8, R12, R16.H1, R20"),
+                (0x5cb0018000771a09, "F2I.S32.F32.TRUNC R9, R7"),
+                (0xeed420000007ff05, "LDG.E R5, [RZ]"),
+                (0xeed420000087ff05, "LDG.E R5, [0x8]"),
+                (0x4bd7000000870505, "LEA R5, R5, c[0x0][0x20]"),
+                (0xf0a81b8000070000, "BAR.SYNC 0x0"),
+                (0x1c0ffffffff71212, "IADD32I R18, R18, -0x1"),
+                (0x1e03dcccccd70c08, "FMUL32I R8, R12, 0.10000000149011611938"),
+                (0xe290000001800000, "SSY 0x20")):
+            with self.subTest(text=text):
+                self.assertEqual(maxwell.decode(word).text().partition(" | ")[0], text)
+                self.assertEqual(maxwell.encode(text, 0, {}), word)
+        with self.assertRaises(ValueError):
+            maxwell.encode("@P0 SSY 0x20", 0, {})
 
+    def test_every_form_roundtrip(self):
+        code = maxwell_image(maxwell_samples(0, per_form=16))
+        ops = list(maxwell.instructions(code))
+        self.assertEqual(maxwell.assemble("\n".join(op.text() for op in ops)), code)
+        for bits in (0x7fc00000, 0xffc00000, 0x7f800001, 0xffedb000, 0x7f800000, 0xff800000, 0x80000000):
+            self.assertEqual(maxwell.float_bits(maxwell.float_text(bits)), bits)
+
+    @unittest.skipUnless(os.environ.get("NVDISASM_SM50"), "set NVDISASM_SM50 to CUDA 11.4 nvdisasm")
+    def test_nvidia_sm50(self):
+        # NVIDIA must decode every sample of every form and print our text for it.
+        for seed in (1, 2, 3):
+            maxwell.differential(maxwell_image(maxwell_samples(seed, per_form=16)),
+                                 f"forms-{seed}.bin", os.environ["NVDISASM_SM50"])
+
+    @unittest.skipUnless(os.environ.get("PTXAS_SM50"), "set PTXAS_SM50 to CUDA 11.4 ptxas")
+    def test_ptxas_sm50_reference(self):
+        # The source of the SM50 inference kernels and the other forms: every kernel must
+        # decode, assemble back to its own bytes and pass the scheduling audit. With
+        # NVDISASM_SM50 set, NVIDIA must agree on each instruction.
+        here = Path(__file__).resolve().parent
+        nv = os.environ.get("NVDISASM_SM50")
+        seen = set()
+        for ptx in (here.parents[1] / "kernels/sm37/kernels_sm37.ptx", here / "sm50_reference.ptx"):
+            with tempfile.TemporaryDirectory() as tmp:
+                cubin = Path(tmp) / "reference.cubin"
+                subprocess.run([os.environ["PTXAS_SM50"], "-arch=sm_50", ptx, "-o", cubin],
+                               check=True, capture_output=True)
+                kernels = cubin_text_sections(cubin.read_bytes())
+            self.assertTrue(kernels)
+            for name, code in sorted(kernels.items()):
+                with self.subTest(kernel=name):
+                    ops = list(maxwell.instructions(code))
+                    seen |= {f"{op.form.name} {op.form.template}" for op in ops}
+                    self.assertEqual(maxwell.assemble("\n".join(op.text() for op in ops)), code)
+                    self.assertEqual(maxwell_hazards.audit(ops), [])
+                    if nv:
+                        maxwell.differential(code, f"{name}.bin", nv)
+        self.assertEqual({f"{f.name} {f.template}" for f in maxwell.FORMS} - seen, NOT_FROM_PTXAS)
+
+    def test_hazard_audit(self):
         def codes(*lines):
-            return {f.code for f in audit(list(maxwell.instructions(maxwell.assemble("\n".join(lines)))))}
+            return {f.code for f in maxwell_hazards.audit(list(maxwell.instructions(maxwell.assemble("\n".join(lines)))))}
         load = "LDG.E R4, [R6+0x0] | sched=0x00712"          # wr=0
         self.assertEqual(set(), codes(load, "MOV R6, R4 | sched=0x00ff6", "EXIT | sched=0x007ff"))
         # 0x017f6 waits on SB1, not SB0.
@@ -670,7 +777,6 @@ class MaxwellTests(unittest.TestCase):
                          codes("I2F.F32.S32 R2, R2 | sched=0x007f6", "FMUL R4, R2, R3 | sched=0x007f6"))
 
     def test_no_overlapping_forms(self):
-        import maxwell
         for i, a in enumerate(maxwell.FORMS):
             for b in maxwell.FORMS[i+1:]:
                 both = a.mask & b.mask
@@ -679,7 +785,6 @@ class MaxwellTests(unittest.TestCase):
                     f"SM50 forms overlap: {a.name} ({a.template}) vs {b.name} ({b.template})")
 
     def test_round_trip_and_bundles(self):
-        import maxwell
         src = """
 start:
     MOV R1, c[0x0][0x20] | sched=0x0007f6

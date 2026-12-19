@@ -61,22 +61,22 @@ def verify_kepler(image, oracle=None):
 
 
 def verify_maxwell(image, oracle=None):
-    """Round trip check and scheduling audit for Maxwell SM50 (32-byte bundles)."""
-    if oracle:
-        raise ValueError("--nvdisasm is not supported for SM50")
+    """Round trip, nvdisasm check and scheduling audit for Maxwell SM50 (32-byte bundles)."""
     for start, name in image.entries:
         if start % 32:
             raise ValueError(f"{image.path}: SM50 kernel {name} does not start a 32-byte bundle")
     ops = list(maxwell.instructions(image.data))
     if maxwell.assemble("\n".join(op.text() for op in ops)) != image.data:
         raise ValueError(f"{image.path}: textual round trip lost instruction bits")
+    if oracle:
+        maxwell.differential(image.data, image.path, oracle)
     findings = []
     for i, (start, name) in enumerate(image.entries):
         stop = image.entries[i+1][0] if i+1 < len(image.entries) else len(image.data)
         for f in maxwell_hazards.audit([op for op in ops if start <= op.pc < stop]):
             findings.append(dict(kernel=name, **asdict(f)))
     return dict(path=str(image.path), kernels=len(image.entries), slots=len(ops),
-                roundtrip_bytes=len(image.data), nvdisasm=False,
+                roundtrip_bytes=len(image.data), nvdisasm=bool(oracle),
                 counts=dict(Counter(f["code"] for f in findings)), findings=findings)
 
 

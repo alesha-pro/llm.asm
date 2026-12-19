@@ -93,7 +93,9 @@ python3 -B sm86_macros.py ../../kernels/sm86/dense/build/kernels_sm86.o 0 0x100 
 
 `maxwell.py` encodes and decodes the 64-bit Maxwell instructions and their 32-byte bundles (one control word, three instructions). Every instruction carries its 21-bit schedule: `stall[3:0] | noyield << 4 | wr << 5 | rd << 8 | wait << 11 | reuse << 17`, so a wait on SB0 is `0x000ff6` and `0x0017f6` waits on SB1.
 
-`verify --arch SM50` disassembles each image, reassembles it to the same bytes and runs `maxwell_hazards.py`, a scheduling audit that follows branches: scoreboard RAW/WAR/WAW, fixed-latency results used too early, and barriers set on instructions that never signal them. `--nvdisasm` is not supported for SM50 and stops with an error.
+`verify --arch SM50` disassembles each image, reassembles it to the same bytes and runs `maxwell_hazards.py`, a scheduling audit that follows branches: scoreboard RAW/WAR/WAW, fixed-latency results used too early, and barriers set on instructions that never signal them. `--nvdisasm` (CUDA 11.4, which still knows SM50) also requires NVIDIA's text of every instruction to be the disassembler's own, and to encode to the same word. Two things differ on purpose: the operand-reuse marks stay in the schedule, and a NaN with a payload prints as hex because `nvdisasm` drops the payload.
+
+With `NVDISASM_SM50` and `PTXAS_SM50` set to the CUDA 11.4 tools, the tests check random encodings of every form against `nvdisasm`, then compile `sm50_reference.ptx` and `../../kernels/sm37/kernels_sm37.ptx` with `ptxas -arch=sm_50` and check every instruction of the result the same way.
 
 On a Quadro K2200 a predicate is ready after 12 cycles. Stalls 12 to 15 are long enough with yield (bit 4 clear); without yield, 13 and 14 are too short. A `SETP` right before the instruction that uses its predicate therefore takes `0x0007ed`, not `0x0007fd`, and the audit reports the latter.
 

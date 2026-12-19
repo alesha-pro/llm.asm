@@ -11,8 +11,11 @@ bundle is at bundle+8. Branch targets are byte addresses relative to pc+8;
 branching to the start of a bundle targets the bundle's control word address.
 """
 from dataclasses import dataclass
+from pathlib import Path
 import re
 import struct
+import subprocess
+import tempfile
 
 from isa import FLOAT, NUMBER, PREDICATE, REGISTER, SPECIAL
 
@@ -86,7 +89,7 @@ class Field:
         limit = 1 << self.bits
         if self.kind in ("simm", "cbuf", "target"):
             lower, upper_bound = -(limit // 2), limit // 2
-        elif self.kind in ("u32", "offset"):
+        elif self.kind in ("uimm", "offset"):
             lower, upper_bound = -(limit // 2), limit
         else:
             lower, upper_bound = 0, limit
@@ -106,8 +109,8 @@ class Field:
             if n not in SPECIAL:
                 raise ValueError(f"unsupported S2R special register {n:#x}")
             return SPECIAL[n]
-        if self.kind == "fimm":
-            return hex(n << 12)
+        if self.kind in ("fimm", "f32"):
+            return float_text(n << 12 if self.kind == "fimm" else n)
         if self.kind == "cbuf":
             if n >> (self.bits - 1):
                 n -= 1 << self.bits
@@ -136,6 +139,17 @@ def float_bits(token):
     return struct.unpack("<I", struct.pack("<f", float(token)))[0]
 
 
+def float_text(bits):
+    """FP32 bits as nvdisasm prints them. It drops a NaN's payload; hex keeps it."""
+    if bits & 0x7fffffff >= 0x7f800000:
+        names = {0x7f800000: "+INF", 0xff800000: "-INF", 0x7fc00000: "+QNAN", 0xffc00000: "-QNAN"}
+        return names.get(bits, hex(bits))
+    if bits == 0x80000000:
+        return "-0.0"
+    value, = struct.unpack("<f", struct.pack("<I", bits))
+    return f"{value:.20e}" if abs(value) >= 1e9 else f"{value:.20g}"
+
+
 GUARD = Field(16, 4, "npred")
 FIELDS = {
     "D": Field(0, 8, "reg"),
@@ -148,10 +162,10 @@ FIELDS = {
     "K": Field(20, 14, "cbuf"),
     "Bank": Field(34, 5, "uint"),
     "I": Field(20, 19, "simm", sign=56),
-    "I16": Field(20, 16, "simm"),
+    "I16": Field(20, 16, "uimm"),
     "F": Field(20, 19, "fimm", sign=56),
-    "I32": Field(20, 32, "imm"),
-    "U32": Field(20, 32, "u32"),
+    "I32": Field(20, 32, "offset"),
+    "U32": Field(20, 32, "uimm"),
     "F32": Field(20, 32, "f32"),
     "Off24": Field(20, 24, "offset"),
     "T": Field(20, 24, "target"),
@@ -179,23 +193,20 @@ def token_pattern(field):
 
 
 class Form:
-    def __init__(self, name, base, template="", guarded=True, flags=()):
+    def __init__(self, name, base, template="", guarded=True):
         self.name = name
         self.base = base
         self.template = template
         self.guarded = guarded
-        self.flags = tuple(flags)
         self.keys = re.findall(r"\{([A-Za-z0-9_]+)\}", template)
         used = GUARD.mask if guarded else 0
         for key in self.keys:
             used |= FIELDS[key].mask
-        for bit, _ in self.flags:
-            used |= 1 << bit
         self.mask = WORD & ~used
-        self.regex = compile_template(name, template, self.flags)
+        self.regex = compile_template(name, template)
 
 
-def compile_template(name, template, flags):
+def compile_template(name, template):
     parts = [re.escape(name)]
     if template:
         pos = 0
@@ -214,11 +225,38 @@ def compile_template(name, template, flags):
     return re.compile("^" + "".join(parts) + "$", re.I)
 
 
+# nvdisasm leaves out a zero offset, an RZ base and these forms' last operand when it is zero.
+MEMORY = ("LDG.", "LDS.", "STG.", "STS")
+OPTIONAL_TAIL = (("LEA ", 3), ("BAR.SYNC ", 1))
+
+
+def shorten(op):
+    """The full operand list of an instruction as nvdisasm prints it."""
+    if op.startswith(MEMORY):
+        op = re.sub(r"\[(R\w+)\+0x0\]", r"[\1]", op)
+        return re.sub(r"\[RZ\+(-?0x\w+)\]", lambda m: f"[{int(m[1], 16) % (1 << 24):#x}]", op)
+    for name, last in OPTIONAL_TAIL:
+        if op.startswith(name) and op.count(",") == last:
+            return op.removesuffix(", 0x0")
+    return op
+
+
+def expand(op):
+    """The inverse of shorten."""
+    if op.upper().startswith(MEMORY):
+        op = re.sub(rf"\[\s*({REGISTER})\s*\]", r"[\1+0x0]", op, flags=re.I)
+        return re.sub(rf"\[\s*({NUMBER})\s*\]", r"[RZ+\1]", op)
+    for name, last in OPTIONAL_TAIL:
+        if op.upper().startswith(name) and op.count(",") == last - 1:
+            return op + ", 0x0"
+    return op
+
+
 FORMS = []
 
 
-def add(name, base, template="", guarded=True, flags=()):
-    FORMS.append(Form(name, base, template, guarded, flags))
+def add(name, base, template="", guarded=True):
+    FORMS.append(Form(name, base, template, guarded))
 
 
 # --- Core control & system ---
@@ -227,7 +265,7 @@ add("EXIT",      0xe30000000000000f, "", guarded=True)
 add("SSY",       0xe290000000000000, "{T}", guarded=False)
 add("SYNC",      0xf0f800000000000f, "", guarded=True)
 add("BRA",       0xe24000000000000f, "{T}", guarded=True)
-add("BAR.SYNC",  0xf0a81b8000000000, "{U5}", guarded=True)
+add("BAR.SYNC",  0xf0a81b8000000000, "0x0, {U5}", guarded=True)
 add("MEMBAR.CTA",0xef98000000000000, "", guarded=True)
 add("S2R",       0xf0c8000000000000, "{D}, {S}", guarded=True)
 add("DEPBAR.LE", 0xf0f0000034000000, "SB5, {U5}", guarded=True)
@@ -243,12 +281,12 @@ add("SEL",       0x4ca0000000000000, "{D}, {A}, c[0x0][{K}], {R}", guarded=True)
 add("IADD",      0x5c10000000000000, "{D}, {A}, {B}", guarded=True)
 add("IADD",      0x3810000000000000, "{D}, {A}, {I}", guarded=True)
 add("IADD",      0x4c10000000000000, "{D}, {A}, c[0x0][{K}]", guarded=True)
-add("IADD.CC",   0x5c10800000000000, "{D}, {A}, {B}", guarded=True)
-add("IADD.CC",   0x4c10800000000000, "{D}, {A}, c[0x0][{K}]", guarded=True)
+add("IADD",      0x5c10800000000000, "{D}.CC, {A}, {B}", guarded=True)
+add("IADD",      0x4c10800000000000, "{D}.CC, {A}, c[0x0][{K}]", guarded=True)
 add("IADD.X",    0x5c10080000000000, "{D}, {A}, {B}", guarded=True)
 add("IADD.X",    0x4c10080000000000, "{D}, {A}, c[0x0][{K}]", guarded=True)
 add("ISCADD",    0x4c18000000000000, "{D}, {A}, c[0x0][{K}], {ShAmt}", guarded=True)
-add("ISCADD.CC", 0x4c18800000000000, "{D}, {A}, c[0x0][{K}], {ShAmt}", guarded=True)
+add("ISCADD",    0x4c18800000000000, "{D}.CC, {A}, c[0x0][{K}], {ShAmt}", guarded=True)
 add("SHL",       0x3848000000000000, "{D}, {A}, {U5}", guarded=True)
 add("SHR.U32",   0x3828000000000000, "{D}, {A}, {U5}", guarded=True)
 add("SHR.U32",   0x5c28000000000000, "{D}, {A}, {B}", guarded=True)
@@ -259,33 +297,33 @@ add("LOP.OR",    0x5c47020000000000, "{D}, {A}, {B}", guarded=True)
 add("LOP.OR",    0x3847020000000000, "{D}, {A}, {I}", guarded=True)
 add("LOP32I.AND", 0x0400000000000000, "{D}, {A}, {U32}", guarded=True)
 add("IADD32I",    0x1c00000000000000, "{D}, {A}, {I32}", guarded=True)
-add("IADD32I.CC", 0x1c10000000000000, "{D}, {A}, {I32}", guarded=True)
+add("IADD32I",    0x1c10000000000000, "{D}.CC, {A}, {I32}", guarded=True)
 add("FMUL32I",    0x1e00000000000000, "{D}, {A}, {F32}", guarded=True)
 add("BFI",        0x36f0000000000000, "{D}, {A}, {I16}, {C}", guarded=True)
 add("LEA",        0x4bd7000000000000, "{D}, {A}, c[0x0][{K}], {ShAmt}", guarded=True)
 add("ICMP.EQ",    0x4b45000000000000, "{D}, {A}, c[0x0][{K}], {C}", guarded=True)
 add("ICMP.EQ",    0x5b45000000000000, "{D}, {A}, {B}, {C}", guarded=True)
-add("IADD3.RS",   0x5cc0000000000000, "{D}, {A}, {B}, {C}", guarded=True)
-add("IADD3",      0x5cc2000000000000, "{D}, {A}, {B}, {C}", guarded=True)
+add("IADD3",      0x5cc0000000000000, "{D}, {A}, {B}, {C}", guarded=True)
+add("IADD3",      0x5cc2000000000000, "{D}, {A}, {B}, -{C}", guarded=True)
 add("ISCADD",     0x5c18000000000000, "{D}, {A}, {B}, {ShAmt}", guarded=True)
-add("ISCADD.CC",  0x5c18800000000000, "{D}, {A}, {B}, {ShAmt}", guarded=True)
+add("ISCADD",     0x5c18800000000000, "{D}.CC, {A}, {B}, {ShAmt}", guarded=True)
 add("LOP.XOR",   0x3847040000000000, "{D}, {A}, {I}", guarded=True)
 
 # --- XMAD (Maxwell 16x16->32 multiply-add) ---
 add("XMAD",      0x5b00000000000000, "{D}, {A}, {B}, {C}", guarded=True)
-add("XMAD",      0x4e00000000000000, "{D}, {A}, c[0x0][{K}], {C}", guarded=True)
+add("XMAD",      0x4e00000000000000, "{D}, {A}, c[0x0] [{K}], {C}", guarded=True)
 add("XMAD",      0x5100000000000000, "{D}, {A}, {C}, c[0x0][{K}]", guarded=True)
 add("LOP.XOR",   0x5c47040000000000, "{D}, {A}, {B}", guarded=True)
-add("XMAD.MRG",  0x4f10000000000000, "{D}, {A}, c[0x0][{K}].H1, {C}", guarded=True)
+add("XMAD.MRG",  0x4f10000000000000, "{D}, {A}, c[0x0] [{K}].H1, {C}", guarded=True)
 add("XMAD.CHI",  0x5b28000000000000, "{D}, {A}.H1, {B}, {C}", guarded=True)
-add("XMAD.HH",   0x5b20000000000000, "{D}, {A}.H1, {B}.H1, {C}", guarded=True)
-add("XMAD.HH.B1", 0x5b20000800000000, "{D}, {A}.H1, {B}.H1_, {C}", guarded=True)
-add("XMAD.MRG.BH1", 0x5b00002000000000, "{D}, {A}, {B}.H1, {C}", guarded=True)
-add("XMAD.MRG.BH1.B", 0x5b00002800000000, "{D}, {A}, {B}.H1_, {C}", guarded=True)
-add("XMAD.MRG.B1", 0x5b00000800000000, "{D}, {A}, {B}.H1_, {C}", guarded=True)
+add("XMAD",      0x5b20000000000000, "{D}, {A}.H1, {B}, {C}", guarded=True)
+add("XMAD",      0x5b20000800000000, "{D}, {A}.H1, {B}.H1, {C}", guarded=True)
+add("XMAD.MRG",  0x5b00002000000000, "{D}, {A}, {B}, {C}", guarded=True)
+add("XMAD.MRG",  0x5b00002800000000, "{D}, {A}, {B}.H1, {C}", guarded=True)
+add("XMAD",      0x5b00000800000000, "{D}, {A}, {B}.H1, {C}", guarded=True)
 add("XMAD.PSL",  0x3600001000000000, "{D}, {A}, {I16}, {C}", guarded=True)
 add("XMAD.PSL",  0x3620001000000000, "{D}, {A}.H1, {I16}, {C}", guarded=True)
-add("XMAD.PSL.CBCC", 0x5b30001800000000, "{D}, {A}, {B}, {C}", guarded=True)
+add("XMAD.PSL.CBCC", 0x5b30001800000000, "{D}, {A}.H1, {B}.H1, {C}", guarded=True)
 
 # --- Integer & FP32 Predicates ---
 add("ISETP.GE.U32.AND", 0x5b6c000000000000, "{P}, {Q}, {A}, {B}, {R}", guarded=True)
@@ -302,8 +340,8 @@ add("FSETP.GT.AND",     0x36b4000000000000, "{P}, {Q}, {A}, {F}, {R}", guarded=T
 
 # --- FP32 Arithmetic, Conversions & MUFU ---
 add("FADD",      0x5c58000000000000, "{D}, {A}, {B}", guarded=True)
-add("FADD.NEGB", 0x5c58200000000000, "{D}, {A}, -{B}", guarded=True)
-add("FADD.NEGA", 0x5c59000000000000, "{D}, -{A}, {B}", guarded=True)
+add("FADD",      0x5c58200000000000, "{D}, {A}, -{B}", guarded=True)
+add("FADD",      0x5c59000000000000, "{D}, -{A}, {B}", guarded=True)
 add("FADD",      0x3858000000000000, "{D}, {A}, {F}", guarded=True)
 add("FADD",      0x4c58000000000000, "{D}, {A}, c[0x0][{K}]", guarded=True)
 add("FMUL",      0x5c68000000000000, "{D}, {A}, {B}", guarded=True)
@@ -311,7 +349,7 @@ add("FMUL",      0x3868000000000000, "{D}, {A}, {F}", guarded=True)
 add("FMUL",      0x4c68000000000000, "{D}, {A}, c[0x0][{K}]", guarded=True)
 add("FFMA",      0x5980000000000000, "{D}, {A}, {B}, {C}", guarded=True)
 add("FFMA",      0x5180000000000000, "{D}, {A}, {C}, c[0x0][{K}]", guarded=True)
-add("XMAD.MRG",  0x5b10000000000000, "{D}, {A}, {B}, {C}", guarded=True)
+add("XMAD.CBCC", 0x5b10000000000000, "{D}, {A}, {B}, {C}", guarded=True)
 add("ISETP.GE.U32.AND", 0x366c000000000000, "{P}, {Q}, {A}, {I}, {R}", guarded=True)
 add("ISETP.NE.AND", 0x4b6b000000000000, "{P}, {Q}, {A}, c[0x0][{K}], {R}", guarded=True)
 add("ISETP.NE.AND", 0x5b6b000000000000, "{P}, {Q}, {A}, {B}, {R}", guarded=True)
@@ -319,19 +357,19 @@ add("FSETP.EQ.AND", 0x5bb2000000000000, "{P}, {Q}, {A}, {B}, {R}", guarded=True)
 add("FSETP.GT.OR",  0x5bb4200000000000, "{P}, {Q}, {A}, {B}, {R}", guarded=True)
 add("FMNMX",     0x3860000000000000, "{D}, {A}, {F}, {R}", guarded=True)
 add("I2F.F32.S8", 0x5cb8000000002200, "{D}, {B}", guarded=True)
-add("I2F.F32.S8.B1", 0x5cb8020000002200, "{D}, {B}.B1", guarded=True)
-add("I2F.F32.S8.B2", 0x5cb8040000002200, "{D}, {B}.B2", guarded=True)
-add("I2F.F32.S8.B3", 0x5cb8060000002200, "{D}, {B}.B3", guarded=True)
-add("IADD3.RS.X", 0x5cc0002000000000, "{D}, {A}, {B}, {C}", guarded=True)
+add("I2F.F32.S8", 0x5cb8020000002200, "{D}, {B}.B1", guarded=True)
+add("I2F.F32.S8", 0x5cb8040000002200, "{D}, {B}.B2", guarded=True)
+add("I2F.F32.S8", 0x5cb8060000002200, "{D}, {B}.B3", guarded=True)
+add("IADD3.RS",  0x5cc0002000000000, "{D}, {A}, {B}, {C}", guarded=True)
 add("LDG.E.CI.S8",  0xeed1a00000000000, "{D}, [{A}+{Off24}]", guarded=True)
 add("LDG.E.CI.U16", 0xeed2a00000000000, "{D}, [{A}+{Off24}]", guarded=True)
 add("LDG.E.CI.64",  0xeed5a00000000000, "{D}, [{A}+{Off24}]", guarded=True)
 add("LDG.E.CI.128", 0xeed6a00000000000, "{D}, [{A}+{Off24}]", guarded=True)
-add("LDS.U.64",  0xef4e100000000000, "{D}, [{A}+{Off24}]", guarded=True)
+add("LDS.U.128", 0xef4e100000000000, "{D}, [{A}+{Off24}]", guarded=True)
 add("STS.64",    0xef5d000000000000, "[{A}+{Off24}], {D}", guarded=True)
 add("I2F.F32.S32", 0x5cb8000000002a00, "{D}, {B}", guarded=True)
 add("F2F.F32.F16", 0x5ca8000000000600, "{D}, {B}", guarded=True)
-add("F2I.S32.F32.TRUNC", 0x5cb0000000002a00, "{D}, {B}", guarded=True)
+add("F2I.S32.F32.TRUNC", 0x5cb0018000001a00, "{D}, {B}", guarded=True)
 add("RRO.SINCOS",  0x5c90000000000000, "{D}, {B}", guarded=True)
 add("RRO.EX2",     0x5c90008000000000, "{D}, {B}", guarded=True)
 add("MUFU.COS",    0x5080000000000000, "{D}, {A}", guarded=True)
@@ -387,14 +425,14 @@ class Instruction:
     form: Form
 
     def text(self, arch="SM50"):
-        guard = GUARD.extract(self.word)
+        guard = GUARD.extract(self.word) if self.form.guarded else 7
         prefix = "" if guard == 7 else f"@{GUARD.format(guard, self.pc)} "
         body = self.form.name
         if self.form.template:
             out = self.form.template
             for k in self.form.keys:
                 out = out.replace(f"{{{k}}}", FIELDS[k].format(FIELDS[k].extract(self.word), self.pc))
-            body = f"{body} {out}"
+            body = shorten(f"{body} {out}")
         return f"{prefix}{body} | sched={self.sched:#07x}"
 
 
@@ -424,6 +462,7 @@ def encode(op, pc, labels):
     if m:
         guard = GUARD.parse(m[1], pc, labels)
         op = op[m.end():].strip()
+    op = expand(op)
     for f in FORMS:
         match = f.regex.match(op)
         if not match:
@@ -431,6 +470,8 @@ def encode(op, pc, labels):
         word = f.base
         if f.guarded:
             word |= GUARD.insert(guard)
+        elif guard != 7:
+            raise ValueError(f"{f.name} takes no guard")
         for key, token in match.groupdict().items():
             if token is not None:
                 word |= FIELDS[key].insert(FIELDS[key].parse(token, pc, labels))
@@ -439,7 +480,7 @@ def encode(op, pc, labels):
 
 
 NOP = encode("NOP", 0, {})
-PAD_SCHED = 0x0007f0
+PAD_SCHED = 0x0007e0  # as ptxas pads; nvdisasm refuses a NOP with 0x7f0
 
 
 def assemble(text, base=0, arch="SM50"):
@@ -480,3 +521,34 @@ def assemble(text, base=0, arch="SM50"):
         for w in words[b:b+BUNDLE]:
             code += w.to_bytes(8, "little")
     return bytes(code)
+
+
+LISTED = re.compile(r"^\s*/\*([0-9a-f]+)\*/\s*(?:\{\s*)?(.+?)\s*(?:;|\}|/\*|$)", re.I | re.M)
+LISTED_WORD = re.compile(r"/\* 0x([0-9a-f]{16}) \*/", re.I)
+
+
+def differential(data, path, executable):
+    """Check every control word and instruction against nvdisasm -b SM50.
+
+    Our text of each instruction must be NVIDIA's, NVIDIA's must encode to the
+    same word, and its addresses and hex must match the input."""
+    if not data or len(data) % 32:
+        raise ValueError(f"{path}: SM50 code is made of 32-byte bundles")
+    with tempfile.TemporaryDirectory() as tmp:
+        raw = Path(tmp) / "code.bin"
+        raw.write_bytes(data)
+        text = subprocess.check_output([executable, "-b", "SM50", "-hex", raw], text=True)
+    if b"".join(int(w, 16).to_bytes(8, "little") for w in LISTED_WORD.findall(text)) != data:
+        raise ValueError(f"{path}: nvdisasm hex mismatch")
+    ops = list(instructions(data))
+    rows = LISTED.findall(text)
+    if [int(addr, 16) for addr, _ in rows] != [op.pc for op in ops]:
+        raise ValueError(f"{path}: nvdisasm listed {len(rows)} of {len(ops)} instructions")
+    for op, (_, asm) in zip(ops, rows):
+        # nvdisasm also marks register operands with the schedule's reuse bits.
+        asm = re.sub(r"QNAN\s+", "QNAN", asm.replace(".reuse", ""))
+        ours = op.text().partition(" | ")[0]
+        if ours != asm:
+            raise ValueError(f"{path}+{op.pc:#x}: NVIDIA prints {asm!r}, not {ours!r}")
+        if encode(asm, op.pc, {}) != op.word:
+            raise ValueError(f"{path}+{op.pc:#x}: cannot reproduce NVIDIA instruction {asm}")

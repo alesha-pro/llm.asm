@@ -30,8 +30,6 @@ PIPES = {"global": ("LDG.", "STG."), "shared": ("LDS.", "STS", "SHFL."),
 
 def width(name):
     parts = name.split(".")
-    if name == "LDS.U.64":  # nvdisasm calls this encoding LDS.U.128
-        return 4
     return 4 if "128" in parts else 2 if "64" in parts else 1
 
 
@@ -61,9 +59,9 @@ def effects(ins):
         guard = GUARD.extract(ins.word)
         if guard & 7 != 7:
             reads |= 1 << (256 + (guard & 7))
-    if ".CC" in name:
+    if ".CC" in ins.form.template:
         writes |= CC
-    if name == "IADD.X":  # nvdisasm calls the IADD3.RS.X encoding IADD3.RS
+    if name == "IADD.X":
         reads |= CC
     pipe = next((p for p, names in PIPES.items() if name.startswith(names)), None)
     return pipe, reads, writes
