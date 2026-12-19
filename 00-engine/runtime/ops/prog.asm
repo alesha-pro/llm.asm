@@ -145,7 +145,8 @@ global logits_va, vocab, g_env
 
 section .text.entry
 ; ---------------------------------------------------------------------------
-; ops_entry(rdi = bm_env) -> rax 0 (llm_ops filled) | negative
+; ops_entry(rdi = bm_env) -> rax 0 (llm_ops filled) | negative (also after
+; a GPU timeout in the relayout run or the first flush: ops_gpu_hung set)
 ; ---------------------------------------------------------------------------
 ops_entry:
     push rbx
@@ -202,6 +203,8 @@ ops_entry:
     test rax,rax
     jnz .oom
     call derive_weights
+    cmp rax,-2
+    je .timeout
     test rax,rax
     jnz .bad_graph
     call special_ids
@@ -211,6 +214,8 @@ ops_entry:
     test rax,rax
     jnz .bad_graph
     call ops_flush
+    test eax,eax
+    jz .timeout
     call lo_reset
     ; llm_ops
     mov rax,[rel g_env]
@@ -269,6 +274,10 @@ ops_entry:
     mov eax,[rel ops_err]
     call say_hex
     lea rdi,[rel s_bad_end]
+    jmp .fail
+.timeout:                               ; (the relayout run or the flush)
+    mov dword [rel ops_gpu_hung],1
+    lea rdi,[rel s_timeout]
 .fail:
     call say
     mov rax,-1
@@ -1932,9 +1941,9 @@ stream:
     sfence
     ret
 
-; derive_weights() -> rax 0 | -1: copies of tensors in a layout the pack
-; makes on the GPU (pack_derive: layout, bytes, and an OP_QUANT-free relayout
-; row run once), in file order, in one allocation
+; derive_weights() -> rax 0 | -1 | -2 (a GPU timeout): copies of tensors in
+; a layout the pack makes on the GPU (pack_derive: layout, bytes, and an
+; OP_QUANT-free relayout row run once), in file order, in one allocation
 derive_weights:
     push rbx
     push r12
@@ -2024,8 +2033,13 @@ derive_weights:
     jnz .bad
     lea rdi,[rel g_prep]
     call ops_run
+    test eax,eax
+    jz .hung
 .ok:
     xor eax,eax
+    jmp .ret
+.hung:
+    mov rax,-2
     jmp .ret
 .bad:
     mov rax,-1
@@ -3226,7 +3240,10 @@ set_state:
     ret
 
 ; run_decode(edi = token, esi = 1 head | 0 forward alone) -> eax = token
+; (after a GPU timeout: the turn's end, nothing submitted)
 run_decode:
+    cmp dword [rel ops_gpu_hung],0
+    jne .hung
     push rbx
     push r12
     mov ebx,edi
@@ -3256,6 +3273,9 @@ run_decode:
     call out_token
     pop r12
     pop rbx
+    ret
+.hung:
+    mov eax,[rel tok_im_end]
     ret
 
 ; out_token() -> eax: the token the last head chose
@@ -3361,6 +3381,8 @@ lo_prefill:
     mov r13,rsi
     mov [rel g_pf_n],rsi                ; the call's tokens
 .chunk:
+    cmp dword [rel ops_gpu_hung],0      ; after a GPU timeout nothing more is
+    jne .done                           ; written or submitted
     test r13,r13
     jz .done
     mov r14,r13
@@ -3438,7 +3460,8 @@ lo_prefill:
     call ops_run
     test eax,eax
     jnz .ok
-    call gpu_timeout
+    call gpu_timeout                    ; (the turn's end; the host stops)
+    jmp .done
 .ok:
     add [rel g_pos],r14d
 .next:
