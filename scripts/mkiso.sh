@@ -16,6 +16,8 @@ CMDLINE="${4:-}"
 # Optional second GRUB entry (e.g. KERNEL2=build/asm-llm-os-qwen35.elf MODEL2=models/qwen35-2b-q8_0-v3.asmbin): shows a 5 s menu.
 KERNEL2="${KERNEL2:-}"
 MODEL2="${MODEL2:-}"
+# Optional console font (tools/mkfont.py): passed to the first entry as one more Multiboot module.
+FONT="${FONT:-}"
 
 if [[ ! -f "$KERNEL_ELF" ]]; then
     echo "error: kernel not found: $KERNEL_ELF" >&2
@@ -23,6 +25,11 @@ if [[ ! -f "$KERNEL_ELF" ]]; then
 fi
 if [[ ! -f "$MODEL_BIN" ]]; then
     echo "error: model not found: $MODEL_BIN" >&2
+    exit 1
+fi
+
+if [[ -n "$FONT" && ! -f "$FONT" ]]; then
+    echo "error: font not found: $FONT" >&2
     exit 1
 fi
 
@@ -35,6 +42,12 @@ trap 'rm -rf "$WORK_DIR"' EXIT
 ISO_ROOT="$WORK_DIR/iso"
 mkdir -p "$ISO_ROOT/boot/grub"
 cp "$KERNEL_ELF" "$ISO_ROOT/boot/asm-llm-os.elf"
+FONT_MODULE=""
+if [[ -n "$FONT" ]]; then
+    cp "$FONT" "$ISO_ROOT/boot/console.fnt"
+    FONT_MODULE="
+    module /boot/console.fnt"
+fi
 
 # .asmbin v3 (Qwen3.5-2B) vs v1/v2 (Qwen3), only for the menu title
 model_name() { [[ "$(od -An -tu4 -j4 -N4 "$1" | tr -d ' ')" == 3 ]] && echo "Qwen3.5-2B" || echo "Qwen3"; }
@@ -69,7 +82,7 @@ set default=0
 
 menuentry "asm-llm OS v2.0 (Bare-Metal $(model_name "$MODEL_BIN") in Pure x86-64 Assembly)" {
     multiboot /boot/asm-llm-os.elf ${CMDLINE}
-    module /boot/model.asmbin
+    module /boot/model.asmbin${FONT_MODULE}
     boot
 }${ENTRY2}
 EOF
