@@ -24,6 +24,7 @@ RRO_LATENCY = 2
 LATE_READ = 4
 HORIZON = PREDICATE_LATENCY
 CC = 1 << 263
+ALWAYS, NEVER = 7, 15  # guards PT and !PT
 PIPES = {"global": ("LDG.", "STG."), "shared": ("LDS.", "STS", "SHFL."),
          "special": ("S2R",), "sfu": ("MUFU.",), "convert": ("I2F.", "F2F.", "F2I.")}
 
@@ -68,8 +69,8 @@ def effects(ins):
 
 
 def guard_of(ins):
-    """7 always executes; any other guard may skip the instruction."""
-    return GUARD.extract(ins.word) if ins.form.guarded else 7
+    """ALWAYS, NEVER, or a predicate that may skip the instruction."""
+    return GUARD.extract(ins.word) if ins.form.guarded else ALWAYS
 
 
 def target_pc(ins):
@@ -77,35 +78,47 @@ def target_pc(ins):
     return ins.pc + 8 + delta - (delta >> (bits - 1) << bits)
 
 
-def sync_targets(insns, targets, entries):
-    """Where each reachable SYNC goes: SSY pushes a join point, SYNC pops it.
+def flow(insns, targets, entries):
+    """Successors of each instruction, and the SYNCs reached with no SSY active.
 
-    Returns {index of SYNC: join points}, None among them for an empty stack.
+    SSY pushes a join point, SYNC pops it and goes there. A state is (instruction,
+    SSY on top of the stack or None); `below` holds what each SSY was pushed onto.
+    What runs between a push and its pop does not depend on the stack below, so
+    this is exact for stacks of any depth.
     """
-    joins = {}
-    work = [(n, ()) for n in entries]
+    edges = [set() for _ in insns]
+    below, popped, unmatched = {}, set(), set()
+    work = [(n, None) for n in entries]
     seen = set(work)
+
+    def go(n, top):
+        if (n, top) not in seen:
+            seen.add((n, top))
+            work.append((n, top))
+
     while work:
-        n, stack = work.pop()
-        name = insns[n].form.name
-        follow = []
-        if name == "SYNC":
-            top = stack[-1] if stack else None
-            joins.setdefault(n, set()).add(top)
-            if top is not None:
-                follow.append((top, stack[:-1]))
-        elif name == "BRA" and targets[n] is not None:
-            follow.append((targets[n], stack))
-        if (name not in ("BRA", "EXIT", "SYNC") or guard_of(insns[n]) != 7) and n + 1 < len(insns):
-            if name == "SSY" and targets[n] is not None:
-                # One entry per join point, so a loop that never syncs stays finite.
-                stack = tuple(t for t in stack if t != targets[n]) + (targets[n],)
-            follow.append((n + 1, stack))
-        for state in follow:
-            if state not in seen:
-                seen.add(state)
-                work.append(state)
-    return joins
+        n, top = work.pop()
+        name, guard = insns[n].form.name, guard_of(insns[n])
+        if guard != NEVER:
+            if name == "BRA" and targets[n] is not None:
+                edges[n].add(targets[n])
+                go(targets[n], top)
+            elif name == "SYNC" and top is None:
+                unmatched.add(n)
+            elif name == "SYNC" and targets[top] is not None:
+                edges[n].add(targets[top])
+                popped.add(top)
+                for under in below[top]:
+                    go(targets[top], under)
+        if (name not in ("BRA", "EXIT", "SYNC") or guard != ALWAYS) and n + 1 < len(insns):
+            edges[n].add(n + 1)
+            if name == "SSY":
+                below.setdefault(n, set()).add(top)
+                if n in popped:
+                    go(targets[n], top)
+                top = n
+            go(n + 1, top)
+    return [sorted(e) for e in edges], unmatched
 
 
 def audit(insns, all_entries=False):
@@ -118,7 +131,8 @@ def audit(insns, all_entries=False):
     for i, ins in enumerate(insns):
         index[ins.pc] = i
         index[label_pc(i, base)] = i
-    fx = [effects(i) for i in insns]
+    never = [guard_of(i) == NEVER for i in insns]
+    fx = [(None, 0, 0) if skip else effects(i) for i, skip in zip(insns, never)]
     found = set()
 
     def report(ins, code, detail, level="error"):
@@ -127,35 +141,26 @@ def audit(insns, all_entries=False):
     entries = range(len(insns)) if all_entries else (0,)
     targets = [None] * len(insns)
     for n, ins in enumerate(insns):
-        if ins.form.name in ("BRA", "SSY"):
+        if ins.form.name in ("BRA", "SSY") and not never[n]:
             targets[n] = index.get(target_pc(ins))
             if targets[n] is None:
                 report(ins, "branch-target", f"outside kernel: {target_pc(ins):#x}")
-    joins = sync_targets(insns, targets, entries)
+    edges, unmatched = flow(insns, targets, entries)
+    if not all_entries:  # a raw image is also entered in the middle of SSY regions
+        for n in unmatched:
+            report(insns[n], "sync-target", "reached with no SSY active")
 
-    edges = []
     for n, ins in enumerate(insns):
-        guard = guard_of(ins)
         name = ins.form.name
-        out = []
-        if name == "BRA" and targets[n] is not None:
-            out.append(targets[n])
-        elif name == "SYNC":
-            out += sorted(t for t in joins.get(n, ()) if t is not None)
-            # A raw image is also entered in the middle of its SSY regions.
-            if None in joins.get(n, ()) and not all_entries:
-                report(ins, "sync-target", "reached with no SSY active")
-        if (name not in ("BRA", "EXIT", "SYNC") or guard != 7) and n + 1 < len(insns):
-            out.append(n + 1)
-        edges.append(out)
-
         wr, rd = ins.sched >> 5 & 7, ins.sched >> 8 & 7
         if 6 in (wr, rd):
             report(ins, "barrier-index", "barrier 6 is reserved")
+        if never[n]:
+            continue
         if not fx[n][0] and (wr != 7 or rd != 7):
             report(ins, "barrier-unused", f"{name} has a fixed latency and never signals")
         if ins.sched & 15 < 2:
-            for nxt in out:
+            for nxt in edges[n]:
                 for b in (wr, rd):
                     if b < 6 and insns[nxt].sched >> (11 + b) & 1:
                         report(insns[nxt], "scoreboard-early-wait",
@@ -174,7 +179,7 @@ def audit(insns, all_entries=False):
         pipe, reads, writes = fx[n]
         # The schedule's waits always apply. What the instruction itself settles
         # counts only if it cannot be skipped.
-        always = guard_of(ins) == 7
+        always = guard_of(ins) == ALWAYS
         wait = ins.sched >> 11 & 63
         if ins.form.name == "DEPBAR.LE" and always:
             wait |= 32  # SB5 down to all but the youngest; treat as a full wait

@@ -816,10 +816,29 @@ class MaxwellTests(unittest.TestCase):
         self.assertEqual({"branch-target"}, self.audit_codes(
             "SSY 0x1000 | sched=0x007f6", "EXIT | sched=0x007ff"))
         self.assertEqual({"sync-target"}, self.audit_codes("SYNC | sched=0x007ff"))
+        # One join point may be on the stack twice: repeat, middle, repeat, end.
+        self.assertEqual({"scoreboard-RAW"}, self.audit_codes(
+            "SSY end | sched=0x007f6", "SSY repeat | sched=0x007f6",
+            "SSY middle | sched=0x007f6", "SSY repeat | sched=0x007f6", "SYNC | sched=0x007ff",
+            "repeat:", "LDS.U.32 R4, [R6] | sched=0x007f2", "SYNC | sched=0x007ff",
+            "middle:", "BAR.SYNC 0x0 | sched=0x007f6", "SYNC | sched=0x007ff",
+            "end:", "MOV R8, R4 | sched=0x007f6", "EXIT | sched=0x007ff"))
         # A loop that pushes without ever syncing still terminates.
         self.assertEqual(set(), self.audit_codes(
             "again:", "SSY done | sched=0x007f6", "BRA again | sched=0x007ff",
             "done:", "EXIT | sched=0x007ff"))
+
+    def test_hazard_audit_never_executed(self):
+        # @!PT leaves only the schedule: no branch, no SYNC, no register access.
+        exit_ = "EXIT | sched=0x007ff"
+        for line in ("SYNC", "BRA 0x1000", "BRA dead", "LDG.E R4, [R6]", "MOV R6, R4"):
+            with self.subTest(line=line):
+                self.assertEqual(set(), self.audit_codes(
+                    "LDG.E R4, [R6] | sched=0x007f2", f"@!PT {line} | sched=0x007f6", exit_,
+                    "dead:", "SYNC | sched=0x007ff"))
+        # @P0 may execute each of them.
+        self.assertEqual({"sync-target"}, self.audit_codes("@P0 SYNC | sched=0x007ff", exit_))
+        self.assertEqual({"branch-target"}, self.audit_codes("@P0 BRA 0x1000 | sched=0x007ff", exit_))
 
     def test_raw_image_entries(self):
         # A raw image may hold several kernels: the second one is audited too.
