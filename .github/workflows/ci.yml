@@ -177,6 +177,12 @@ jobs:
       - name: Build and binary-audit GB202 BM-B M1 UEFI images (S2-S8)
         working-directory: 00-engine/baremetal
         run: make bmb-audit-all
+      - name: Test the bare-metal USB mass-storage driver against a simulated drive
+        working-directory: 00-engine/baremetal
+        run: |
+          make build/test_usb_msc build/test_xhci_bulk
+          build/test_usb_msc
+          build/test_xhci_bulk
       - name: Build and binary-audit the S9 M3 engine EFI
         working-directory: 00-engine/baremetal
         run: make m3hw-audit

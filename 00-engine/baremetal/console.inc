@@ -1303,6 +1303,13 @@ shell:
     command c_selftest,guest_test
     command c_gpu,gpu_probe
     command c_net,net_print_status
+%ifdef USB_MSC
+    command c_disk,disk_cmd
+%ifdef USB_MSC_SELFTEST
+    command c_disktest,disktest_cmd
+    command c_usbscan,usbscan_cmd
+%endif
+%endif
     command c_shutdown,poweroff
     command c_reboot,reboot
     say unknown

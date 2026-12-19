@@ -21,7 +21,7 @@ USB_OUT ?= build/llm-asm-$(TARGET)-usb.img
 NVIDIA ?= build/open-gpu-kernel-modules-610.43.02
 NVPROBE := build/nvprobe
 
-.PHONY: all qwen35-efi iso usb-img media boot verify test-net clean fuzz fuzz-replay nvprobe nvprobe-audit bmnet bmnet-test netprobe netprobe-test bmload test-bmload bmload-test bmb-media bmb-blobs-test bmb bmb-audit bmb-audit-all bmb-sim-m1 bmb-sim-m2 ehsim ehsim-test m3blob m3sim m3hw m3hw-audit m5blob m5sim m5sim-test m5hw m5hw-audit
+.PHONY: all qwen35-efi iso usb-img usb-msc-test media boot verify test-net clean fuzz fuzz-replay nvprobe nvprobe-audit bmnet bmnet-test netprobe netprobe-test bmload test-bmload bmload-test bmb-media bmb-blobs-test bmb bmb-audit bmb-audit-all bmb-sim-m1 bmb-sim-m2 ehsim ehsim-test m3blob m3sim m3hw m3hw-audit m5blob m5sim m5sim-test m5hw m5hw-audit
 
 NET_DEPS := $(wildcard hal/*.inc drivers/net_*/*.inc drivers/usb_xhci/*.inc net/*.inc)
 
@@ -91,7 +91,7 @@ qwen35/build/qwen35_bm.bin: qwen35/Makefile qwen35/bm_qwen35_main.asm qwen35/bm_
 		$(wildcard ../kernels/$(KERNEL_DIR)/qwen35-moe/*.asm ../kernels/$(KERNEL_DIR)/qwen35-moe/*.inc)
 	$(MAKE) -C qwen35 GPU_ISA=$(KERNEL_DIR) TARGET_DEFINES="$(TARGET_DEFINES)"
 
-build/BOOTX64_QWEN35.EFI: loader.asm $(wildcard *.inc ui/*.inc $(DRV_DIR)/* drivers/$(GPU_DRIVER)/* tests/*.inc) $(NET_DEPS) $(OS_DEPS) qwen35/build/qwen35_bm.bin build/manifest.inc build/ga102_blobs.inc build/nasm.flags
+build/BOOTX64_QWEN35.EFI: loader.asm $(wildcard *.inc ui/*.inc $(DRV_DIR)/* drivers/$(GPU_DRIVER)/* drivers/usb_storage/*.inc tests/*.inc) $(NET_DEPS) $(OS_DEPS) qwen35/build/qwen35_bm.bin build/manifest.inc build/ga102_blobs.inc build/nasm.flags
 	nasm -Wall -Werror $(EFI_RELOC_FLAGS) $(BAREMETAL_DEFINES) $(NASMFLAGS) -f bin $< -o $@
 
 qwen35-efi: build/BOOTX64_QWEN35.EFI
@@ -413,16 +413,38 @@ build/test_tcp: tests/native_tcp.asm $(NET_DEPS) | build
 	nasm -Werror -f elf64 $< -o build/native_tcp.o
 	ld -z noexecstack -o $@ build/native_tcp.o
 
+# Linked where the EFI image is loaded, above 4 GiB: an address that is not RIP-relative
+# (a label with an index register) does not link.
+build/test_usb_msc: tests/native_usb_msc.asm drivers/usb_storage/usb_msc.inc drivers/usb_storage/usb_msc_state.inc | build
+	nasm -Werror -f elf64 $< -o build/native_usb_msc.o
+	ld -z noexecstack -Ttext-segment=0x180000000 -o $@ build/native_usb_msc.o
+
+build/test_xhci_bulk: tests/native_xhci_bulk.asm drivers/usb_xhci/xhci_bulk.inc | build
+	nasm -Werror -f elf64 $< -o build/native_xhci_bulk.o
+	ld -z noexecstack -Ttext-segment=0x180000000 -o $@ build/native_xhci_bulk.o
+
+# USB mass storage in QEMU (no GPU): USB_IMG is an image from `make usb-img`. The EFI is built
+# with the test-only shell commands disktest and usbscan (USB_MSC_SELFTEST).
+build/usbmsc/BOOTX64.EFI: loader.asm $(wildcard *.inc ui/*.inc $(DRV_DIR)/* drivers/$(GPU_DRIVER)/* drivers/usb_storage/*.inc tests/*.inc) $(NET_DEPS) $(OS_DEPS) qwen35/build/qwen35_bm.bin build/manifest.inc build/ga102_blobs.inc build/nasm.flags
+	@mkdir -p build/usbmsc
+	nasm -Wall -Werror $(EFI_RELOC_FLAGS) $(BAREMETAL_DEFINES) $(NASMFLAGS) -DUSB_MSC_SELFTEST -f bin $< -o $@
+
+usb-msc-test: build/usbmsc/BOOTX64.EFI tests/usb_msc_qemu_test.py
+	@if [ -z "$(USB_IMG)" ]; then echo "Usage: make usb-msc-test USB_IMG=/path/to/usb.img (from make usb-img)"; exit 1; fi
+	python3 tests/usb_msc_qemu_test.py "$(USB_IMG)" build/usbmsc/BOOTX64.EFI build/usbmsc/qemu
+
 test-net: build/test_rtl8168h build/test_arp build/test_tcp
 	build/test_rtl8168h
 	build/test_arp
 	build/test_tcp
 
-verify: build/libgpu.so build/native build/test_tiny_c build/test_mouse build/native_http_sec build/native_json_gate build/native_sample_gate test-net
+verify: build/libgpu.so build/native build/test_tiny_c build/test_mouse build/test_usb_msc build/test_xhci_bulk build/native_http_sec build/native_json_gate build/native_sample_gate test-net
 	build/native "$(FIRMWARE)"
 	PYTHONDONTWRITEBYTECODE=1 python3 tests/verify.py "$(FIRMWARE)" "$(NVIDIA)" "$(TARGET)"
 	PYTHONDONTWRITEBYTECODE=1 python3 tests/test_tiny_c.py build/test_tiny_c
 	build/test_mouse
+	build/test_usb_msc
+	build/test_xhci_bulk
 	PYTHONDONTWRITEBYTECODE=1 python3 tests/test_http_security.py build/native_http_sec
 	PYTHONDONTWRITEBYTECODE=1 python3 tests/test_json_gate.py build/native_json_gate
 	build/native_sample_gate

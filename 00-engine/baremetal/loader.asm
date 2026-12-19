@@ -5,6 +5,9 @@
 %define HIGH_TEST 0x0000123400000000
 %define HIGH_FB 0x0000222200000000
 %define Q35_PLE_VA 0x0000333300000000   ; PLE table loaded in pieces is mapped here, contiguous
+%ifdef QWEN35_ENGINE
+%define USB_MSC 1                       ; the USB drive the machine booted from (drivers/usb_storage)
+%endif
 
 ; rax = firmware function, remaining arguments in SysV order.
 efi_call:
@@ -78,6 +81,11 @@ entry:
     checked
     mov rdi,[protocol]
     mov rdi,[rdi+24]
+%ifdef USB_MSC
+    push rdi
+    call boot_part_note                 ; which partition this image came from
+    pop rdi
+%endif
     lea rsi,[fs_guid]
     lea rdx,[protocol]
     boot_call 152
@@ -344,6 +352,9 @@ entry:
     je .xhci_done
     say xhci_ready_msg
 .xhci_done:
+%ifdef USB_MSC
+    call disk_report
+%endif
 %ifndef QWEN35_ENGINE
     call net_stack_init
 %endif
@@ -588,6 +599,11 @@ check_model:
 %include "console.inc"
 %include "mouse.inc"
 %include "drivers/usb_xhci/xhci_kbd.inc"
+%ifdef USB_MSC
+%include "drivers/usb_storage/usb_msc.inc"
+%include "drivers/usb_xhci/xhci_bulk.inc"
+%include "drivers/usb_storage/disk_cmd.inc"
+%endif
 %define GUEST 1
 %include "hal/gpu_ops.inc"
 %include "hal/net_ops.inc"

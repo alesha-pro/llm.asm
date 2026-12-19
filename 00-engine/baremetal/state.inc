@@ -355,6 +355,20 @@ xhci_mouse_press:   resb 1              ; buttons that went down since last read
 xhci_mouse_dx:      resd 1              ; movement and wheel since last read
 xhci_mouse_dy:      resd 1
 xhci_mouse_wheel:   resd 1
+%ifdef USB_MSC
+xhci_s_drain:       resb 1              ; xhci_kbd_poll is called for the events only
+msc_probe_err:      resb 1              ; why no USB drive was kept: MSC_E_* or MSC_P_*
+reserve_align 8
+boot_dp:            resq 1              ; the boot device's EFI device path (before ExitBootServices)
+%include "drivers/usb_storage/usb_msc_state.inc"
+%ifdef USB_MSC_SELFTEST
+disktest_a:         resb 20*512
+disktest_b:         resb 20*512
+xk_s_trace:         resb 8
+xk_s_log_n:         resd 1
+xk_s_log:           resb 64
+%endif
+%endif
 ; mouse.inc
 mouse_ready:        resb 1
 mouse_drawn:        resb 1              ; the arrow is on screen at (mouse_x, mouse_y)
