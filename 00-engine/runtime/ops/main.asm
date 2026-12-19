@@ -600,6 +600,9 @@ start_runtime:
     mov rax,[rel info+24]               ; LLM_INFO_CTX_MAX
     mov [rel ctx_max],rax
     lea rdi,[rax*4+4096]
+    mov ecx,262144 * 4 + 4096           ; at least ops_q35_prompt's most ids
+    cmp rdi,rcx                         ; (262112 bytes' and 32), however
+    cmovb rdi,rcx                       ; small the context
     call sys_mmap_anon
     test rax,rax
     js load_fail
@@ -823,33 +826,57 @@ emit:
 ; ---------------------------------------------------------------------------
 ; qwen35's command line, for a Qwen3.5 file a program serves
 ; ---------------------------------------------------------------------------
-; q35_probe() -> eax 1: -m / --model names a GGUF a program serves whose
-; general.architecture is qwen35 (env holds it, mapped); keeps r12 - r15
+; q35_probe() -> eax 1: the last -m / --model (as q35_main reads the
+; command line: other options' values skipped) names a GGUF a program serves
+; whose general.architecture is qwen35 (env holds it, mapped); keeps r12 - r15
 q35_probe:
     push rbx
     push r12
     push r13
+    push r14
+    push r15
     mov r12,[rel argc]
     mov r13,[rel argv]
+    xor r14d,r14d                       ; the last -m / --model's value
     mov ebx,1
 .scan:
-    lea rax,[rbx+1]
-    cmp rax,r12
-    jae .no
+    cmp rbx,r12
+    jae .last
+    lea r15,[rel q35_opts]
+.opt:
+    mov rsi,[r15]
+    test rsi,rsi
+    jz .next                            ; (not an option q35_main reads)
     mov rdi,[r13+rbx*8]
-    lea rsi,[rel o_m]
     call str_eq
     test eax,eax
-    jnz .found
-    mov rdi,[r13+rbx*8]
-    lea rsi,[rel o_model]
-    call str_eq
-    test eax,eax
-    jnz .found
-    inc ebx
+    jnz .match
+    add r15,24
+    jmp .opt
+.match:
+    mov eax,[r15+8]
+    cmp eax,1                           ; a flag (0) or ignored (6): no value
+    je .value
+    cmp eax,2
+    je .value
+    cmp eax,5
+    jne .next
+.value:
+    inc rbx
+    cmp rbx,r12
+    jae .last
+    lea rax,[rel cfg_model]
+    cmp [r15+16],rax
+    jne .next
+    mov r14,[r13+rbx*8]
+.next:
+    inc rbx
     jmp .scan
+.last:
+    test r14,r14
+    jz .no
 .found:
-    mov rdi,[r13+rbx*8+8]
+    mov rdi,r14
     call sys_openat_ro
     test rax,rax
     js .no
@@ -880,7 +907,9 @@ q35_probe:
     jmp .r
 .no:
     xor eax,eax
-.r: pop r13
+.r: pop r15
+    pop r14
+    pop r13
     pop r12
     pop rbx
     ret
@@ -1093,9 +1122,13 @@ q35_bad_prompt:
 q35_dump:
     test r12,r12
     jz q35_bad_prompt
+    cmp r12,[rel ctx_max]
+    ja q35_main.full
     mov rdi,[rel ids]
     mov rsi,r12
     call [rel ops+LO_PREFILL]
+    cmp dword [rel ops_gpu_hung],0      ; a GPU timeout: no logits, exit 1
+    jne q35_exit
     mov rbx,[rel vocab]
     shl rbx,2
     lea rdi,[rbx+4095]
@@ -1134,6 +1167,8 @@ q35_bench:
     mov rdi,[rel ids]
     mov esi,1
     call [rel ops+LO_PREFILL]
+    cmp dword [rel ops_gpu_hung],0      ; a GPU timeout: no benchmark, exit 1
+    jne q35_exit
     mov r12d,128
     lea r13,[rel s_pp128]
     call .pp

@@ -313,6 +313,9 @@ ops_probe:
     call plan_tensors
     test rax,rax
     jnz .no
+    call q35_schedule
+    test eax,eax
+    jnz .no
     xor eax,eax
     jmp .r
 .no:
@@ -321,6 +324,87 @@ ops_probe:
 .bad:
     mov rax,-1
 .r: pop rbx
+    ret
+
+; q35_schedule() -> eax 0: not a qwen35 file, or one the qwen35 program
+; runs: its RoPE dimensions even, 2 - 256 and at most the head's (qwen35's
+; graph_init's range; the host's RoPE tables hold 256 a row), and its layers
+; the periodic schedule (attention where (L + 1) % interval is 0); 1: not
+; (a qwen35.attention.recurrent_layers of another schedule, say): qwen35
+; itself runs, or refuses, those files
+q35_schedule:
+    push rbx
+    push r12
+    push r13
+    push r14
+    mov rsi,[rel g_arch]
+    lea rdi,[rel a_q35]
+    mov ecx,7
+    repe cmpsb
+    jne .ok
+    lea rdi,[rel k_rope]
+    call meta_value
+    jc .no
+    cmp eax,2
+    jb .no
+    cmp eax,256
+    ja .no
+    test eax,1
+    jnz .no
+    mov ebx,eax
+    lea rdi,[rel k_hdim]
+    call meta_value
+    jc .no
+    cmp ebx,eax
+    ja .no
+    lea rdi,[rel k_recurrent]
+    call kv_find
+    test rax,rax
+    jz .ok
+    cmp edx,9                           ; an array
+    jne .no
+    cmp dword [rax],7                   ; of booleans
+    jne .no
+    mov r12,rax
+    lea rdi,[rel k_nlayer]
+    call meta_value
+    jc .no
+    mov r13d,eax
+    cmp [r12+4],r13                     ; one a layer at least
+    jb .no
+    lea rdi,[rel k_interval]
+    call meta_value
+    mov r14d,4                          ; (qwen35's default)
+    jc .iv
+    mov r14d,eax
+.iv:
+    test r14d,r14d
+    jz .no
+    xor ebx,ebx
+.l: cmp ebx,r13d
+    jae .ok
+    lea eax,[rbx+1]
+    xor edx,edx
+    div r14d
+    xor ecx,ecx
+    test edx,edx
+    setnz cl                            ; recurrent where not attention
+    movzx eax,byte [r12+12+rbx]
+    test eax,eax
+    setnz al
+    cmp al,cl
+    jne .no
+    inc ebx
+    jmp .l
+.ok:
+    xor eax,eax
+    jmp .r
+.no:
+    mov eax,1
+.r: pop r14
+    pop r13
+    pop r12
+    pop rbx
     ret
 
 ; ops_gguf_arch() -> rax = the GGUF's general.architecture (NUL-terminated;
@@ -2394,6 +2478,8 @@ alloc_ropes:
     mov [rel g_rope_theta],eax
     mov edi,[r13+8]
     call eval
+    cmp rax,256                         ; the host's tables hold 256 a row
+    ja .bad
     mov [rel g_rope_dims],rax
     cmp dword [r13],1
     jne .angles
@@ -3350,6 +3436,8 @@ gpu_timeout:
 ; llm_ops (System V; every one keeps rbx, rbp, r12-r15)
 ; ===========================================================================
 lo_reset:
+    cmp dword [rel ops_gpu_hung],0      ; after a GPU timeout nothing more is
+    jne .hung                           ; written or submitted
     push rbx
     push r12
     mov dword [rel g_pos],0
@@ -3374,6 +3462,7 @@ lo_reset:
     jmp .s
 .d: pop r12
     pop rbx
+.hung:
     ret
 
 ; zero_dev(rdi = VA, rdx = bytes): device memory to zeros through staging
@@ -3550,6 +3639,8 @@ lo_prefill:
 ; run_head(): the head on the last token's row, recorded and run as a graph
 ; of its own (pack_tail_batch 2)
 run_head:
+    cmp dword [rel ops_gpu_hung],0      ; after a GPU timeout: nothing
+    jne .r                              ; submitted (the turn has ended)
     mov dword [rel g_rows],1
     mov dword [rel ops_ctx+OC_CHUNK],1
     mov dword [rel ops_ctx+OC_B],1
@@ -3700,6 +3791,12 @@ s_bad_end:      db ": OP_* << 8 | cause; 2: no pack row for the call)", 10, 0
 s_timeout:      db "ops: GPU timeout", 10, 0
 s_noname:       db "model", 0
 k_arch:         db "general.architecture", 0
+a_q35:          db "qwen35", 0
+k_recurrent:    db "@attention.recurrent_layers", 0
+k_rope:         db "@rope.dimension_count", 0
+k_hdim:         db "@attention.key_length", 0
+k_nlayer:       db "@block_count", 0
+k_interval:     db "@full_attention_interval", 0
 k_name:         db "general.name", 0
 k_im_start:     db "<|im_start|>", 0
 k_im_end:       db "<|im_end|>", 0
