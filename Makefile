@@ -268,7 +268,7 @@ TRAIN_OBJS := \
 	$(TRAIN_BUILD)/tui.o \
 	$(TRAIN_BUILD)/main.o
 
-.PHONY: fuzz-net fuzz-net-run all inference test-math test-avx-vnni test-q4 test-q8r check os os-qwen35 os-check os-iso os-iso-dual os-run isa-check train train-check check-all export-check qwen3-8b-check pretok-check long-prompt-check bpe-check nettest clean
+.PHONY: fuzz-net fuzz-net-run all inference test-math test-avx-vnni test-q4 test-q8r check os os-qwen35 os-check os-iso os-iso-dual os-run isa-check train train-check check-all export-check qwen3-8b-check pretok-check long-prompt-check bpe-check nettest msctest test-msc clean
 
 all: inference $(TEST) os train
 
@@ -610,6 +610,35 @@ fuzz-net: $(NETFUZZ_SO)
 # A failing input is saved in build/netfuzz/.
 fuzz-net-run: $(NETFUZZ_SO)
 	NETFUZZ_SO=$(NETFUZZ_SO) python3 $(NETFUZZ_DIR)/fuzz_net.py run --seconds $(FUZZ_SECONDS) --dir $(BUILD)/netfuzz $(NETFUZZ_DIR)/corpus/*
+
+# msctest: a boot image that only tests USB memory sticks (no model), shared/usb/msctest/.
+# msctest.elf draws on the screen; msctest-serial.elf also writes to COM1 (QEMU -kernel).
+MT_DIR   := $(SHARED_DIR)/usb/msctest
+MT_BUILD := $(BUILD)/msctest
+MT_MODS  := $(MT_BUILD)/xhci.o $(MT_BUILD)/usb_msc.o
+
+msctest: $(BUILD)/msctest.elf $(BUILD)/msctest-serial.elf
+
+test-msc: $(BUILD)/msctest-serial.elf
+	python3 $(MT_DIR)/test_msctest.py $<
+
+$(MT_BUILD):
+	@mkdir -p $@
+
+$(MT_BUILD)/video.o: $(MT_DIR)/msctest.asm $(P2_DIR)/font8x8.inc | $(MT_BUILD)
+	$(NASM) -f elf64 -I$(P2_DIR)/ $< -o $@
+
+$(MT_BUILD)/serial.o: $(MT_DIR)/msctest.asm $(P2_DIR)/font8x8.inc | $(MT_BUILD)
+	$(NASM) -f elf64 -DNOVIDEO -I$(P2_DIR)/ $< -o $@
+
+$(MT_MODS): $(MT_BUILD)/%.o: $(SHARED_DIR)/usb/%.asm $(SHARED_DIR)/usb/xhci.inc | $(MT_BUILD)
+	$(NASM) -f elf64 -DBARE_METAL -I$(SHARED_DIR)/usb/ $< -o $@
+
+$(BUILD)/msctest.elf: $(MT_BUILD)/video.o $(MT_MODS) $(MT_DIR)/linker.ld
+$(BUILD)/msctest-serial.elf: $(MT_BUILD)/serial.o $(MT_MODS) $(MT_DIR)/linker.ld
+$(BUILD)/msctest.elf $(BUILD)/msctest-serial.elf:
+	$(OS_LD) -m elf_x86_64 -T $(MT_DIR)/linker.ld -z max-page-size=0x1000 -z noexecstack $(filter %.o,$^) -o $@.elf64
+	$(OBJCOPY) -O elf32-i386 $@.elf64 $@
 
 # nettest: a boot image that only tests the network (no model), shared/net/nettest/.
 # nettest.elf draws on the screen; nettest-serial.elf also writes to COM1 (QEMU -kernel).
