@@ -28,12 +28,12 @@ void fb_put_pixel(int x, int y, uint32_t rgb) {
     if (!g_fb.ready) return;
     if (x < 0 || y < 0 || (uint32_t)x >= g_fb.width || (uint32_t)y >= g_fb.height) return;
     volatile uint32_t *row = (volatile uint32_t *)(uintptr_t)(g_fb.addr + (uint64_t)y * g_fb.pitch);
-    row[x] = pack_rgb(rgb);
+    row[x] = rgb ? pack_rgb(rgb) : 0u;
 }
 
 void fb_fill_rect(int x, int y, int w, int h, uint32_t rgb) {
     if (!g_fb.ready) return;
-    uint32_t px = pack_rgb(rgb);
+    uint32_t px = rgb ? pack_rgb(rgb) : 0u;
     for (int dy = 0; dy < h; dy++) {
         int yy = y + dy;
         if (yy < 0 || (uint32_t)yy >= g_fb.height) continue;
@@ -58,8 +58,8 @@ void fb_draw_char(int x, int y, char c, uint32_t fg, uint32_t bg, bool transpare
     uint8_t uc = (uint8_t)c;
     if (uc >= 128) uc = '?';
     const uint8_t *glyph = FONT_8X16[uc];
-    uint32_t fg_px = pack_rgb(fg);
-    uint32_t bg_px = pack_rgb(bg);
+    uint32_t fg_px = fg ? pack_rgb(fg) : 0u;
+    uint32_t bg_px = bg ? pack_rgb(bg) : 0u;
     for (int row = 0; row < 16; row++) {
         int yy = y + row;
         if (yy < 0 || (uint32_t)yy >= g_fb.height) continue;
