@@ -442,16 +442,52 @@ p_glu1:                                 ; kq_ffn_mv (and the Q8_1 SwiGLU: ff % 2
     mov eax,1
 .r: ret
 
+p_glu1_apart:                           ; kq_mv_gguf twice: gate and up Q4_K
+    xor eax,eax                         ; apart in the file, one token
+    cmp dword [rdi+OPA_WT1],WT_Q4_K
+    jne .r
+    mov ecx,[rdi+OPA_M]
+    cmp ecx,[rdi+OPA_M1]
+    jne .r
+    mov ecx,[rdi+OPA_K]
+    test ecx,255
+    jnz .r
+    cmp ecx,Q35_IMMA_K
+    ja .r
+    test dword [rdi+OPA_W],15
+    jnz .r
+    test dword [rdi+OPA_W1],15
+    jnz .r
+    call glu_adjacent                   ; adjacent: q_glu1's one GEMV
+    xor eax,1
+.r: ret
+
 p_glu_kq:                               ; kq_ffn_pack
     call glu_adjacent
     test eax,eax
-    jz .r
+    jz .apart
     test dword [rdi+OPA_M],255
     jnz p_no
     mov edx,[rdi+OPA_WT]
     mov ecx,[rdi+OPA_M]
     shl ecx,1
     jmp p_kq_shape
+.apart:                                 ; gate and up apart in the file: two
+    mov ecx,[rdi+OPA_WT]                ; GEMMs of the same type and shape,
+    cmp ecx,[rdi+OPA_WT1]               ; each 256-row aligned (kq_ffn_pack's
+    jne p_no                            ; .two)
+    mov ecx,[rdi+OPA_M]
+    cmp ecx,[rdi+OPA_M1]
+    jne p_no
+    test ecx,255
+    jnz p_no
+    mov edx,[rdi+OPA_WT]
+    call p_kq_shape                     ; gate's shape and alignment; r11 = entry
+    test eax,eax
+    jz .r
+    mov rcx,[rdi+OPA_W1]                ; up's alignment
+    test ecx,[r11+68]
+    jnz p_no
 .r: ret
 
 p_delta_pf:                             ; k_delta128_prefill: B >= 16, hv a power of 2
@@ -1308,31 +1344,137 @@ q_glu1:
     pop rbx
     ret
 
+; gate and up apart in the file, one token (kq_mv_gguf twice): gate into
+; the scratch, up into the output, both on the Q8_1 x, then the SwiGLU in
+; place (the down projection quantizes its own x)
+q_glu1_apart:
+    push rbx
+    push r12
+    push r13
+    mov rbx,rsi
+    mov r12,rdx
+    mov r13,rcx
+    QA64 0x00, [rbx+OPA_A3_VA]
+    QA64 0x08, [rbx+OPA_W]
+    QA64 0x10, [r12+OC_Q81]
+    QA64 0x18, [r12+OC_Q81_DS]
+    mov eax,[rbx+OPA_M]
+    mov [rel q35_args+0x20],eax
+    mov ecx,[rbx+OPA_K]
+    shr ecx,8
+    mov [rel q35_args+0x24],ecx
+    QA32 0x28, [rbx+OPA_WSTRIDE]
+    mov dword [rel q35_args+0x2c],0
+    QGY 1
+    QGZ 1
+    add eax,3
+    shr eax,2
+    mov rcx,r13
+    call q35_put
+    lea rsi,[rel q35_k_mv_q4kg]
+    mov edx,96
+    mov ecx,0x400
+    mov r8d,128
+    mov r9d,9
+    mov r10d,4096
+    call q35_new
+    test rax,rax
+    jz .r
+    mov rcx,rax
+    QA64 0x00, [rbx+OPA_OUT_VA]
+    QA64 0x08, [rbx+OPA_W1]
+    QGY 1
+    QGZ 1
+    mov eax,[rbx+OPA_M]
+    add eax,3
+    shr eax,2
+    call q35_put
+    lea rsi,[rel q35_k_swiglu]
+    mov edx,64
+    mov ecx,0x400
+    mov r8d,32
+    mov r9d,9
+    mov r10d,4096
+    call q35_new
+    test rax,rax
+    jz .r
+    mov rcx,rax
+    QA64 0x00, [rbx+OPA_OUT_VA]
+    QA64 0x08, [rbx+OPA_A3_VA]
+    QA64 0x10, [rbx+OPA_OUT_VA]
+    mov eax,[rbx+OPA_M]
+    mov [rel q35_args+0x18],rax
+    mov [rel q35_args+0x20],rax
+    QGY 1
+    add eax,31
+    shr eax,5
+    call q35_put
+.r: pop r13
+    pop r12
+    pop rbx
+    ret
+
 ; kq_ffn_pack: gate | up as one GEMM (M = 2 H, rows 2 H apart) into the
 ; scratch, then the SwiGLU that writes the down projection's Q8 rows and sums
 q_glu_kq:
     push rbx
     push r12
+    push r13
+    push r14
     sub rsp,8
     mov rbx,rsi
     mov r12,rdx
+    mov r13,rcx
     push rdi
     push rcx
     lea rdi,[rel q35_opa]
     mov ecx,OPA_SIZE
     rep movsb
+    mov rdi,rbx
+    call glu_adjacent
+    mov r14d,eax                        ; 1: Gate | Up as one M = 2H GEMM
     pop rcx
     pop rdi
     lea rsi,[rel q35_opa]
     mov eax,[rbx+OPA_M]
     add eax,eax
+    mov [rsi+OPA_LDY],eax               ; [B, 2H] rows either way
+    test r14d,r14d
+    jz .gate
     mov [rsi+OPA_M],eax
-    mov [rsi+OPA_LDY],eax
+.gate:
     mov rax,[rbx+OPA_A3_VA]
     mov [rsi+OPA_OUT_VA],rax
     mov dword [rsi+OPA_ADD],0
     mov rdx,r12
     call q_kq35
+    test r14d,r14d
+    jnz .swiglu
+    ; apart in the file: up's GEMM into the rows' second half
+    lea rsi,[rel q35_opa]
+    mov rax,[rbx+OPA_W1]
+    mov [rsi+OPA_W],rax
+    mov eax,[rbx+OPA_M]
+    shl rax,2
+    add [rsi+OPA_OUT_VA],rax
+    mov edx,[rbx+OPA_WT]
+    call kq_entry35
+    test r11,r11
+    jz .r
+    mov rsi,[r11+8]                     ; the entry's GEMM
+    mov edx,128
+    mov ecx,0x7C00
+    mov r8d,256
+    mov r9d,17
+    mov r10d,8192
+    call q35_new
+    test rax,rax
+    jz .r
+    mov rcx,rax
+    lea rsi,[rel q35_opa]
+    mov rdx,r12
+    call q_kq35
+.swiglu:
     lea rsi,[rel q35_k_swiglu_quant_q8_xs_batch]
     mov edx,48
     mov ecx,0x400
@@ -1359,6 +1501,8 @@ q_glu_kq:
     call q35_put
     QGY [rbx+OPA_ROWS]
 .r: add rsp,8
+    pop r14
+    pop r13
     pop r12
     pop rbx
     ret
