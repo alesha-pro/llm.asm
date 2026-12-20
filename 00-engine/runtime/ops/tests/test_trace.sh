@@ -6,7 +6,11 @@
 #     --bench-tg 4 (a one-token last chunk). cmp.py: no difference.
 #  2. Qwen3.5-0.8B Q8_0, asm-llm-ops vs qwen35 (whose KV cache is FP16 by
 #     default): the short and the long prompt, 8 tokens each, a one-token
-#     prompt, and --bench. cmp.py: no difference.
+#     prompt, and --bench. Qwen3.5-4B Q4_K_M (the K-quant rows: Q4_K / Q5_K /
+#     Q6_K GEMVs, the pack GEMMs with stream-K, the Q4_K FFN rows; layer 1
+#     has ffn_gate and ffn_up apart in the file): the short prompt (one
+#     chunk) and the long one (two chunks), 8 tokens each. cmp.py: no
+#     difference.
 #  3. Runs the op runtime does not take go to the file's engine, and the
 #     traces are that engine's own, byte for byte: Qwen3-0.6B Q8_0 (no
 #     program serves it: asm-llm-gpu); Qwen3-4B without --kv-fp16
@@ -25,7 +29,7 @@ export LLM_OPS_DENSE="$dense" LLM_OPS_HYBRID="$q35"    # (the fallbacks: the tra
 make -s -C "$e/kernels/sm86/dense" build/asm-llm-gpu-trace
 make -s -C "$e/kernels/sm86/qwen35-moe" build/qwen35-trace
 mkdir -p "$tr/build"
-for m in qwen3-4b qwen3-0.6b qwen35-0.8b; do
+for m in qwen3-4b qwen3-0.6b qwen35-0.8b qwen35-4b; do
 	[ -f "$tr/build/$m.gguf" ] || (cd "$tr" && python3 -B synth_gguf.py $m build/$m.gguf)
 done
 out=$ops/build/trace
@@ -71,6 +75,9 @@ pair short -m "$m35" --gpu 0 --raw --tokens -n 8 -p "$short"
 pair long -m "$m35" --gpu 0 --raw --tokens -n 8 -p "$long"
 pair one -m "$m35" --gpu 0 --raw --tokens -n 4 -p "x"
 pair bench -m "$m35" --gpu 0 --bench
+m354=$tr/build/qwen35-4b.gguf
+pair 4b-short -m "$m354" --gpu 0 --raw --tokens -n 8 -p "$short"
+pair 4b-long -m "$m354" --gpu 0 --raw --tokens -n 8 -p "$long"
 # 3. the fallbacks
 m06=$tr/build/qwen3-0.6b.gguf
 run dense-06 "$dense" -m "$m06" --gpu 0 --kv-fp16 --raw --tokens -n 8 -p "$short"
