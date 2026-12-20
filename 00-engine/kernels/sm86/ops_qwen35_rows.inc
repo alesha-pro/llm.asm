@@ -74,13 +74,15 @@ ROW OP_FFN_GLU, WT_Q8_0, LA, MANY, F35, FMT_F32, FMT_F32, PC_ANY, p_glu_q8hmma, 
 ; ... K-quants, one token: one GEMV over both, then the Q8_1 SwiGLU
 ROW OP_FFN_GLU, WT_Q4_K, LG, ONE, F35, FMT_Q8_1, FMT_F32|FMT_Q8_1, PC_ANY, p_glu1, 0, q35_k_mv_q4kg, 96, 0x400, 128, 2, q_glu1, 0, 9, 4096
 ROW OP_FFN_GLU, WT_Q5_K, LG, ONE, F35, FMT_Q8_1, FMT_F32|FMT_Q8_1, PC_ANY, p_glu1, 0, q35_k_mv_q5kg, 96, 0x400, 128, 2, q_glu1, 0, 9, 4096
+; ... gate and up apart in the file (not one matrix): two GEMVs, then SwiGLU
+ROW OP_FFN_GLU, WT_Q4_K, LG, ONE, F35, FMT_F32, FMT_F32, PC_ANY, p_glu_q4pair, 0, q35_k_gemv_q4k_1w, 48, 0x400, 128, 1, q_glu_small, 0, 9, 4096
 ; ... a chunk of 16 or more: one GEMM over both, then the SwiGLU that
 ; writes the down projection's Q8 rows and sums
 ROW OP_FFN_GLU, WT_Q4_K, LG, MANY, F35, FMT_Q8S, FMT_Q8|FMT_Q8S, PC_ANY, p_glu_kq, 0, q35_k_gemm_kq4g_imma_64x128, 128, 0x7C00, 256, 1, q_glu_kq, 0, 17, 8192
 ROW OP_FFN_GLU, WT_Q5_K, LG, MANY, F35, FMT_Q8S, FMT_Q8|FMT_Q8S, PC_ANY, p_glu_kq, 0, q35_k_gemm_kq5g_imma_64x128, 128, 0x7C00, 256, 1, q_glu_kq, 0, 17, 8192
 ROW OP_FFN_GLU, WT_Q6_K, LG, MANY, F35, FMT_Q8S, FMT_Q8|FMT_Q8S, PC_ANY, p_glu_kq, 0, q35_k_gemm_kq6g_imma_64x128, 128, 0x7C00, 256, 1, q_glu_kq, 0, 17, 8192
 ; ... other chunks: two GEMVs, f32 SwiGLU
-ROW OP_FFN_GLU, WT_Q4_K, LG, MANY, F35, FMT_F32, FMT_F32, PC_ANY, 0, 0, q35_k_gemv_q4k_1w, 48, 0x400, 128, 1, q_glu_small, 0, 9, 4096
+ROW OP_FFN_GLU, WT_Q4_K, LG, MANY, F35, FMT_F32, FMT_F32, PC_ANY, p_glu_q4pair, 0, q35_k_gemv_q4k_1w, 48, 0x400, 128, 1, q_glu_small, 0, 9, 4096
 ; Gated DeltaNet: conv4 + SiLU + q/k L2 norm; the delta rule (a chunk of 16
 ; or more: the gates, then the chunked rule); the gated head norm
 ROW OP_CONV_L2, WT_F32, LG, ANYB, F35, FMT_F32, FMT_F32, PC_ANY, 0, 0, q35_k_conv4_l2_fused, 48, 0x400, 128, 1, q_conv, 0, 9, 4096

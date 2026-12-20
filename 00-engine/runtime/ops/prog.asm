@@ -3387,6 +3387,15 @@ run_decode:
     je .ok
     mov edi,[rel g_pos]
     call record_decode
+    test rax,rax                        ; a rebuild that did not fit: the graph
+    jz .ok                              ; is half written, so nothing more runs
+    mov dword [rel ops_gpu_hung],1
+    lea rdi,[rel s_regraph]
+    call say
+    pop r12
+    pop rbx
+    mov eax,[rel tok_im_end]
+    ret
 .ok:
     mov edi,ebx
     mov esi,[rel g_pos]
@@ -3789,6 +3798,7 @@ s_oom:          db "ops: out of device memory", 10, 0
 s_bad_graph:    db "ops: no kernel for an op (ops_err 0x", 0
 s_bad_end:      db ": OP_* << 8 | cause; 2: no pack row for the call)", 10, 0
 s_timeout:      db "ops: GPU timeout", 10, 0
+s_regraph:      db "ops: the decode graph for this position did not fit; stopping", 10, 0
 s_noname:       db "model", 0
 k_arch:         db "general.architecture", 0
 a_q35:          db "qwen35", 0

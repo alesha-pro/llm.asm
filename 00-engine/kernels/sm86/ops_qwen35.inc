@@ -373,6 +373,16 @@ q8imma_shape:
     mov eax,1
 .r: ret
 
+; q_glu_small's two Q4_K GEMVs: up Q4_K too, as many rows as gate
+p_glu_q4pair:
+    xor eax,eax
+    cmp dword [rdi+OPA_WT1],WT_Q4_K
+    jne .r
+    mov ecx,[rdi+OPA_M]
+    cmp ecx,[rdi+OPA_M1]
+    sete al
+.r: ret
+
 ; gate and up: one matrix in the file (same type, K, rows = M)
 glu_adjacent:
     xor eax,eax
@@ -1177,7 +1187,11 @@ q_glu_q8mm:
     mov r12,rdx
     mov r13,rcx
     mov rdi,rbx
-    call p_glu_q8imma
+    call p_glu_q8imma                   ; the IMMA row's choice: its predicate
+    cmp dword [rbx+OPA_WLAY],LAY_Q8PLANAR ; and the planar rows it reads
+    je .lay
+    xor eax,eax
+.lay:
     mov r14d,eax
     lea rdi,[rel q35_opa]
     mov rsi,rbx
