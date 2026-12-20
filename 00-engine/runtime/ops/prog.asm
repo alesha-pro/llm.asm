@@ -3392,6 +3392,11 @@ run_decode:
     mov dword [rel ops_gpu_hung],1
     lea rdi,[rel s_regraph]
     call say
+    mov edi,[rel ops_ctx+OC_FAM]        ; the turn's end where out_token reads
+    call pack_out_tok                   ; it, as gpu_timeout does: a prompt's
+    mov rcx,[rel ops_ctx+OC_STATE]      ; head (run_head skips) reads it too
+    mov edx,[rel tok_im_end]
+    mov [rcx+rax],edx
     pop r12
     pop rbx
     mov eax,[rel tok_im_end]
