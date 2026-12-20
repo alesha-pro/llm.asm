@@ -33,6 +33,8 @@ POL_M2C_BASE         equ 0x3000
 POL_M2C_GROUPS       equ 4              ; 4 x 256 threads
 
 ; ----------------------------------------------------------------------------
+; pol_hal_alloc(rdi = bytes, rsi = flags) -> rax = GPU VA (0 = out of memory)
+; ----------------------------------------------------------------------------
 ; Sizes are checked against what is left before they are rounded up, so a
 ; huge request cannot wrap to a small one.
 pol_hal_alloc:
@@ -269,6 +271,15 @@ pol_hal_wait_u64:
     inc r12d
     test r12d,0x3ff
     jnz .spin
+%ifdef QWEN35_ENGINE
+    ; HUD CORE %: how often the waited-for card's graphics pipe is busy
+    mov rax,[pol_mmio]
+    inc qword [hud_wait_tot]
+    test dword [rax+mmGRBM_STATUS*4],GRBM_STATUS_GUI_ACTIVE
+    jz .idle
+    inc qword [hud_wait_busy]
+.idle:
+%endif
     push rdi
     push rsi
     call net_now_ms
@@ -325,12 +336,15 @@ pol_run_m2c:
     push rbp
     mov dword [pol_step],16
     call pol_hal_publish
+    cmp qword [pol_sys_cur],0           ; the pool is shared: set up once
+    jne .pool_set
     mov rax,[pol_sys_pa]
     add rax,0x400000                    ; past the M2b test buffers
     mov [pol_sys_cur],rax
     mov rax,[pol_sys_pa]
     add rax,POL_SYSPOOL_PAGES*4096
     mov [pol_sys_end],rax
+.pool_set:
     mov rax,[pol_work_cpu]
     mov qword [rax+POL_W_HAL_FENCE],0
     mov qword [pol_hal_seq],0
