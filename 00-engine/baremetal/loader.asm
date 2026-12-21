@@ -95,7 +95,11 @@ entry:
     call efi_call
     checked
 %ifdef QWEN35_ENGINE
+%ifdef GPU_TARGET_POLARIS
+    call pol_q35_load_payloads          ; GGUF from the ESP, engine arena
+%else
     call load_qwen35_payloads
+%endif
 %elifdef GPU_TARGET_POLARIS
     ; Polaris M2 needs no ESP payloads: RLC/MEC microcode is linked into the image.
 %else
@@ -247,6 +251,7 @@ entry:
     call report_pci
 %ifdef GPU_TARGET_POLARIS
     call pol_fixup_bar_lengths
+    call pol_post_all                   ; firmware POST for every RX 580
     ; Coherent CPU+GPU sysmem pool (identity-mapped WB, GPU VA == PA via AGP)
     xor edi,edi                         ; AllocateAnyPages
     mov esi,2                           ; EfiLoaderData
@@ -616,6 +621,15 @@ check_model:
 %include "drivers/nvidia_ga10x/gmmu_v2.asm"
 %ifdef GPU_TARGET_POLARIS
 %include "drivers/amd_polaris10/polaris_m2.inc"
+%ifdef QWEN35_ENGINE
+%include "drivers/amd_polaris10/polaris_qwen35.inc"
+%include "ui/tui_hud.inc"
+%include "os/chat_families.inc"
+%include "os/tiny_c.inc"
+%include "os/app_fs.inc"
+%include "os/wm_split.inc"
+%include "os/agent_harness.inc"
+%endif
 %else
 %include "drivers/nvidia_ga10x/ga10x_probe.inc"
 %include "drivers/nvidia_ga10x/ga10x_m1.inc"

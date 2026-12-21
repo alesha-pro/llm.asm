@@ -874,6 +874,10 @@ graph_alloc:
     and rax,~255
     add r12,rax
 .act_alloc_now:
+%ifdef GPU_GFX803
+    mov rdi,r12
+    call g8_alloc_acts              ; one block per card
+%else
     mov rdi,r12
     xor esi,esi
     call alloc_checked
@@ -884,6 +888,7 @@ graph_alloc:
     add [rdi],rax
     add rdi,8
     loop .rebase_act
+%endif
     pop r15
     pop r14
     pop r13
@@ -925,10 +930,17 @@ graph_alloc:
     call d3_prepare_router_bf16
 %endif
 %endif
+%ifdef GPU_GFX803
+    mov edi,4<<20
+    xor esi,esi
+    lea rdx,[logits]
+    call g8_alloc_each
+%else
     mov edi,4<<20
     xor esi,esi
     call alloc_checked
     mov [logits],rax
+%endif
 %ifdef SASS_SM120
     ; Place GPU-read state_va & token_ids_va in BAR-mapped WC VRAM (+0x100 so state_va-8 stays in page)
     mov edi,16384
@@ -1024,12 +1036,21 @@ graph_alloc:
 %endif
     mov edi,CHUNK*1024
     mov esi,2|16                    ; BAR-mapped WC VRAM for fast GPU RoPE reads + NT burst writes
+%ifdef GPU_GFX803
+    lea rdx,[rope_va]
+    call g8_alloc_each
+%else
     call alloc_checked
     mov [rope_va],rax
+%endif
     xor r12d,r12d
     lea r13,[layers]
     lea r14,[state_ptrs]
 .layer:
+%ifdef GPU_GFX803
+    movzx edi,byte [g8_layer_dev+r12]
+    call g8_dev_switch              ; the layer's state lives on its card
+%endif
 %ifdef PAGED_KV
     cmp byte [mtp_ready],0
     jne .eager
@@ -1070,6 +1091,10 @@ graph_alloc:
     add rax,rcx
     cmp r12,rax
     jb .layer
+%ifdef GPU_GFX803
+    xor edi,edi
+    call g8_dev_switch
+%endif
     ; Cache inverse frequencies for partial RoPE.
     xor ecx,ecx
 .freq:
@@ -1115,16 +1140,25 @@ clear_state:
     lea r13,[layers]
     lea r14,[state_ptrs]
 .zero:
+%ifdef GPU_GFX803
+    movzx edi,byte [g8_layer_dev+r12]
+    call g8_state_dev
+%endif
     cmp qword [r13+QKV],0
     je .skip
+%ifdef GPU_GFX803
+%define CLEAR_DMA g8_dma
+%else
+%define CLEAR_DMA gpu_dma_copy
+%endif
     mov rdi,[r14]
     mov rsi,[stage]
     mov rdx,[conv_bytes]
-    call gpu_dma_copy
+    call CLEAR_DMA
     mov rdi,[r14+8]
     mov rsi,[stage]
     mov rdx,[ssm_bytes]
-    call gpu_dma_copy
+    call CLEAR_DMA
 .skip:
     inc r12
     add r13,320
@@ -1178,6 +1212,15 @@ clear_state:
     mov rsi,%2
     call launch
 %endmacro
+; Prefill kernels (HMMA/IMMA GEMMs, chunked DeltaNet, flash attention) take
+; over from this batch size. gfx803 has none of them yet: its batched GEMVs,
+; per-token DeltaNet and vector attention run batches of any size.
+%ifdef GPU_GFX803
+%define PF_BATCH_MIN 0x7fffffff
+%else
+%define PF_BATCH_MIN 16
+%endif
+
 %macro OP_EX 5
     ; %1=sym, %2=grid_x, %3=block_x, %4=regs, %5=shmem
     mov dword [k_block_x],%3
@@ -2854,7 +2897,7 @@ emit_fast_gemv:
 
 .try_q8:
     ; Use 4-step 8B-aligned LDG.E.64 HMMA.16816.F32.F16 when batch >= 16, M % 64 == 0, K % 128 == 0, W_va % 8 == 0!
-    cmp qword [batch],16
+    cmp qword [batch],PF_BATCH_MIN
     jb .try_q8_gemv
     mov eax,[rbx+tensor.n]
 %ifdef SASS_SM120
@@ -3587,7 +3630,7 @@ emit_fast_gemv:
 
 .try_f32:
     ; Use Tensor Core HMMA.16816.F32.F16 when batch >= 16, M % 64 == 0, K % 32 == 0!
-    cmp qword [batch],16
+    cmp qword [batch],PF_BATCH_MIN
     jb .try_f32_gemv
     mov eax,[rbx+tensor.n]
     test eax,63
@@ -3815,8 +3858,12 @@ compute_rope_angles:
     lea rsi,[rope_cache]
     add rsi,rax
     imul rdx,rcx                    ; total bytes = batch * rope_dim * 4
+%ifdef GPU_GFX803
+    call g8_rope_upload             ; every card's copy
+%else
     mov rdi,[rope_va]
     call stream_to_gpu
+%endif
     pop rbx
     ret
 .live_rope:
@@ -3849,15 +3896,23 @@ compute_rope_angles:
     mov rdx,rdi
     lea rsi,[rope_host]
     sub rdx,rsi
+%ifdef GPU_GFX803
+    call g8_rope_upload             ; every card's copy
+%else
     mov rdi,[rope_va]
     call stream_to_gpu
+%endif
     pop rbx
     ret
 
 ; Emit token embedding lookup (RDI = ids_va, uses [batch], writes [sx]).
 emit_embed:
     push r15
-    mov r15,rdi
+    mov r15,rdi                     ; ids_va (state_va or token_ids_va)
+%ifdef GPU_GFX803
+    movzx edi,byte [g8_layer_dev]
+    call g8_dev_switch              ; the embedding runs on layer 0's card
+%endif
     mov eax,[batch]
     mov [grid_y],eax
     mov dword [grid_z],1
@@ -4093,6 +4148,13 @@ emit_forward_layers:
     lea r13,[layers]
     lea r14,[state_ptrs]
 .layer:
+%ifdef GPU_GFX803
+    movzx edi,byte [g8_layer_dev+r12]
+    cmp edi,[g8_cur_dev]
+    je .same_card
+    call g8_boundary                ; run / bake what is there, sx follows
+.same_card:
+%endif
     call emit_one_layer
     inc r12
     add r13,320
@@ -4426,7 +4488,7 @@ emit_one_layer:
     ; Turbo DeltaNet recurrence:
     ; For prefill (batch >= 16, valuewidth % 16 == 0, hvalue pow2):
     ;   precompute the gates once and update eight state columns per warp.
-    cmp qword [batch],16
+    cmp qword [batch],PF_BATCH_MIN
     jb .dn_delta_fast
     test dword [valuewidth],31
     jnz .dn_delta_fast
@@ -4989,7 +5051,7 @@ emit_one_layer:
     movss [args+0x3c],xmm1
     cmp qword [hdim],256
     jne .fa_attn_dec
-    cmp qword [batch],16
+    cmp qword [batch],PF_BATCH_MIN
     jb .fa_attn_dec
     ARG32_AT 0x40,[batch]
     mov eax,[batch]
@@ -5044,6 +5106,14 @@ emit_one_layer:
     jmp .fa_wo
 
 .fa_attn_dec:
+%ifdef GPU_GFX803
+    cmp byte [g8_no_stripes],0      ; /stripes: vector attention at any length
+    jne .fa_vector
+    ; The gfx803 stripe and merge kernels index by head only (T = 1): a 2-4
+    ; token prefill tail past STRIPE_POSITION takes the vector path.
+    cmp qword [batch],1
+    ja .fa_vector
+%endif
     cmp qword [batch],4
     ja .fa_vector
 %ifndef SASS_SM120
@@ -5286,7 +5356,7 @@ emit_one_layer:
     jne .moe
 
     ; --- Dense FFN (e.g. Qwen3.5-0.8B-Q8_0) ---
-    cmp qword [batch],16
+    cmp qword [batch],PF_BATCH_MIN
     jae .dense_sep                  ; Use HMMA Tensor Core GEMM for prefill!
     mov rax,[r13+DG]
     mov rbx,[r13+DU]
@@ -5382,7 +5452,7 @@ emit_one_layer:
     ; --- Sparse MoE FFN (e.g. Qwen3.5-35B-A3B & test_model.py) ---
     ; 1. Fused Router (256 rows) + Shared-Expert Gate (1 row) in ONE QMD for decode;
     ;    for prefill (batch >= 16), dispatch HMMA F32 GEMM for ROUTER!
-    cmp qword [batch],16
+    cmp qword [batch],PF_BATCH_MIN
     jae .moe_sep_router
     mov rax,[r13+ROUTER]
     mov rbx,[r13+SROUTER]
@@ -5742,7 +5812,7 @@ emit_one_layer:
     ; Conditions: batch >= 16, experts <= 256, topk in [1..32],
     ;             EG & EU are Q4_K (12) or IQ4_XS (23), ED is Q5_K (13) or Q4_K (12),
     ;             ffwidth % 256 == 0, dim % 256 == 0.
-    cmp qword [batch],16
+    cmp qword [batch],PF_BATCH_MIN
     jb .moe_decode_gu
     cmp qword [experts],256
     ja .moe_decode_gu
@@ -6458,7 +6528,7 @@ emit_one_layer:
 .sh_run_gu:
 %endif
     ; 4. Shared Expert Gate + Up + SwiGLU -> sgate
-    cmp qword [batch],16
+    cmp qword [batch],PF_BATCH_MIN
     jae .sh_legacy_gu               ; Use HMMA Tensor Core GEMM for prefill!
     mov rax,[r13+SG]
     mov rbx,[r13+SU]
@@ -6738,6 +6808,9 @@ emit_argmax_from:
 
 ; Build a reusable single-submit graph for the current attention geometry.
 build_decode_graph:
+%ifdef GPU_GFX803
+    mov dword [g8_nseg],0
+%endif
     cmp qword [position],DECODE_LONG_POSITION
     setae byte [dec_long]
     mov rax,[dec_pool]
@@ -6885,7 +6958,31 @@ forward:
     pop rdx
     pop rsi
 .fwd_no_ple:
-%ifdef PROFILE_SINGLE
+%ifdef GPU_GFX803
+    ; gfx803 runs up to g8_max_batch tokens per graph (CHUNK; /pfone: 1).
+    cmp edx,1
+    je .single
+    cmp edx,[g8_max_batch]
+    jbe .dynamic_batch
+    push rbx
+    push r12
+    mov rbx,rsi
+    mov r12d,edx
+.gfx803_chunk:
+    mov rsi,rbx
+    mov edx,[g8_max_batch]
+    cmp r12d,edx
+    cmovb edx,r12d
+    sub r12d,edx
+    lea rbx,[rbx+rdx*4]
+    call forward
+    test r12d,r12d
+    jnz .gfx803_chunk
+    pop r12
+    pop rbx
+    ret
+.single:
+%elifdef PROFILE_SINGLE
     jmp .dynamic_batch              ; include one-token layer times in the trace
 %else
     cmp edx,1
