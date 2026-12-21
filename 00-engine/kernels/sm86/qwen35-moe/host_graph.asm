@@ -10,6 +10,12 @@
 %ifndef P20_IMMA_64X64
 %define NO_P20_IMMA_64X64
 %endif
+; Only the learned draft needs an extra layer and its KV allocation.
+%ifdef SPEC_NGRAM
+%define VERIFY_READY verify_ready
+%else
+%define VERIFY_READY mtp_ready
+%endif
 %define MAX_WIDTH 32768
 %ifndef SASS_SM120
 extern k_flash256_qsa, k_flash256_qsa_sparse
@@ -9348,7 +9354,7 @@ build_decode_graph:
     call emit_argmax
 %endif
     call bake_decode_pool
-    cmp byte [mtp_ready],0
+    cmp byte [VERIFY_READY],0
     je .bdg_done
     call build_mtp_graphs
 .bdg_done:
@@ -9363,7 +9369,7 @@ decode_step_and_head:
     mov eax,edi
     cmp rax,[vocab]
     jae bad_vocab
-    cmp byte [mtp_ready],0
+    cmp byte [VERIFY_READY],0
     je .single
     cmp dword [temperature],0
     jne .single
@@ -9457,7 +9463,7 @@ forward:
     mov [batch],rdx
     mov [mtp_fwd_ids],rsi
     mov [mtp_fwd_n],edx
-    cmp byte [mtp_ready],0
+    cmp byte [VERIFY_READY],0
     je .fwd_no_mtp_sync
     push rsi
     push rdx
@@ -9490,6 +9496,24 @@ forward:
     je .fwd_no_ple
     push rsi
     push rdx
+%ifdef SPEC_NGRAM
+    cmp byte [ngram_mode],0
+    je .skip_ngram_history
+    cmp dword [temperature],0
+    jne .skip_ngram_history
+    mov r8d,edx
+    mov edx,[position]
+.history:
+    lodsd
+    mov edi,eax
+    call ngram_record
+    inc edx
+    dec r8d
+    jnz .history
+    mov rsi,[rsp+8]
+    mov rdx,[rsp]
+.skip_ngram_history:
+%endif
     call qwen4_ple_stage
     pop rdx
     pop rsi

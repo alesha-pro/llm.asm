@@ -278,6 +278,80 @@ top-two reduction, this also supports larger K, top-p and repeat penalties.
 Run `make test-gpu-sample` without a GPU. For a separate audit, disassemble as in `tests/check_p20_prefill.py` for
 the target architecture and run `python3 tests/test_gpu_sample.py build/sample`.
 
+## Qwen4 prompt lookup
+
+Use `--ngram` to try speculative greedy decoding on repetitive input
+without a draft model or a trained MTP head. It requires a 40-layer
+Qwen4 trunk and eager KV allocation. Use the usual PLE weights.
+The CPU proposes tokens from history. The GPU still runs the trunk
+and needs scratch space for verification and rollback.
+
+```sh
+make BUILD=build/lookup SASS_DEFINES=-DSPEC_NGRAM
+build/lookup/qwen35 -m "$MODEL" --ple-gguf "$PLE" --gpu 0 --kv-fp16 \
+    --ngram --tokens --stats --no-think -p "$PROMPT" -n 256
+```
+
+Replace `--ngram` with `--no-mtp` to compare token IDs with ordinary
+single-token decode. Omit both flags to use trained MTP when available.
+Lookup can be slower, especially when few proposals match. Check parity
+and speed on your model and prompts. Sampling bypasses lookup.
+Do not combine `--ngram` with `--no-mtp` or `--serve-abi`, or build
+`SPEC_NGRAM` with `PAGED_KV` or `Q4_BLOCKS`. Verification can cross a
+page boundary before the next decode step reserves its KV rows.
+
+The host indexes consumed tokens in a 32 KiB table. Each lookup checks one
+previous occurrence of the last four token IDs for an exact match. A miss,
+a collision or insufficient context space selects single-token decode.
+The trunk checks K proposed tokens in one batch with the current input.
+At the first mismatch, it keeps the matching prefix, restores state
+and returns the trunk's prediction instead of the rejected token.
+If fewer than half match, lookup pauses for eight input positions.
+Repeated weak matches double the delay up to 64 positions. A round
+that accepts at least half resets the delay. K defaults to 1. Add
+`-DMTP_K=2` or `-DMTP_K=3` to `SASS_DEFINES` to try longer drafts.
+Only K=1 has run on a GPU. K=2 and K=3 have only been checked with
+the host fixture in `make test-ngram`.
+
+Use `--stats` after one-shot generation or `/stats` in chat. With lookup
+enabled, `ngram_acc = A / R` counts accepted tokens and verification rounds.
+The acceptance rate is A / (K × R) when R is nonzero. `ngram_single` counts
+greedy steps that bypassed verification. `/clear` resets history and counters.
+
+CI runs `make test-ngram` through `make test-decode-checks` on Linux
+x86-64. The tests simulate GPU predictions and exercise rejection,
+recovery and CLI options for all three draft lengths.
+
+### When to use lookup
+
+Try lookup for repetitive greedy requests without a trained draft. Keep
+trained MTP when available. Both slot modes (`--slot-stream` and
+`--slot-http`) disable drafting and reject `--ngram`. The following numbers
+measure one chat session per mode, not HTTP throughput.
+
+On an RTX 3090 (driver 610.57.04), [Qwen4-35B-A3B UD-IQ4_XS](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/3260a77d6f04ad2a5b227b1915b6a1d148140fad/UD-IQ4_XS) with PLE and
+FP16 KV produced the same 256 IDs in all three modes for each request.
+This model has an MTP head. The lookup run bypassed it. Rates exclude
+the first token and use `--chat --tokens --no-think --max-seq 4096 -n 256`.
+
+| Prompt | `--no-mtp` (tok/s) | Lookup K=1 (tok/s) | Trained MTP K=1 (tok/s) | Lookup hits / rounds |
+| --- | ---: | ---: | ---: | ---: |
+| Chess code, 59 tokens | 89.15 | 89.32 | 122.40 | 3 / 7 |
+| Same after `/clear` | 89.51 | 89.68 | 125.14 | 3 / 7 |
+| With a prefix, 2,461 tokens | 86.52 | 89.81 | 117.59 | 13 / 18 |
+
+The two short runs agreed token for token. Their rate variation exceeded
+the gap between lookup and single-token decode. One longer run does not
+establish a repeatable gain.
+
+To repeat the prompts, send `/clear` before each request. Send this line
+twice, then prepend `Reference: ` and 600 copies of `red blue silver green `
+to the same line for the third request:
+
+```text
+Write a complete Python standard library application implementing a chess game, including all rules, castling, promotion, move parsing, check, undo, board printing and unit tests. Provide one long Python code block with no explanations and no placeholders.
+```
+
 ## Optional SM120 DeltaNet tails
 
 Build with `make BUILD=build/wy-tail SASS_DEFINES="-DSASS_SM120 -DWY_MASK_TAIL"`

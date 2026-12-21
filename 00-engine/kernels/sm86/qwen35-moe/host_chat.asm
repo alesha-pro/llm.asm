@@ -12,6 +12,10 @@ stats_max: db ' / ',0
 stats_linear: db ', DeltaNet layers = ',0
 stats_full: db ', KV layers = ',0
 stats_bytes: db ', cache bytes reserved = ',0
+%ifdef SPEC_NGRAM
+stats_ngram: db ', ngram_acc = ',0
+stats_single: db ', ngram_single = ',0
+%endif
 stats_mtp: db ', mtp_acc = ',0
 stats_slash: db ' / ',0
 capacity_msg: db 'Context capacity reached',10,0
@@ -273,6 +277,11 @@ chat_loop:
 .clear:
     call clear_state
 .stats:
+%ifdef SPEC_NGRAM
+    call .print_stats
+    jmp .read
+.print_stats:
+%endif
     lea rdi,[stats_pos]
     call sys_write_str
     mov rdi,[position]
@@ -308,9 +317,15 @@ chat_loop:
     add rdi,[q4_idx_state_bytes]
 %endif
     call sys_print_u64
-    cmp byte [mtp_ready],0
+    cmp byte [VERIFY_READY],0
     je .stats_nl
     lea rdi,[stats_mtp]
+%ifdef SPEC_NGRAM
+    cmp byte [ngram_mode],0
+    je .acc
+    lea rdi,[stats_ngram]
+.acc:
+%endif
     call sys_write_str
     mov rdi,[mtp_draft_acc]
     call sys_print_u64
@@ -318,10 +333,22 @@ chat_loop:
     call sys_write_str
     mov rdi,[mtp_draft_rounds]
     call sys_print_u64
+%ifdef SPEC_NGRAM
+    cmp byte [ngram_mode],0
+    je .stats_nl
+    lea rdi,[stats_single]
+    call sys_write_str
+    mov rdi,[ngram_single]
+    call sys_print_u64
+%endif
 .stats_nl:
     lea rdi,[newline]
+%ifdef SPEC_NGRAM
+    jmp sys_write_str
+%else
     call sys_write_str
     jmp .read
+%endif
 tokenize_only:
     call build_turn
     xor r12d,r12d
