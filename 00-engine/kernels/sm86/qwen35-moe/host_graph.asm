@@ -2188,15 +2188,15 @@ kq_pack_gemm:
     xor edi,edi
     cmp eax,90
     jae .grid
-    mov edi,ecx
     mov eax,[rbx+tensor.k]
-    shr eax,9
-    imul eax,esi                    ; at least eight 64-deep steps a CTA (tiny
-    cmp edi,eax                     ; GEMMs: 64 x 2560 at B = 512 takes 28 us
-    cmova edi,eax                   ; over 20 CTAs, 83 us over 160)
-    test edi,edi
-    jnz .grid
-    inc edi
+    shr eax,6                       ; K / 64 (64-deep steps per tile)
+    imul eax,esi                    ; total 64-deep steps
+    shr eax,3                       ; at least eight 64-deep steps a CTA
+    cmp eax,esi
+    jbe .grid                       ; K <= 512: whole tiles launch >= as many CTAs with no fixup
+    mov edi,ecx
+    cmp edi,eax
+    cmova edi,eax
 .grid:
     mov [args+0x40],edi             ; stream-K CTAs (0: one tile per CTA)
     mov [grid_y],r8d
