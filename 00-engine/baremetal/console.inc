@@ -37,8 +37,6 @@ serial_init:
     out dx,al
 .no_uart:
     ret
-%define FONT_LAST 0x8E                  ; font8x8.inc: ASCII, then 16 Latin letters
-
 ; Emit preserves all integer registers. The exception path uses UART alone.
 emit_serial_only:
     cmp byte [serial_present],0
@@ -225,7 +223,13 @@ scroll_up_px:
     pop rbx
     ret
 
+; glyph(al): raw text, so ASCII and control bytes only: a UTF-8 lead or
+; continuation byte draws nothing. glyph_ext(al): a decoded character, which
+; may also be one of the Latin letters above ASCII (up to FONT_LAST).
 glyph:
+    cmp al,126
+    ja glyph_ext.done
+glyph_ext:
     cmp byte [font_scale],2
     je .glyph_2x
     cmp al,13
@@ -495,6 +499,7 @@ chat_font_entry:
     pop rcx
     ret
 
+%ifndef FB_TEXT_ONLY                    ; tests/native_mouse.asm: the drawing routines above
 ; print_dec(rax = unsigned u64) -> emits decimal ASCII
 print_dec:
     push rbx
@@ -1424,3 +1429,4 @@ firmware_radix_test:
 .bad:
     xor eax,eax
     ret
+%endif

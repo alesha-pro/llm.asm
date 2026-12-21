@@ -235,7 +235,7 @@ wm_chat_gop:
     push r9
     push r10
     push r11
-    call glyph
+    call glyph_ext
     pop r11
     pop r10
     pop r9
@@ -276,7 +276,8 @@ wm_chat_puts:
     jb .lp
     cmp al,126
     jbe .ok
-    jmp .lp                             ; DEL
+    call emit_serial_only               ; DEL
+    jmp .lp
 .hi:
     call wm_chat_hi
     jmp .lp
@@ -321,7 +322,8 @@ wm_chat_putn:
     jb .lp
     cmp al,126
     jbe .ok
-    jmp .lp                             ; DEL
+    call emit_serial_only               ; DEL
+    jmp .lp
 .hi:
     call wm_chat_hi
     jmp .lp
@@ -423,7 +425,7 @@ wm_chat_replay:
     call os_theme_tag_color
     mov [foreground],eax
     pop rax
-    call glyph
+    call glyph_ext
 .rp_adv:
     inc dword [chat_sb_col]
     cmp [chat_sb_col],r12d
@@ -698,7 +700,7 @@ wm_chat_render_at:
     call os_theme_tag_color
     mov [foreground],eax
     pop rax
-    call glyph
+    call glyph_ext
 .adv:
     inc dword [chat_sb_col]
     cmp [chat_sb_col],r12d
