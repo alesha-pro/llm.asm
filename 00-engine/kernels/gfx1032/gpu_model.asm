@@ -36,6 +36,7 @@ extern gg_parse, gg_emb, gg_fn, gg_out, gg_tied_embeddings, gg_layer_tensors
 extern gg_has_norm, gg_has_bias
 extern sys_openat_ro, sys_fstat, sys_mmap_file, sys_close, sys_mmap_anon
 extern init_rope_freqs, compute_rope_cs
+extern gg_rope_scale
 extern sample_temp
 
 global g_ctx, g_gmod, g_gpu, kv_fp16, pp_serial
@@ -914,6 +915,8 @@ gpu_model_init:
     mov     esi, 128
     vmovss  xmm0, [rbx + CTX_ROPE_THETA]
     call    init_rope_freqs
+    lea     rdi, [m_invf]
+    call    gg_rope_scale               ; rope_freqs.weight, if the file has it
 
     ; ---- bake the decode chain: x arrives through the GTT transfer page
     mov     qword [m_npk], 0

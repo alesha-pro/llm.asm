@@ -49,7 +49,7 @@ def metadata(arch, dim, hidden, layers, heads, kv_heads):
     return md
 
 
-def fixture(version, arch, noise=None):
+def fixture(version, arch, noise=None, rope=None):
     """noise(typ, n) -> bytes, if given, replaces the F16 vectors and the F32/F16
     matrix blocks with other data; `expected` is then not meaningful."""
     md = metadata(arch, 128, 384, 1, 1, 1)
@@ -102,6 +102,9 @@ def fixture(version, arch, noise=None):
         for name in ("attn_q","attn_k","attn_v"):
             vec(f"blk.0.{name}.bias",128)
     vec("output_norm.weight",128)
+    if rope is not None:                 # rope_freqs.weight: (type, raw bytes)
+        typ, raw = rope
+        tensors.append(("rope_freqs.weight", [len(raw)//(4 if typ == 0 else 2)], typ, raw))
     if arch != "qwen3":
         mat("output.weight",128,256)
     header = b"GGUF" + u32(version) + u64(len(tensors)) + u64(len(md))
@@ -258,6 +261,29 @@ def main(exe, q4k_compact=False):
             expected = [trig(a) for trig in (math.cos, math.sin) for a in angles]
             worst = max(worst, *(abs(a-b) for a,b in zip(actual,expected)))
         assert len(rope) == 2048 and worst < 6e-8, worst
+        # rope_freqs.weight (Llama 3.1+): each frequency divided by its value
+        factors = [1.0]*16 + [1.0 + i/8 for i in range(32)] + [8.0]*16
+        fblob, fexpected = fixture(3, "llama", rope=(0, struct.pack("<64f", *factors)))
+        path.write_bytes(fblob)
+        for direct in ("0", "1"):              # read on the host, not uploaded
+            assert subprocess.check_output([exe, path, direct]) == fexpected, ("rope_freqs", direct)
+        rope_f = subprocess.check_output([exe, path, "r"])
+        worst_f = 0.0
+        for index, pos in enumerate((4095, 8191, 16383, 32767)):
+            actual = struct.unpack_from("<128f", rope_f, index*512)
+            angles = [pos*1e6**(-i/64)/factors[i] for i in range(64)]
+            expected = [trig(a) for trig in (math.cos, math.sin) for a in angles]
+            worst_f = max(worst_f, *(abs(a-b) for a,b in zip(actual,expected)))
+        assert len(rope_f) == 2048 and worst_f < 6e-8, worst_f
+        bad_ropes = [(0, struct.pack("<63f", *factors[:63])), (0, struct.pack("<65f", *factors, 1.0)),
+                     (0, struct.pack("<64f", *factors[:5], 0.0, *factors[6:])),
+                     (0, struct.pack("<64f", *factors[:5], -1.0, *factors[6:])),
+                     (0, struct.pack("<64f", *factors[:5], float("nan"), *factors[6:])),
+                     (0, struct.pack("<64f", *factors[:5], float("inf"), *factors[6:])),
+                     (1, struct.pack("<64e", *factors))]
+        for bad in bad_ropes:
+            path.write_bytes(fixture(3, "llama", rope=bad)[0])
+            assert subprocess.run([exe, path, "1"], capture_output=True).returncode == 1, bad[0]
         for blob in (blob[:17],blob[:-1],blob[:24]+u64(2**64-1)+blob[32:]):
             path.write_bytes(blob)
             assert subprocess.run([exe,path,"1"],capture_output=True).returncode == 1
@@ -269,8 +295,8 @@ def main(exe, q4k_compact=False):
             packed = sparse_family(path, *config, q4k_compact=q4k_compact)
             assert subprocess.check_output([exe, path, "s"]) == u64(packed), config
     print("Eight sparse family layouts matched (Q8_0 + mixed Q4_K/Q6_K, 40 and 64 layers)")
-    print(f"RoPE through position 32767: maximum error {worst:.3g}")
-    print("14 byte-exact native staging comparisons (Q8_0/Q4_K/Q6_K) and 3 malformed-input checks passed"
+    print(f"RoPE through position 32767: maximum error {worst:.3g}, {worst_f:.3g} with rope_freqs.weight")
+    print("14 byte-exact native staging comparisons (Q8_0/Q4_K/Q6_K) and 10 malformed-input checks passed"
           + (" (Q4_K rows with the 16-byte header plane)" if q4k_compact else ""))
 
 
