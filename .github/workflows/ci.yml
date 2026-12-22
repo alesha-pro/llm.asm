@@ -194,6 +194,18 @@ jobs:
       - name: Build and binary-audit GB202 BM-B M1 UEFI images (S2-S8)
         working-directory: 00-engine/baremetal
         run: make bmb-audit-all
+      - name: Test the bare-metal USB mass-storage driver against a simulated drive
+        working-directory: 00-engine/baremetal
+        run: |
+          make build/test_usb_msc build/test_xhci_bulk
+          build/test_usb_msc
+          build/test_xhci_bulk
+      - name: Test the bare-metal FAT driver on volumes from mkfs.fat, with fsck.fat and mtools
+        working-directory: 00-engine/baremetal
+        run: make fat-test
+      - name: Test saved apps over the FAT driver
+        working-directory: 00-engine/baremetal
+        run: make app-store-test
       - name: Build and binary-audit the S9 M3 engine EFI
         working-directory: 00-engine/baremetal
         run: make m3hw-audit
@@ -202,6 +214,12 @@ jobs:
         run: make m5hw-audit
       - name: Build bare-metal SM86 Qwen3.5 engine blob
         run: make -C 00-engine/baremetal/qwen35 GPU_ISA=sm86
+      - name: Boot USB mass-storage self-test cases in QEMU/OVMF
+        working-directory: 00-engine/baremetal
+        run: make usb-msc-ci
+      - name: Boot saved-apps persistence self-test in QEMU/OVMF
+        working-directory: 00-engine/baremetal
+        run: make app-save-ci
       - name: Boot M5 qwen35-moe simulator in QEMU/OVMF and verify VRAM QMDs + HTTP completion
         working-directory: 00-engine/baremetal
         run: make m5sim-test
