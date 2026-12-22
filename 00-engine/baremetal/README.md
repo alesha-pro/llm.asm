@@ -8,6 +8,20 @@ Connect to the IPv4 address and port printed by `/net`. Use the boot token in th
 
 Only the local keyboard or serial console can enable remote tools with `/httptools on`. The local `/tools` permission must also be on. `/httptools off` or `/reset` disables remote tools again. The listener uses plaintext HTTP. [Security and disclosure policy](../../SECURITY.md)
 
+## The USB boot drive
+
+On the Qwen image the OS can read and write the USB drive it was booted from, after ExitBootServices, with its own driver: USB mass storage (Bulk-Only Transport, SCSI) on the xHCI controller that also runs the keyboard. This is the block layer only: there is no file system on top of it yet.
+
+| | |
+|---|---|
+| Which drive | The one the firmware loaded `BOOTX64.EFI` from. The loader reads the partition's GPT GUID (or MBR signature) and first block from the EFI device path before ExitBootServices; a drive is kept only if its partition table has that partition. Booted from a CD or the network, the first drive with an EFI System Partition (or, on an MBR disk, a FAT partition) is taken. |
+| Boot line | `USB: xHCI 7a60 spad 31 ports 26 p2:S p5:K`: `S` is the boot drive, `s` a drive that was refused. Then `DISK: <name>, <size> MiB, boot partition at block <n> (<size> MiB)`. The shell command `disk` prints the same, or why there is no drive. |
+| Where it can be | On a root port (USB 2 or USB 3) or behind one USB 2 hub, on the **same xHCI controller as the USB keyboard or mouse**. A controller with no keyboard or mouse is shut down as before, and its drive with it: `disk` says so. Drives behind a USB 3 hub are not seen. |
+| Drives | 512-byte blocks, LUN 0, Bulk-Only Transport. UAS-only devices and 4 KiB-block drives are refused. |
+| Errors | A stalled transfer is cleared and the command sent again, up to 4 times. Data the drive's status says it left out does not count as moved: a short read or write is sent again, then fails. A drive that does not answer gets reset recovery; after two timeouts in a row, or a reset that fails, it is given up until the next boot. |
+| Boot time | When the machine was booted from a USB partition and the drive is not found (other controller), the port scan waits up to 1.25 s longer for it. |
+
+Tests: `make build/test_usb_msc && build/test_usb_msc` runs the driver against a simulated drive that stalls, fails, times out and answers wrongly, and the partition finder against GPT, MBR and unpartitioned disks. `make usb-msc-test USB_IMG=<image from make usb-img>` boots a copy of the image in QEMU (no GPU) seven ways: the stick on a SuperSpeed port, behind a hub with the keyboard, after an unrelated stick, on another controller, on a controller with no USB keyboard, with a refused stick on another controller, and plugged in after boot. Each case runs the test-only shell command `disktest` (write and read back 20 blocks in the gap before the first partition, make the drive stall, recover) and checks the blocks in the image file.
 ## Historical M0 firmware tests
 
 M0 boots a hand-built AMD64 PE32+ EFI application, loads the Qwen3 ASML v2 model and the GA10x R610 ELF from the boot volume, exits firmware boot services and accepts commands over COM1. Both the El Torito DVD and GPT USB images passed on Q35/KVM with OVMF, 4 GiB of guest RAM and standard VGA. The guest and native test executable run the same NASM firmware-data and page-table code.

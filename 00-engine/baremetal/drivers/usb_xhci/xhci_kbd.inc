@@ -105,6 +105,41 @@ XK_SCAN_PASSES equ 8                    ; 300 ms + 7 * 250 ms = ~2 s worst case
 %define XS_P_MMPS       0x174
 %define XS_D_GOT        0x178           ; dword what the last XE_HID device gave: 1 keyboard | 2 mouse
 
+%ifdef USB_MSC
+; USB mass storage (xhci_bulk.inc): the drive's rings and buffers in the DMA
+; block, and its record in the state page
+%define XK_BULK_IN      0x0A000         ; 4 KiB: Bulk IN Transfer Ring
+%define XK_BULK_OUT     0x0B000         ; 4 KiB: Bulk OUT Transfer Ring
+%define XK_MSC_IO       0x0C000         ; CBW, CSW and sense data
+%define XK_MSC_DATA     0x0D000         ; 4 KiB: the data of one command
+%define XS_S_SLOT       0x180           ; dword slot ID (0 = no drive)
+%define XS_S_IF         0x184           ; dword bInterfaceNumber
+%define XS_S_IN_DCI     0x188
+%define XS_S_OUT_DCI    0x18C
+%define XS_S_IN_MPS     0x190
+%define XS_S_OUT_MPS    0x194
+%define XS_S_IN_IDX     0x198           ; dword ring enqueue index, then dword cycle bit
+%define XS_S_OUT_IDX    0x1A0
+%define XS_S_EP0_IDX    0x1A8
+%define XS_S_EP0_CYC    0x1AC
+%define XS_S_EP0RING    0x1B0           ; qword
+%define XS_S_DEVCTX     0x1B8           ; qword Output Device Context
+%define XS_S_X_DONE     0x1C0           ; dword a transfer event of the drive came:
+%define XS_S_X_EP       0x1C4           ;   its endpoint (DCI)
+%define XS_S_X_STS      0x1C8           ;   and status dword
+%define XS_S_C_DONE     0x1CC           ; dword a command completed:
+%define XS_S_C_STS      0x1D0           ;   its status dword
+%define XS_P_SGOT       0x1D4           ; xk_enum: a mass-storage interface was seen,
+%define XS_P_SIF        0x1D8           ;   its number,
+%define XS_P_SIN        0x1DC           ;   bulk IN endpoint address and packet size,
+%define XS_P_SINMPS     0x1E0
+%define XS_P_SOUT       0x1E4           ;   bulk OUT endpoint address and packet size
+%define XS_P_SOUTMPS    0x1E8
+%define XS_S_C_TRB      0x1F0           ; qword TRB address of the in-flight xk_s_cmd (0 = none)
+XE_MSC   equ 4                          ; xk_enum: a mass-storage device, configured (slot kept)
+XK_S_PASSES equ 6                       ; scan passes to wait for the boot drive (250 ms apart)
+%endif
+
 XE_HID   equ 0                          ; xk_enum results
 XE_HUB   equ 1
 XE_OTHER equ 2
@@ -112,6 +147,7 @@ XE_ERR   equ 3
 
 ; Step codes in the report line: p<port>:<code>
 ;   K keyboard  M mouse  KM both  n neither  r port reset/enable failed
+;   S the USB drive this machine booted from  s another drive, or one that failed
 ;   hub  a USB2 hub on a root port; its ports follow as p<port>.<hub port>:<code>
 ;   e<step>c<cc> transfer/command failed (cc = xHCI completion code)
 %define XST_SLOT        2
@@ -558,6 +594,10 @@ xhci_kbd_init:
     mov byte [xhci_mouse],0
     mov byte [xhci_mouse_btn],0
     mov byte [xhci_mouse_press],0
+%ifdef USB_MSC
+    mov byte [msc_ready],0
+    mov byte [msc_probe_err],0
+%endif
     mov dword [xhci_mouse_dx],0
     mov dword [xhci_mouse_dy],0
     mov dword [xhci_mouse_wheel],0
@@ -586,6 +626,15 @@ xhci_kbd_init:
     test r13,r13
     jz .ctrl_skip
 
+%ifdef USB_MSC
+    ; What an earlier controller's drive was or was not says nothing about
+    ; this one. Kept: that the boot drive itself went down with its controller.
+    mov byte [msc_ready],0
+    cmp byte [msc_probe_err],MSC_P_NOHID
+    je .probe_err_kept
+    mov byte [msc_probe_err],0
+.probe_err_kept:
+%endif
     ; Zero rings, contexts, state and the scratchpad array
     mov rdi,r15
     xor eax,eax
@@ -864,6 +913,10 @@ xhci_kbd_init:
     call xk_enum
     cmp eax,XE_HID
     je .found
+%ifdef USB_MSC
+    cmp eax,XE_MSC
+    je .found_s
+%endif
     cmp eax,XE_HUB
     je .hub
     cmp eax,XE_OTHER
@@ -895,6 +948,16 @@ xhci_kbd_init:
     lea eax,[r12d-1]
     bts [r14+XS_SEEN],rax               ; don't re-enumerate it on later passes
     jmp .port_next
+%ifdef USB_MSC
+.found_s:
+    call xk_port_tag
+    call xk_s_probe                     ; 'S' the boot drive: kept; 's' not
+    call xk_chr
+    cmp al,'S'
+    jne .mark_seen
+    inc dword [r14+XS_DEVN]
+    jmp .kept
+%endif
 .found:
     call xk_port_tag
     call xk_got_tag
@@ -905,10 +968,19 @@ xhci_kbd_init:
     cmp dword [r14+XS_PIPE_M+XP_SLOT],0
     je .port_next
     cmp dword [rsp],-2                  ; fallback pass: mouse found, no keyboard expected
+%ifdef USB_MSC
+    je .kept_s
+%else
     je .scan_end
+%endif
     cmp dword [r14+XS_PIPE_K+XP_SLOT],0
     je .port_next
-    jmp .scan_end                       ; keyboard and mouse: nothing left to look for
+%ifdef USB_MSC
+.kept_s:
+    cmp dword [r14+XS_S_SLOT],0         ; the other ports may have the drive
+    je .port_next
+%endif
+    jmp .scan_end                       ; keyboard (or fallback mouse) and drive: done
 .port_rfail:
     cmp dword [r14+XS_SCAN],XK_SCAN_PASSES-1
     jb .port_next
@@ -923,7 +995,16 @@ xhci_kbd_init:
     ; With a keyboard the pass that found it also looked at every other port
     ; for a mouse: stop here, a missing mouse must not slow the boot.
     cmp dword [r14+XS_PIPE_K+XP_SLOT],0
+%ifdef USB_MSC
+    jne .pass_kbd
+    cmp dword [rsp],-2                  ; mouse-only fallback: don't wait for a keyboard,
+    jne .pass_more                      ;   only wait for the boot drive if still missing
+    cmp dword [r14+XS_PIPE_M+XP_SLOT],0
+    jne .pass_kbd
+.pass_more:
+%else
     jne .scan_end
+%endif
     inc dword [r14+XS_SCAN]
     cmp dword [r14+XS_SCAN],XK_SCAN_PASSES
     jae .passes_done
@@ -947,6 +1028,21 @@ xhci_kbd_init:
     jae .scan_end                       ; last controller: keep this mouse right away
     jmp .ctrl_halt
 
+%ifdef USB_MSC
+.pass_kbd:
+    ; The keyboard is here but the drive the machine booted from is not yet:
+    ; a drive can take longer to come back after the controller reset.
+    call xk_s_want
+    test eax,eax
+    jz .scan_end
+    inc dword [r14+XS_SCAN]
+    cmp dword [r14+XS_SCAN],XK_S_PASSES
+    jae .scan_end
+    mov ecx,250
+    call xk_mdelay
+    jmp .scan_pass
+%endif
+
 .scan_end:
     call nl
     mov byte [xhci_active],1
@@ -966,6 +1062,9 @@ xhci_kbd_init:
     jmp .done
 
 .ctrl_halt:
+%ifdef USB_MSC
+    call xk_s_forget                    ; a drive on it goes with it
+%endif
     ; No keyboard on this controller: halt it cleanly before trying next
     lea rdi,[k_xk_nokbd]
     call xk_say
@@ -1112,7 +1211,11 @@ xk_enum:
     mov edx,8
 .not_ls:
     cmp ebx,4                           ; SuperSpeed -> 512
+%ifdef USB_MSC
+    jb .not_ss                          ; and SuperSpeedPlus
+%else
     jne .not_ss
+%endif
     mov edx,512
 .not_ss:
     shl edx,16
@@ -1214,6 +1317,11 @@ xk_enum:
     ; A kind an earlier device already provides is skipped.
     mov dword [r14+XS_P_KEP],0
     mov dword [r14+XS_P_MEP],0
+%ifdef USB_MSC
+    mov dword [r14+XS_P_SGOT],0
+    mov dword [r14+XS_P_SIN],0
+    mov dword [r14+XS_P_SOUT],0
+%endif
     lea rsi,[r15+XK_BUF]
     lea rdi,[rsi+r9]
     xor ebx,ebx                         ; bl = kind of the interface being read (1 kbd, 2 mouse), bh = bConfigVal
@@ -1245,6 +1353,26 @@ xk_enum:
     mov ebp,9
     jmp .d_next
 .d_hid:
+%ifdef USB_MSC
+    cmp byte [rsi+5],8                  ; Mass Storage
+    jne .d_not_msc
+    cmp byte [rsi+6],6                  ; SCSI transparent command set
+    jne .d_next
+    cmp byte [rsi+7],0x50               ; Bulk-Only Transport
+    jne .d_next
+    cmp byte [rsi+3],0                  ; alternate setting 0
+    jne .d_next
+    cmp dword [r14+XS_S_SLOT],0         ; there is a drive already
+    jne .d_next
+    cmp dword [r14+XS_P_SGOT],0
+    jne .d_next
+    mov dword [r14+XS_P_SGOT],1
+    movzx edx,byte [rsi+2]              ; bInterfaceNumber
+    mov [r14+XS_P_SIF],edx
+    mov bl,3
+    jmp .d_next
+.d_not_msc:
+%endif
     cmp byte [rsi+5],3                  ; HID
     jne .d_next
     cmp byte [rsi+6],1                  ; Boot subclass
@@ -1276,6 +1404,32 @@ xk_enum:
     jz .d_next
     cmp eax,7
     jb .d_next
+%ifdef USB_MSC
+    cmp bl,3
+    jne .d_ep_hid
+    mov r8b,[rsi+3]
+    and r8b,3
+    cmp r8b,2                           ; Bulk
+    jne .d_next
+    movzx edx,byte [rsi+2]              ; bEndpointAddress
+    movzx ecx,word [rsi+4]
+    and ecx,0x7ff                       ; MPS
+    test dl,0x80
+    jz .d_ep_out
+    cmp dword [r14+XS_P_SIN],0
+    jne .d_next
+    mov [r14+XS_P_SIN],edx
+    mov [r14+XS_P_SINMPS],ecx
+    jmp .d_next
+.d_ep_out:
+    cmp dword [r14+XS_P_SOUT],0
+    jne .d_next
+    or edx,0x100                        ; found, whatever its number
+    mov [r14+XS_P_SOUT],edx
+    mov [r14+XS_P_SOUTMPS],ecx
+    jmp .d_next
+.d_ep_hid:
+%endif
     mov r8b,[rsi+3]
     and r8b,3
     cmp r8b,3                           ; Interrupt
@@ -1303,11 +1457,28 @@ xk_enum:
     mov eax,[r14+XS_P_KEP]
     or eax,[r14+XS_P_MEP]
     jnz .hid
+%ifdef USB_MSC
+    cmp dword [r14+XS_P_SIN],0
+    je .not_msc
+    cmp dword [r14+XS_P_SOUT],0
+    jne .msc
+.not_msc:
+%endif
     cmp ebp,9
     je .hub
     call xk_disable_slot
     mov eax,XE_OTHER
     jmp .ret
+
+%ifdef USB_MSC
+.msc:
+    mov al,bh                           ; bConfigurationValue
+    call xk_s_setup
+    test eax,eax
+    jnz .err_slot
+    mov eax,XE_MSC
+    jmp .ret
+%endif
 
 .hub:
     mov dword [r14+XS_STEP],XST_SETCFG
@@ -1757,6 +1928,10 @@ xk_hub_scan:
     mov r12d,[r14+XS_D_RPORT]
     cmp eax,XE_HID
     je .hid
+%ifdef USB_MSC
+    cmp eax,XE_MSC
+    je .msc
+%endif
     cmp eax,XE_HUB
     jne .child_done
     ; Unhandled nested hub (tier > 1): disable its slot before swapping back
@@ -1806,7 +1981,28 @@ xk_hub_scan:
     je .hp_next
     cmp dword [r14+XS_PIPE_M+XP_SLOT],0
     je .hp_next
+%ifdef USB_MSC
+    cmp dword [r14+XS_S_SLOT],0         ; the other ports may have the drive
+    je .hp_next
+%endif
     jmp .none                           ; keyboard and mouse: nothing left to look for
+%ifdef USB_MSC
+.msc:
+    call xk_swap                        ; the hub is current again
+    call xk_port_tag
+    call xk_s_probe                     ; 'S' the boot drive: kept; 's' not
+    call xk_chr
+    cmp al,'S'
+    jne .msc_drop
+    inc dword [r14+XS_DEVN]             ; the drive keeps its pool entry
+    mov dword [rsp+4],1
+    jmp .hp_next
+.msc_drop:
+    mov edx,1                           ; PORT_ENABLE
+    mov eax,1                           ; CLEAR_FEATURE
+    call xk_hub_port_feature
+    jmp .hp_next
+%endif
 .hub_err:
     mov [r14+XS_D_CC],eax
     mov r12d,[r14+XS_D_RPORT]
@@ -1843,6 +2039,10 @@ xhci_kbd_poll:
     call xk_evt_pop
     test eax,eax
     jz .pop_key
+%ifdef USB_MSC
+    call xk_s_note                      ; the drive's events go to xhci_bulk.inc
+    jc .drain
+%endif
     mov eax,[r14+XS_EV_CTL]
     mov ecx,eax
     shr eax,10
@@ -1954,6 +2154,10 @@ xhci_kbd_poll:
     jmp .drain
 
 .pop_key:
+%ifdef USB_MSC
+    cmp byte [xhci_s_drain],0           ; called for the events only: keys stay queued
+    jne .ret0
+%endif
     mov edx,[xhci_kbuf_tail]
     cmp edx,[xhci_kbuf_head]
     je .ret0
