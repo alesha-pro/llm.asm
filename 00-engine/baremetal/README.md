@@ -8,6 +8,22 @@ Connect to the IPv4 address and port printed by `/net`. Use the boot token in th
 
 Only the local keyboard or serial console can enable remote tools with `/httptools on`. The local `/tools` permission must also be on. `/httptools off` or `/reset` disables remote tools again. The listener uses plaintext HTTP. [Security and disclosure policy](../../SECURITY.md)
 
+## The `http_get` tool
+
+On the Qwen image the model can fetch a URL: `http_get(url)` returns the status, the `Content-Type`, and the first 8 KiB of the body as text. It is for reading a page or a LAN service, not for downloads.
+
+| | |
+|---|---|
+| URLs | `http://host[:port][/path][?query]`, at most 1024 bytes of printable ASCII. `https://` is refused with a message that says so: there is no TLS. |
+| Host names | Resolved over UDP by the DNS server DHCP gave (`/net` shows it as `DNS=`), or by the gateway when there is none. IPv4 only. |
+| Response | HTTP/1.0 and 1.1, with `Content-Length`, chunked, or read-until-close bodies. Bytes that are not valid UTF-8 are replaced with `?`. `"truncated": true` means the body was longer than what came back. |
+| Redirects | Not followed. The status (301, 302, ...) and the `Location` header are returned, so the model can ask again. A redirect to `https://` ends there. |
+| Never fetched | This machine's own address, loopback, `0.0.0.0`, multicast and broadcast, whether given as an address or reached through a name. Other LAN addresses are allowed: that is what the tool is for. |
+| Who can use it | Only a turn typed at the local console. In a request that came over the `:8080` API the tool answers with an error, even with `/httptools on`, so that an API caller cannot use the appliance to reach the rest of the LAN. |
+| Time | One fetch at a time, and the console does not respond until it is over. Worst case about 32 s: 6 s of DNS retries, 7 s connecting, 4 s sending the request, 15 s waiting for the reply. |
+
+`make test-net` runs the host tests (`tests/native_dns.asm`, `tests/native_http_fetch.asm`): the real ARP, IPv4, UDP, DNS and TCP client code against a stub NIC that plays the DNS server and the web server. `make fuzz-replay` covers the reply and URL parsers (`fuzz_dns`, `fuzz_http_fetch`).
+
 ## Historical M0 firmware tests
 
 M0 boots a hand-built AMD64 PE32+ EFI application, loads the Qwen3 ASML v2 model and the GA10x R610 ELF from the boot volume, exits firmware boot services and accepts commands over COM1. Both the El Torito DVD and GPT USB images passed on Q35/KVM with OVMF, 4 GiB of guest RAM and standard VGA. The guest and native test executable run the same NASM firmware-data and page-table code.

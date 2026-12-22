@@ -167,7 +167,7 @@ ag_store_arg:
     lea rdx,[k_aj_find]
     call http_slice_eq
     test eax,eax
-    jz .store_kv
+    jz .chk_url
     mov ecx,r15d
     cmp ecx,AGENT_FIND_CAP - 1
     jbe .fn_l
@@ -176,6 +176,25 @@ ag_store_arg:
     lea rdi,[ag_arg_find]
     mov rsi,r14
     mov [ag_arg_find_len],ecx
+    rep movsb
+    mov byte [rdi],0
+    jmp .done
+
+.chk_url:
+    mov rdi,r12
+    mov esi,r13d
+    lea rdx,[k_aj_url]
+    call http_slice_eq
+    test eax,eax
+    jz .store_kv
+    mov ecx,r15d
+    cmp ecx,1279
+    jbe .url_l
+    mov ecx,1279
+.url_l:
+    lea rdi,[ag_arg_url]
+    mov rsi,r14
+    mov [ag_arg_url_len],ecx
     rep movsb
     mov byte [rdi],0
     jmp .done
@@ -328,6 +347,7 @@ agent_parse_tool_call:
     mov dword [ag_arg_open],1           ; default open = true
     mov byte [ag_arg_code],0
     mov dword [ag_arg_code_len],0
+    mov dword [ag_arg_url_len],0
     mov byte [ag_arg_find],0
     mov dword [ag_arg_find_len],0
     mov dword [ag_kv_cnt],0
@@ -768,7 +788,7 @@ ag_log_tool_ui:
 
 ; ----------------------------------------------------------------------------
 ; agent_exec_tool() -> rax = response_len written into agent_tool_resp
-; Dispatches parsed ag_tool_name + ag_arg_* to the 8 OS tools!
+; Dispatches parsed ag_tool_name + ag_arg_* to the 9 OS tools!
 ; ----------------------------------------------------------------------------
 agent_exec_tool:
     push rbx
@@ -860,6 +880,16 @@ agent_exec_tool:
     pop rdi
     test eax,eax
     jnz .t_patch_webui
+
+    ; 9. http_get
+    push rdi
+    lea rdi,[ag_tool_name]
+    mov esi,[ag_tool_name_len]
+    lea rdx,[k_tn_http_get]
+    call http_slice_eq
+    pop rdi
+    test eax,eax
+    jnz .t_http_get
 
     lea rsi,[k_ar_unknown_tool]
     call http_buf_puts
@@ -1520,6 +1550,42 @@ agent_exec_tool:
     xor esi,esi
     call ag_log_tool_ui
     pop rdi
+    jmp .finish
+
+; --- Tool 9: http_get ---
+; Fetches for the person at the console only: a remote API caller could
+; otherwise use this machine to reach the rest of the LAN.
+.t_http_get:
+    cmp byte [ag_step_http],0
+    je .hg_local
+    lea rsi,[k_ar_hg_console]
+    call http_buf_puts
+    push rdi
+    xor edi,edi
+    lea rsi,[k_ar_hg_console_ui]
+    call ag_log_tool_ui
+    pop rdi
+    jmp .finish
+.hg_local:
+    push rdi
+    lea rdi,[ag_arg_url]
+    mov esi,[ag_arg_url_len]
+    call hf_fetch                       ; net/http_fetch.inc: blocks until done
+    pop rdi
+    mov ebx,eax                         ; HF_* result
+    call hf_format                      ; the JSON for the model
+    push rdi
+    mov edi,1
+    xor esi,esi
+    test ebx,ebx
+    jz .hg_log
+    mov eax,ebx
+    call hf_err_text
+    xor edi,edi
+.hg_log:
+    call ag_log_tool_ui
+    pop rdi
+    jmp .finish
 
 .finish:
     mov byte [rdi],0

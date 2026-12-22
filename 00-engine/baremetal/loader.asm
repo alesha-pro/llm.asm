@@ -5,6 +5,12 @@
 %define HIGH_TEST 0x0000123400000000
 %define HIGH_FB 0x0000222200000000
 %define Q35_PLE_VA 0x0000333300000000   ; PLE table loaded in pieces is mapped here, contiguous
+%ifdef QWEN35_ENGINE
+%define NET_DNS 1                       ; net/dns.inc
+%define NET_TCP_CLIENT 1                ; net/tcp_client.inc
+%define NET_HTTP_FETCH 1                ; net/http_fetch.inc: the agent's http_get tool
+%define TCPC_SYN_TRIES 3                ; give up on a dead server after 7 s
+%endif
 
 ; rax = firmware function, remaining arguments in SysV order.
 efi_call:
@@ -607,6 +613,14 @@ check_model:
 %include "net/eth_arp.inc"
 %include "net/ipv4_icmp.inc"
 %include "net/udp_dhcp.inc"
+%ifdef NET_DNS
+%include "net/dns.inc"
+%endif
+%ifdef NET_HTTP_FETCH
+%include "net/tcp_layout.inc"
+%include "net/tcp_client.inc"
+%include "net/http_fetch.inc"
+%endif
 %include "net/tcp.inc"
 %define HTTP_HAS_FB 1
 %include "net/http_openai.inc"

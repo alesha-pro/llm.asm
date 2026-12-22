@@ -423,6 +423,7 @@ ag_arg_lang_len:    resd 1
 ag_arg_open:        resd 1
 ag_arg_code_len:    resd 1
 ag_arg_find_len:    resd 1
+ag_arg_url_len:     resd 1
 ag_kv_cnt:          resd 1
 web_ui_ram_len:     resd 1
 ag_tag_buf:         resb 32
@@ -431,6 +432,7 @@ ag_arg_name:        resb 64
 ag_arg_key:         resb 64
 ag_arg_val:         resb 256
 ag_arg_lang:        resb 16
+ag_arg_url:         resb 1280           ; longer than HF_URL_MAX, so an overlong URL is refused, not cut
 ag_tmp_key:         resb 64
 ag_kv_keys:         resb 16 * 32
 ag_kv_vals:         resb 16 * 64

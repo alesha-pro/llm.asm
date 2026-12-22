@@ -25,4 +25,6 @@ The Intel NIC serves plaintext HTTP on TCP port `8080`. Use an isolated, trusted
 
 Remote inference starts with tools disabled. At the local console, `/httptools on` allows remote requests to use the current `/tools` setting. Requests with a custom system message always run with tools disabled. Use `/httptools off` to withdraw permission. `/reset` also clears the remote permission. Enabling it grants every token holder access to the same model-driven tools, including changes to RAM applications and the editable web preview.
 
+The `http_get` tool makes outbound plaintext HTTP and UDP DNS requests on the LAN, so it is restricted to turns entered at the local keyboard or COM1 console. Remote `:8080` API requests are refused by `http_get` even when `/httptools on` is enabled, so an HTTP caller cannot use the appliance as an SSRF proxy. `http_get` also refuses the appliance's own IPv4 address, loopback (`127.0.0.0/8`), `0.0.0.0/8`, multicast, and broadcast addresses both as literals and after DNS resolution.
+
 These controls apply to the bare-metal listener. The separate Linux executables and other phases have their own runtime boundaries.

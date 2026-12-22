@@ -132,6 +132,7 @@ flowchart LR
 - `set_theme({...})` — Instant RAM palette update (`default`, `matrix`, `doom`, `cyberpunk`, `amber`, `solar`, or custom colors)
 - `app_write(name, code, lang="c"|"web", open=true)` · `app_read(name)` · `app_list()` · `app_run(name)` — Atomic Ring-0 C compile & hot-reload (`<os.h>` canvas `464x664`) or HTML/JS served at `GET /apps/<name>`
 - `read_web_ui()` · `patch_web_ui(...)` — Live-edit the `:8080` Ring-0 Web Chat UI in RAM (`64 KiB` buffer)
+- `http_get(url)` — Fetch a plain-`http://` page or LAN service (DNS from DHCP, no TLS) and read its status and the first `8 KiB` of the body; [limits](00-engine/baremetal/README.md#the-http_get-tool)
 
 </details>
 

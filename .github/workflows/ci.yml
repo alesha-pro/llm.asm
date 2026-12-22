@@ -179,6 +179,12 @@ jobs:
           make build/test_tiny_c build/native_http_sec
           python3 tests/test_tiny_c.py build/test_tiny_c
           python3 tests/test_http_security.py build/native_http_sec
+      - name: Test the bare-metal DNS resolver and the http_get fetch
+        working-directory: 00-engine/baremetal
+        run: |
+          make build/test_dns build/test_http_fetch
+          build/test_dns
+          timeout 120 build/test_http_fetch
       - name: Build and boot bare-metal SNP bmnet image in QEMU/OVMF (e1000 firmware SNP)
         working-directory: 00-engine/baremetal
         run: |
