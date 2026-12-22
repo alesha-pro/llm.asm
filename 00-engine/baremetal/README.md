@@ -8,6 +8,19 @@ Connect to the IPv4 address and port printed by `/net`. Use the boot token in th
 
 Only the local keyboard or serial console can enable remote tools with `/httptools on`. The local `/tools` permission must also be on. `/httptools off` or `/reset` disables remote tools again. The listener uses plaintext HTTP. [Security and disclosure policy](../../SECURITY.md)
 
+## The layout of the USB image
+
+`qwen35/pack_usb.sh` (`make usb-img`, and `buildusb-writeusb.sh` at the top of the repository) makes a GPT disk with two partitions by default, or three when `--data-mib` is non-zero:
+
+| Name | Where | What |
+|---|---|---|
+| `LLM_ASM_ESP` | 1 MiB, 100 MiB long | FAT32 EFI system partition: the loader and `GSP.DAT`. |
+| `LLM_ASM_DATA` | 104 MiB, `--data-mib` MiB long (`DATA_MIB=` for make; `0` by default) | Optional empty FAT volume (FAT32 from 64 MiB, FAT16 under that), type "basic data". `--data-mib 0` omits it; the smallest non-zero size is 16 MiB. |
+| `LLM_ASM_GGUF` | after it, to the end | The model table and the models, raw. |
+
+The loader reads the GPT of each disk and opens the partition named `LLM_ASM_GGUF`, so an optional data partition can have any size without rebuilding the loader. Where no partition has that name (the DVD image, which has no GPT) or the named partition does not start with the `ASMLGGUF` superblock, the loader falls back to the fixed 104 MiB offset. With the default `--data-mib 0`, the image has the same two-partition layout as before.
+
+Tests: `make pack-usb-test` builds images from stand-in files and verifies them with `sgdisk`, `fsck.fat`, `mtools`, and direct GPT/BPB checks. `make data-part-ci` builds a stand-in `BOOTX64_QWEN35.EFI` (no NVIDIA firmware required) and boots packed images in QEMU/OVMF across default (`0`), `256`, `16`, and `1024` MiB data partitions plus renamed and misnamed `LLM_ASM_GGUF` fallbacks. `make data-part-test GGUF=...` runs the same QEMU suite against a real `BOOTX64_QWEN35.EFI` and model GGUF.
 ## Historical M0 firmware tests
 
 M0 boots a hand-built AMD64 PE32+ EFI application, loads the Qwen3 ASML v2 model and the GA10x R610 ELF from the boot volume, exits firmware boot services and accepts commands over COM1. Both the El Torito DVD and GPT USB images passed on Q35/KVM with OVMF, 4 GiB of guest RAM and standard VGA. The guest and native test executable run the same NASM firmware-data and page-table code.

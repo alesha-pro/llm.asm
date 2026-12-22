@@ -643,11 +643,17 @@ data_page:
 align 8,db 0
 manifest:
 %ifndef GPU_TARGET_POLARIS
-%include "build/manifest.inc"
+%ifndef MANIFEST_INC
+%define MANIFEST_INC "build/manifest.inc"
+%endif
+%include MANIFEST_INC
 %endif
 %include "data.inc"
 %ifndef GPU_TARGET_POLARIS
-%include "build/ga102_blobs.inc"
+%ifndef GA102_BLOBS_INC
+%define GA102_BLOBS_INC "build/ga102_blobs.inc"
+%endif
+%include GA102_BLOBS_INC
 %endif
 align 512, db 0
 data_end:
