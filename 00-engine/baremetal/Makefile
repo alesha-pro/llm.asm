@@ -417,11 +417,16 @@ build/test_tcpc: tests/native_tcpc.asm $(NET_DEPS) | build
 	nasm -Werror -f elf64 $< -o build/native_tcpc.o
 	ld -z noexecstack -o $@ build/native_tcpc.o
 
-test-net: build/test_rtl8168h build/test_arp build/test_tcp build/test_tcpc
+build/test_dns: tests/native_dns.asm $(NET_DEPS) | build
+	nasm -Werror -f elf64 $< -o build/native_dns.o
+	ld -z noexecstack -o $@ build/native_dns.o
+
+test-net: build/test_rtl8168h build/test_arp build/test_tcp build/test_tcpc build/test_dns
 	build/test_rtl8168h
 	build/test_arp
 	build/test_tcp
 	build/test_tcpc
+	build/test_dns
 
 verify: build/libgpu.so build/native build/test_tiny_c build/test_mouse build/native_http_sec build/native_json_gate build/native_sample_gate test-net
 	build/native "$(FIRMWARE)"
@@ -441,10 +446,14 @@ FUZZ_DIR     := tests/fuzz
 FUZZ_SECONDS ?= 30
 HTTP_FUZZ_DEPS := net/http_openai.inc net/net_data.inc net/net_state.inc net/tcp_layout.inc net/web_ui.inc hal/net_layout.inc state.inc os/tiny_c_state.inc
 DHCP_FUZZ_DEPS := net/udp_dhcp.inc
+DNS_FUZZ_DEPS := net/dns.inc
 
 build/http_shim.o: $(FUZZ_DIR)/http_shim.asm $(HTTP_FUZZ_DEPS) | build
 	nasm -Werror $(NASMFLAGS) -f elf64 -I. $< -o $@
 build/dhcp_shim.o: $(FUZZ_DIR)/dhcp_shim.asm $(DHCP_FUZZ_DEPS) | build
+	nasm -Werror $(NASMFLAGS) -f elf64 -I. $< -o $@
+
+build/dns_shim.o: $(FUZZ_DIR)/dns_shim.asm $(DNS_FUZZ_DEPS) | build
 	nasm -Werror $(NASMFLAGS) -f elf64 -I. $< -o $@
 
 build/replay_http: $(FUZZ_DIR)/fuzz_http.c build/http_shim.o $(FUZZ_DIR)/fuzz_guard.h | build
@@ -453,6 +462,8 @@ build/replay_json: $(FUZZ_DIR)/fuzz_json.c build/http_shim.o $(FUZZ_DIR)/fuzz_gu
 	$(FUZZ_CC) -O1 -g -DREPLAY_MAIN -fsanitize=address -I$(FUZZ_DIR) $< build/http_shim.o -Wl,-z,noexecstack -o $@
 build/replay_dhcp: $(FUZZ_DIR)/fuzz_dhcp.c build/dhcp_shim.o $(FUZZ_DIR)/fuzz_guard.h | build
 	$(FUZZ_CC) -O1 -g -DREPLAY_MAIN -fsanitize=address -I$(FUZZ_DIR) $< build/dhcp_shim.o -Wl,-z,noexecstack -o $@
+build/replay_dns: $(FUZZ_DIR)/fuzz_dns.c build/dns_shim.o $(FUZZ_DIR)/fuzz_guard.h | build
+	$(FUZZ_CC) -O1 -g -DREPLAY_MAIN -fsanitize=address -I$(FUZZ_DIR) $< build/dns_shim.o -Wl,-z,noexecstack -o $@
 build/fuzz_selftest: $(FUZZ_DIR)/fuzz_selftest.c $(FUZZ_DIR)/fuzz_guard.h | build
 	$(FUZZ_CC) -O1 -g -I$(FUZZ_DIR) $< -o $@
 
@@ -463,11 +474,12 @@ build/replay_http_get: $(FUZZ_DIR)/fuzz_http_get.c build/http_get_shim.o $(FUZZ_
 build/fuzz_http_get: $(FUZZ_DIR)/fuzz_http_get.c build/http_get_shim.o $(FUZZ_DIR)/fuzz_guard.h | build
 	$(FUZZ_CC) -O1 -g -fsanitize=fuzzer,address -I$(FUZZ_DIR) $< build/http_get_shim.o -Wl,-z,noexecstack -o $@
 
-fuzz-replay: build/fuzz_selftest build/replay_http build/replay_json build/replay_dhcp build/replay_http_get
+fuzz-replay: build/fuzz_selftest build/replay_http build/replay_json build/replay_dhcp build/replay_dns build/replay_http_get
 	./build/fuzz_selftest
 	./build/replay_http $(FUZZ_DIR)/corpus/http/*
 	./build/replay_json $(FUZZ_DIR)/corpus/json/*
 	./build/replay_dhcp $(FUZZ_DIR)/corpus/dhcp/*
+	./build/replay_dns $(FUZZ_DIR)/corpus/dns/*
 	./build/replay_http_get $(FUZZ_DIR)/corpus/http_get/*
 
 build/fuzz_http: $(FUZZ_DIR)/fuzz_http.c build/http_shim.o $(FUZZ_DIR)/fuzz_guard.h | build
@@ -476,13 +488,16 @@ build/fuzz_json: $(FUZZ_DIR)/fuzz_json.c build/http_shim.o $(FUZZ_DIR)/fuzz_guar
 	$(FUZZ_CC) -O1 -g -fsanitize=fuzzer,address -I$(FUZZ_DIR) $< build/http_shim.o -Wl,-z,noexecstack -o $@
 build/fuzz_dhcp: $(FUZZ_DIR)/fuzz_dhcp.c build/dhcp_shim.o $(FUZZ_DIR)/fuzz_guard.h | build
 	$(FUZZ_CC) -O1 -g -fsanitize=fuzzer,address -I$(FUZZ_DIR) $< build/dhcp_shim.o -Wl,-z,noexecstack -o $@
+build/fuzz_dns: $(FUZZ_DIR)/fuzz_dns.c build/dns_shim.o $(FUZZ_DIR)/fuzz_guard.h | build
+	$(FUZZ_CC) -O1 -g -fsanitize=fuzzer,address -I$(FUZZ_DIR) $< build/dns_shim.o -Wl,-z,noexecstack -o $@
 
 # Fuzz into a scratch copy so the committed corpus stays pristine.
-fuzz: build/fuzz_http build/fuzz_json build/fuzz_dhcp build/fuzz_http_get
+fuzz: build/fuzz_http build/fuzz_json build/fuzz_dhcp build/fuzz_dns build/fuzz_http_get
 	rm -rf build/corpus && cp -r $(FUZZ_DIR)/corpus build/corpus
 	./build/fuzz_http -max_total_time=$(FUZZ_SECONDS) -max_len=24576 -dict=$(FUZZ_DIR)/http.dict build/corpus/http
 	./build/fuzz_json -max_total_time=$(FUZZ_SECONDS) -max_len=24576 -dict=$(FUZZ_DIR)/json.dict build/corpus/json
 	./build/fuzz_dhcp -max_total_time=$(FUZZ_SECONDS) -max_len=1200  -dict=$(FUZZ_DIR)/dhcp.dict build/corpus/dhcp
+	./build/fuzz_dns -max_total_time=$(FUZZ_SECONDS) -max_len=1200  -dict=$(FUZZ_DIR)/dns.dict build/corpus/dns
 	./build/fuzz_http_get -max_total_time=$(FUZZ_SECONDS) -max_len=8192 -dict=$(FUZZ_DIR)/http.dict build/corpus/http_get
 
 clean:
