@@ -5,6 +5,9 @@
 %define HIGH_TEST 0x0000123400000000
 %define HIGH_FB 0x0000222200000000
 %define Q35_PLE_VA 0x0000333300000000   ; PLE table loaded in pieces is mapped here, contiguous
+%ifdef QWEN35_ENGINE
+%define USB_MSC 1                       ; the USB drive the machine booted from (drivers/usb_storage)
+%endif
 
 ; rax = firmware function, remaining arguments in SysV order.
 efi_call:
@@ -85,6 +88,11 @@ entry:
     checked
     mov rdi,[protocol]
     mov rdi,[rdi+24]
+%ifdef USB_MSC
+    push rdi
+    call boot_part_note                 ; which partition this image came from
+    pop rdi
+%endif
     lea rsi,[fs_guid]
     lea rdx,[protocol]
     boot_call 152
@@ -351,6 +359,9 @@ entry:
     je .xhci_done
     say xhci_ready_msg
 .xhci_done:
+%ifdef USB_MSC
+    call disk_report
+%endif
 %ifndef QWEN35_ENGINE
     call net_stack_init
 %endif
@@ -595,6 +606,12 @@ check_model:
 %include "console.inc"
 %include "mouse.inc"
 %include "drivers/usb_xhci/xhci_kbd.inc"
+%ifdef USB_MSC
+%include "drivers/usb_storage/usb_msc.inc"
+%include "drivers/usb_storage/fat.inc"
+%include "drivers/usb_xhci/xhci_bulk.inc"
+%include "drivers/usb_storage/disk_cmd.inc"
+%endif
 %define GUEST 1
 %include "hal/gpu_ops.inc"
 %include "hal/net_ops.inc"
@@ -625,6 +642,9 @@ check_model:
 %include "os/chat_families.inc"
 %include "os/tiny_c.inc"
 %include "os/app_fs.inc"
+%ifdef USB_MSC
+%include "os/app_store.inc"
+%endif
 %include "os/wm_split.inc"
 %include "os/agent_harness.inc"
 %include "drivers/nvidia_ga10x/ga10x_qwen35.inc"
@@ -643,11 +663,17 @@ data_page:
 align 8,db 0
 manifest:
 %ifndef GPU_TARGET_POLARIS
-%include "build/manifest.inc"
+%ifndef MANIFEST_INC
+%define MANIFEST_INC "build/manifest.inc"
+%endif
+%include MANIFEST_INC
 %endif
 %include "data.inc"
 %ifndef GPU_TARGET_POLARIS
-%include "build/ga102_blobs.inc"
+%ifndef GA102_BLOBS_INC
+%define GA102_BLOBS_INC "build/ga102_blobs.inc"
+%endif
+%include GA102_BLOBS_INC
 %endif
 align 512, db 0
 data_end:

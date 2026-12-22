@@ -3,12 +3,13 @@
 ;
 ; Included only when assembling with -DQWEN35_ENGINE.
 ; 1. Pre-ExitBootServices: loads GSP.DAT from ESP + >4 GiB GGUF via UEFI
-;    EFI_BLOCK_IO_PROTOCOL (scanning fixed 104 MiB "ASMLGGUF" superblock).
+;    EFI_BLOCK_IO_PROTOCOL (the "ASMLGGUF" superblock starts the partition the
+;    GPT names LLM_ASM_GGUF; without one it is at a fixed 104 MiB, as on the DVD).
 ; 2. Post-M2: copies 337 KB qwen35_bm.bin to mapped VA 0x400000 and provides
 ;    the bare-metal gpu_alloc / gpu_dma_copy / gpu_submit_compute / GOP UI ABI.
 ; ============================================================================
 
-%define Q35_SUPER_OFF       0x06800000          ; 104 MiB fixed superblock offset in ISO/USB
+%define Q35_SUPER_OFF       0x06800000          ; 104 MiB: the superblock where no GPT names its partition (DVD)
 %define Q35_ARENA_PAGES     8192                ; 32 MiB CPU arena mapped at VA 0x400000
 %define Q35_SYSPOOL_PAGES   16384               ; 64 MiB identity-mapped coherent sysmem pool
 %define Q35_READ_CHUNK      (2 * 1024 * 1024)   ; 2 MiB BlockIO chunks (safe for real UEFI USB xHCI)
@@ -153,6 +154,87 @@ q35_pick_model:
     mov byte [rdi+95],0
     jmp puts
 
+; ----------------------------------------------------------------------------
+; q35_gpt_models() -> rax = where on the disk the partition named LLM_ASM_GGUF
+; starts, in bytes; 0 = no GPT, or none of that name. qwen35/pack_usb.sh puts
+; the models after a data partition whose size is chosen when the image is
+; made, so their place is read from the table. In: r12 = EFI_BLOCK_IO_PROTOCOL,
+; r13 = its media, r14 = block size. Uses q35_sb_buf. Keeps r12-r14.
+; ----------------------------------------------------------------------------
+k_q35_gpt_name: dw __utf16__('LLM_ASM_GGUF'),0
+K_Q35_GPT_NAME_LEN equ $-k_q35_gpt_name
+
+q35_gpt_models:
+    push rbx
+    push rbp
+    push r15
+    sub rsp,16
+    xor r15d,r15d
+    mov eax,4096                        ; read 4 KiB at a time: a whole number of blocks?
+    xor edx,edx
+    div r14d
+    test edx,edx
+    jnz .out
+    test eax,eax
+    jz .out
+    mov ebp,eax                         ; blocks in 4 KiB
+    mov edx,1                           ; the header is block 1
+    call .read
+    js .out
+    mov rax,'EFI PART'
+    cmp [q35_sb_buf],rax
+    jne .out
+    cmp dword [q35_sb_buf+84],128       ; bytes an entry
+    jne .out
+    mov ebx,[q35_sb_buf+80]             ; entries, of which the first 128 are looked at
+    cmp ebx,128
+    jbe .count_ok
+    mov ebx,128
+.count_ok:
+    mov rax,[q35_sb_buf+72]             ; where they start
+    mov [rsp],rax
+.page:
+    test ebx,ebx
+    jz .out
+    mov rdx,[rsp]
+    call .read
+    js .out
+    add [rsp],rbp
+    lea rdx,[q35_sb_buf]
+    mov eax,32                          ; entries in 4 KiB
+.entry:
+    lea rdi,[rdx+56]                    ; its name
+    lea rsi,[k_q35_gpt_name]
+    mov ecx,K_Q35_GPT_NAME_LEN
+    repe cmpsb
+    je .hit
+    add rdx,128
+    dec ebx
+    jz .out
+    dec eax
+    jnz .entry
+    jmp .page
+.hit:
+    mov rax,[rdx+32]                    ; first block
+    mul r14
+    mov r15,rax
+.out:
+    mov rax,r15
+    add rsp,16
+    pop r15
+    pop rbp
+    pop rbx
+    ret
+.read:                                  ; rdx = block -> SF = failed; 4 KiB into q35_sb_buf
+    mov rdi,r12
+    mov esi,[r13+0]
+    mov ecx,4096
+    lea r8,[q35_sb_buf]
+    mov rax,[r12+24]
+    call efi_call
+    test rax,rax
+    ret
+
 load_qwen35_payloads:
     ; 1. Load GSP.DAT (manifest entry #1) into payloads[1] using existing load_file
     lea r12,[manifest]
@@ -219,16 +301,32 @@ load_qwen35_payloads:
     test eax,eax
     jz .bio_next
     mov r14d,eax                        ; r14 = BlockSize (e.g. 2048 or 512)
-    ; Check total capacity > Q35_SUPER_OFF + 4096
-    mov rax,[r13+24]                    ; LastBlock
+    call q35_gpt_models                 ; the partition the GPT names, then the fixed place
+    test rax,rax
+    jz .bio_fixed
+    call .try_super
+    je .bio_found
+.bio_fixed:
+    mov rax,Q35_SUPER_OFF
+    call .try_super
+    je .bio_found
+
+.bio_next:
+    inc rbx
+    jmp .bio_lp
+
+; rax = byte offset on the disk -> ZF = 1: the "ASMLGGUF" superblock is there, in q35_sb_buf
+.try_super:
+    mov r15,rax
+    test rax,4095                       ; a whole number of blocks in
+    jnz .ts_no
+    mov rax,[r13+24]                    ; LastBlock: the disk holds offset + 8 KiB?
     inc rax
     mul r14
-    mov rcx,Q35_SUPER_OFF + 8192
+    lea rcx,[r15+8192]
     cmp rax,rcx
-    jb .bio_next
-
-    ; Read 4096 bytes at Q35_SUPER_OFF
-    mov rax,Q35_SUPER_OFF
+    jb .ts_no
+    mov rax,r15
     xor edx,edx
     div r14                             ; rax = LBA
     mov rdi,r12                         ; This
@@ -239,16 +337,13 @@ load_qwen35_payloads:
     mov rax,[r12+24]                    ; ReadBlocks
     call efi_call
     test rax,rax
-    js .bio_next
-
-    ; Check magic "ASMLGGUF"
+    js .ts_no
     mov rax,'ASMLGGUF'
     cmp [q35_sb_buf+0],rax
-    je .bio_found
-
-.bio_next:
-    inc rbx
-    jmp .bio_lp
+    ret
+.ts_no:
+    test rsp,rsp                        ; ZF = 0
+    ret
 
 .bio_found:
     call q35_pick_model                 ; rcx -> gguf_size, gguf_off, ple_size, ple_off

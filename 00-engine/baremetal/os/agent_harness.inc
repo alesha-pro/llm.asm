@@ -3088,6 +3088,12 @@ os_main_run:
 
 .chk_reboot:
     lea rdi,[agent_input_buf]
+%ifdef USB_MSC
+    call os_try_save_load
+    test eax,eax
+    jnz .os_lp
+    lea rdi,[agent_input_buf]
+%endif
     lea rsi,[k_os_c_reboot]
     call tc_streq
     test eax,eax
@@ -3115,3 +3121,231 @@ os_main_run:
     pop r12
     pop rbx
     ret
+
+%ifdef USB_MSC
+; ----------------------------------------------------------------------------
+; os_try_save_load(rdi = NUL-terminated console line) -> eax = 1 handled, 0 no
+; Local console persistence commands only (never exposed to model tools):
+;   /save          - save all non-default RAM apps to /LLMASM
+;   /save <name>   - save one RAM app to /LLMASM
+;   /load <name>   - reload one saved app from /LLMASM into RAM
+; ----------------------------------------------------------------------------
+os_try_save_load:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp,64                          ; scratch for NUL-terminated name copy
+    mov r12,rdi
+
+    ; Check "/save"
+    lea rsi,[k_os_c_save]
+    mov ecx,5
+    call http_istarts
+    test eax,eax
+    jz .try_load
+    mov al,[r12+5]
+    test al,al
+    jz .is_save
+    cmp al,' '
+    jne .not_ours
+.is_save:
+    call .exact_arg                     ; r13 = exact arg ptr, r14d = exact arg len
+    call .set_muted
+    cmp byte [fat_ok],0
+    jne .save_mounted
+    lea rdi,[k_os_save_none]
+    call .out_str
+    mov eax,FAT_E_NOTMOUNTED
+    call app_store_err_text
+    mov rdi,rsi
+    call .out_str
+    jmp .done_nl
+.save_mounted:
+    test r14d,r14d
+    jnz .save_one
+    lea rdi,[k_os_save_0]
+    call .out_str
+    call app_store_save_all
+    mov ebx,edx
+    mov edi,eax
+    call .out_u64
+    lea rdi,[k_os_save_1]
+    call .out_str
+    test ebx,ebx
+    jz .done_nl
+    lea rdi,[k_os_save_2]
+    call .out_str
+    mov edi,ebx
+    call .out_u64
+    lea rdi,[k_os_save_3]
+    call .out_str
+    jmp .done_nl
+.save_one:
+    mov rdi,r13
+    mov esi,r14d
+    call app_fs_find
+    cmp eax,0
+    jl .save_nf
+    mov edi,eax
+    call app_store_save
+    test eax,eax
+    jnz .save_err
+    lea rdi,[k_os_save_one_0]
+    call .out_str
+    call .out_arg
+    lea rdi,[k_os_save_one_1]
+    call .out_str
+    lea rdi,[app_store_fname]
+    call .out_str
+    jmp .done_nl
+.save_nf:
+    lea rdi,[k_os_save_none]
+    call .out_str
+    lea rdi,[k_os_save_nf]
+    call .out_str
+    jmp .done_nl
+.save_err:
+    push rax
+    lea rdi,[k_os_save_none]
+    call .out_str
+    pop rax
+    call app_store_err_text
+    mov rdi,rsi
+    call .out_str
+    jmp .done_nl
+
+.try_load:
+    mov rdi,r12
+    lea rsi,[k_os_c_load]
+    mov ecx,5
+    call http_istarts
+    test eax,eax
+    jz .not_ours
+    mov al,[r12+5]
+    test al,al
+    jz .is_load
+    cmp al,' '
+    jne .not_ours
+.is_load:
+    call .exact_arg                     ; r13 = exact arg ptr, r14d = exact arg len
+    call .set_muted
+    test r14d,r14d
+    jnz .load_have_name
+    lea rdi,[k_os_load_usage]
+    call .out_str
+    jmp .handled
+.load_have_name:
+    cmp byte [fat_ok],0
+    jne .load_mounted
+    lea rdi,[k_os_load_none]
+    call .out_str
+    mov eax,FAT_E_NOTMOUNTED
+    call app_store_err_text
+    mov rdi,rsi
+    call .out_str
+    jmp .done_nl
+.load_mounted:
+    mov rsi,r13
+    mov ecx,r14d
+    xor r9d,r9d
+    cmp byte [tui_active],0
+    setnz r9b
+    call app_store_load
+    test eax,eax
+    jnz .load_err
+    lea rdi,[k_os_load_0]
+    call .out_str
+    call .out_arg
+    lea rdi,[k_os_load_1]
+    call .out_str
+    jmp .done_nl
+.load_err:
+    push rax
+    lea rdi,[k_os_load_none]
+    call .out_str
+    pop rax
+    cmp eax,APP_E_COMPILE
+    jne .load_err_text
+    cmp byte [app_last_err],0
+    je .load_err_text
+    lea rdi,[app_last_err]
+    call .out_str
+    jmp .done_nl
+.load_err_text:
+    call app_store_err_text
+    mov rdi,rsi
+    call .out_str
+.done_nl:
+    lea rdi,[k_os_save_nl]
+    call .out_str
+.handled:
+    mov eax,1
+    jmp .ret
+.not_ours:
+    xor eax,eax
+.ret:
+    add rsp,64
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; Exact argument after the single delimiter space (preserves leading/trailing spaces
+; in app names, matching app_fs_write and app_store_file):
+;   "/save" or "/save " -> r14d = 0
+;   "/save <name>"      -> r13 = r12+6, r14d = exact length to NUL
+.exact_arg:
+    xor r14d,r14d
+    cmp byte [r12+5],0
+    je .ea_done
+    lea r13,[r12+6]
+.ea_scan:
+    cmp byte [r13+r14],0
+    je .ea_done
+    inc r14d
+    jmp .ea_scan
+.ea_done:
+    ret
+
+.set_muted:
+    cmp byte [tui_active],0
+    je .sm_ret
+    mov edi,CTAG_MUTED
+    call wm_chat_set_tag
+.sm_ret:
+    ret
+
+.out_str:
+    cmp byte [tui_active],0
+    je .os_con
+    jmp wm_chat_puts
+.os_con:
+    jmp puts
+
+.out_u64:
+    cmp byte [tui_active],0
+    je .ou_con
+    jmp wm_chat_print_u64
+.ou_con:
+    mov rax,rdi
+    jmp print_dec
+
+; Print (r13, r14d) via a stack copy (capped at 63 bytes) so r12 is never mutated.
+.out_arg:
+    mov ecx,r14d
+    cmp ecx,63
+    jbe .oa_cp
+    mov ecx,63
+.oa_cp:
+    lea rdi,[rsp+8]                     ; +8 for this call's return address
+    mov rsi,r13
+    mov eax,ecx
+    rep movsb
+    mov byte [rdi],0
+    lea rdi,[rsp+8]
+    jmp .out_str
+%endif

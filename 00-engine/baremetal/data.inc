@@ -75,8 +75,66 @@ k_xk_nokbd: db ` - no keyboard\r\n`,0
 k_xk_hub:   db `hub`,0
 k_xk_nodma: db `USB: no DMA memory for xHCI\r\n`,0
 k_xk_noctl: db `USB: no xHCI controller found\r\n`,0
+%ifdef USB_MSC
+devpath_guid: dd 0x09576e91
+    dw 0x6d3f,0x11d2
+    db 0x8e,0x39,0,0xa0,0xc9,0x69,0x72,0x3b
+c_disk:       db `disk`,0
+k_disk_hdr:   db `DISK: `,0
+k_disk_sep:   db `, `,0
+k_disk_part:      db ` MiB, boot partition at block `,0
+k_disk_data_part: db ` MiB, data partition at block `,0
+k_disk_open:  db ` (`,0
+k_disk_mib:   db ` MiB, `,0
+k_disk_fat32: db `FAT32`,0
+k_disk_fat16: db `FAT16`,0
+k_disk_nofiles: db `no files: `,0
+k_disk_close: db `)\r\n`,0
+k_disk_none:  db `DISK: no USB boot drive`,0
+k_disk_nohid: db `: it is on a USB controller with no USB keyboard or mouse, which is shut down`,0
+k_disk_other: db `: the USB drive found is not the one this machine booted from`,0
+%ifdef USB_MSC_SELFTEST
+c_disktest:   db `disktest`,0
+c_usbscan:    db `usbscan`,0
+c_fattest:    db `fattest`,0
+c_apptest:    db `apptest`,0
+k_at_name:    db `Self Test`,0
+K_AT_NAME_LEN equ $-k_at_name-1
+k_at_name_sp: db `Self Test `,0
+K_AT_NAME_SP_LEN equ $-k_at_name_sp-1
+k_at_v1:      db `#include <os.h>\nint n = 1;\nvoid on_draw() { clear(0x102030); num(8, 8, n, 0xffffff); }\n`,0
+k_at_v2:      db `#include <os.h>\nint n = 2;\nvoid on_draw() { clear(0x302010); num(8, 8, n, 0xffffff); }\n`,0
+k_at_nl:      db `\r\n`,0
+k_at_tn_save: db `app_save`,0
+k_at_tn_load: db `app_load`,0
+k_at_cmd_save1:  db `/save Self Test`,0
+k_at_cmd_savesp: db `/save Self Test `,0
+k_at_cmd_save:   db `/save`,0
+k_at_cmd_load1:  db `/load Self Test`,0
+k_at_cmd_loadsp: db `/load Self Test `,0
+k_at_saved:   db `APPTEST SAVED\r\n`,0
+k_at_loaded:  db `APPTEST LOADED\r\n`,0
+k_ft_dir:     db `LLMTEST`,0
+k_ft_file:    db `SELFTEST.TXT`,0
+k_ft_tmp:     db `TMP.BIN`,0
+k_ft_text:    db `written by the llm.asm file system self-test\n`
+k_ft_text_len equ $-k_ft_text
+k_ft_pass:    db `FATTEST PASS\r\n`,0
+k_ft_fail:    db `FATTEST FAIL `,0
+k_dt_bulk:    db `bad CBW -> `,0
+k_dt_boot:    db ` boot: `,0
+k_dt_trace:   db ` trace: `,0
+k_dt_log:     db ` log: `,0
+k_dt_pass:    db `DISKTEST PASS\r\n`,0
+k_dt_fail:    db `DISKTEST FAIL `,0
+%endif
+%endif
 prompt: db `m0> `,0
+%ifdef USB_MSC
+help_msg: db `help memmap pci acpi pat payload selftest gpu net disk reboot shutdown\r\n`,0
+%else
 help_msg: db `help memmap pci acpi pat payload selftest gpu net reboot shutdown\r\n`,0
+%endif
 unknown: db `Unknown command\r\n`,0
 k_s5: db `ACPI S5 shutdown\r\n`,0
 no_s5: db `ACPI S5 unavailable\r\n`,0
