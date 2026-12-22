@@ -3,7 +3,7 @@ bits 64
 default rel
 %include "constants.inc"
 extern init_rope_freqs, compute_rope_cs
-extern gg_parse, gg_upload, gg_weights_size
+extern gg_parse, gg_upload, gg_weights_size, gg_rope_scale
 extern sys_openat_ro, sys_fstat, sys_mmap_file, sys_mmap_anon, sys_write_all
 global _start, g_ctx, gpu_dma_copy
 section .bss align=4096
@@ -73,6 +73,8 @@ _start:
     mov     rsi,[g_ctx+CTX_HEAD_DIM]
     vmovss  xmm0,[g_ctx+CTX_ROPE_THETA]
     call    init_rope_freqs
+    lea     rdi,[freqs]
+    call    gg_rope_scale
     mov     r12d,4096
 .rope_next:
     lea     rdi,[cosines]

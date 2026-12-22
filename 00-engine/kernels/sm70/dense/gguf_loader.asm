@@ -7,7 +7,7 @@ extern g_ctx, gg_tokenizer_init, gpu_dma_copy
 global gg_emb, gg_fn, gg_out, gg_tied_embeddings, gg_add_bos
 global gg_parse, gg_upload, gg_tokens, gg_merges, gg_types, gg_bos
 global gg_weights_size, gg_layers_offset, gg_norm_offset, gg_output_offset
-global gg_layer_tensors, gg_has_norm, gg_has_bias, gg_arch
+global gg_layer_tensors, gg_has_norm, gg_has_bias, gg_arch, gg_rope_scale
 
 section .bss
 gg_end: resq 1
@@ -28,10 +28,12 @@ gg_has_norm: resd 1
 gg_has_bias: resd 1
 gg_tied_embeddings: resd 1
 gg_add_bos: resd 1
+gg_rope_freqs: resq 1
 alignb 8
 gg_emb: resb gt_size
 gg_fn: resb gt_size
 gg_out: resb gt_size
+gg_rope: resb gt_size
 gg_layer_tensors: resb GG_MAX_LAYERS * GG_LAYER_SLOTS * gt_size
 metadata: resq 18
 section .rodata
@@ -64,6 +66,7 @@ tensor_names:
     named "token_embd.weight"
     named "output_norm.weight"
     named "output.weight"
+    named "rope_freqs.weight"
     db 0
 layer_names:
     named "attn_norm.weight"
@@ -591,6 +594,41 @@ gg_parse:
     matrix CTX_DIM, CTX_VOCAB_SIZE
 .tied:
     mov [gg_weights_size], r13
+    ; rope_freqs.weight (Llama 3.1+): llama.cpp divides each RoPE frequency
+    ; by its value, so exactly head_dim / 2 f32 values, each finite and
+    ; above zero (a zero or a NaN would turn the whole table into NaN)
+    mov qword [gg_rope_freqs], 0
+    cmp dword [gg_rope+gt.rank], 0
+    je .rope_done
+    cmp dword [gg_rope+gt.rank], 1
+    jne malformed
+    cmp dword [gg_rope+gt.type], GGML_F32
+    jne malformed
+    mov rcx, [rbx+CTX_HEAD_DIM]
+    shr rcx, 1
+    cmp [gg_rope+gt.cols], rcx
+    jne malformed
+    mov rax, [gg_rope+gt.src]
+    add rax, r12
+    jc malformed
+    cmp rax, [gg_end]
+    ja malformed
+    mov rdx, [gg_end]
+    sub rdx, rax
+    lea r8, [rcx*4]
+    cmp r8, rdx
+    ja malformed
+    mov [gg_rope_freqs], rax
+.rope_value:
+    mov edx, [rax]
+    dec edx
+    cmp edx, 0x7f7fffff                    ; bits 1 .. 0x7f7fffff: > 0, finite
+    jae malformed
+    add rax, 4
+    dec rcx
+    jnz .rope_value
+    mov dword [gg_rope+gt.rank], 0         ; read on the host, never uploaded
+.rope_done:
     call gg_tokenizer_init
     test eax, eax
     jnz malformed
@@ -691,6 +729,26 @@ parse_ret:
     pop r12
     pop rbx
     pop rbp
+    ret
+
+; gg_rope_scale(rdi = the head_dim / 2 inverse frequencies, binary64): with
+; rope_freqs.weight in the file (Llama 3.1+), each divided by its value, as
+; llama.cpp's freq_factors do; else unchanged
+gg_rope_scale:
+    mov rsi, [gg_rope_freqs]
+    test rsi, rsi
+    jz .done
+    mov rcx, [gg_rope+gt.cols]
+.next:
+    vcvtss2sd xmm0, xmm0, [rsi]
+    vmovsd xmm1, [rdi]
+    vdivsd xmm1, xmm1, xmm0
+    vmovsd [rdi], xmm1
+    add rsi, 4
+    add rdi, 8
+    dec rcx
+    jnz .next
+.done:
     ret
 
 ; gg_upload(weight VA, stage VA, CPU-mapped flag). On small BAR systems

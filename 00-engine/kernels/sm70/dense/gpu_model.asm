@@ -39,6 +39,7 @@ extern sys_mmap_file
 extern sys_mmap_anon
 extern sys_munmap
 extern init_rope_freqs
+extern gg_rope_scale
 extern compute_rope_cs
 
 ; --- NVRM & SM86 SASS symbols ---
@@ -1496,6 +1497,8 @@ gpu_model_init:
     mov     rsi, [rbx + CTX_HEAD_DIM]
     vmovss  xmm0, [rbx + CTX_ROPE_THETA]
     call    init_rope_freqs
+    mov     rdi, [rbx + CTX_BUF_INV_FREQ]
+    call    gg_rope_scale               ; rope_freqs.weight, if the file has it
 
     mov     r12, [rbx + CTX_HEAD_DIM]
     shr     r12, 1                      ; half_dim (64)
