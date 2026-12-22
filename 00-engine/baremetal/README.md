@@ -8,6 +8,33 @@ Connect to the IPv4 address and port printed by `/net`. Use the boot token in th
 
 Only the local keyboard or serial console can enable remote tools with `/httptools on`. The local `/tools` permission must also be on. `/httptools off` or `/reset` disables remote tools again. The listener uses plaintext HTTP. [Security and disclosure policy](../../SECURITY.md)
 
+## The USB boot drive
+
+On the Qwen image the OS can read and write the USB drive it was booted from, after ExitBootServices, with its own driver: USB mass storage (Bulk-Only Transport, SCSI) on the xHCI controller that also runs the keyboard. On top of that it reads and writes files on the boot partition (FAT16 or FAT32).
+
+| | |
+|---|---|
+| Which drive | The one the firmware loaded `BOOTX64.EFI` from. The loader reads the partition's GPT GUID (or MBR signature) and first block from the EFI device path before ExitBootServices; a drive is kept only if its partition table has that partition. Booted from a CD or the network, the first drive with an EFI System Partition (or, on an MBR disk, a FAT partition) is taken. |
+| Boot line | `USB: xHCI 7a60 spad 31 ports 26 p2:S p5:K`: `S` is the boot drive, `s` a drive that was refused. Then `DISK: <name>, <size> MiB, boot partition at block <n> (<size> MiB, FAT32)`, or `no files: <reason>` in place of the file system. The shell command `disk` prints the same, or why there is no drive. |
+| Where it can be | On a root port (USB 2 or USB 3) or behind one USB 2 hub, on the **same xHCI controller as the USB keyboard or mouse**. A controller with no keyboard or mouse is shut down as before, and its drive with it: `disk` says so. Drives behind a USB 3 hub are not seen. |
+| Drives | 512-byte blocks, LUN 0, Bulk-Only Transport. UAS-only devices and 4 KiB-block drives are refused. |
+| Errors | A stalled transfer is cleared and the command sent again, up to 4 times. Data the drive's status says it left out does not count as moved: a short read or write is sent again, then fails. A drive that does not answer gets reset recovery; after two timeouts in a row, or a reset that fails, it is given up until the next boot. |
+| Boot time | When the machine was booted from a USB partition and the drive is not found (other controller), the port scan waits up to 1.25 s longer for it. |
+
+Tests: `make build/test_usb_msc && build/test_usb_msc` runs the driver against a simulated drive that stalls, fails, times out and answers wrongly, and the partition finder against GPT, MBR and unpartitioned disks. `make usb-msc-test USB_IMG=<image from make usb-img>` boots a copy of the image in QEMU (no GPU) seven ways: the stick on a SuperSpeed port, behind a hub with the keyboard, after an unrelated stick, on another controller, on a controller with no USB keyboard, with a refused stick on another controller, and plugged in after boot. Each case runs the test-only shell command `disktest` (write and read back 20 blocks in the gap before the first partition, make the drive stall, recover) and checks the blocks in the image file.
+### Files on the boot partition
+
+`drivers/usb_storage/fat.inc` reads, writes, replaces, deletes and lists whole files with 8.3 names, in the root directory or one directory below it. Nothing in the OS calls it yet except the test command below: it is the layer that saved apps will sit on.
+
+| | |
+|---|---|
+| Volumes | FAT16 and FAT32 with 512-byte sectors, any cluster size, one or two FATs. FAT12, and FAT32 with only one active FAT, are refused. |
+| Stays inside | The volume must lie inside its partition or it is not used, and no call reads or writes a sector outside the volume, whatever the FAT and the directories say: the model partition next to it cannot be reached. Chains that loop or point outside the volume end the call; none runs forever. |
+| If the power goes | A file is written in full, and its clusters are in the FAT, before a directory entry names it. A replaced file keeps its old clusters until the entry names the new ones. So each file is whole, as before the call or as after it. What can be left over is clusters that belong to no file, a free count that is behind, a second FAT one sector behind the first, and, when a deleted file had a long name that spans two directory sectors, entries of that name with no file; `fsck.fat` puts those right without touching a file, and the OS works on such a volume as it is. A call reports success only after the drive has confirmed it wrote out what it held (drives without that command hold nothing back). |
+| Needs room | Replacing a file needs free space for the new copy while the old one is still there. |
+| Not done | Long file names (their entries are skipped, and deleted with their file), deeper directories, removing a directory, the volume's "dirty" flag. Files get the date 2026-01-01 unless the caller sets one. |
+
+Tests: `make fat-test` (needs `mkfs.fat`, `fsck.fat` and mtools) runs the driver in a Linux process over volumes that `mkfs.fat` made. `fsck.fat` and mtools judge what it wrote, and it reads what they wrote. It covers every file size around the sector and cluster edges, fragmented files and free space, full disk and full directory, a power cut after every possible number of blocks written (new file, replace, delete, new directory, directory growth), every single read or write error, damaged boot sectors, FATs and directories, 400 randomly damaged volumes per FAT type, and it checks throughout that no transfer left the partition. In QEMU, `make usb-msc-test` also runs the test-only command `fattest`, then checks the image's boot partition with `fsck.fat` and mtools and boots the stick again.
 ## Historical M0 firmware tests
 
 M0 boots a hand-built AMD64 PE32+ EFI application, loads the Qwen3 ASML v2 model and the GA10x R610 ELF from the boot volume, exits firmware boot services and accepts commands over COM1. Both the El Torito DVD and GPT USB images passed on Q35/KVM with OVMF, 4 GiB of guest RAM and standard VGA. The guest and native test executable run the same NASM firmware-data and page-table code.
