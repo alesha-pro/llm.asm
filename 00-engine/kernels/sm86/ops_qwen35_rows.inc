@@ -93,9 +93,13 @@ ROW OP_DELTA, WT_F32, LG, MANY, F35, FMT_F32, FMT_F32, PC_ANY, p_delta_pf, 0, q3
 ROW OP_DELTA, WT_F32, LG, ANYB, F35, FMT_F32, FMT_F32, PC_ANY, 0, 0, q35_k_delta128_fast, 48, 0x400, 128, 1, q_delta, 0, 9, 4096
 ROW OP_GATED_NORM, WT_F32, LG, ANYB, F35, FMT_F32, FMT_F32, PC_ANY, 0, 0, q35_k_rmsnorm_swiglu_heads, 32, 0x400, 128, 1, q_gnorm, 0, 9, 4096
 ; gated attention, FP16 KV: q/k norm + partial RoPE + the cache; a chunk of
-; 16 or more: flash (positions and rows by 16) or the prefill kernel; up to
-; 4 rows from position 512: 8 stripes, merged; else the vector kernel
-ROW OP_ROPE_KV, WT_NONE, LA, ANYB, F35, FMT_F32, FMT_F32, PC_ANY, 0, 0, q35_k_qk_norm_rope_kv_half, 40, 0x400, 128, 1, q_rope, 0, 9, 4096
+; 9 or more up to position 4096: the QSA flash (per KV head when it has 8
+; heads); past it, of 16 or more: flash (positions and rows by 16) or the
+; prefill kernel; up to 4 rows from position 512: 8 stripes, merged; else
+; the vector kernel
+ROW OP_ROPE_KV, WT_NONE, LA, ANYB, F35, FMT_F32, FMT_F32, PC_ANY, 0, 0, q35_k_qk_norm_rope_kv_half, 48, 0x400, 128, 1, q_rope, 0, 9, 4096
+ROW OP_ATTENTION, WT_NONE, LA, MANY, F35, FMT_F32, FMT_F32, PC_ANY, p_qsa8, 0, q35_k_flash256_qsa_gqa8, 232, 8704, 128, 1, q_qsa8, 0, 17, 12288
+ROW OP_ATTENTION, WT_NONE, LA, MANY, F35, FMT_F32, FMT_F32, PC_ANY, p_qsa, 0, q35_k_flash256_qsa, 224, 2048, 32, 1, q_qsa, 0, 9, 12288
 ROW OP_ATTENTION, WT_NONE, LA, MANY, F35, FMT_F32, FMT_F32, PC_ANY, p_flash, 0, q35_k_flash256_half, 224, 2048, 32, 1, q_flash, 0, 9, 12288
 ROW OP_ATTENTION, WT_NONE, LA, MANY, F35, FMT_F32, FMT_F32, PC_ANY, p_attn_pf, 0, q35_k_attn_gate_256_prefill_half, 128, 0x400, 128, 1, q_attn_pf, 0, 9, 12288
 ROW OP_ATTENTION, WT_NONE, LA, ANYB, F35, FMT_F32, FMT_F32, PC_ANY, p_stripes, 0, q35_k_attn_gate_256_stripes, 56, 0x400, 128, 2, q_stripes, 0, 9, 4096

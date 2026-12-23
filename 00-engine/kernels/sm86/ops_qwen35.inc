@@ -31,6 +31,7 @@ extern q35_k_gemv_q8_swiglu_1w, q35_k_swiglu_q8_1_vec, q35_k_swiglu_quant_q8_xs_
 extern q35_k_conv4_l2_fused, q35_k_delta_gates_precompute, q35_k_delta128_prefill
 extern q35_k_delta128_fast, q35_k_rmsnorm_swiglu_heads
 extern q35_k_qk_norm_rope_kv_half, q35_k_flash256_half, q35_k_attn_gate_256_prefill_half
+extern q35_k_flash256_qsa, q35_k_flash256_qsa_gqa8
 extern q35_k_attn_gate_256_stripes, q35_k_attn_merge_stripes
 extern q35_k_attn_gate_256_half, q35_k_attn_gate_128_half
 extern q35_k_argmax_fast_p1, q35_k_argmax_fast_p2
@@ -512,7 +513,36 @@ p_hd128:
     sete al
     ret
 
-; k_flash256_half: B >= 16, head 256, position and B multiples of 16
+; k_flash256_qsa: B >= 9, head 256, the cache up to 4096 positions
+p_qsa:
+    xor eax,eax
+    cmp dword [rdi+ATA_HDIM],256
+    jne .r
+    mov ecx,[rdi+OPA_ROWS]
+    cmp ecx,9
+    jb .r
+    add ecx,[rsi+OC_START]
+    cmp ecx,4096
+    setbe al
+.r: ret
+; ... its form for 8 heads a KV head, unless B <= 80 and the cache ends by 128
+p_qsa8:
+    call p_qsa
+    test eax,eax
+    jz .r
+    mov ecx,[rdi+ATA_NKV]
+    shl ecx,3
+    cmp ecx,[rdi+ATA_NH]
+    jne p_no
+    mov ecx,[rdi+OPA_ROWS]
+    cmp ecx,80
+    ja .r
+    add ecx,[rsi+OC_START]
+    cmp ecx,128
+    jbe p_no
+.r: ret
+; past 4096 positions, k_flash256_half: B >= 16, head 256, position and B
+; multiples of 16
 p_flash:
     xor eax,eax
     cmp dword [rdi+ATA_HDIM],256
@@ -1726,6 +1756,8 @@ q_rope:
     cvtsi2ss xmm1,rax
     divss xmm0,xmm1
     movd [rel q35_args+0x64],xmm0
+    QA32 0x68, [rdx+OC_ROPE_STEP]
+    QA32 0x6c, [rsi+OPA_ROWS]
     QGY [rsi+OPA_ROWS]
     QGZ 1
     mov eax,[rsi+ATA_NKV]
@@ -1776,12 +1808,18 @@ q_attn_pf:
     mov eax,[rsi+ATA_NH]
     jmp q35_put
 q_flash:
-    call q_attn_common
-    QA32 0x40, [rsi+OPA_ROWS]
+    call q_flash_args
     mov eax,[rsi+OPA_ROWS]
     add eax,15
     shr eax,4
     mov [rel q35_gy],eax
+    QGZ 4
+    mov eax,[rsi+ATA_NH]
+    jmp q35_put
+; B, the q and k / v row widths, the first position
+q_flash_args:
+    call q_attn_common
+    QA32 0x40, [rsi+OPA_ROWS]
     mov eax,[rsi+ATA_NH]
     imul eax,[rsi+ATA_HDIM]
     mov [rel q35_args+0x44],eax
@@ -1789,9 +1827,26 @@ q_flash:
     imul eax,[rsi+ATA_HDIM]
     mov [rel q35_args+0x48],eax
     QA32 0x4c, [rdx+OC_START]
+    ret
+; ... 8 rows a tile, and no plan (0x50): a launch per head, or per KV head
+q_qsa:
+    call q_qsa_args
     QGZ 4
     mov eax,[rsi+ATA_NH]
     jmp q35_put
+q_qsa8:
+    call q_qsa_args
+    QGZ 1
+    mov eax,[rsi+ATA_NKV]
+    jmp q35_put
+q_qsa_args:
+    call q_flash_args
+    mov qword [rel q35_args+0x50],0
+    mov eax,[rsi+OPA_ROWS]
+    add eax,7
+    shr eax,3
+    mov [rel q35_gy],eax
+    ret
 ; the striped decode attention (8 stripes, the v rows as their scratch),
 ; then the merge on the same arguments
 q_stripes:

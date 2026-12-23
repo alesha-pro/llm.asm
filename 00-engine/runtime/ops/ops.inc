@@ -273,7 +273,8 @@
 %define OC_FAM          124     ; u32 the program's family id
 %define OC_SMS          128     ; u32 the GPU's SMs (0: unknown)
 %define OC_CHUNK        132     ; u32 rows of the chunk (the head's B: its last row)
-%define OC_SIZE         136
+%define OC_ROPE_STEP    136     ; f32 the angle table's second frequency (1: one pair)
+%define OC_SIZE         144
 
 %define MAX_CHUNK       512     ; tokens per prefill chunk
 

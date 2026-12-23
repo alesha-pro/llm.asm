@@ -46,6 +46,9 @@ IMAGES = {"sass_kernels_start": "sass_kernels_end",   # dense/kernels_sm86.asm
           "sass_begin": "sass_end",                   # qwen35-moe/kernels.asm
           "q35_sass_begin": "q35_sass_end"}           # its copy in asm-llm-ops
 PREFIX = "q35_"                                        # (that copy's symbols)
+# A float (1/dim) at an even dword, below a dword its kernel does not read: with
+# an address's high half left there, the pair can look like a pointer.
+FLOAT_AT = {"k_rmsnorm_256": 0x20, "k_norm_quant256": 0x20}
 
 
 def symbols(binary):
@@ -275,7 +278,7 @@ def main():
             bad.append("shape %s vs %s" % (sa, sb))
         i = 0
         while i < 64:
-            if i % 2 == 0:
+            if i % 2 == 0 and FLOAT_AT.get(ka) != i * 4:
                 vo = pa[i] | (pa[i + 1] << 32)
                 vn = pb[i] | (pb[i + 1] << 32)
                 # Equal values go through the mapping too: a buffer swapped

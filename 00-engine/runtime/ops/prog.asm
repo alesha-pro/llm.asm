@@ -2644,6 +2644,12 @@ rope_angles_init:
     lea eax,[rcx*2]
     cmp rax,[rel g_rope_dims]
     jb .f
+    mov eax,__float32__(1.0)            ; one pair: a step of 1
+    cmp ecx,2
+    jb .step
+    mov eax,[rel rope_freq+4]
+.step:
+    mov [rel ops_ctx+OC_ROPE_STEP],eax
     ; the cache
     xor ebx,ebx
     lea rdi,[rel rope_cache]
