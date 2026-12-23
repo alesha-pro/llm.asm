@@ -223,7 +223,13 @@ scroll_up_px:
     pop rbx
     ret
 
+; glyph(al): raw text, so ASCII and control bytes only: a UTF-8 lead or
+; continuation byte draws nothing. glyph_ext(al): a decoded character, which
+; may also be one of the Latin letters above ASCII (up to FONT_LAST).
 glyph:
+    cmp al,126
+    ja glyph_ext.done
+glyph_ext:
     cmp byte [font_scale],2
     je .glyph_2x
     cmp al,13
@@ -232,7 +238,7 @@ glyph:
     je .lf
     cmp al,32
     jb .done
-    cmp al,126
+    cmp al,FONT_LAST
     ja .done
     movzx esi,al
     sub esi,32
@@ -303,7 +309,7 @@ CHAT_FONT_LARGE  equ 2                 ; 16x16 cell, 18 px lines (the old chat f
     je .bs2
     cmp al,32
     jb .done
-    cmp al,126
+    cmp al,FONT_LAST
     ja .done
     push rbx
     push r12
@@ -493,6 +499,7 @@ chat_font_entry:
     pop rcx
     ret
 
+%ifndef FB_TEXT_ONLY                    ; tests/native_mouse.asm: the drawing routines above
 ; print_dec(rax = unsigned u64) -> emits decimal ASCII
 print_dec:
     push rbx
@@ -1422,3 +1429,4 @@ firmware_radix_test:
 .bad:
     xor eax,eax
     ret
+%endif

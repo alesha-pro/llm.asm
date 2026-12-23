@@ -420,6 +420,7 @@ fb_text2x:
     pop rbx
     ret
 
+%ifndef FB_TEXT_ONLY                    ; tests/native_mouse.asm: the drawing routines above
 ; ----------------------------------------------------------------------------
 ; Formatting helpers (tui_fmt_u64, tui_fmt_s64, tui_fmt_hex16, tui_fmt_fixed1)
 ; ----------------------------------------------------------------------------
@@ -1856,3 +1857,4 @@ tui_clear_chat:
 
 tui_hud_idle_tick:
     jmp wm_idle_tick
+%endif

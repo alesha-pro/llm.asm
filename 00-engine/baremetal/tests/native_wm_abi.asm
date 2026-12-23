@@ -28,6 +28,7 @@ fb_text1x:
 fb_text1x_clip:
 fb_text2x:
 glyph:
+glyph_ext:
 chat_font_cell:
 emit:
 emit_serial_only:

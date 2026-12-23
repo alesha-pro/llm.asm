@@ -2,21 +2,23 @@
 ; wm_mouse_event (pane focus, launcher rows, wheel) and the app API (mouse_x(),
 ; mouse_y(), mouse_b(), on_mouse(b)) with a real tiny-C app, drawing into a RAM
 ; framebuffer. The xHCI driver is not here: the test writes xhci_mouse_* as the
-; driver would. Exit code 0 = pass, else the number of the failed check.
+; driver would. It also checks the chat's UTF-8 decoding (wm_chat_puts) and,
+; with the real glyph and fb_* routines, that raw text never reaches the
+; Latin letters the font holds above ASCII.
+; Exit code 0 = pass, else the number of the failed check.
 bits 64
 default rel
 global _start
 
 %define QWEN35_ENGINE
-%define HM_CUR_TPS10        0
-%define HM_CTX_POS          8
-%define HM_CTX_MAX          16
-%define HM_INFERRING        24
+%define FB_TEXT_ONLY                    ; console.inc, ui/tui_hud.inc: drawing only
 %include "net/tcp_layout.inc"
 %include "hal/llm_ops.inc"
 %include "os/chat_families.inc"
 
 section .text
+%include "console.inc"
+%include "ui/tui_hud.inc"
 %include "mouse.inc"
 %include "os/theme.inc"
 %include "os/tiny_c.inc"
@@ -24,15 +26,7 @@ section .text
 %include "os/wm_split.inc"
 
 ; Stubs for display/network/engine helpers not linked in this host test
-fb_border_thick:
-fb_box:
-fb_glyph1x:
-fb_text1x:
-fb_text1x_clip:
-fb_text2x:
-glyph:
-emit:
-emit_serial_only:
+efi_call:
 gpu_restore_bar1_fb:
 tui_draw_hud_cards:
 tui_hud_refresh:
@@ -70,38 +64,6 @@ http_slice_eq:
     xor eax,eax
     ret
 
-
-chat_font_cell:                         ; small font: 8 px cells, 10 px lines
-    mov eax,8
-    mov edx,10
-    ret
-
-; fb_rect(edi=x, esi=y, edx=w, ecx=h, r8d=color): real, so the app's drawing can be checked
-fb_rect:
-    test edx,edx
-    jle .ret
-    test ecx,ecx
-    jle .ret
-    push rbx
-    mov r9d,esi
-.row:
-    mov eax,r9d
-    imul eax,1280
-    add eax,edi
-    lea rbx,[fbmem]
-    lea rbx,[rbx+rax*4]
-    mov r10d,edx
-.px:
-    mov [rbx],r8d
-    add rbx,4
-    dec r10d
-    jnz .px
-    inc r9d
-    dec ecx
-    jnz .row
-    pop rbx
-.ret:
-    ret
 
 ; eax = pixel (edi, esi)
 pixel:
@@ -146,6 +108,32 @@ click:
     mov byte [xhci_mouse_btn],0
     jmp poll
 
+; rdx = string: draw it from row esi down through every raw text routine
+draw_raw:
+    push rbx
+    push r12
+    mov rbx,rdx
+    mov r12d,esi
+    mov edi,20
+    mov ecx,0x00ffffff
+    mov r8d,0xff000000
+    call fb_text1x
+    mov edi,20
+    lea esi,[r12+20]
+    mov rdx,rbx
+    mov ecx,0x00ffffff
+    mov r8d,0xff000000
+    call fb_text2x
+    mov edi,20
+    lea esi,[r12+60-APP_CANVAS_Y]       ; canvas row
+    mov rdx,rbx
+    mov ecx,0x00ffffff
+    lea r9,[rbx+16]
+    call app_clip_text1x
+    pop r12
+    pop rbx
+    ret
+
 APP_PX equ 50                           ; where the test clicks on the app canvas
 APP_PY equ 100                          ; also inside launcher row 1 (rows are 34 px from +56)
 
@@ -157,6 +145,102 @@ _start:
     mov dword [height],800
     mov byte [draw_enabled],1
     mov byte [xhci_mouse],1
+
+    ; UTF-8 in the chat log: the Latin letters land on their glyphs
+    ; (0x7F..0x8E), other Latin-1 and punctuation on ASCII, the ellipsis on
+    ; '...', anything else nowhere; a sequence split across two calls (a
+    ; token boundary) still decodes
+    lea rdi,[k_utf8_a]
+    call wm_chat_puts
+    lea rdi,[k_utf8_b]
+    call wm_chat_puts
+    cmp dword [chat_log_head],K_UTF8_WANT_LEN
+    FAIL_UNLESS e,18
+    lea rsi,[chat_log_buf]
+    lea rdx,[k_utf8_want]
+    mov ecx,K_UTF8_WANT_LEN
+.utf8:
+    mov al,[rsi]
+    cmp al,[rdx]
+    FAIL_UNLESS e,19
+    add rsi,2
+    inc rdx
+    dec ecx
+    jnz .utf8
+    ; an ASCII byte cuts a pending sequence: C3 'A' B3 shows 'A' only
+    mov dword [chat_log_head],0
+    mov dword [chat_log_count],0
+    mov qword [chat_log_seq],0
+    lea rdi,[k_utf8_cut]
+    call wm_chat_puts
+    cmp dword [chat_log_head],2
+    FAIL_UNLESS e,20
+    cmp word [chat_log_buf],'A'
+    FAIL_UNLESS e,20
+    cmp byte [chat_log_buf+2],'.'
+    FAIL_UNLESS e,20
+    ; scrolled back, a decoded letter is logged but not drawn
+    mov dword [chat_view_off],1
+    mov ebx,[cursor_x]
+    mov ebp,[cursor_y]
+    lea rdi,[k_utf8_hid]
+    call wm_chat_puts
+    mov dword [chat_view_off],0
+    cmp [cursor_x],ebx
+    FAIL_UNLESS e,21
+    cmp [cursor_y],ebp
+    FAIL_UNLESS e,21
+    cmp dword [chat_log_head],5
+    FAIL_UNLESS e,21
+    mov dword [chat_log_head],0
+    mov dword [chat_log_count],0
+    mov qword [chat_log_seq],0
+
+    ; Raw UTF-8 bytes in text that is not decoded draw nothing, even where the
+    ; byte value is one of the Latin letters' codes: the same pixels as three
+    ; control bytes in their place (app text, 1x and 2x pane text)
+    lea rdx,[k_raw_utf8]
+    mov esi,APP_CANVAS_Y
+    call draw_raw
+    lea rdx,[k_raw_ctl]
+    mov esi,APP_CANVAS_Y+200
+    call draw_raw
+    xor ecx,ecx                         ; compare the two bands of 180 rows
+    xor edx,edx
+    lea rsi,[fbmem+APP_CANVAS_Y*1280*4]
+.raw:
+    mov eax,[rsi+rcx*4]
+    cmp eax,[rsi+rcx*4+200*1280*4]
+    FAIL_UNLESS e,22
+    or edx,eax
+    inc ecx
+    cmp ecx,180*1280
+    jb .raw
+    test edx,edx
+    FAIL_UNLESS nz,22                   ; the letters around them were drawn
+    ; emit drops them as well; glyph_ext draws them (1x and the chat font)
+    mov byte [font_scale],1
+    mov dword [foreground],0x00ffffff
+.ext:
+    mov dword [cursor_x],100
+    mov dword [cursor_y],500
+    mov al,0x80
+    call emit
+    cmp dword [cursor_x],100
+    FAIL_UNLESS e,23
+    mov al,0x80
+    call glyph_ext
+    cmp dword [cursor_x],108
+    FAIL_UNLESS e,24
+    mov dword [cursor_x],100
+    mov al,FONT_LAST+1
+    call glyph_ext
+    cmp dword [cursor_x],100
+    FAIL_UNLESS e,24
+    inc byte [font_scale]
+    cmp byte [font_scale],2
+    je .ext
+
     call app_fs_init
     lea rdi,[k_app_name]
     mov esi,K_APP_NAME_LEN
@@ -410,6 +494,20 @@ k_app_src:          db '#include <os.h>',10
                     db '  if(py<0 && (mouse_y()>=0 || mouse_y()!=-1)) bad=bad+1; }',10
                     db 'void on_draw(){ clear(0x00102030); rect(px,py,4,4,0x00a00000+bad*65536+n*256+pb); }',10
 K_APP_SRC_LEN       equ $ - k_app_src
+k_utf8_a:           db 'infecci',0xC3,0                         ; o-acute split here
+k_utf8_b:           db 0xB3,'n ',0xC2,0xBF,'Qu',0xC3,0xA9,'? '   ; n, inverted ?, e-acute
+                    db 0xE2,0x80,0x9C,'x',0xE2,0x80,0x9D        ; curly quotes
+                    db 0xE2,0x80,0xA6,0xC3,0xA0                 ; ellipsis, a-grave
+                    db 0xF0,0x9F,0x98,0x80,'!',0                ; emoji (dropped)
+k_utf8_want:        db 'infecci',0x82,'n ',0x8D,'Qu',0x80,'? "x"...a!'
+K_UTF8_WANT_LEN     equ $ - k_utf8_want
+k_utf8_cut:         db 0xC3,'A',0xB3,'.',0                       ; cut sequence, stray byte
+k_utf8_hid:         db 'x',0xC3,0xB1,'y',0                         ; x, n-tilde, y
+k_raw_utf8:         db 'a',0xE2,0x80,0x99,'b',0xD1,0x8E,'c',0     ; U+2019, U+044E
+k_raw_ctl:          db 'a',1,1,1,'b',1,1,'c',0
+chat_font_tab:      db 1,1,8,10, 1,2,8,18, 2,2,16,18
+font:
+%include "font8x8.inc"
 %include "os/os_data.inc"
 
 section .bss
