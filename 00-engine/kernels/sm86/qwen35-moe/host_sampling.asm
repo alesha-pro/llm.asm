@@ -476,15 +476,20 @@ sample_logits:
     ; Without a gate at most k tokens are drawn from: keep only the k best in
     ; one pass (a heap of the whole vocabulary cost Qwen4 ~1.5 ms a token),
     ; then order them like the full heap would. Same tokens, same draw.
+%ifdef GPU_SAMPLE
+    test r14d,r14d                      ; the GPU shortlist already cut the candidates
+    jnz .full_heap                      ; (r14d = its tile count, 0 on every dense way in)
+%endif
     cmp qword [sample_gate],0
     jne .full_heap
-    mov r14d,[sample_k]
-    test r14d,r14d
+    mov eax,[sample_k]
+    test eax,eax
     jz .full_heap
-    cmp r14d,SAMPLE_TOPK_MAX
+    cmp eax,SAMPLE_TOPK_MAX
     ja .full_heap
-    cmp r14d,r13d
+    cmp eax,r13d
     jae .full_heap
+    mov r14d,eax
     xor ecx,ecx
 .tk_key:
     mov eax,[r12+rcx*4]
@@ -547,7 +552,12 @@ sample_logits:
     mov r8d,r14d                        ; the k keys become a max heap
     mov r9d,r14d
     shr r9d,1
+%ifdef GPU_SAMPLE
+    call .heapify                       ; with GPU_SAMPLE it is a subroutine
+    jmp .ready
+%else
     jmp .heapify
+%endif
 .full_heap:
     xor ecx,ecx
 %ifdef GPU_SAMPLE
