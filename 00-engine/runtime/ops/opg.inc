@@ -21,15 +21,21 @@
 ;   scratch E               (the largest K of a matmul input)
 ;   context cap=E per_pos=E reserve=E
 ;   u32 NAME = E            f32 NAME = E            (scalars, in order)
-;   tensor NAME "gguf name" [optional] [types T...]
-;   ltensor NAME "blk.%d.name" [optional] [types T...]   (per layer)
+;   tensor NAME "gguf name" [optional] [types T...] [perm pairs hd=E]
+;   ltensor NAME "blk.%d.name" [optional] [types T...] [perm pairs hd=E]
+;                           (per layer)
 ;                           (types: the GGUF types the program and its pack
 ;                           rows serve, f32 f16 bf16 q8_0 q4_k q5_k q6_k;
-;                           none: any; another type: the file is not served)
+;                           none: any; another type: the file is not served;
+;                           perm pairs: on the device each group of E rows
+;                           is the file's rows 0, 2, 4 .. then 1, 3, 5 ..;
+;                           weights pack only)
 ;   act NAME E [rows]       (f32, E elements; rows: x MAX_CHUNK)
 ;   view NAME = ACT + E     (E elements into ACT's first row)
 ;   state NAME E [when E] [zero]  (per layer, E bytes; zero: zeroed at reset)
-;   rope NAME static|angles theta=E dims=E
+;   rope NAME static|angles theta=E dims=E [freqs=T]
+;                           (freqs, static only: each inverse frequency is
+;                           divided by T's value, dims / 2 of them, f32)
 ;   graph forward|head ... end
 ;      for L in E ... end       if E ... [else ...] end
 ;      OPNAME key=value ...     (embed norm matmul rope_kv attention swiglu
@@ -47,7 +53,7 @@
 ; absent). An op's value runs to the next key=. Write % with a space after
 ; it: NASM reads %1, %name and the like as its own.
 ;
-; Format (little-endian): the magic 'TIEOPG1',0, then 35 dwords: version (1),
+; Format (little-endian): the magic 'TIEOPG1',0, then 36 dwords: version (1),
 ; family id, tokenizer, weight layout, then count / offset pairs of the
 ; string table (offsets into the string data, then the NUL-terminated
 ; strings), the expression table (offsets into the expression data, then
@@ -58,8 +64,12 @@
 ; dims expressions), architectures (strings); the forward and head code's
 ; offsets and lengths; the context's cap, per-position and reserve
 ; expressions, flags, the short name's string, the scratch expression (or
-; -1), and the offset of the tensors' type masks. The header takes 160
-; bytes; every section starts 8-aligned, and the program ends so.
+; -1), the offset of the tensors' type masks, and the extensions' offset (0
+; when a program has none). The header takes 160 bytes; every section
+; starts 8-aligned, and the program ends so.
+; The extensions: a count (2), then the offsets (0: none) of the RoPE tables'
+; freqs (a tensor reference or -1 each) and the tensors' perm (the hd
+; expression or -1 each).
 ; Expressions are RPN byte codes, each ending in 0 (listed below).
 ; Graph code is records: op (1, op id, a word of field count, then per
 ; field: OPA offset word, kind byte, 0, value dword: an expression,
@@ -1048,6 +1058,8 @@ OPG_DELTAKEYS delta
  %assign OPG_ACC 0
  %assign OPG_STC 0
  %assign OPG_ROC 0
+ %assign OPG_RXN 0
+ %assign OPG_TXN 0
  %assign OPG_ARC 0
  %assign OPG_TOKZ 0
  %assign OPG_LAY 0
@@ -1149,6 +1161,10 @@ OPG_DELTAKEYS delta
   %endif
   %rep OPG_TN
    %if OPG_K <= OPG_TN
+    OPG_ISKW OPG_K, perm
+    %if OPG_R
+     %exitrep
+    %endif
     OPG_WORD OPG_K
     %ifdef OPG_GT_%[OPG_W]
      %assign OPG_TEM_%[OPG_TEC] OPG_TEM_%[OPG_TEC] | (1 << OPG_GT_%[OPG_W])
@@ -1158,6 +1174,20 @@ OPG_DELTAKEYS delta
     %assign OPG_K OPG_K + 1
    %endif
   %endrep
+ %endif
+ %assign OPG_TXH_%[OPG_TEC] 0xffffffff  ; perm pairs hd=E (prog.asm plan_perm)
+ OPG_ISKW OPG_K, perm
+ %if OPG_R
+  OPG_ISKW OPG_K + 1, pairs
+  %if OPG_R
+   OPG_KVP OPG_K + 2
+   OPG_KVEXPR hd, 0
+   %assign OPG_TXH_%[OPG_TEC] OPG_EID
+   %assign OPG_TXN OPG_TXN + 1
+  %else
+   OPG_ERR 'perm pairs hd=E'
+  %endif
+  %assign OPG_K OPG_TN + 1
  %endif
  OPG_LAST OPG_K
  %assign OPG_TEC OPG_TEC + 1
@@ -1266,6 +1296,27 @@ OPG_DELTAKEYS delta
  %assign OPG_ROT_%[OPG_ROC] OPG_EID
  OPG_KVEXPR dims, 0
  %assign OPG_ROD_%[OPG_ROC] OPG_EID
+ %assign OPG_ROF_%[OPG_ROC] 0xffffffff
+ %assign OPG_K 1
+ %rep OPG_KVN
+  %deftok OPG_RW OPG_KVK_%[OPG_K]
+  %ifidn OPG_RW, freqs
+   %if OPG_ROK_%[OPG_ROC] != 1
+    OPG_ERR 'freqs is for a static table'
+   %endif
+   %assign OPG_KVI OPG_K
+   %assign OPG_XSAVE2 OPG_END_
+   %assign OPG_END_ OPG_KVB_%[OPG_KVI]
+   OPG_TREFP OPG_KVA_%[OPG_KVI]
+   %assign OPG_END_ OPG_XSAVE2
+   %if OPG_TRNX < OPG_KVB_%[OPG_KVI]
+    OPG_ERR 'trailing tokens in a value'
+   %endif
+   %assign OPG_ROF_%[OPG_ROC] OPG_TRID
+   %assign OPG_RXN OPG_RXN + 1
+  %endif
+  %assign OPG_K OPG_K + 1
+ %endrep
  %assign OPG_ROC OPG_ROC + 1
 %endmacro
 
@@ -1502,6 +1553,8 @@ OPG_DELTAKEYS delta
   OPG_ERR 'graph forward and graph head are needed'
  %elif !OPG_CTX
   OPG_ERR 'no context statement'
+ %elif OPG_TXN && OPG_LAY == 1
+  OPG_ERR 'perm needs weights pack (weights gguf uploads the file as it is)'
  %endif
  %assign OPG_INFAM 0
  %if OPG_SHORT < 0                      ; the short name: the family's, if not given
@@ -1543,6 +1596,18 @@ OPG_DELTAKEYS delta
  OPG_SEC RO, 12 * OPG_ROC
  OPG_SEC AR, 4 * OPG_ARC
  OPG_SEC TM, 4 * OPG_TEC
+ %assign OPG_OEXT 0
+ %assign OPG_ORX 0
+ %assign OPG_OTX 0
+ %if OPG_RXN || OPG_TXN
+  OPG_SEC EXT, 12
+  %if OPG_RXN
+   OPG_SEC RX, 4 * OPG_ROC
+  %endif
+  %if OPG_TXN
+   OPG_SEC TX, 4 * OPG_TEC
+  %endif
+ %endif
  OPG_SEC GF, OPG_GL1
  OPG_SEC GH, OPG_GL2
  OPG_SEC END, 0
@@ -1554,7 +1619,8 @@ OPG_DELTAKEYS delta
  dd OPG_ACC, OPG_OAC, OPG_STC, OPG_OST, OPG_ROC, OPG_ORO, OPG_ARC, OPG_OAR
  dd OPG_OGF, OPG_GL1, OPG_OGH, OPG_GL2
  dd OPG_CTX0, OPG_CTX1, OPG_CTX2, OPG_FLAGS, OPG_SHORT, OPG_SCRATCH, OPG_OTM
- %assign OPG_EMT 148
+ dd OPG_OEXT
+ %assign OPG_EMT 152
 
  OPG_PADTO OPG_OSTAB
  %assign OPG_K 0
@@ -1600,6 +1666,19 @@ OPG_DELTAKEYS delta
  OPG_ROWS OPG_ARC, OPG_ARS
  OPG_PADTO OPG_OTM
  OPG_ROWS OPG_TEC, OPG_TEM
+ %if OPG_OEXT
+  OPG_PADTO OPG_OEXT
+  dd 2, OPG_ORX, OPG_OTX
+  %assign OPG_EMT OPG_EMT + 12
+  %if OPG_ORX
+   OPG_PADTO OPG_ORX
+   OPG_ROWS OPG_ROC, OPG_ROF
+  %endif
+  %if OPG_OTX
+   OPG_PADTO OPG_OTX
+   OPG_ROWS OPG_TEC, OPG_TXH
+  %endif
+ %endif
  OPG_PADTO OPG_OGF
  OPG_CODE 1
  OPG_PADTO OPG_OGH

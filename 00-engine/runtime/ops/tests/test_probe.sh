@@ -43,6 +43,19 @@ while read -r f eng; do
 	run "$f" "$eng" "no graph program serves this file" --kv-fp16
 done < "$tmp/cases.txt"
 echo "test_probe: $(wc -l < "$tmp/cases.txt" | tr -d ' ') files (well-formed and malformed) probed, none faulted"
+# files a program serves: the op runtime starts (and stops at the GPU or the
+# missing tokenizer), no engine is asked for
+while read -r f; do
+	set +e
+	"$ops" -m "$tmp/$f" --kv-fp16 -p hi > "$tmp/out" 2> "$tmp/err"
+	rc=$?
+	set -e
+	n=$((n + 1))
+	if [ "$rc" -ne 1 ] || grep -q "; running " "$tmp/err"; then
+		echo "test_probe: $f: exit $rc (1 expected), wanted the op runtime:"; sed 's/^/  /' "$tmp/err" | head -5
+		fail=1
+	fi
+done < "$tmp/served.txt"
 # the engine by the file's architecture, whatever sent the run there
 for o in --chat "--temp 0.7" --serve-abi; do
 	run qwen35.gguf hybrid "an option the op runtime does not take" --kv-fp16 $o
