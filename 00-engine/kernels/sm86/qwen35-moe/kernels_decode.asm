@@ -2811,6 +2811,7 @@ KERNEL k_rmsnorm_swiglu_heads
 ;     c0[0x1c4] f32 inv_hdim       (1.0 / hdim)
 ;     c0[0x1c8] f32 freq_base_step (theta^(-2/rope_dim); 1 for a single pair)
 ;     c0[0x1cc] u32 batch          (selects RMS reduction)
+;     c0[0x1d0] u64 tree paths     (Q4_TREE_ATTN only; zero for linear positions)
 ; ============================================================================
 ; R4:R5 addresses one geometry bucket. Grid Y indexes its descriptors.
 ; Reload the original row number for dense buffers, never for positions.
@@ -2903,6 +2904,16 @@ KERNEL %1
     S_IMAD_WIDE_U32_I   R6, R20, %2, R6, CTRL_ALU(2)     ; out_head_ptr
 
 .qkr_norm_rope:
+%ifdef Q4_TREE_ATTN
+    ; Physical row b has already selected the input, Q output and KV slot.
+    ; Only the rotation uses the logical offset (depth in the path record).
+    S_MOV_C0            R18, 0x1d0, CTRL_ALU(1)
+    S_MOV_C0            R19, 0x1d4, CTRL_ALU(6)
+    S_LOP3_R            R20, R18, R19, LOP3_OR, CTRL_ALU(4)
+    S_ISETP_U32_I       CMP_NE, P0, R20, 0, CTRL_YLD(13)
+    S_IMAD_WIDE_U32_I   R18, R2, 64, R18, CTRL_ALU(6)
+    S_LDG_E             R2, R18, 0, CTRL_WR(3, 1), PRED_P0 ; wait with start_pos at rotation
+%endif
     ; Load elem tid (and tid+128 if hdim==256) from in_head_ptr & norm_w
     S_IMAD_WIDE_U32_I   R22, R0, 4, R4, CTRL_ALU(1)
     S_IMAD_WIDE_U32_I   R24, R0, 4, R8, CTRL_ALU(6)
@@ -3160,7 +3171,7 @@ QK_NORM_ROPE_KV k_qk_rope_wide, 2
     S_F16_TO_F32_H0     %1, %1, CTRL_ALU(6)
 %endmacro
 
-%macro ATTN_GATE_DECODE 3-4 0
+%macro ATTN_GATE_DECODE 3-5 0, 0
 KERNEL %1
     S_S2R               R0, SR_TID_X, CTRL_WR(0, 1)
     S_S2R               R2, SR_CTAID_X, CTRL_WR(1, 1)   ; q_h
@@ -3219,6 +3230,15 @@ KERNEL %1
     ; max_t = start_pos + b (wait bar 3 = mask 8)
 %ifdef WIDE_ATTN_ROW
     S_NOP               CTRL_WAIT(8, 6)               ; R9 is already the last key
+%elif %5
+    ; Each row has a depth followed by its physical KV indices, root
+    ; through self. Traverse logical positions in solo reduction order.
+    S_MOV_C0            R48, 0x1a0, CTRL_ALU(1)
+    S_MOV_C0            R49, 0x1a4, CTRL_ALU(6)
+    S_IMAD_WIDE_U32_I   R48, R3, 64, R48, CTRL_ALU(6)
+    S_LDG_E             R52, R48, 0, CTRL_WR(2, 1)
+    S_MOV_R             R50, R9, CTRL_WAIT(8, 4)
+    S_IADD3_R           R9, R50, R52, RZ, CTRL_WAIT(4, 6)
 %else
     S_IADD3_R           R9, R9, R3, RZ, CTRL_WAIT(8, 6)
 %endif
@@ -3254,6 +3274,9 @@ KERNEL %1
     S_IMAD_I            R18, R18, %2, RZ, CTRL_ALU(6)
     S_IMAD_I            R18, R0, 4, R18, CTRL_ALU(6)
     S_SHL_I             R18, R18, (%3 / 2), CTRL_ALU(6)
+%if %5
+    S_MOV_R             R51, R18, CTRL_ALU(1)
+%endif
     S_IMAD_R            R18, R8, R10, R18, CTRL_ALU(6)
 %ifdef Q4_BLOCKS
     ; The warp step (4 or 32) divides the 256-token block. R49 keeps
@@ -3277,6 +3300,21 @@ KERNEL %1
     S_IMAD_WIDE_U32_I   R6, R18, 1, R6, CTRL_ALU(6)
 
 %%kv_lp:
+%if %5
+    S_ISETP_U32_R       CMP_LT, P0, R8, R50, CTRL_YLD(13)
+    S_BRA               %%linear, PRED_P0, CTRL_ALU(5)
+    S_IMAD_I            R54, R50, -1, R8, CTRL_ALU(6)
+    S_IMAD_WIDE_U32_I   R52, R54, 4, R48, CTRL_ALU(6)
+    S_LDG_E             R54, R52, 4, CTRL_WR(5, 1)
+    S_MOV_C0            R4, 0x168, CTRL_ALU(1)
+    S_MOV_C0            R5, 0x16c, CTRL_ALU(1)
+    S_MOV_C0            R6, 0x170, CTRL_ALU(1)
+    S_MOV_C0            R7, 0x174, CTRL_ALU(4)
+    S_IMAD_R            R54, R54, R10, R51, CTRL_WAIT(32, 6)
+    S_IMAD_WIDE_U32_I   R4, R54, 1, R4, CTRL_ALU(1)
+    S_IMAD_WIDE_U32_I   R6, R54, 1, R6, CTRL_ALU(6)
+%%linear:
+%endif
 %endif
     KV_LOAD4            R16, R4, 0, CTRL_WR_RD_WAIT(1, 0, 0, 1), %3
 %if %2 == 256
@@ -3505,6 +3543,13 @@ KERNEL %1
 %endif
 %endmacro
 
+%ifdef Q4_TREE_ATTN
+%ifdef Q4_BLOCKS
+    %error "Q4_TREE_ATTN requires contiguous KV planes; omit Q4_BLOCKS"
+%endif
+ATTN_GATE_DECODE k_attn_q4_tree, 256, 4, 0, 1
+ATTN_GATE_DECODE k_attn_q4_tree_half, 256, 2, 0, 1
+%endif
 ATTN_GATE_DECODE k_attn_gate_128, 128, 4
 ATTN_GATE_DECODE k_attn_gate_256, 256, 4
 ATTN_GATE_DECODE k_attn_gate_128_half, 128, 2

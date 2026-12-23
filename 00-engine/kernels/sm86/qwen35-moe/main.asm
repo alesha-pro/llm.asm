@@ -91,6 +91,13 @@ extern k_shared_gu_q8_dp4a
 extern k_router_rank256,k_router_gemv2048
 extern k_gemv_q8_dp4a,k_norm_quant256
 extern k_qk_norm_rope_kv_half,k_attn_gate_128_half,k_attn_gate_256_half,k_attn_gate_256_prefill_half
+%ifdef Q4_TREE_ATTN
+%ifdef SASS_SM120
+%error "Q4_TREE_ATTN requires the SM86 build"
+%endif
+extern write_cstr
+extern k_attn_q4_tree,k_attn_q4_tree_half
+%endif
 extern k_qk_norm_rope_kv,k_attn_gate_128,k_attn_gate_256
 extern k_argmax_fast_p1,k_argmax_fast_p2,k_vec_add_128,k_moe_router_topk_256
 extern k_gemm_imma_16x16_sk4_q8_0
@@ -209,6 +216,9 @@ usage: db 'qwen35 -m MODEL --gpu N [-p TEXT | --chat | --token ID | --input-ids 
 %ifdef GSQ_MMQ
     db '  [--mtp | --no-mtp] (--mtp: indexed Qwen4 IQ + PLE, greedy FP16 KV)',10
 %endif
+%ifdef Q4_TREE_ATTN
+    db '  [--tree-worker (Qwen4 greedy ID protocol on stdin/stdout)]',10
+%endif
     db '  [--raw] [--no-think] [--tokens] [--max-seq N] [--kv-fp16 | --kv-fp32]',10
     db '  [--prefill-chunk N] [--prefill-imma | --prefill-hmma] [--no-kq-gemm]',10
     db '  [--temp T] [--top-k K] [--top-p P] [--seed N] [--repeat-penalty R]',10
@@ -235,6 +245,13 @@ ple_gguf_opt: db '--ple-gguf',0
 no_mtp_opt: db '--no-mtp',0
 %ifdef GSQ_MMQ
 mtp_opt: db '--mtp',0
+%endif
+%ifdef Q4_TREE_ATTN
+tree_opt: db '--tree-worker',0
+%ifdef GSQ_MMQ
+tree_gsq_err: db 'error: --tree-worker does not support GSQ MMQ weights',10,0
+%endif
+tree_sparse_err: db 'error: indexed --tree-worker requires --max-seq <= 2051 (sparse QSA starts at 2052)',10,0
 %endif
 serve_abi_opt: db '--serve-abi',0
 gpu_opt: db '--gpu',0
@@ -267,6 +284,9 @@ use_imma: resb 1
 first_id: resd 1
 token_mode: resb 1
 serve_abi_mode: resb 1
+%ifdef Q4_TREE_ATTN
+tree_mode: resb 1
+%endif
 gen_count: resq 1
 section .text
 global _start
@@ -317,6 +337,9 @@ _start:
 %endif
 %ifdef GSQ_MMQ
     OPTION mtp_opt,.mtp
+%endif
+%ifdef Q4_TREE_ATTN
+    OPTION tree_opt,.tree
 %endif
     OPTION serve_abi_opt,.serve_abi
     OPTION gpu_opt,.gpu
@@ -451,6 +474,10 @@ _start:
     mov byte [gsq_mtp],1
     jmp .options
 %endif
+%ifdef Q4_TREE_ATTN
+.tree:
+    mov byte [tree_mode],1
+%endif
 .no_mtp:
     mov byte [mtp_disabled],1
     jmp .options
@@ -489,6 +516,31 @@ _start:
 .run:
 %ifdef Q4_MIXED
     call slot_check_options
+%endif
+%ifdef Q4_TREE_ATTN
+    cmp byte [tree_mode],0
+    je .model_ready
+    mov al,[serve_abi_mode]
+%ifdef Q4_MIXED
+    or al,[slots_on]
+%endif
+    or al,[inspect]
+    or al,[encode_mode]
+    or al,[chat_mode]
+    or al,[bench_mode]
+    or al,[dump_mode]
+    or al,[token_mode]
+    or al,[show_ids]
+    jnz usage_error
+    cmp qword [ids_file],0
+    jne usage_error
+    cmp qword [prompt_text],prompt_default
+    jne usage_error
+    cmp dword [temperature],0
+    jne usage_error
+    cmp dword [repeat_penalty],0x3f800000
+    jne usage_error
+.model_ready:
 %endif
     mov rdi,[model_path]
     test rdi,rdi
@@ -538,6 +590,12 @@ _start:
     jne usage_error
 .mtp_ok:
 %endif
+%ifdef Q4_TREE_ATTN
+    cmp byte [tree_mode],0
+    je .ready
+    call tree_check_shape
+.ready:
+%endif
     call tokenizer_init
     mov edi,[device]
     cmp edi,-1
@@ -571,6 +629,10 @@ _start:
 %ifdef Q4_MIXED
     cmp byte [slots_on],0
     jne slot_loop
+%endif
+%ifdef Q4_TREE_ATTN
+    cmp byte [tree_mode],0
+    jne tree_loop
 %endif
     cmp byte [dump_mode],1
     je dump_logits
@@ -643,7 +705,20 @@ fatal:
     call slot_drain
     pop rdi
 %endif
+%ifdef Q4_TREE_ATTN
+    ; Never return a diagnostic as binary token IDs.
+    cmp byte [tree_mode],0
+    je .stdout
+    mov rsi,rdi
+    mov edi,2
+    call write_cstr
+    jmp .exit
+.stdout:
+%endif
     call sys_write_str
+%ifdef Q4_TREE_ATTN
+.exit:
+%endif
 %ifdef PAGED_KV
     call kv_release
 %endif
@@ -659,4 +734,56 @@ fatal:
 %include "serve_abi.inc"
 %ifdef Q4_MIXED
 %include "host_slots.inc"
+%endif
+%ifdef Q4_TREE_ATTN
+%ifndef SERVE_PREFIX
+%include "serve_prefix.inc"
+%endif
+%include "tree_worker.inc"
+%include "host_tree.inc"
+%include "tree_graph.inc"
+
+; The one-row Q4_K expert route uses quantized activations, unlike its
+; batched counterpart. Reuse only the IQ4_XS route shared with decode.
+tree_check_shape:
+%ifdef GSQ_MMQ
+    ; Trunk-only GSQ crops the final FFN to one row. A tree scores every node.
+    cmp byte [gsq_iq],0
+    je .index
+    lea rdi,[tree_gsq_err]
+    jmp fatal
+.index:
+%endif
+    cmp byte [q4_has_indexer],0
+    je .dense
+    cmp qword [max_seq],Q4_SPARSE_START
+    jb .dense
+    lea rdi,[tree_sparse_err]
+    jmp fatal
+.dense:
+    cmp byte [is_qwen4],1
+    jne usage_error
+    cmp qword [hdim],256
+    jne usage_error
+    cmp byte [mtp_ready],0
+    jne usage_error
+    cmp qword [dim],2048             ; 16 PLE heads of 128 floats each
+    jne usage_error
+    cmp qword [experts],0
+    je .done
+    mov rdi,layers
+    mov rcx,[nlayer]
+.layer:
+    mov rax,[rdi+EG]
+    cmp dword [rax+tensor.type],23
+    jne .done
+    mov rax,[rdi+EU]
+    cmp dword [rax+tensor.type],23
+    jne .done
+    add rdi,320
+    dec rcx
+    jnz .layer
+    mov byte [tree_reuse],1
+.done:
+    ret
 %endif

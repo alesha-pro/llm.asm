@@ -959,6 +959,10 @@ qwen4_emit_idx_k:
     xor r9d,r9d
     call emit_fast_gemv
 
+%ifdef Q4_TREE_ATTN
+    cmp byte [tree_live],0
+    jne .idx_k_rows
+%endif
 %ifdef GSQ_MMQ
     cmp byte [mtp_verify_snap],0
     jne .idx_k_rows
@@ -978,6 +982,10 @@ qwen4_emit_idx_k:
     ARG32_AT 0x2c,[rope_freq+4]
     mov dword [grid_y],1
     mov dword [grid_z],1
+%ifdef Q4_TREE_ATTN
+    cmp byte [tree_live],0
+    jne tree_store_index
+%endif
     OP_EX k_idx_store_and_pool_b1,1,32,48,512
 %ifdef GSQ_MMQ
     ; The first completed pool is position-dependent, even before sparse
@@ -1334,6 +1342,13 @@ qwen4_ple_stage:
     xor r14d,r14d                   ; i = 0..batch-1
     lea r15,[ple_host_buf]
 .tok:
+%ifdef Q4_TREE_ATTN
+    cmp byte [tree_live],0
+    je .history
+    mov rax,[tree_history+r14*8]
+    mov [ple_prev],rax
+.history:
+%endif
     movsxd r8,dword [r12+r14*4]     ; ctx[0] = tok_i (signed 64-bit)
 %ifdef QWEN4_GSQ
     ; Gather the input embedding alongside the 16 PLE lookups. Expansion
@@ -1796,6 +1811,13 @@ emit_ple_block:
     mov r15,[hc_dim]
     imul r15,36                     ; hist_bytes = hc_dim * 9 * 4
 .ple_b:
+%ifdef Q4_TREE_ATTN
+    cmp byte [tree_live],0
+    je .ple_input
+    mov edi,0
+    call tree_load
+.ple_input:
+%endif
     mov r13,r12
     imul r13,r14
     mov rax,[sR]
@@ -1822,6 +1844,14 @@ emit_ple_block:
     add rsi,255
     shr rsi,8
     OP_EX k_ple_conv_add,rsi,256,48,1024
+%ifdef Q4_TREE_ATTN
+    cmp byte [tree_live],0
+    je .ple_snapshot
+    mov edi,0
+    call tree_save
+    jmp .ple_b_next
+.ple_snapshot:
+%endif
     lea rax,[r12+1]
     cmp rax,[batch]
     jae .ple_b_next
@@ -1867,6 +1897,13 @@ qwen4_emit_gdn_snap:
     push r15
     xor r12d,r12d
 .gdn_b:
+%ifdef Q4_TREE_ATTN
+    cmp byte [tree_live],0
+    je .gdn_input
+    mov edi,1
+    call tree_load
+.gdn_input:
+%endif
     ; 1. k_conv4_l2_fused for single token b = r12
     mov rax,[convwidth]
     imul rax,r12
@@ -1978,6 +2015,14 @@ qwen4_emit_gdn_snap:
     OP_EX k_delta128_fast,rsi,128,48,1024
 
 .save_state:
+%ifdef Q4_TREE_ATTN
+    cmp byte [tree_live],0
+    je .gdn_snapshot
+    mov edi,1
+    call tree_save
+    jmp .gdn_b_next
+.gdn_snapshot:
+%endif
     ; 3. Snapshot conv_state & ssm_state for b < batch - 1
     lea rax,[r12+1]
     cmp rax,[batch]

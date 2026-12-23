@@ -227,7 +227,7 @@ ifeq ($(findstring -DSASS_SM120,$(SASS_DEFINES)),)
 	python3 -B tests/test_stream_k_tail.py $(BUILD)/kernels.o
 	python3 -B tests/check_warp_router.py $(BUILD)/kernels.o
 	# Each check builds its own variant in a separate directory.
-	$(MAKE) $(if $(filter -j%,$(MAKEFLAGS)),,-j2) test-ple-rows test-batch-head test-q4-down-pair test-down-windows test-iq4-walk test-iq4-x4
+	$(MAKE) $(if $(filter -j%,$(MAKEFLAGS)),,-j2) test-ple-rows test-batch-head test-q4-down-pair test-down-windows test-iq4-walk test-iq4-x4 test-tree
 endif
 
 $(BUILD)/kernels.o: iq4_walk.inc
@@ -362,3 +362,31 @@ test-decode-checks: test-wide-plan
 test-wide-plan:
 	$(MAKE) BUILD=$(BUILD)/wide SASS_DEFINES="-DQ4_MIXED -DQ4_HTTP -DQ4_BATCH_WIDE" $(BUILD)/wide/slot-wide
 	python3 -B tests/test_slot_wide.py $(BUILD)/wide/slot-wide
+
+.PHONY: test-tree-attention
+test-tree-attention:
+	$(MAKE) BUILD=$(BUILD)/tree SASS_DEFINES=-DQ4_TREE_ATTN all
+	python3 -B tests/test_tree_attention.py $(BUILD)/tree/kernels.o
+
+.PHONY: test-tree
+test-tree: test-tree-attention
+	$(MAKE) BUILD=$(BUILD)/tree SASS_DEFINES=-DQ4_TREE_ATTN $(BUILD)/tree/tree-fixture $(BUILD)/tree/check-tree-rope
+	$(BUILD)/tree/check-tree-rope
+ifneq ($(GGML_COMMON),)
+	$(MAKE) BUILD=$(BUILD)/tree-gsq SASS_DEFINES="-DQ4_TREE_ATTN -DGSQ_MMQ" $(BUILD)/tree-gsq/check-tree-rope
+	$(BUILD)/tree-gsq/check-tree-rope
+	@! $(BUILD)/tree-gsq/check-tree-rope gsq 2>$(BUILD)/tree-gsq/error
+	grep -F 'tree-worker does not support GSQ MMQ weights' $(BUILD)/tree-gsq/error
+endif
+	PYTHONPATH=. python3 -B tests/test_tree_worker.py $(BUILD)/tree/tree-fixture --engine $(BUILD)/tree/qwen35
+	PYTHONPATH=. python3 -B tests/test_tree_budget.py
+	PYTHONPATH=. python3 -B tests/test_tree_budget.py --worker $(BUILD)/tree/tree-fixture
+
+$(BUILD)/tree-fixture: tests/tree_fixture.asm tree_worker.inc tree_continue.inc tree_paths.inc host_tree.inc $(BUILD)/sass.flags \
+                       ../../../runtime/http-server/engine_abi.inc ../../../runtime/http-server/engine_abi_io.inc | $(BUILD)
+	$(ASM) -o $@.o $<
+	ld -static -nostdlib -z noexecstack -o $@ $@.o
+
+$(BUILD)/check-tree-rope: tests/check_tree_rope.asm $(OBJS)
+	$(ASM) -o $@.o $<
+	ld -static -nostdlib -z noexecstack -e check_tree_rope -o $@ $@.o $(filter-out $(BUILD)/main.o,$(OBJS))
