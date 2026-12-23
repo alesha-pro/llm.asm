@@ -6699,8 +6699,14 @@ emit_project_head:
     call emit_rmsnorm
 .ph_lm:
 %ifdef G8_LMSPLIT
+    ; the decode graph's split point only: a dynamic graph (a prompt chunk)
+    ; comes here too, and its op count would cut the next token's run short
+    mov rax,[target_pool]
+    cmp rax,[dec_pool]
+    jne .ph_pre_done
     mov rax,[pending]
     mov [g8_hd_pre],eax
+.ph_pre_done:
 %endif
     mov rdi,[lm_head]
     mov rsi,[snorm]
