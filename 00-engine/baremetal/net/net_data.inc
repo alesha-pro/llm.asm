@@ -89,6 +89,9 @@ k_jk_name:       db `name`,0
 k_jk_arguments:  db `arguments`,0
 k_jv_none:       db `none`,0
 k_jv_auto:       db `auto`,0
+k_jv_true:       db `true`,0
+k_jv_false:      db `false`,0
+k_jv_null:       db `null`,0
 k_jr_tool:       db `tool`,0
 ; The caller's tools go into the system turn the way the Qwen chat template writes them
 k_tools_pre:     db `# Tools\n\nYou may call one or more functions to assist with the user query.\n\n`
@@ -96,6 +99,18 @@ k_tools_pre:     db `# Tools\n\nYou may call one or more functions to assist wit
 k_tools_post:    db `</tools>\n\nFor each function call, return a json object with function name and arguments `
                  db `within <tool_call></tool_call> XML tags:\n<tool_call>\n`
                  db `{"name": <function-name>, "arguments": <args-json-object>}\n</tool_call>`,0
+; Qwen4's template: tools, and calls as <function=..> with one <parameter=..> each
+k_tools_post_q4: db `</tools>\n\nIf you choose to call a function, use exactly this format:\n`
+                 db `<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n`
+                 db `{parameter-value}\n</parameter>\n</function>\n</tool_call>`,0
+k_tc4_a:         db `<tool_call>\n<function=`,0
+k_tc4_gt:        db `>\n`,0
+k_tc4_p:         db `<parameter=`,0
+k_tc4_pe:        db `\n</parameter>\n`,0
+k_tc4_c:         db `</function>\n</tool_call>`,0
+k_tc4_fn:        db `<function=`,0
+k_tc4_pend:      db `</parameter>`,0
+k_think_end:     db `</think>`,0
 k_tc_hist_a:     db `<tool_call>\n{"name": "`,0
 k_tc_hist_b:     db `", "arguments": `,0
 k_tc_hist_c:     db `}\n</tool_call>`,0
@@ -192,6 +207,7 @@ K_ERR_AUTH_LEN equ $ - k_err_auth
 k_sse_pre_a:     db `data: {"id":"chatcmpl-asm","object":"chat.completion.chunk","model":"`,0
 k_sse_pre_b:     db `","choices":[{"index":0,"delta":{"content":"`,0
 k_sse_post:      db `"},"finish_reason":null}]}\n\n`,0
+k_sse_pre_rb:    db `","choices":[{"index":0,"delta":{"reasoning_content":"`,0
 
 k_sse_done_a:    db `data: {"id":"chatcmpl-asm","object":"chat.completion.chunk","model":"`,0
 k_sse_done_b:    db `","choices":[{"index":0,"delta":{},"finish_reason":"`,0
@@ -203,6 +219,8 @@ k_sse_done_tail:   db `data: [DONE]\n\n`,0
 ; Non-streaming OpenAI chat.completion JSON fragments
 k_cmpl_0a:       db `{"id":"chatcmpl-asm","object":"chat.completion","created":1735689600,"model":"`,0
 k_cmpl_0b:       db `","choices":[{"index":0,"message":{"role":"assistant","content":"`,0
+k_cmpl_0r:       db `","choices":[{"index":0,"message":{"role":"assistant","reasoning_content":"`,0
+k_cmpl_0c:       db `","content":"`,0
 k_cmpl_1:        db `"},"finish_reason":"`,0
 k_fin_stop:      db `stop`,0
 k_fin_length:    db `length`,0

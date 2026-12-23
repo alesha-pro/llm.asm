@@ -32,6 +32,7 @@
 %define CHAT_ROLE_SYSTEM    0
 %define CHAT_ROLE_USER      1
 %define CHAT_ROLE_ASSISTANT 2
+%define CHAT_ROLE_TOOL      3           ; Qwen4: a tool result turn; other families: user
 
 ; ----------------------------------------------------------------------------
 ; chat_fam_str(rdi=fam_desc, esi=field_off) -> rax = zstr ptr
@@ -297,6 +298,13 @@ chat_fam_emit_turn:
     jne .get_rh
     mov eax,CF_AST_PRE_OFF
 .get_rh:
+    cmp ebx,CHAT_ROLE_TOOL
+    jne .rh_str
+    test dword [r12+CF_FLAGS],CF_FLAG_QWEN4
+    jz .rh_str
+    lea rdi,[k_cf_qwen4_tool]           ; Qwen4: "tool\n" + body + "\n"
+    jmp .rh_enc
+.rh_str:
     push rsi
     push rdx
     mov esi,eax
@@ -304,8 +312,23 @@ chat_fam_emit_turn:
     mov rdi,rax
     pop rdx
     pop rsi
+.rh_enc:
     call chat_enc_zstr
     mov rsi,rax
+    ; Qwen4's assistant history: <think></think> before the content (what it wrote)
+    cmp ebx,CHAT_ROLE_ASSISTANT
+    jne .body
+    test dword [r12+CF_FLAGS],CF_FLAG_QWEN4
+    jz .body
+    mov edi,[llm_info_cur+LLM_INFO_TOK_THINK_S]
+    test edi,edi
+    jz .body
+    call chat_push_tok
+    mov rsi,rax
+    mov edi,[llm_info_cur+LLM_INFO_TOK_THINK_E]
+    call chat_push_tok
+    mov rsi,rax
+.body:
 
     ; 3. Message body bytes (encoded via llm_hal_encode)
     test r14,r14
@@ -326,6 +349,14 @@ chat_fam_emit_turn:
     add rsi,rax
 
 .end_turn:
+    cmp ebx,CHAT_ROLE_TOOL
+    jne .end_tok
+    test dword [r12+CF_FLAGS],CF_FLAG_QWEN4
+    jz .end_tok
+    lea rdi,[k_cf_nl]
+    call chat_enc_zstr
+    mov rsi,rax
+.end_tok:
     ; 4. End-of-turn special token + trailing separator
     test dword [r12+CF_FLAGS],CF_FLAG_IM_TOKS
     jz .turn_sep

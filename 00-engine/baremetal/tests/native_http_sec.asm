@@ -18,6 +18,12 @@ _start:
     cmp qword [rsp],1
     je .with_token
     mov rsi,[rsp+16]
+    cmp byte [rsi],0
+    je .q4_set
+    cmp byte [rsi+1],'4'                ; "x4-..", "c4-..", "k4-..": a Qwen4 engine
+    jne .q4_set
+    mov byte [http_q4],1
+.q4_set:
     cmp byte [rsi],'t'                  ; tools, entropy, or no-token
     je test_tools
     cmp byte [rsi],'e'
@@ -54,6 +60,9 @@ _start:
     je .with_fn
     lea rdi,[fixture_generate_tabs]
     cmp byte [rsi],'z'
+    je .with_fn
+    lea rdi,[fixture_generate_think]
+    cmp byte [rsi],'k'
     je .with_fn
     jmp .slot
 .with_fb:
@@ -494,6 +503,21 @@ fixture_generate_msgs:
     dec r13
     jmp .m_lp
 .m_done:
+    cmp qword [http_q4_tools_len],0     ; Qwen4: the tools block, as role 9
+    je .m_flag
+    lea rdi,[echo_buf]
+    mov word [rdi],'9|'
+    add rdi,2
+    call .m_send
+    mov rdi,[http_q4_tools_ptr]
+    mov rsi,[http_q4_tools_len]
+    mov rdx,[r12+HREQ_CB_CTX]
+    call [r12+HREQ_STREAM_CB]
+    lea rdi,[echo_buf]
+    mov byte [rdi],0x1e
+    inc rdi
+    call .m_send
+.m_flag:
     lea rdi,[echo_buf]
     lea r14,[rdi+120]
     lea rsi,[k_echo_tools]
@@ -544,6 +568,51 @@ fixture_generate_call:
     mov eax,1
     pop r14
     pop r12
+    ret
+
+; A Qwen4 engine that opens in <think>: says the last message's content, 3 bytes at
+; a time, so "</think>" also arrives in pieces. max_tokens 7 ends it there ("length").
+fixture_generate_think:
+    push rbx
+    push r12
+    push r13
+    push r14
+    mov r12,rdi
+    mov r14,rsi
+    mov qword [r14+HSTAT_PROMPT_TOKS],1
+    mov qword [r14+HSTAT_COMP_TOKS],1
+    mov qword [r14+HSTAT_TPS10],0
+    mov qword [r14+HSTAT_FINISH],0
+    cmp qword [r12+HREQ_MAX_TOKENS],7
+    jne .k_go
+    mov qword [r14+HSTAT_FINISH],1
+.k_go:
+    mov byte [http_think],1
+    mov rax,[r12+HREQ_MSG_COUNT]
+    dec rax
+    imul rax,rax,24
+    add rax,[r12+HREQ_MSGS_PTR]
+    mov rbx,[rax+8]
+    mov r13,[rax+16]
+.k_lp:
+    test r13,r13
+    jz .k_done
+    mov esi,3
+    cmp r13,rsi
+    cmovb rsi,r13
+    mov rdi,rbx
+    add rbx,rsi
+    sub r13,rsi
+    mov rdx,[r12+HREQ_CB_CTX]
+    call [r12+HREQ_STREAM_CB]
+    cmp eax,1
+    je .k_lp
+.k_done:
+    mov eax,1
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
     ret
 
 ; Emits 32600 tabs + "END" when max_tokens <= 1024 (fits 64 KiB response as "stop"),

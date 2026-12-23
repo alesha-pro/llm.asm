@@ -440,6 +440,97 @@ class HttpSecurity(unittest.TestCase):
                     self.assertNotIn("tool_calls", choice["message"])
                 self.assertEqual((text, finish), ("Checking. " + made, "stop"), (made, stream))
 
+    # Qwen4 (its GGUF chat template): tools in a system turn of their own after the
+    # engine's "Reasoning effort" line, calls as <function=..><parameter=..>, tool turns
+    Q4_POST = ("</tools>\n\nIf you choose to call a function, use exactly this format:\n"
+               "<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n"
+               "{parameter-value}\n</parameter>\n</function>\n</tool_call>")
+
+    def test_qwen4_tools_and_history(self):
+        own = {"role": "system", "content": "Be brief."}
+        user = {"role": "user", "content": "weather?"}
+        text = json.loads(self.post({"messages": [own, user], "tools": self.TOOLS}, 200, "x4-msgs"))
+        *msgs, flag = text["choices"][0]["message"]["content"].split("\x1e")
+        msgs = [(int(m[0]), m[2:]) for m in msgs]
+        self.assertEqual(flag, "tools=1")
+        self.assertEqual(msgs[:2], [(0, "Be brief."), (1, "weather?")])
+        role, block = msgs[2]
+        self.assertEqual(role, 9)
+        head = "\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
+        self.assertTrue(block.startswith(head + "You are provided with function signatures"))
+        self.assertTrue(block.endswith(self.Q4_POST))
+        lines = block[block.index("<tools>\n") + 8:block.rindex("</tools>")].splitlines()
+        self.assertEqual([json.loads(line) for line in lines], self.TOOLS)
+        for extra in ({}, {"tools": []}, {"tools": self.TOOLS, "tool_choice": "none"}):
+            text = json.loads(self.post({"messages": [user], **extra}, 200, "x4-msgs"))
+            self.assertEqual(text["choices"][0]["message"]["content"], "1|weather?\x1etools=0", extra)
+        call = {"id": "call_1", "type": "function", "function": {"name": "get_weather",
+                "arguments": '{"city": "Oslo \\"N\\"", "days": [1, 2], "n": 3, "ok": true, "o": {"u": "C"}}'}}
+        bare = {"id": "x", "type": "function", "function": {"name": "now"}}
+        text = json.loads(self.post({"messages": [
+            user, {"role": "assistant", "content": "Checking.", "tool_calls": [call, bare]},
+            {"role": "tool", "tool_call_id": "call_1", "content": "4 C"}]}, 200, "x4-msgs"))
+        *msgs, flag = text["choices"][0]["message"]["content"].split("\x1e")
+        self.assertEqual([(int(m[0]), m[2:]) for m in msgs], [
+            (1, "weather?"),
+            (2, "Checking.<tool_call>\n<function=get_weather>\n"
+                "<parameter=city>\nOslo \"N\"\n</parameter>\n<parameter=days>\n[1, 2]\n</parameter>\n"
+                "<parameter=n>\n3\n</parameter>\n<parameter=ok>\ntrue\n</parameter>\n"
+                "<parameter=o>\n{\"u\": \"C\"}\n</parameter>\n</function>\n</tool_call>"
+                "<tool_call>\n<function=now>\n</function>\n</tool_call>"),
+            (3, "4 C")])
+
+    def q4call(self, made, stream=False):
+        payload = {"messages": [{"role": "user", "content": made}], "stream": stream, "tools": self.TOOLS}
+        return self.post(payload, 200, "c4-call")
+
+    def test_qwen4_tool_call_is_returned_to_the_caller(self):
+        made = ("\n<function=get_weather>\n<parameter=city>\nOslo \"N\"\nline 2\n</parameter>\n"
+                "<parameter=days>\n[1, 2]\n</parameter>\n<parameter=n>\n-3.5e2\n</parameter>\n"
+                "<parameter=flag>\nfalse\n</parameter>\n<parameter=o>\n{\"u\": \"C\"}\n</parameter>\n"
+                "<parameter=s>\n12ab\n</parameter>\n</function>\n")
+        want = {"city": "Oslo \"N\"\nline 2", "days": [1, 2], "n": -350.0, "flag": False,
+                "o": {"u": "C"}, "s": "12ab"}
+        choice = json.loads(self.q4call(made))["choices"][0]
+        self.assertEqual(choice["finish_reason"], "tool_calls")
+        (tc,) = choice["message"]["tool_calls"]
+        self.assertEqual(tc["function"]["name"], "get_weather")
+        self.assertEqual(json.loads(tc["function"]["arguments"]), want)
+        chunks = [json.loads(p[6:]) for p in self.q4call(made, True).decode().split("\n\n")
+                  if p.startswith("data: {")]
+        (tc,) = [t for c in chunks for t in c["choices"][0]["delta"].get("tool_calls", [])]
+        self.assertEqual(json.loads(tc["function"]["arguments"]), want)
+        for made, want in (("<function=now>\n</function>", {}), ("<function=now>", {})):
+            tc = json.loads(self.q4call(made))["choices"][0]["message"]["tool_calls"][0]
+            self.assertEqual((tc["function"]["name"], json.loads(tc["function"]["arguments"])), ("now", want))
+        for made in ("<function=>", "<function=now", "<function=f>\n<parameter=a>\nno end",
+                     "<function=f>\n<parameter=>\nx\n</parameter>"):
+            choice = json.loads(self.q4call(made))["choices"][0]
+            self.assertEqual((choice["message"]["content"], choice["finish_reason"]),
+                             ("Checking. " + made, "stop"), made)
+
+    def think(self, text, stream=False, extra=None):
+        payload = {"messages": [{"role": "user", "content": text}], "stream": stream, **(extra or {})}
+        reply = self.post(payload, 200, "k4-think")
+        if not stream:
+            choice = json.loads(reply)["choices"][0]
+            return choice["message"].get("reasoning_content"), choice["message"]["content"], choice["finish_reason"]
+        chunks = [json.loads(p[6:])["choices"][0] for p in reply.decode().split("\n\n") if p.startswith("data: {")]
+        reason = "".join(c["delta"].get("reasoning_content", "") for c in chunks)
+        return reason or None, "".join(c["delta"].get("content", "") for c in chunks), chunks[-1]["finish_reason"]
+
+    def test_qwen4_reasoning_is_apart(self):
+        for stream in (False, True):
+            self.assertEqual(self.think("Plan </thi a <b> ñandú.</think>\n\nHola ñ </think>", stream),
+                             ("Plan </thi a <b> ñandú.", "Hola ñ </think>", "stop"), stream)
+            self.assertEqual(self.think("<</think>x", stream), ("<", "x", "stop"))
+            self.assertEqual(self.think("</think>", stream), (None, "", "stop"))
+            # cut short while thinking: all of it is reasoning, the held "</th" too
+            self.assertEqual(self.think("abc</th", stream, {"max_tokens": 7}), ("abc</th", "", "length"))
+            # a stop sequence only looks at the answer
+            self.assertEqual(self.think("say END</think>a END b", stream, {"stop": ["END"]}),
+                             ("say END", "a ", "stop"))
+
     def test_no_tool_call_without_tools(self):
         choice = json.loads(self.call('{"name": "now"}', tools=False))["choices"][0]
         self.assertEqual((choice["message"]["content"], choice["finish_reason"]), ("Checking. ", "stop"))

@@ -20,6 +20,7 @@
 %define HTTP_STOP_MAX       4           ; "stop" sequences per request (OpenAI's limit)
 %define HTTP_STOP_CAP       64          ; each up to 63 bytes
 %define HTTP_TR_PRE_LEN     16          ; strlen("<tool_response>\n")
+%define HTTP_Q4_EFF_ROOM    40          ; room for "Reasoning effort is set to xhigh."
 
 ; Request struct passed to bm_http_generate(rdi=req, rsi=out_stats):
 %define HREQ_MSGS_PTR       0
@@ -1229,6 +1230,8 @@ http_parse_tool_calls:
     jz .arr                             ; no function name: nothing to show the model
     push rsi
     mov rdi,[http_msg_text_cur]
+    cmp byte [http_q4],0
+    jne .q4_call
     test rbp,rbp
     jz .first
     lea rsi,[k_cf_nl_http]
@@ -1255,6 +1258,101 @@ http_parse_tool_calls:
     call http_text_put
     jc .full_pop
     lea rsi,[k_tc_hist_c]
+    call http_text_putz
+    jc .full_pop
+    mov [http_msg_text_cur],rdi
+    mov ebp,1
+    pop rsi
+    jmp .arr
+; Qwen4: <tool_call>\n<function=NAME>\n, a <parameter=KEY>\nVALUE\n</parameter>\n per
+; member of the arguments object (strings as their text, other values as JSON), then
+; </function>\n</tool_call>
+.q4_call:
+    lea rsi,[k_tc4_a]
+    call http_text_putz
+    jc .full_pop
+    lea rsi,[http_gen_buf]
+    mov rcx,r13
+    call http_text_put
+    jc .full_pop
+    lea rsi,[k_tc4_gt]
+    call http_text_putz
+    jc .full_pop
+    push r15
+    push r12
+    mov rbx,rdi                         ; text written so far ends here
+    lea rsi,[http_gen_buf+HTTP_TC_NAME_CAP]
+    lea r15,[rsi+r14]
+    call json_skip_ws
+    cmp rsi,r15
+    jae .q4_pdone
+    cmp byte [rsi],'{'
+    jne .q4_pdone
+    inc rsi
+.q4_key:
+    call json_obj_key
+    test eax,eax
+    jle .q4_pdone
+    mov rdi,rbx
+    push rsi
+    lea rsi,[k_tc4_p]
+    call http_text_putz
+    jc .q4_full_pop
+    lea rsi,[http_json_key]
+    mov rcx,r12
+    call http_text_put
+    jc .q4_full_pop
+    lea rsi,[k_tc4_gt]
+    call http_text_putz
+    jc .q4_full_pop
+    pop rsi
+    mov rbx,rdi
+    cmp byte [rsi],'"'
+    jne .q4_raw
+    lea rdx,[http_msg_text_buf + HTTP_MSG_TEXT_CAP - 1]
+    sub rdx,rdi
+    jbe .q4_full
+    call json_parse_string
+    cmp rax,-1
+    je .q4_pdone
+    cmp byte [http_json_trunc],0
+    jne .q4_full
+    add rbx,rax
+    jmp .q4_pe
+.q4_raw:
+    push rsi
+    call json_skip_value
+    pop rcx                             ; the value's first byte
+    test eax,eax
+    jz .q4_pdone
+    push rsi
+    xchg rcx,rsi
+    sub rcx,rsi
+    mov rdi,rbx
+    call http_text_put
+    jc .q4_full_pop
+    mov rbx,rdi
+    pop rsi
+.q4_pe:
+    mov rdi,rbx
+    push rsi
+    lea rsi,[k_tc4_pe]
+    call http_text_putz
+    jc .q4_full_pop
+    mov rbx,rdi
+    pop rsi
+    jmp .q4_key
+.q4_full_pop:
+    pop rsi
+.q4_full:
+    pop r12
+    pop r15
+    jmp .full_pop
+.q4_pdone:
+    pop r12
+    pop r15
+    mov rdi,rbx
+    lea rsi,[k_tc4_c]
     call http_text_putz
     jc .full_pop
     mov [http_msg_text_cur],rdi
@@ -1305,6 +1403,8 @@ http_tools_render:
     cmp byte [rsi],']'
     je .empty_pop
     pop rsi
+    cmp byte [http_q4],0
+    jne .q4
     mov r12,[http_msg_text_cur]         ; the new system text starts here
     mov rdi,r12
     xor r13d,r13d                       ; definitions written
@@ -1383,6 +1483,66 @@ http_tools_render:
     mov [http_msgs+8],r12
     mov [http_msgs+16],rdi
     mov byte [http_req_tools],1
+    jmp .ok
+; Qwen4: the block goes after the engine's "Reasoning effort" line in a system turn of
+; its own (http_q4_tools_ptr / _len, with HTTP_Q4_EFF_ROOM bytes free in front for that
+; line); the caller's system message stays a turn apart
+.q4:
+    mov r12,[http_msg_text_cur]
+    add r12,HTTP_Q4_EFF_ROOM
+    lea rax,[http_msg_text_buf + HTTP_MSG_TEXT_CAP - 1]
+    cmp r12,rax
+    jae .full
+    mov rdi,r12
+    xor r13d,r13d
+    push rsi
+    lea rsi,[k_nl2]
+    call http_text_putz
+    jc .full_pop
+    lea rsi,[k_tools_pre]
+    call http_text_putz
+    jc .full_pop
+    pop rsi
+    inc rsi                             ; past '['
+.q4_arr:
+    call json_skip_ws
+    cmp rsi,r15
+    jae .q4_end
+    cmp byte [rsi],']'
+    je .q4_end
+    cmp byte [rsi],','
+    jne .q4_elem
+    inc rsi
+    jmp .q4_arr
+.q4_elem:
+    mov rbx,rsi
+    push rdi
+    call json_skip_value
+    pop rdi
+    mov rcx,rsi
+    sub rcx,rbx
+    jz .q4_end
+    push rsi
+    mov rsi,rbx
+    call http_text_put
+    jc .full_pop
+    lea rsi,[k_cf_nl_http]
+    call http_text_putz
+    jc .full_pop
+    pop rsi
+    inc r13d
+    jmp .q4_arr
+.q4_end:
+    test r13d,r13d
+    jz .ok
+    lea rsi,[k_tools_post_q4]
+    call http_text_putz
+    jc .full
+    mov [http_msg_text_cur],rdi
+    mov [http_q4_tools_ptr],r12
+    sub rdi,r12
+    mov [http_q4_tools_len],rdi
+    mov byte [http_req_tools],1
 .ok:
     mov eax,1
     jmp .out
@@ -1419,6 +1579,11 @@ http_tc_extract:
     call json_skip_ws
     cmp rsi,r15
     jae .no
+    cmp byte [rsi],'<'
+    jne .json
+    call http_tc_extract_q4             ; Qwen4: <function=NAME> <parameter=KEY>..
+    jmp .out
+.json:
     cmp byte [rsi],'{'
     jne .no
     inc rsi
@@ -1464,6 +1629,265 @@ http_tc_extract:
 .out:
     pop r15
     pop r12
+    ret
+
+; http_tc_extract_q4(rsi = at '<', r15 = end) -> eax = 1 / 0. Qwen4's call
+;   <function=NAME>\n<parameter=KEY>\nVALUE\n</parameter>\n..</function>
+; NAME goes to http_tc_name; the parameters become one JSON object in
+; http_tc_args_buf: a VALUE that is a JSON object, array, number, true, false or
+; null stays as it is (the template writes those as JSON), anything else is a string.
+http_tc_extract_q4:
+    push rbx
+    push r12
+    push r13
+    push r14
+    lea rdi,[k_tc4_fn]
+    call http_q4_at
+    test eax,eax
+    jz .no
+    xor ecx,ecx                         ; the name, up to '>'
+.name:
+    cmp rsi,r15
+    jae .no
+    mov al,[rsi]
+    inc rsi
+    cmp al,'>'
+    je .named
+    cmp ecx,127
+    jae .no
+    lea rdx,[http_tc_name]              ; (an index register would make it absolute)
+    mov [rdx+rcx],al
+    inc ecx
+    jmp .name
+.named:
+    test ecx,ecx
+    jz .no
+    mov [http_tc_name_len],ecx
+    lea rdi,[http_tc_args_buf]
+    lea r14,[rdi+8192-16]
+    mov byte [rdi],'{'
+    inc rdi
+    xor r12d,r12d                       ; parameters written
+.param:
+    call json_skip_ws
+    push rdi
+    lea rdi,[k_tc4_p]
+    call http_q4_at
+    pop rdi
+    test eax,eax
+    jz .close
+    mov rbx,rsi                         ; the key, up to '>'
+.key:
+    cmp rsi,r15
+    jae .no
+    cmp byte [rsi],'>'
+    je .keyed
+    inc rsi
+    jmp .key
+.keyed:
+    mov rdx,rsi
+    sub rdx,rbx
+    jz .no
+    inc rsi
+    cmp rsi,r15
+    jae .val
+    cmp byte [rsi],10                   ; the newline after <parameter=KEY>
+    jne .val
+    inc rsi
+.val:
+    test r12d,r12d
+    jz .first
+    mov byte [rdi],','
+    inc rdi
+.first:
+    mov byte [rdi],'"'
+    inc rdi
+    push rsi
+    mov rsi,rbx
+    call json_escape_append
+    pop rsi
+    test eax,eax
+    jnz .no
+    lea rax,[rdi+2]
+    cmp rax,r14
+    ja .no
+    mov word [rdi],'":'
+    add rdi,2
+    mov r13,rsi                         ; the value, up to </parameter>
+.find:
+    lea rax,[rsi+12]
+    cmp rax,r15
+    ja .no
+    push rdi
+    lea rdi,[k_tc4_pend]
+    call http_q4_at
+    pop rdi
+    test eax,eax
+    jnz .found
+    inc rsi
+    jmp .find
+.found:
+    lea rbx,[rsi-12]                    ; the value ends here
+    cmp rbx,r13
+    jbe .val_end
+    cmp byte [rbx-1],10                 ; the template's newline before </parameter>
+    jne .val_end
+    dec rbx
+.val_end:
+    push rsi
+    mov rsi,r13
+    mov rcx,rbx
+    sub rcx,r13
+    call http_q4_is_json
+    test eax,eax
+    jz .as_str
+    lea rax,[rdi+rcx]
+    cmp rax,r14
+    ja .no_pop
+    rep movsb
+    jmp .put
+.as_str:
+    mov byte [rdi],'"'
+    inc rdi
+    mov rdx,rcx
+    call json_escape_append
+    test eax,eax
+    jnz .no_pop
+    cmp rdi,r14
+    jae .no_pop
+    mov byte [rdi],'"'
+    inc rdi
+.put:
+    pop rsi
+    inc r12d
+    jmp .param
+.close:
+    mov byte [rdi],'}'
+    inc rdi
+    lea rax,[http_tc_args_buf]
+    mov [http_tc_args_ptr],rax
+    sub rdi,rax
+    mov [http_tc_args_len],rdi
+    mov eax,1
+    jmp .out
+.no_pop:
+    pop rsi
+.no:
+    xor eax,eax
+.out:
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; http_q4_at(rsi, r15 = end, rdi = zstr) -> eax = 1 and rsi past it when the text at
+; rsi starts with the string, else eax = 0 and rsi unchanged
+http_q4_at:
+    xor ecx,ecx
+.lp:
+    mov al,[rdi+rcx]
+    test al,al
+    jz .yes
+    lea rdx,[rsi+rcx]
+    cmp rdx,r15
+    jae .no
+    cmp al,[rdx]
+    jne .no
+    inc ecx
+    jmp .lp
+.yes:
+    add rsi,rcx
+    mov eax,1
+    ret
+.no:
+    xor eax,eax
+    ret
+
+; http_q4_is_json(rsi = text, rcx = length) -> eax = 1 when it is one JSON object,
+; array, number, true, false or null. rsi, rdi and rcx are kept.
+http_q4_is_json:
+    push rsi
+    push rdi
+    push rcx
+    push r15
+    xor eax,eax
+    test rcx,rcx
+    jz .out
+    lea r15,[rsi+rcx]
+    movzx edx,byte [rsi]
+    cmp dl,'{'
+    je .nest
+    cmp dl,'['
+    je .nest
+    lea rdi,[k_jv_true]
+    call .word
+    jnz .out
+    lea rdi,[k_jv_false]
+    call .word
+    jnz .out
+    lea rdi,[k_jv_null]
+    call .word
+    jnz .out
+    movzx edx,byte [rsi]
+    cmp dl,'-'                          ; a number: -?digit then digits . e E + -
+    je .num
+    cmp dl,'0'
+    jb .out
+    cmp dl,'9'
+    ja .out
+.num:
+    mov rdi,rsi
+.nlp:
+    cmp rdi,r15
+    jae .yes
+    movzx edx,byte [rdi]
+    inc rdi
+    cmp dl,'0'
+    jb .nsym
+    cmp dl,'9'
+    jbe .nlp
+.nsym:
+    cmp dl,'.'
+    je .nlp
+    cmp dl,'e'
+    je .nlp
+    cmp dl,'E'
+    je .nlp
+    cmp dl,'+'
+    je .nlp
+    cmp dl,'-'
+    je .nlp
+    jmp .out
+.nest:
+    call json_skip_value
+    test eax,eax
+    jz .out
+    call json_skip_ws
+    xor eax,eax
+    cmp rsi,r15
+    jne .out
+.yes:
+    mov eax,1
+.out:
+    pop r15
+    pop rcx
+    pop rdi
+    pop rsi
+    ret
+; ZF = 0 (eax = 1) when [rsi, r15) is exactly the string at rdi
+.word:
+    push rsi
+    call http_q4_at
+    test eax,eax
+    jz .w_out
+    xor eax,eax
+    cmp rsi,r15
+    jne .w_out
+    inc eax
+.w_out:
+    pop rsi
+    test eax,eax
     ret
 
 ; http_put_tool_call(rdi=dst, r14=limit, edx=1 in a streamed delta) -> rdi
@@ -1638,6 +2062,7 @@ http_parse_chat_json:
     mov qword [http_req_tools_ptr],0
     mov byte [http_req_tools],0
     mov byte [http_req_tc_none],0
+    mov qword [http_q4_tools_len],0
     lea rax,[http_msg_text_buf]
     mov [http_msg_text_cur],rax
 
@@ -2400,6 +2825,8 @@ http_parse_chat_json:
     inc rsi                             ; consume '}'
     cmp r13d,3
     jne .m_store
+    cmp byte [http_q4],0
+    jne .m_store                        ; Qwen4: a "tool" turn of its own, no wrapper
     ; A tool result goes to the model as a user turn: <tool_response>\n...\n</tool_response>
     mov r13d,1
     lea rdi,[r14+rbx]
@@ -2486,6 +2913,10 @@ http_sse_emit_bytes:
     call http_model_ptr
     call http_buf_puts
     lea rsi,[k_sse_pre_b]
+    cmp byte [http_sse_reason],0
+    je .pre
+    lea rsi,[k_sse_pre_rb]              ; Qwen4's thinking: "reasoning_content"
+.pre:
     call http_buf_puts
     mov rsi,r12
     mov edx,r13d
@@ -2767,6 +3198,235 @@ http_inner_cb:
     jne http_sse_token_cb
     jmp http_buf_token_cb
 
+; ----------------------------------------------------------------------------
+; http_think_cb(rdi=bytes_ptr, esi=bytes_len, rdx=tcb) -> eax = 1 / 0 / -1
+; In front of the output chain for Qwen4. While http_think is 1 the text is the
+; model's reasoning: it goes out as "reasoning_content" (streamed) or to
+; http_reason_buf, up to "</think>", which is dropped with the newlines after it.
+; A tail that could still be the start of "</think>" waits in http_think_hold.
+; ----------------------------------------------------------------------------
+http_think_cb:
+    cmp byte [http_think],0
+    je http_emit_cb
+    push rbx
+    push r12
+    push r13
+    push r14
+    mov r12,rdi
+    mov r13d,esi
+    mov r14,rdx
+    mov dword [http_think_out_len],0
+.byte:
+    test r13d,r13d
+    jz .end
+    cmp byte [http_think],2
+    jne .in
+    cmp byte [r12],10                   ; the newlines after </think>
+    jne .answer
+    inc r12
+    dec r13d
+    jmp .byte
+.answer:
+    mov byte [http_think],0
+    mov rdi,r12
+    mov esi,r13d
+    mov rdx,r14
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    jmp http_emit_cb
+.in:
+    movzx eax,byte [r12]
+    inc r12
+    dec r13d
+    mov ecx,[http_think_hold_len]
+    lea rdx,[k_think_end]
+    cmp al,[rdx+rcx]
+    jne .miss
+    inc ecx
+    mov [http_think_hold_len],ecx
+    cmp ecx,8
+    jb .byte
+    mov dword [http_think_hold_len],0   ; </think>: the reasoning is over
+    call http_think_flush
+    test eax,eax
+    jz .out
+    call http_think_carry
+    test eax,eax
+    jz .out
+    mov byte [http_think],2
+    jmp .byte
+.miss:
+    mov ebx,eax
+    call .hold_out                      ; what was held is reasoning after all
+    test eax,eax
+    jz .out
+    cmp bl,'<'
+    jne .plain
+    mov dword [http_think_hold_len],1
+    jmp .byte
+.plain:
+    mov eax,ebx
+    call .put
+    test eax,eax
+    jz .out
+    jmp .byte
+.end:
+    call http_think_flush
+    test eax,eax
+    jz .out
+    mov eax,1
+.out:
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+.hold_out:
+    mov ecx,[http_think_hold_len]
+    mov dword [http_think_hold_len],0
+    xor edx,edx
+.ho_lp:
+    cmp edx,ecx
+    jae .ho_ok
+    lea rax,[k_think_end]
+    movzx eax,byte [rax+rdx]
+    push rcx
+    push rdx
+    call .put
+    pop rdx
+    pop rcx
+    test eax,eax
+    jz .ho_ret
+    inc edx
+    jmp .ho_lp
+.ho_ok:
+    mov eax,1
+.ho_ret:
+    ret
+.put:                                   ; al = one reasoning byte -> eax = 1 / 0
+    mov ecx,[http_think_out_len]
+    lea rdx,[http_think_out]
+    mov [rdx+rcx],al
+    inc ecx
+    mov [http_think_out_len],ecx
+    mov eax,1
+    cmp ecx,200                         ; http_sse_token_cb takes up to 256 at a time
+    jb .put_ret
+    call http_think_flush
+.put_ret:
+    ret
+
+; http_think_flush(r14 = tcb) -> eax = 1 / 0: the reasoning in http_think_out goes out
+http_think_flush:
+    mov esi,[http_think_out_len]
+    mov eax,1
+    test esi,esi
+    jz .ret
+    mov dword [http_think_out_len],0
+    cmp byte [http_req_stream],0
+    je .buf
+    mov byte [http_sse_reason],1
+    lea rdi,[http_think_out]
+    mov rdx,r14
+    call http_sse_token_cb
+    mov byte [http_sse_reason],0
+.ret:
+    ret
+.buf:
+    mov eax,[http_reason_len]           ; what does not fit is dropped
+    mov ecx,32768
+    sub ecx,eax
+    cmp esi,ecx
+    cmova esi,ecx
+    mov ecx,esi
+    lea rsi,[http_think_out]
+    lea rdi,[http_reason_buf]
+    add rdi,rax
+    add [http_reason_len],ecx
+    rep movsb
+    push rbx
+    mov rbx,r14
+    call net_poll_rx_only
+    xor eax,eax
+    cmp byte [rbx+TCB_STATE],TCP_CLOSED
+    setne al
+    pop rbx
+    ret
+
+; http_think_carry(r14 = tcb) -> eax = 1 / 0: streamed reasoning ends on whole
+; characters: a held partial UTF-8 sequence goes out as reasoning before the answer
+http_think_carry:
+    mov eax,1
+    cmp byte [http_req_stream],0
+    je .ret
+    mov edx,[http_utf8_len]
+    test edx,edx
+    jz .ret
+    mov dword [http_utf8_len],0
+    mov byte [http_sse_reason],1
+    mov rdi,r14
+    lea rsi,[http_utf8_carry]
+    call http_sse_emit_bytes
+    mov byte [http_sse_reason],0
+.ret:
+    ret
+
+; http_think_finish(rdi = tcb): the reply ended still thinking (max_tokens): what is
+; held is reasoning too
+http_think_finish:
+    cmp byte [http_think],1
+    jne .ret
+    push r14
+    mov r14,rdi
+    mov ecx,[http_think_hold_len]
+    mov dword [http_think_hold_len],0
+    lea rsi,[k_think_end]
+    lea rdi,[http_think_out]
+    mov [http_think_out_len],ecx
+    rep movsb
+    call http_think_flush
+    call http_think_carry
+    mov byte [http_think],0
+    pop r14
+.ret:
+    ret
+
+; http_utf8_whole(rsi = text, edx = length) -> edx without an unfinished UTF-8
+; sequence at the end
+http_utf8_whole:
+    xor ecx,ecx
+.lp:
+    cmp ecx,3
+    jae .ret
+    cmp ecx,edx
+    jae .ret
+    mov eax,edx
+    sub eax,ecx
+    movzx eax,byte [rsi+rax-1]
+    cmp al,0x80
+    jb .ret
+    cmp al,0xc0
+    jae .lead
+    inc ecx
+    jmp .lp
+.lead:
+    mov r8d,2
+    cmp al,0xe0
+    jb .have
+    mov r8d,3
+    cmp al,0xf0
+    jb .have
+    mov r8d,4
+.have:
+    inc ecx                             ; bytes from the lead to the end
+    cmp ecx,r8d
+    jae .ret
+    sub edx,ecx
+.ret:
+    ret
+
 ; http_emit_cb(rdi=bytes_ptr, esi=bytes_len, rdx=tcb) -> eax = 1 / 0 / -1
 ; Direct dispatch matching [r12+HREQ_STREAM_CB] without an indirect call.
 http_emit_cb:
@@ -2972,6 +3632,10 @@ http_handle_chat:
     mov byte [net_in_infer],1
     mov dword [http_utf8_len],0
     mov dword [http_gen_len],0
+    mov byte [http_think],0             ; the engine sets it when the reply opens in <think>
+    mov byte [http_sse_reason],0
+    mov dword [http_think_hold_len],0
+    mov dword [http_reason_len],0
 
     ; Prepare http_gen_req struct
     lea r12,[http_gen_req]
@@ -3012,6 +3676,8 @@ http_handle_chat:
     mov rdi,r12
     lea rsi,[http_gen_stats]
     call [http_gen_fn]
+    mov rdi,rbx
+    call http_think_finish
     call http_tc_settle
     mov rdi,rbx
     call http_stop_finish
@@ -3110,6 +3776,8 @@ http_handle_chat:
     mov rdi,r12
     lea rsi,[http_gen_stats]
     call [http_gen_fn]
+    mov rdi,rbx
+    call http_think_finish
     call http_tc_settle
     mov rdi,rbx
     call http_stop_finish
@@ -3129,7 +3797,23 @@ http_handle_chat:
     call http_buf_puts
     call http_model_ptr
     call http_buf_puts
+    mov edx,[http_reason_len]
+    test edx,edx
+    jz .ns_content
+    lea rsi,[k_cmpl_0r]                 ; Qwen4's thinking, then the answer
+    call http_buf_puts
+    lea rsi,[http_reason_buf]
+    call http_utf8_whole
+    call json_escape_append
+    test eax,eax
+    jz .ns_reason_ok
+    mov qword [http_gen_stats+HSTAT_FINISH],1
+.ns_reason_ok:
+    lea rsi,[k_cmpl_0c]
+    jmp .ns_put_c
+.ns_content:
     lea rsi,[k_cmpl_0b]
+.ns_put_c:
     call http_buf_puts
     lea rsi,[http_gen_buf]
     mov edx,[http_gen_len]
@@ -3189,8 +3873,12 @@ http_handle_chat:
     mov dword [http_stop_hold_len],0
     mov byte [http_stop_hit],0
     cmp dword [http_stop_cnt],0
-    je .cb_set
+    je .cb_q4
     lea rax,[http_stop_cb]
+.cb_q4:
+    cmp byte [http_q4],0
+    je .cb_set
+    lea rax,[http_think_cb]             ; Qwen4: reasoning first, then the chain above
 .cb_set:
     mov [r12+HREQ_STREAM_CB],rax
     ret

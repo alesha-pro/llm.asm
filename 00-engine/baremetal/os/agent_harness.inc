@@ -2443,14 +2443,81 @@ agent_http_generate:
     jmp .chk_sys
 .chk_sys_done:
     mov edi,r14d
+    or dil,[http_req_tools]             ; the caller's own tools: no OS tools
     call http_tools_allowed
     mov [rsp+16],eax                    ; shared prompt and execution decision
+    mov rdi,[agent_fam_ptr]
+    test dword [rdi+CF_FLAGS],CF_FLAG_QWEN4
+    jnz .q4_sys
     test eax,eax
     jz .enc_msgs
     mov rdi,[agent_fam_ptr]
     mov esi,CHAT_ROLE_SYSTEM
     lea rdx,[k_agent_sys_prompt]
     mov rcx,K_AGENT_SYS_PROMPT_LEN
+    mov r8,rbx
+    mov r9,r15
+    call chat_fam_emit_turn
+    sub r15,rax
+    shl rax,2
+    add rbx,rax
+    jmp .enc_msgs
+
+; Qwen4's template always opens with its own system turn: "Reasoning effort is set to
+; <effort>." then the caller's tools (or the OS tools). A caller's system message is a
+; turn of its own after it.
+.q4_sys:
+    lea rsi,[k_q4_eff_off]
+    movzx eax,byte [agent_effort]
+    cmp al,1
+    jne .q4_e2
+    lea rsi,[k_q4_eff_low]
+.q4_e2:
+    cmp al,2
+    jne .q4_e3
+    lea rsi,[k_q4_eff_high]
+.q4_e3:
+    cmp al,3
+    jne .q4_elen
+    lea rsi,[k_q4_eff_xhigh]
+.q4_elen:
+    xor ecx,ecx
+.q4_el:
+    cmp byte [rsi+rcx],10               ; the line without its newline
+    je .q4_eput
+    inc ecx
+    jmp .q4_el
+.q4_eput:
+    cmp qword [http_q4_tools_len],0
+    je .q4_own
+    mov rdi,[http_q4_tools_ptr]         ; the parser left room in front of the tools
+    sub rdi,rcx
+    mov rdx,rdi
+    rep movsb
+    mov rcx,[http_q4_tools_ptr]
+    add rcx,[http_q4_tools_len]
+    sub rcx,rdx
+    jmp .q4_emit
+.q4_own:
+    lea rdi,[agent_tool_resp]
+    mov rdx,rdi
+    rep movsb
+    cmp dword [rsp+16],0
+    je .q4_own_end
+    mov byte [rdi],10
+    inc rdi
+    push r14
+    lea r14,[agent_tool_resp+AGENT_RESP_CAP-4]
+    lea rsi,[k_agent_sys_prompt]
+    call http_buf_puts
+    pop r14
+.q4_own_end:
+    lea rdx,[agent_tool_resp]
+    mov rcx,rdi
+    sub rcx,rdx
+.q4_emit:
+    mov rdi,[agent_fam_ptr]
+    mov esi,CHAT_ROLE_SYSTEM
     mov r8,rbx
     mov r9,r15
     call chat_fam_emit_turn
@@ -2486,6 +2553,16 @@ agent_http_generate:
     call chat_fam_emit_asst_open
     shl rax,2
     add rbx,rax
+    ; Qwen4 thinks first: until </think> its text is reasoning_content
+    mov rdi,[agent_fam_ptr]
+    test dword [rdi+CF_FLAGS],CF_FLAG_QWEN4
+    jz .no_reason
+    cmp byte [agent_no_think],0
+    jne .no_reason
+    cmp byte [http_req_json],0
+    jne .no_reason
+    mov byte [http_think],1
+.no_reason:
 
     lea rax,[agent_tok_ids]
     sub rbx,rax
@@ -2548,6 +2625,8 @@ os_main_run:
     mov edx,[llm_info_cur+LLM_INFO_FAMILY_ID]
     call chat_fam_select
     mov [agent_fam_ptr],rax
+    test dword [rax+CF_FLAGS],CF_FLAG_QWEN4
+    setnz byte [http_q4]                ; the HTTP API speaks Qwen4's formats
 
     mov byte [agent_effort],1           ; Default: reasoning ON at effort=low (/effort off|low|high|xhigh)
     mov byte [agent_no_think],0

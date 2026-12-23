@@ -87,6 +87,21 @@ http_req_tc_none:   resb 1              ; tool_choice "none"
 http_json_trunc:    resb 1              ; json_parse_string dropped bytes at dst_cap
 resb 1
 http_tc_name:       resb 128
+; Qwen4 (http_q4, set by the engine): its tool-call format, tool turns and <think>
+http_q4:            resb 1              ; the model writes Qwen4's formats
+http_think:         resb 1              ; this reply is inside <think>: text is reasoning
+http_sse_reason:    resb 1              ; the next SSE chunk is reasoning_content
+resb 1
+http_think_hold_len: resd 1             ; bytes held that start "</think>"
+http_reason_len:    resd 1              ; non-streamed reasoning in http_reason_buf
+http_think_out_len: resd 1
+resb 4
+http_q4_tools_ptr:  resq 1              ; the rendered tools block for the system turn
+http_q4_tools_len:  resq 1
+http_think_hold:    resb 8
+http_think_out:     resb 512
+http_tc_args_buf:   resb 8192           ; a Qwen4 call's parameters as a JSON object
+http_reason_buf:    resb 32768
 net_fmt_buf:        resb 64
 http_json_key:      resb 64
 http_json_val:      resb 64
