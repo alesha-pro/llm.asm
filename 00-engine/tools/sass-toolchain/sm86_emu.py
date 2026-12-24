@@ -219,7 +219,8 @@ def assemble(src_text, defines=(), extra_inc=()):
 class Kernels:
     """collect=True records every hazard in .hazards ({(pc, text): line})
     instead of raising at the first; .advisories collects the advisories
-    either way."""
+    either way. Every byte of a CTA's shared memory starts as .smem_fill (a
+    GPU's holds what an earlier launch left there)."""
 
     def __init__(self, code, syms, macro_files=None, collect=False):
         self.table = MacroTable(macro_files or MACRO_FILES)
@@ -231,6 +232,7 @@ class Kernels:
         self.collect = collect
         self.hazards = {}
         self.advisories = {}
+        self.smem_fill = 0
 
     @classmethod
     def from_object(cls, path, macro_files=None, collect=False):
@@ -324,7 +326,7 @@ def _rz(r):
 class Cta:
     def __init__(self, k, entry, ctaid, block, cbuf, mem, shmem, regs, audit):
         self.k, self.ctaid, self.cbuf, self.mem = k, ctaid, cbuf, mem
-        self.smem = bytearray(shmem)
+        self.smem = bytearray([k.smem_fill]) * shmem
         self.block = block
         self.audit = audit
         nw = (block + WARP - 1) // WARP

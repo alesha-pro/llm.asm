@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Run the dense prompt kernels on the SM86 emulator (tools/sass-toolchain/
 sm86_emu.py): the scoreboard / latency audit over every instruction they
-execute, and the same output bytes whatever order their CTAs run in.
+execute, and the same output bytes whatever order their CTAs run in and
+whatever an earlier launch left in shared memory.
 
     python3 -B audit_emu.py build/kernels_sm86.o [--strict-mem] [--int-lat N]
 
@@ -10,14 +11,14 @@ and without stream-K and its fixup), RMSNorm + Q8 quantization and the
 block sums, Q/K norm + RoPE + the FP16 KV store, causal attention (the FP32
 kernel up to 32 rows, HMMA above), SwiGLU + quantization; several chunk sizes
 and a nonzero start position. Each runs with its CTAs in launch order and in
-reverse.
+reverse, and once with shared memory that starts as NaNs instead of zeros.
 
 A memory op's source registers may be overwritten 20 cycles after the op
 without a wait on its scoreboard (these kernels' convention); --strict-mem
 requires the wait. --int-lat N gives every integer-pipe result N cycles.
 Every hazard and advisory is listed once per site. Exit status 1 if the CTA
-order changes a result or a kernel has more hazard sites than KNOWN lists
-(with --strict-mem or --int-lat: any hazard).
+order or old shared memory changes a result or a kernel has more hazard
+sites than KNOWN lists (with --strict-mem or --int-lat: any hazard).
 """
 import argparse
 import os
@@ -118,7 +119,8 @@ CASES = [("chunk B=%d start=%d" % (B, s), lambda k, o, B=B, s=s: chunk(k, B, s, 
          for B, s in [(19, 0), (48, 0), (40, 100)]]
 CASES += [("%s M=%d K=%d B=%d stream-K CTAs=%d" % (wt, M, K, B, n),
            lambda k, o, wt=wt, M=M, K=K, B=B, n=n: gemm(k, wt, M, K, B, n, o, np.random.default_rng(5)))
-          for wt in ("q4k", "q6k") for M, K, B, n in [(128, 512, 100, 0), (128, 512, 100, 3), (192, 768, 200, 5)]]
+          for wt in ("q4k", "q6k") for M, K, B, n in [(128, 512, 100, 0), (128, 512, 100, 3), (192, 768, 200, 5),
+                                                      (64, 512, 128, 8)]]   # one step a CTA
 
 
 # Hazard sites the audit finds in these kernels today (default settings),
@@ -144,10 +146,17 @@ def main():
     ok = True
     for name, run in CASES:
         res = [run(k, order) for order in ("fwd", "rev")]
+        k.smem_fill = 0xFF
+        res.append(run(k, "fwd"))
+        k.smem_fill = 0
         for part in res[0]:
             same = res[0][part] == res[1][part]
             print("%s %s, %s: CTA order %s" % ("PASS" if same else "FAIL", name, part,
                                                "does not change the output" if same else "CHANGES THE OUTPUT"))
+            ok &= same
+            same = res[0][part] == res[2][part]
+            print("%s %s, %s: old shared memory %s" % ("PASS" if same else "FAIL", name, part,
+                                                       "does not change the output" if same else "CHANGES THE OUTPUT"))
             ok &= same
     for line in sorted(k.advisories.values()):
         print("advisory", line)
