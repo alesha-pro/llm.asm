@@ -47,7 +47,7 @@ def main(argv: list[str] | None = None) -> int:
             pass
         return 0
     hp = Honeypot(_config(args))
-    session = hp.session("repl", "127.0.0.1", "repl")
+    session = hp.session("repl", "127.0.0.1", "repl", transport="repl")
     while True:
         try:
             line = input(session.prompt)

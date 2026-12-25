@@ -6,6 +6,8 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 import urllib.request
 from unittest import mock
@@ -17,7 +19,7 @@ from asm_honeypot import Config, Honeypot  # noqa: E402
 from asm_honeypot import backend as gen  # noqa: E402
 from asm_honeypot.agent import AgentDetector  # noqa: E402
 from asm_honeypot.fs import FakeFS  # noqa: E402
-from asm_honeypot.servers import start_background  # noqa: E402
+from asm_honeypot.servers import TerminalServer, start_background  # noqa: E402
 
 
 def make_hp(**overrides) -> Honeypot:
@@ -204,6 +206,146 @@ class LogTests(unittest.TestCase):
             with open(path, encoding="utf-8") as fh:
                 kinds = [json.loads(line)["kind"] for line in fh]
             self.assertIn("command", kinds)
+
+
+class RegressionTests(unittest.TestCase):
+    """Regression tests for the Capy review findings on PR #632."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.hp = make_hp(seed="reg", max_sessions=3, session_ttl=3600.0)
+        cls.terminal, cls.http = start_background(cls.hp, "127.0.0.1", 0, 0)
+        cls.http_port = cls.http.address[1]
+        cls.term_port = cls.terminal.address[1]
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.terminal.close()
+        cls.http.close()
+
+    # 1. Content-Length must be validated and bounded.
+    def _raw_post(self, length_header: str) -> bytes:
+        req = (f"POST /login HTTP/1.1\r\nHost: x\r\nContent-Length: {length_header}\r\n"
+               "Connection: close\r\n\r\n").encode()
+        with socket.create_connection(("127.0.0.1", self.http_port), timeout=5) as s:
+            s.sendall(req)
+            s.settimeout(5)
+            chunks = []
+            while True:
+                try:
+                    data = s.recv(4096)
+                except socket.timeout:
+                    break
+                if not data:
+                    break
+                chunks.append(data)
+            return b"".join(chunks)
+
+    def test_negative_content_length_is_rejected_quickly(self):
+        status_line = self._raw_post("-1").split(b"\r\n", 1)[0]
+        self.assertEqual(status_line.split()[1], b"400", status_line)
+
+    def test_oversized_content_length_is_rejected(self):
+        status_line = self._raw_post(str(10 ** 9)).split(b"\r\n", 1)[0]
+        self.assertEqual(status_line.split()[1], b"400", status_line)
+
+    def test_server_still_answers_after_bad_framing(self):
+        self._raw_post("-1")
+        with urllib.request.urlopen(f"http://127.0.0.1:{self.http_port}/api/v1/health", timeout=5) as r:
+            self.assertEqual(r.status, 200)
+
+    # 3. Sessions are released and bounded.
+    def test_terminal_disconnect_releases_session(self):
+        before = self.hp.active_sessions()
+        with socket.create_connection(("127.0.0.1", self.term_port), timeout=5) as s:
+            f = s.makefile("rwb")
+            f.write(b"root\npw\nexit\n")
+            f.flush()
+            f.read()
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and self.hp.active_sessions() > before:
+            time.sleep(0.05)
+        self.assertLessEqual(self.hp.active_sessions(), before)
+
+    def test_session_cap_evicts_oldest(self):
+        hp = make_hp(seed="cap", max_sessions=3)
+        for i in range(10):
+            hp.session(f"s{i}", "203.0.113.1", transport="http")
+        self.assertLessEqual(hp.active_sessions(), 3)
+
+    def test_idle_sessions_expire(self):
+        hp = make_hp(seed="ttl", session_ttl=0.05)
+        hp.session("old", "203.0.113.2", transport="http")
+        time.sleep(0.1)
+        hp.session("new", "203.0.113.2", transport="http")
+        self.assertEqual(hp.active_sessions(), 1)
+
+    # 4. Session IDs are scoped by transport and server-observed source.
+    def test_same_label_from_different_sources_is_isolated(self):
+        hp = make_hp(seed="iso")
+        a = hp.session("shared", "203.0.113.10", transport="http")
+        b = hp.session("shared", "203.0.113.11", transport="http")
+        self.assertIsNot(a, b)
+        a.run("mkdir /root/only-a")
+        self.assertIn("No such file", b.run("ls /root/only-a").output)
+
+    def test_http_cannot_address_a_terminal_session(self):
+        hp = make_hp(seed="xport")
+        tcp = hp.session("tcp-5000", "203.0.113.12", transport="tcp")
+        http = hp.session("tcp-5000", "203.0.113.12", transport="http")
+        self.assertIsNot(tcp, http)
+
+    # 5. Commands on one session are serialised, and the prompt matches the state.
+    def test_result_carries_prompt_for_its_own_state(self):
+        hp = make_hp(seed="prompt")
+        s = hp.session("p", "203.0.113.13", transport="http")
+        res = s.run("cd /var/www/html")
+        self.assertEqual(res.prompt, "root@" + hp.persona.hostname + ":/var/www/html# ")
+
+    def test_concurrent_commands_on_one_session_do_not_crash(self):
+        hp = make_hp(seed="conc")
+        s = hp.session("c", "203.0.113.14", transport="http")
+        errors: list[BaseException] = []
+
+        def writer():
+            try:
+                for i in range(60):
+                    s.run(f"touch /root/f{i}")
+                    s.run("rm -f /root/f" + str(i))
+            except BaseException as exc:  # pragma: no cover - reported below
+                errors.append(exc)
+
+        def reader():
+            try:
+                for _ in range(60):
+                    s.run("ls /root")
+            except BaseException as exc:  # pragma: no cover
+                errors.append(exc)
+
+        threads = [threading.Thread(target=writer), threading.Thread(target=reader)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(errors, [])
+
+    # 2. Idle connections are bounded in count.
+    def test_connection_admission_refuses_excess_clients(self):
+        hp = make_hp(seed="adm")
+        terminal = TerminalServer(hp, "127.0.0.1", 0)
+        terminal._server._slots = threading.BoundedSemaphore(1)
+        threading.Thread(target=terminal.serve_forever, daemon=True).start()
+        port = terminal.address[1]
+        try:
+            holder = socket.create_connection(("127.0.0.1", port), timeout=5)
+            time.sleep(0.2)
+            extra = socket.create_connection(("127.0.0.1", port), timeout=5)
+            extra.settimeout(5)
+            self.assertEqual(extra.recv(1024), b"")  # closed without a login prompt
+            extra.close()
+            holder.close()
+        finally:
+            terminal.close()
 
 
 if __name__ == "__main__":

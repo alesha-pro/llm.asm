@@ -1,8 +1,15 @@
-"""Honeypot core: shared state for all sessions, plus the tarpit timing model."""
+"""Honeypot core: shared state for all sessions, plus the tarpit timing model.
+
+Sessions are keyed by (transport, server-observed source, client label), so a
+client can never reach another client's filesystem or history, and an HTTP
+client cannot address a terminal session. The registry is bounded: idle
+sessions expire and the oldest are evicted when the cap is reached.
+"""
 from __future__ import annotations
 
 import random
 import threading
+import time
 from dataclasses import dataclass
 
 from .backend import OfflineBackend, OpenAICompatibleBackend
@@ -27,6 +34,8 @@ class Config:
     tarpit_min: float = 0.2
     tarpit_max: float = 1.5
     max_delay: float = 4.0
+    max_sessions: int = 512
+    session_ttl: float = 1800.0
 
 
 class Honeypot:
@@ -43,17 +52,57 @@ class Honeypot:
         )
         self._rng = random.Random(f"tarpit:{self.seed}")
         self._rng_lock = threading.Lock()
-        self._sessions: dict[str, Session] = {}
+        # key -> (session, last_seen_monotonic)
+        self._sessions: dict[tuple[str, str, str], tuple[Session, float]] = {}
         self._lock = threading.Lock()
         # Build once so every honeytoken exists before the first request arrives.
         self.template_fs = build_fs(self.persona, self.canaries, self.seed)
 
-    def session(self, sid: str, source: str, user_agent: str = "") -> Session:
+    @staticmethod
+    def _key(transport: str, source: str, label: str) -> tuple[str, str, str]:
+        return (transport, source, label)
+
+    def session(self, label: str, source: str, user_agent: str = "", transport: str = "tcp") -> Session:
+        """Return the session for this client, creating it if needed.
+
+        `source` must be the address the server observed, never a value the
+        client supplied. `label` only distinguishes sessions from one source.
+        """
+        key = self._key(transport, source, label)
+        now = time.monotonic()
         with self._lock:
-            if sid not in self._sessions:
-                self._sessions[sid] = Session(sid, self, source, user_agent)
-                self.log.emit("session_open", sid=sid, source=source, user_agent=user_agent)
-            return self._sessions[sid]
+            self._evict(now)
+            entry = self._sessions.get(key)
+            if entry is None:
+                session = Session(label, self, source, user_agent)
+                self.log.emit("session_open", sid=label, source=source,
+                              transport=transport, user_agent=user_agent)
+            else:
+                session = entry[0]
+            self._sessions[key] = (session, now)
+            return session
+
+    def release(self, label: str, source: str, transport: str = "tcp") -> None:
+        """Drop a session when its connection closes."""
+        with self._lock:
+            if self._sessions.pop(self._key(transport, source, label), None) is not None:
+                self.log.emit("session_close", sid=label, source=source, transport=transport)
+
+    def active_sessions(self) -> int:
+        with self._lock:
+            return len(self._sessions)
+
+    def _evict(self, now: float) -> None:
+        """Expire idle sessions and enforce the cap. Caller holds self._lock."""
+        ttl = self.config.session_ttl
+        for key, (_, seen) in list(self._sessions.items()):
+            if now - seen > ttl:
+                del self._sessions[key]
+        overflow = len(self._sessions) - self.config.max_sessions + 1
+        if overflow > 0:
+            oldest = sorted(self._sessions.items(), key=lambda kv: kv[1][1])[:overflow]
+            for key, _ in oldest:
+                del self._sessions[key]
 
     def tarpit_delay(self, agent_score: float) -> float:
         """Seconds to stall before answering. Automated clients get slower replies."""

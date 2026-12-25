@@ -11,6 +11,7 @@ import hashlib
 import posixpath
 import re
 import shlex
+import threading
 import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Callable
@@ -34,6 +35,7 @@ class Result:
     output: str
     delay: float = 0.0
     close: bool = False
+    prompt: str = ""  # captured under the session lock, so it matches this command's state
 
 
 class Session:
@@ -49,6 +51,7 @@ class Session:
             "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
             "LANG": "C.UTF-8", "TERM": "xterm-256color",
         }
+        self._lock = threading.RLock()  # one command at a time per session
         self.history: list[str] = []
         self.transcript: list[tuple[str, str]] = []
         self.detector = AgentDetector()
@@ -74,9 +77,13 @@ class Session:
         return f"root@{self.persona.hostname}:{cwd}# "
 
     def run(self, line: str) -> Result:
+        with self._lock:
+            return self._run_locked(line)
+
+    def _run_locked(self, line: str) -> Result:
         command = line.strip()
         if not command:
-            return Result("")
+            return Result("", prompt=self.prompt)
         now = time.monotonic()
         score = self.detector.observe(command, now, self.user_agent)
         self.history.append(command)
@@ -96,7 +103,7 @@ class Session:
 
         delay = self.hp.tarpit_delay(score)
         self.transcript = (self.transcript + [(command, output)])[-8:]
-        return Result(output, delay=delay, close=close)
+        return Result(output, delay=delay, close=close, prompt=self.prompt)
 
     # -- dispatch --------------------------------------------------------------
     def _dispatch(self, command: str) -> tuple[str, bool]:

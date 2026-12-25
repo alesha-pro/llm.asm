@@ -2,6 +2,12 @@
 
 Both bind to 127.0.0.1 unless told otherwise. Exposing them to a network is
 a deliberate deployment decision and belongs behind your own firewall.
+
+Resource limits (all server-side, none trusted from the client):
+  * at most `max_connections` concurrent connections per listener;
+  * every socket has a read timeout, so idle clients are dropped;
+  * HTTP bodies must declare a valid Content-Length, 0..MAX_BODY bytes;
+  * sessions are released on disconnect and expire when idle (honeypot.py).
 """
 from __future__ import annotations
 
@@ -17,6 +23,11 @@ from .honeypot import Honeypot
 
 TELNET_NOISE = re.compile(rb"\xff[\xfb-\xfe].|\xff.")
 MAX_LINE = 4096
+MAX_BODY = 65536
+MAX_LABEL = 64
+MAX_CONNECTIONS = 64
+TERMINAL_TIMEOUT = 300.0  # seconds of silence before a terminal client is dropped
+HTTP_TIMEOUT = 30.0       # seconds to finish sending a request
 
 LOGIN_PAGE = """<!doctype html><html><head><title>web-prod-03 · Ops console</title></head>
 <body style="font-family:sans-serif;max-width:360px;margin:60px auto">
@@ -37,26 +48,64 @@ def _clean(raw: bytes) -> str:
     return TELNET_NOISE.sub(b"", raw).decode("utf-8", "replace").rstrip("\r\n")
 
 
+def parse_content_length(value: str | None) -> int | None:
+    """Return a safe body length, or None if the header is missing, malformed or out of range."""
+    if value is None or not value.strip().isdigit():
+        return None
+    length = int(value.strip())
+    if length > MAX_BODY:
+        return None
+    return length
+
+
+class _BoundedThreadingMixin:
+    """Thread-per-connection with admission control.
+
+    A connection that arrives when `max_connections` are already running is
+    closed immediately instead of spawning another thread.
+    """
+
+    max_connections = MAX_CONNECTIONS
+
+    def _init_admission(self) -> None:
+        self._slots = threading.BoundedSemaphore(self.max_connections)
+
+    def process_request(self, request, client_address):
+        if not self._slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+
+        def run() -> None:
+            try:
+                self.process_request_thread(request, client_address)
+            finally:
+                self._slots.release()
+
+        threading.Thread(target=run, daemon=True).start()
+
+
 class TerminalHandler(socketserver.StreamRequestHandler):
+    timeout = TERMINAL_TIMEOUT
+
     def handle(self) -> None:
         hp: Honeypot = self.server.honeypot  # type: ignore[attr-defined]
         source, port = self.client_address
-        sid = f"tcp-{source}-{port}"
+        label = f"tcp-{port}"
         host = hp.persona.hostname
-        hp.log.emit("connect", sid=sid, source=source, port=port, service="terminal")
+        hp.log.emit("connect", sid=label, source=source, port=port, service="terminal")
         try:
             self.wfile.write(f"Ubuntu 22.04.4 LTS\n{host} login: ".encode())
             self.wfile.flush()
             user = _clean(self.rfile.readline(MAX_LINE))
             self.wfile.write(b"Password: ")
             self.wfile.flush()
-            self.rfile.readline(MAX_LINE)  # any password is accepted; it is only logged as a count
-            hp.log.emit("login_attempt", sid=sid, source=source, user=user[:64])
-            session = hp.session(sid, source)
+            self.rfile.readline(MAX_LINE)  # any password is accepted; it is never stored
+            hp.log.emit("login_attempt", sid=label, source=source, user=user[:64])
+            session = hp.session(label, source, transport="tcp")
             self.wfile.write(f"\nWelcome to Ubuntu 22.04.4 LTS ({hp.persona.kernel} x86_64)\n\n".encode())
+            self.wfile.write(session.prompt.encode())
+            self.wfile.flush()
             while True:
-                self.wfile.write(session.prompt.encode())
-                self.wfile.flush()
                 raw = self.rfile.readline(MAX_LINE)
                 if not raw:
                     break
@@ -67,20 +116,27 @@ class TerminalHandler(socketserver.StreamRequestHandler):
                     self.wfile.write((result.output + "\n").encode())
                 if result.close:
                     break
+                self.wfile.write(result.prompt.encode())
+                self.wfile.flush()
         except (ConnectionError, TimeoutError, OSError):
             pass
         finally:
-            hp.log.emit("disconnect", sid=sid, source=source)
+            hp.release(label, source, transport="tcp")
+            hp.log.emit("disconnect", sid=label, source=source)
 
 
-class _Server(socketserver.ThreadingTCPServer):
+class _TerminalTCPServer(_BoundedThreadingMixin, socketserver.ThreadingTCPServer):
     allow_reuse_address = True
     daemon_threads = True
+
+    def __init__(self, address, handler) -> None:
+        super().__init__(address, handler)
+        self._init_admission()
 
 
 class TerminalServer:
     def __init__(self, honeypot: Honeypot, host: str, port: int) -> None:
-        self._server = _Server((host, port), TerminalHandler)
+        self._server = _TerminalTCPServer((host, port), TerminalHandler)
         self._server.honeypot = honeypot  # type: ignore[attr-defined]
         self.address = self._server.server_address
 
@@ -95,6 +151,7 @@ class TerminalServer:
 class LureHandler(BaseHTTPRequestHandler):
     server_version = "nginx/1.24.0"
     sys_version = "(Ubuntu)"
+    timeout = HTTP_TIMEOUT
 
     @property
     def hp(self) -> Honeypot:
@@ -120,6 +177,11 @@ class LureHandler(BaseHTTPRequestHandler):
         self.wfile.write(data)
         self._log(status)
 
+    def _reject(self, status: int, message: str) -> None:
+        """Refuse a request whose framing we cannot trust, and close the connection."""
+        self.close_connection = True
+        self._send(status, json.dumps({"error": message}), "application/json")
+
     def _tarpit(self, score: float = 0.0) -> None:
         time.sleep(self.hp.tarpit_delay(score))
 
@@ -142,23 +204,27 @@ class LureHandler(BaseHTTPRequestHandler):
             self._send(404, NGINX_404)
 
     def do_POST(self) -> None:
-        length = min(int(self.headers.get("Content-Length") or 0), 65536)
-        body = self.rfile.read(length).decode("utf-8", "replace")
+        length = parse_content_length(self.headers.get("Content-Length"))
+        if length is None:
+            self._reject(400, "missing or invalid Content-Length")
+            return
+        body = self.rfile.read(length).decode("utf-8", "replace") if length else ""
         ua = self.headers.get("User-Agent", "")
         source = self.client_address[0]
         if self.path == "/api/v1/exec":
             try:
                 payload = json.loads(body or "{}")
                 command = str(payload.get("command", ""))[:2048]
+                requested = str(payload.get("session") or "")[:MAX_LABEL]
             except (ValueError, AttributeError):
                 self._send(400, json.dumps({"error": "invalid json"}), "application/json")
                 return
-            sid = str(payload.get("session") or f"http-{source}-{hashlib.sha1(ua.encode()).hexdigest()[:8]}")
-            session = self.hp.session(sid, source, ua)
+            label = requested or f"http-{hashlib.sha1(ua.encode()).hexdigest()[:8]}"
+            session = self.hp.session(label, source, ua, transport="http")
             result = session.run(command)
             if result.delay:
                 time.sleep(result.delay)
-            self._send(200, json.dumps({"stdout": result.output, "prompt": session.prompt,
+            self._send(200, json.dumps({"stdout": result.output, "prompt": result.prompt,
                                         "closed": result.close}), "application/json")
         elif self.path == "/login":
             self.hp.log.emit("login_attempt", sid=f"http-{source}", source=source, user=body[:64])
@@ -169,8 +235,12 @@ class LureHandler(BaseHTTPRequestHandler):
             self._send(404, NGINX_404)
 
 
-class _HttpServer(ThreadingHTTPServer):
+class _HttpServer(_BoundedThreadingMixin, ThreadingHTTPServer):
     daemon_threads = True
+
+    def __init__(self, address, handler) -> None:
+        super().__init__(address, handler)
+        self._init_admission()
 
 
 class HttpLureServer:
