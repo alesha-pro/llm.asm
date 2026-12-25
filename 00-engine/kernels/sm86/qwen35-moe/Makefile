@@ -329,3 +329,14 @@ test-gpu-sample: $(BUILD)/math.o
 	nasm $(ASMFLAGS) -DGPU_SAMPLE -Werror -f elf64 -I./ -o $(sample_dir)/fallback.o tests/test_sample_fallback.asm
 	ld -z noexecstack -o $(sample_dir)/fallback $(sample_dir)/fallback.o $(BUILD)/math.o
 	$(sample_dir)/fallback
+
+.PHONY: test-checkpoint-delta
+test-decode-checks: test-checkpoint-delta
+test-checkpoint-delta: $(BUILD)/checkpoint-delta
+	python3 -B tests/test_checkpoint_delta.py $<
+
+$(BUILD)/checkpoint-delta: checkpoint_delta.asm ../../../runtime/http-server/engine_abi.inc \
+		../../../runtime/http-server/engine_abi_io.inc ../../../baremetal/load/sha256.inc \
+		../../../baremetal/load/sha256_data.inc | $(BUILD)
+	$(ASM) -o $@.o $<
+	ld -static -nostdlib -z noexecstack $@.o -o $@

@@ -290,6 +290,49 @@ on an RTX 5060 Ti. The default build still uses C2 for the entire partial batch.
 Run `make test-wy-tail` with NumPy and nvdisasm to check the assembled kernels
 against the reference recurrence and verify the paired gate projection without a GPU.
 
+## Qwen4 checkpoint deltas
+
+`checkpoint-delta` is a standalone Linux x86-64 filter for ordered Q4PDv001
+checkpoint files. It does not run the model. Run the fixture without a GPU:
+
+```sh
+make test-checkpoint-delta
+build/checkpoint-delta pack < checkpoints > deltas
+build/checkpoint-delta unpack < deltas > restored
+cmp checkpoints restored
+```
+
+Start a new process per trusted stream. The filter holds the current frame
+and the last two verified frames, each with up to 128 MiB of payload.
+It checks the full frame digest before writing. On error it exits nonzero.
+Earlier complete frames can already be on stdout.
+
+For a model with attention layers, subtract the fixed state size
+`recurrent_layers * (conv_bytes + ssm_bytes) + 40 * hc_dim` from 134,217,728
+bytes to find the KV budget. Divide the remainder by
+`2 * attention_layers * stride`, rounding down, with a maximum of 65,536
+rows. For example, with 30 recurrent and 10 attention layers the test
+reserves 66,191,360 bytes for fixed state. That leaves 3,321 tokens at
+1,024 bytes per KV row (FP16) or 1,660 at 2,048 bytes (FP32). Both modes
+check the uncompressed size before reading the body, even on cache hits.
+
+The [fixture](tests/test_checkpoint_delta.py) constructs full frames. The
+256-byte little-endian header starts with `Q4PDv001`. The row count at
+offset 16 is a u32. The payload length at 40 and recurrent layer mask at
+48 are u64. Six u64 fields starting at 160 give layer count, recurrent
+count, bytes per KV row, HC width, convolution bytes and SSM bytes.
+The payload follows layer order. A set mask bit selects convolution and
+SSM state. A clear bit selects the active K rows followed by the V rows.
+Nine PLE rows and one residual row of HC-width floats follow. The trailer
+is SHA-256 of the full header and payload.
+
+The packed stream uses `Q4PDd001` and retains the original trailer. Each
+complete 256-row K or V page starts with a byte. Zero precedes literal
+data. One or two replaces the page with a reference that many frames back.
+The layer, plane, starting row and header bytes 48–255 must match. The
+encoder compares every page byte and prefers the newer match. Partial
+pages, recurrent state and the final rows always travel unchanged.
+
 ## Optional GPU top-2 sampling
 
 Build with `make SASS_DEFINES=-DRESIDENT_TOP2`. For CLI generation only, with
