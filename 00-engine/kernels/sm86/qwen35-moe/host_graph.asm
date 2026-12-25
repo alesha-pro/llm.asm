@@ -6798,7 +6798,7 @@ emit_one_layer:
     ; Both QK kernels read the step and batch, regardless of weight format.
     ARG32_AT 0x68,[rope_freq+4]
     ARG32_AT 0x6c,[batch]
-%ifdef GSQ_MMQ
+%ifndef SASS_SM120
     ; c0[0x1cc] selects only the RMS reduction (8 warps vs 2).
     ; Keep the full Y grid, but normalize each row as in B=1 decode.
     cmp byte [mtp_verify_snap],0
