@@ -348,5 +348,65 @@ class RegressionTests(unittest.TestCase):
             terminal.close()
 
 
+class ThirdReviewRegressionTests(unittest.TestCase):
+    """Regression tests for the three later Capy findings on PR #632."""
+
+    def test_lookup_of_existing_session_does_not_reset_it(self):
+        hp = make_hp(seed="lookup", max_sessions=2)
+        a = hp.session("a", "203.0.113.20", transport="http")
+        hp.session("b", "203.0.113.20", transport="http")
+        # Both sessions are at capacity; looking up "a" must not evict or recreate it.
+        again = hp.session("a", "203.0.113.20", transport="http")
+        self.assertIs(a, again)
+        self.assertEqual(hp.active_sessions(), 2)
+
+    def test_single_slot_registry_keeps_session_across_lookups(self):
+        hp = make_hp(seed="single", max_sessions=1)
+        first = hp.session("only", "203.0.113.21", transport="http")
+        first.run("mkdir /root/kept")
+        second = hp.session("only", "203.0.113.21", transport="http")
+        self.assertIs(first, second)
+        self.assertNotIn("No such file", second.run("ls /root/kept").output)
+
+    def test_new_session_still_evicts_when_full(self):
+        hp = make_hp(seed="full", max_sessions=2)
+        hp.session("a", "203.0.113.22", transport="http")
+        hp.session("b", "203.0.113.22", transport="http")
+        hp.session("c", "203.0.113.22", transport="http")
+        self.assertEqual(hp.active_sessions(), 2)
+
+    def test_overlong_http_label_is_rejected_not_truncated(self):
+        hp = make_hp(seed="label")
+        http = start_background(hp, "127.0.0.1", 0, 0)[1]
+        try:
+            port = http.address[1]
+            long_label = "x" * 65
+            body = json.dumps({"session": long_label, "command": "whoami"}).encode()
+            req = urllib.request.Request(f"http://127.0.0.1:{port}/api/v1/exec", data=body,
+                                         headers={"Content-Type": "application/json"}, method="POST")
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(req, timeout=5)
+            self.assertEqual(ctx.exception.code, 400)
+        finally:
+            http.close()
+
+    def test_failed_worker_start_releases_the_slot(self):
+        hp = make_hp(seed="slot")
+        terminal = TerminalServer(hp, "127.0.0.1", 0)
+        server = terminal._server
+        server._slots = threading.BoundedSemaphore(1)
+        left, right = socket.socketpair()
+        try:
+            with mock.patch.object(threading.Thread, "start", side_effect=RuntimeError("no threads")):
+                with self.assertRaises(RuntimeError):
+                    server.process_request(left, ("203.0.113.23", 4000))
+            # The permit must be back, so a later connection can still be admitted.
+            self.assertTrue(server._slots.acquire(blocking=False))
+            server._slots.release()
+        finally:
+            right.close()
+            server.server_close()  # this server never served, so shutdown() must not be called
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -71,14 +71,16 @@ class Honeypot:
         key = self._key(transport, source, label)
         now = time.monotonic()
         with self._lock:
-            self._evict(now)
+            self._expire(now)
             entry = self._sessions.get(key)
-            if entry is None:
+            if entry is not None:
+                # Existing session: refresh its timestamp and return it unchanged.
+                session = entry[0]
+            else:
+                self._make_room()
                 session = Session(label, self, source, user_agent)
                 self.log.emit("session_open", sid=label, source=source,
                               transport=transport, user_agent=user_agent)
-            else:
-                session = entry[0]
             self._sessions[key] = (session, now)
             return session
 
@@ -92,17 +94,25 @@ class Honeypot:
         with self._lock:
             return len(self._sessions)
 
-    def _evict(self, now: float) -> None:
-        """Expire idle sessions and enforce the cap. Caller holds self._lock."""
+    def _expire(self, now: float) -> None:
+        """Drop sessions idle longer than the TTL. Caller holds self._lock."""
         ttl = self.config.session_ttl
         for key, (_, seen) in list(self._sessions.items()):
             if now - seen > ttl:
                 del self._sessions[key]
+
+    def _make_room(self) -> None:
+        """Evict the least recently used sessions until one new slot is free.
+
+        Called only when a session is being created, never for a lookup of an
+        existing one. Caller holds self._lock.
+        """
         overflow = len(self._sessions) - self.config.max_sessions + 1
-        if overflow > 0:
-            oldest = sorted(self._sessions.items(), key=lambda kv: kv[1][1])[:overflow]
-            for key, _ in oldest:
-                del self._sessions[key]
+        if overflow <= 0:
+            return
+        oldest = sorted(self._sessions.items(), key=lambda kv: kv[1][1])[:overflow]
+        for key, _ in oldest:
+            del self._sessions[key]
 
     def tarpit_delay(self, agent_score: float) -> float:
         """Seconds to stall before answering. Automated clients get slower replies."""

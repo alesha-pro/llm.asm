@@ -81,7 +81,14 @@ class _BoundedThreadingMixin:
             finally:
                 self._slots.release()
 
-        threading.Thread(target=run, daemon=True).start()
+        try:
+            threading.Thread(target=run, daemon=True).start()
+        except Exception:
+            # The worker never ran, so it cannot release the permit. Release it here,
+            # close the socket, and let the server loop report the error.
+            self._slots.release()
+            self.shutdown_request(request)
+            raise
 
 
 class TerminalHandler(socketserver.StreamRequestHandler):
@@ -215,9 +222,14 @@ class LureHandler(BaseHTTPRequestHandler):
             try:
                 payload = json.loads(body or "{}")
                 command = str(payload.get("command", ""))[:2048]
-                requested = str(payload.get("session") or "")[:MAX_LABEL]
+                requested = str(payload.get("session") or "")
             except (ValueError, AttributeError):
                 self._send(400, json.dumps({"error": "invalid json"}), "application/json")
+                return
+            if len(requested) > MAX_LABEL:
+                # Refuse rather than truncate: truncation would merge distinct labels.
+                self._send(400, json.dumps({"error": f"session label exceeds {MAX_LABEL} characters"}),
+                           "application/json")
                 return
             label = requested or f"http-{hashlib.sha1(ua.encode()).hexdigest()[:8]}"
             session = self.hp.session(label, source, ua, transport="http")
