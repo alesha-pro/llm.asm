@@ -206,7 +206,7 @@ extern k_moe_down_q5k_q8_shared_2w_ef
 %endif
 section .rodata
 usage: db 'qwen35 -m MODEL --gpu N [-p TEXT | --chat | --token ID | --input-ids FILE] [-n COUNT]',10
-%ifdef GSQ_MMQ
+%ifdef INDEXED_MTP
     db '  [--mtp | --no-mtp] (--mtp: indexed Qwen4 IQ + PLE, greedy FP16 KV)',10
 %endif
     db '  [--raw] [--no-think] [--tokens] [--max-seq N] [--kv-fp16 | --kv-fp32]',10
@@ -233,7 +233,7 @@ m_opt: db '-m',0
 model_opt: db '--model',0
 ple_gguf_opt: db '--ple-gguf',0
 no_mtp_opt: db '--no-mtp',0
-%ifdef GSQ_MMQ
+%ifdef INDEXED_MTP
 mtp_opt: db '--mtp',0
 %endif
 serve_abi_opt: db '--serve-abi',0
@@ -315,7 +315,7 @@ _start:
     OPTION slot_http_opt,.slot_http
 %endif
 %endif
-%ifdef GSQ_MMQ
+%ifdef INDEXED_MTP
     OPTION mtp_opt,.mtp
 %endif
     OPTION serve_abi_opt,.serve_abi
@@ -446,9 +446,9 @@ _start:
     call next_option
     mov [ple_path],rdi
     jmp .options
-%ifdef GSQ_MMQ
+%ifdef INDEXED_MTP
 .mtp:
-    mov byte [gsq_mtp],1
+    mov byte [mtp_requested],1
     jmp .options
 %endif
 .no_mtp:
@@ -525,15 +525,17 @@ _start:
 .have_ple:
 %endif
     call graph_init
-%ifdef GSQ_MMQ
-    cmp byte [gsq_mtp],0
+%ifdef INDEXED_MTP
+    cmp byte [mtp_requested],0
     je .mtp_ok
     cmp byte [mtp_ready],1
     jne bad_shape
     cmp byte [q4_has_indexer],1
     jne bad_shape
+%ifdef GSQ_MMQ
     cmp byte [gsq_iq],1
     jne bad_shape
+%endif
     cmp byte [serve_abi_mode],0
     jne usage_error
 .mtp_ok:

@@ -242,6 +242,37 @@ row and a 16-byte aligned weight address. Single-token decode, batches of
 dispatch. Run `make test-q4-down-pair test-down-windows` to compare
 output bits and activation reads against the stock kernel on CPU.
 
+## Indexed and adaptive MTP verification
+
+For Qwen4-35B-A3B UD-IQ4_XS on SM86, build the fixed K=1 control and the
+adaptive decoder without `GGML_COMMON`:
+
+```sh
+make BUILD=fixed SASS_DEFINES=-DINDEXED_MTP all
+make BUILD=adaptive SASS_DEFINES="-DINDEXED_MTP -DADAPTIVE_MTP" all
+```
+
+Pass `--mtp --kv-fp16 --temp 0 --ple-gguf PLE.gguf` to both CLI or chat
+runs. Without `--mtp`, indexed models keep trunk-only decode. The serving
+ABI does not accept indexed MTP. Use the same build variables with
+`make test-mtp MODEL=MAIN.gguf PLE=PLE.gguf GPU=0` to compare greedy IDs
+through the sparse attention transition.
+
+For greedy Qwen4 with a trained MTP head, `-DADAPTIVE_MTP` selects between
+zero and one proposal. After at least 16 verified proposals, three
+consecutive misses trigger four scalar steps only if fewer than 25% of
+all verified proposals were accepted. The next proposal tests recovery.
+A hit clears the miss streak. A miss can renew the pause.
+A new prompt or a queue mismatch cancels a pause and clears the streak.
+The acceptance history follows `mtp_acc` across turns until `/clear`
+or a prefix restore.
+If the draft predicts the end of the turn, the trunk checks one row
+and can still continue. Both paths maintain block 40's KV state.
+`--no-mtp` disables drafting. In chat, `/stats` counts scalar steps due
+to misses in `mtp_skipped` and single-row end checks in `mtp_end_checks`.
+Neither contributes to the two-row `mtp_acc` ratio. Compare against the same
+build without `-DADAPTIVE_MTP` and check IDs against `--no-mtp`.
+
 ## Greedy pipe lookahead
 
 Build with `SASS_DEFINES=-DABI_AHEAD`. The engine can submit one more

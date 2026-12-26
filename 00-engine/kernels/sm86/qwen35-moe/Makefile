@@ -14,6 +14,7 @@ endif
 ifneq ($(GGML_COMMON),)
 ASM += -DQWEN4_GSQ
 $(BUILD)/main.o: $(BUILD)/iq.bin
+test-adaptive-mtp: | $(BUILD)/iq.bin
 $(BUILD)/iq.bin: tests/iq_tables.py $(GGML_COMMON) $(BUILD)/sass.flags | $(BUILD)
 	python3 -B $< "$(GGML_COMMON)" $@ $(if $(findstring -DGSQ_MMQ,$(SASS_DEFINES)),--xs)
 endif
@@ -79,7 +80,7 @@ endif
 endif
 SCHED := ../../../runtime/scheduler
 $(BUILD)/main.o: $(SCHED)/scheduler_abi.inc
-$(BUILD)/qwen35 $(BUILD)/qwen35-trace: $(BUILD)/scheduler.o
+$(BUILD)/qwen35 $(BUILD)/qwen35-trace test-adaptive-mtp: $(BUILD)/scheduler.o
 $(BUILD)/scheduler.o: $(SCHED)/scheduler.asm $(wildcard $(SCHED)/*.inc) | $(BUILD)
 	nasm -Werror -f elf64 -I$(SCHED)/ -o $@ $<
 endif
@@ -282,6 +283,13 @@ test-kv-cover: tests/test_kv_cover.asm kv_cover.inc | $(BUILD)
 test-decode-checks: test-kv-cover test-slot-replay test-slot-prompt test-kv-blocks
 	python3 -m py_compile tests/check_d*_decode.py
 
+.PHONY: test-adaptive-mtp
+test-decode-checks: test-adaptive-mtp
+test-adaptive-mtp: $(filter-out $(BUILD)/main.o,$(OBJS))
+	$(ASM) -DADAPTIVE_MTP -o $(BUILD)/test_adaptive_mtp.o tests/test_adaptive_mtp.asm
+	ld -static -nostdlib -z noexecstack -e test_start -o $(BUILD)/test_adaptive_mtp $(BUILD)/test_adaptive_mtp.o $^
+	$(BUILD)/test_adaptive_mtp
+
 .PHONY: test-prefill-ref
 test-prefill-ref:
 	python3 -m py_compile tests/check_p2*_prefill.py tests/sim_moe_hmma_sm120.py tests/test_delta_wy.py
@@ -322,7 +330,7 @@ test-pdl: $(BUILD)/libpdl_test.so tests/test_pdl_bake.py
 GPU ?= 0
 .PHONY: test-mtp test-long-prefill test-max-seq-hint
 test-mtp: $(BUILD)/qwen35
-	python3 tests/test_mtp.py $(BUILD)/qwen35 "$(MODEL)" "$(PLE)" --gpu $(GPU) $(if $(filter -DGSQ_MMQ,$(SASS_DEFINES)),--gsq)
+	python3 tests/test_mtp.py $(BUILD)/qwen35 "$(MODEL)" "$(PLE)" --gpu $(GPU) $(if $(filter -DGSQ_MMQ -DINDEXED_MTP,$(SASS_DEFINES)),--indexed)
 test-long-prefill: $(BUILD)/qwen35
 	python3 tests/test_long_prefill.py $(BUILD)/qwen35 "$(MODEL)" --gpu $(GPU) $(if $(PLE),--ple-gguf "$(PLE)")
 test-max-seq-hint: $(BUILD)/qwen35
