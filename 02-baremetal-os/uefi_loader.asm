@@ -17,7 +17,8 @@
 ;                             single file at 4 GiB - 1); concatenated in order
 ;
 ; Sequence:
-;   1. Locate volume, ACPI RSDP, allocate handoff region (< 4 GiB)
+;   1. Locate volume, ACPI RSDP, allocate handoff region (< 4 GiB), record
+;      the firmware's GOP framebuffer mode for the kernel's console
 ;   2. Load + validate kernel ELF64 at its physical link address
 ;   3. Enumerate model chunks, validate .asmbin header and total size
 ;   4. Compute memory requirements (weights + KV cache + scratch arena) for
@@ -55,6 +56,8 @@ default rel
 %define BS_EXIT_BOOT_SERVICES   232
 %define BS_STALL                248
 %define BS_SET_WATCHDOG         256
+%define BS_LOCATE_PROTOCOL      320
+%define ST_CONOUT_HANDLE        56
 %define LI_DEVICE_HANDLE        24
 %define SFS_OPEN_VOLUME         8
 %define FILE_OPEN               8
@@ -65,6 +68,23 @@ default rel
 %define MD_TYPE                 0
 %define MD_PHYS_START           8
 %define MD_NUM_PAGES            24
+
+; EFI_GRAPHICS_OUTPUT_PROTOCOL, its Mode and Mode->Info (UEFI 2.x, x64)
+%define GOP_MODE                24      ; EFI_GRAPHICS_OUTPUT_PROTOCOL.Mode
+%define GOPM_INFO               8       ; MODE.Info
+%define GOPM_FB_BASE            24      ; MODE.FrameBufferBase
+%define GOPM_FB_SIZE            32      ; MODE.FrameBufferSize
+%define GOPI_HRES               4       ; MODE_INFORMATION.HorizontalResolution
+%define GOPI_VRES               8       ;   .VerticalResolution
+%define GOPI_PIXFMT             12      ;   .PixelFormat
+%define GOPI_RMASK              16      ;   .PixelInformation.RedMask
+%define GOPI_GMASK              20      ;   .GreenMask
+%define GOPI_BMASK              24      ;   .BlueMask
+%define GOPI_XMASK              28      ;   .ReservedMask
+%define GOPI_PPSL               32      ;   .PixelsPerScanLine
+%define PIXFMT_RGBX             0       ; PixelRedGreenBlueReserved8BitPerColor
+%define PIXFMT_BGRX             1       ; PixelBlueGreenRedReserved8BitPerColor
+%define PIXFMT_BITMASK          2       ; PixelBitMask (PixelBltOnly = 3 has no framebuffer)
 
 %define ALLOC_ANY               0
 %define ALLOC_MAX_ADDRESS       1
@@ -270,6 +290,9 @@ efi_main:
     mov     ecx, HO_REGION_PAGES * 4096
     xor     eax, eax
     rep     stosb
+
+    ; ---- Framebuffer: the firmware's GOP mode, for the kernel console ------
+    call    probe_gop
 
     ; ---- Optional \LLM\CMDLINE.TXT -----------------------------------------
     call    load_cmdline
@@ -1203,11 +1226,209 @@ fill_handoff:
     je      .no_cmd
     or      eax, 0x04                   ; cmdline valid
 .no_cmd:
+    cmp     dword [rel g_fb_ok], 0
+    je      .no_fb
+    or      eax, MBI_FLAG_FRAMEBUFFER   ; framebuffer fields valid (bit 12)
+.no_fb:
     mov     [rcx + MBI_FLAGS], eax
     lea     rax, [rdx + HO_OFF_CMDLINE]
     mov     [rcx + MBI_CMDLINE], eax
     lea     rax, [rdx + HO_OFF_MB_MMAP]
     mov     [rcx + MBI_MMAP_ADDR], eax
+    cmp     dword [rel g_fb_ok], 0
+    je      .done
+    ; The fields GRUB-EFI fills from GOP; fbcon.asm reads them unchanged.
+    mov     rax, [rel g_fb_addr]
+    mov     [rcx + MBI_FB_ADDR], rax
+    mov     eax, [rel g_fb_pitch]
+    mov     [rcx + MBI_FB_PITCH], eax
+    mov     eax, [rel g_fb_w]
+    mov     [rcx + MBI_FB_WIDTH], eax
+    mov     eax, [rel g_fb_h]
+    mov     [rcx + MBI_FB_HEIGHT], eax
+    mov     al, [rel g_fb_bpp]
+    mov     [rcx + MBI_FB_BPP], al
+    mov     byte [rcx + MBI_FB_TYPE], MBI_FB_TYPE_RGB
+    mov     al, [rel g_fb_rpos]
+    mov     [rcx + MBI_FB_RED_POS], al
+    mov     al, [rel g_fb_rsize]
+    mov     [rcx + MBI_FB_RED_SIZE], al
+    mov     al, [rel g_fb_gpos]
+    mov     [rcx + MBI_FB_GREEN_POS], al
+    mov     al, [rel g_fb_gsize]
+    mov     [rcx + MBI_FB_GREEN_SIZE], al
+    mov     al, [rel g_fb_bpos]
+    mov     [rcx + MBI_FB_BLUE_POS], al
+    mov     al, [rel g_fb_bsize]
+    mov     [rcx + MBI_FB_BLUE_SIZE], al
+.done:
+    ret
+
+; ----------------------------------------------------------------------------
+; probe_gop: record the firmware's current Graphics Output Protocol mode, so
+; the kernel's framebuffer console (fbcon.asm) receives the same Multiboot 1
+; framebuffer fields GRUB-EFI passes (flags bit 12). The console device's own
+; GOP is tried first, then any GOP instance. Nothing here is fatal: without a
+; linear framebuffer the fields stay zero and the kernel keeps the serial
+; console, as before. Must run before ExitBootServices (protocol calls); the
+; framebuffer memory itself stays where it is afterwards.
+; ----------------------------------------------------------------------------
+probe_gop:
+    push    rbx
+    push    rsi
+    sub     rsp, 0x28                   ; 2 pushes + 0x28 -> 16-byte aligned
+    mov     qword [rel g_gop], 0
+    mov     rax, [rel g_st]
+    mov     rcx, [rax + ST_CONOUT_HANDLE]
+    test    rcx, rcx
+    jz      .locate
+    lea     rdx, [rel guid_gop]
+    lea     r8, [rel g_gop]
+    mov     rax, [rel g_bs]
+    call    [rax + BS_HANDLE_PROTOCOL]
+    test    rax, rax
+    jns     .have
+.locate:
+    mov     qword [rel g_gop], 0
+    lea     rcx, [rel guid_gop]
+    xor     edx, edx                    ; Registration = NULL
+    lea     r8, [rel g_gop]
+    mov     rax, [rel g_bs]
+    call    [rax + BS_LOCATE_PROTOCOL]
+    test    rax, rax
+    js      .none
+.have:
+    mov     rax, [rel g_gop]
+    test    rax, rax
+    jz      .none
+    mov     rbx, [rax + GOP_MODE]
+    test    rbx, rbx
+    jz      .none
+    mov     rsi, [rbx + GOPM_INFO]
+    test    rsi, rsi
+    jz      .none
+    mov     rax, [rbx + GOPM_FB_BASE]
+    test    rax, rax
+    jz      .none
+    mov     [rel g_fb_addr], rax
+    mov     rax, [rbx + GOPM_FB_SIZE]
+    mov     [rel g_fb_size], rax
+    mov     eax, [rsi + GOPI_HRES]
+    mov     [rel g_fb_w], eax
+    mov     eax, [rsi + GOPI_VRES]
+    mov     [rel g_fb_h], eax
+    mov     eax, [rsi + GOPI_PIXFMT]
+    cmp     eax, PIXFMT_RGBX
+    je      .rgbx
+    cmp     eax, PIXFMT_BGRX
+    je      .bgrx
+    cmp     eax, PIXFMT_BITMASK
+    jne     .none                       ; PixelBltOnly: no linear framebuffer
+
+    ; PixelBitMask: channel position = lowest set bit, size = number of set bits
+    mov     ecx, [rsi + GOPI_RMASK]
+    call    mask_pos_size
+    mov     [rel g_fb_rpos], al
+    mov     [rel g_fb_rsize], ah
+    mov     ecx, [rsi + GOPI_GMASK]
+    call    mask_pos_size
+    mov     [rel g_fb_gpos], al
+    mov     [rel g_fb_gsize], ah
+    mov     ecx, [rsi + GOPI_BMASK]
+    call    mask_pos_size
+    mov     [rel g_fb_bpos], al
+    mov     [rel g_fb_bsize], ah
+    ; bits per pixel: highest set bit of all four masks + 1, rounded up to 8
+    mov     eax, [rsi + GOPI_RMASK]
+    or      eax, [rsi + GOPI_GMASK]
+    or      eax, [rsi + GOPI_BMASK]
+    or      eax, [rsi + GOPI_XMASK]
+    test    eax, eax
+    jz      .none
+    bsr     ecx, eax
+    add     ecx, 8
+    and     ecx, ~7
+    mov     [rel g_fb_bpp], cl
+    jmp     .pitch
+.rgbx:                                  ; byte 0 = red, 1 = green, 2 = blue
+    mov     byte [rel g_fb_rpos], 0
+    mov     byte [rel g_fb_gpos], 8
+    mov     byte [rel g_fb_bpos], 16
+    jmp     .eight
+.bgrx:                                  ; byte 0 = blue, 1 = green, 2 = red
+    mov     byte [rel g_fb_bpos], 0
+    mov     byte [rel g_fb_gpos], 8
+    mov     byte [rel g_fb_rpos], 16
+.eight:
+    mov     byte [rel g_fb_rsize], 8
+    mov     byte [rel g_fb_gsize], 8
+    mov     byte [rel g_fb_bsize], 8
+    mov     byte [rel g_fb_bpp], 32
+.pitch:
+    movzx   eax, byte [rel g_fb_bpp]
+    shr     eax, 3
+    imul    eax, [rsi + GOPI_PPSL]      ; bytes per scan line
+    mov     [rel g_fb_pitch], eax
+
+    ; The descriptor is firmware data: publish it only if it is consistent.
+    ; A scan line must hold the width, and height scan lines must lie inside
+    ; the reported FrameBufferSize, because fbcon.asm clears and draws
+    ; pitch * height bytes from the base. Otherwise keep the serial console.
+    mov     ecx, [rel g_fb_w]
+    test    ecx, ecx
+    jz      .inconsistent
+    cmp     ecx, [rsi + GOPI_PPSL]
+    ja      .inconsistent               ; width > pixels per scan line
+    mov     ecx, [rel g_fb_h]
+    test    ecx, ecx
+    jz      .inconsistent
+    mov     eax, [rel g_fb_pitch]       ; zero-extended
+    imul    rax, rcx                    ; pitch * height, both below 2^32
+    cmp     rax, [rel g_fb_size]
+    ja      .inconsistent
+    mov     dword [rel g_fb_ok], 1
+
+    PRINT   s_gop
+    mov     ecx, [rel g_fb_w]
+    call    print_dec
+    PRINT   s_x
+    mov     ecx, [rel g_fb_h]
+    call    print_dec
+    PRINT   s_x
+    movzx   ecx, byte [rel g_fb_bpp]
+    call    print_dec
+    PRINT   s_gop_at
+    mov     rcx, [rel g_fb_addr]
+    call    print_hex
+    PRINT   s_crlf
+    jmp     .ret
+.inconsistent:
+    PRINT   s_gop_bad
+    jmp     .ret
+.none:
+    PRINT   s_gop_none
+.ret:
+    add     rsp, 0x28
+    pop     rsi
+    pop     rbx
+    ret
+
+; mask_pos_size(ecx = channel mask) -> al = position of the lowest set bit,
+; ah = number of set bits (both 0 for an empty mask). Clobbers ecx, edx, r8d.
+mask_pos_size:
+    xor     eax, eax
+    test    ecx, ecx
+    jz      .ret
+    bsf     edx, ecx
+    mov     al, dl
+    xor     edx, edx
+.cnt:
+    inc     edx
+    lea     r8d, [rcx - 1]
+    and     ecx, r8d
+    jnz     .cnt
+    mov     ah, dl
+.ret:
     ret
 
 ; ----------------------------------------------------------------------------
@@ -1607,6 +1828,9 @@ guid_acpi20:        dd 0x8868E871
 guid_acpi10:        dd 0xEB9D2D30
                     dw 0x2D88, 0x11D3
                     db 0x9A, 0x16, 0x00, 0x90, 0x27, 0x3F, 0xC1, 0x4D
+guid_gop:           dd 0x9042A9DE                       ; EFI_GRAPHICS_OUTPUT_PROTOCOL
+                    dw 0x23DC, 0x4A38
+                    db 0x96, 0xFB, 0x7A, 0xDE, 0xD0, 0x80, 0x51, 0x6A
 
 hexdigits:          db '0123456789ABCDEF'
 
@@ -1653,6 +1877,11 @@ s_crlf:             dw __utf16__(`\r\n`), 0
 s_err:              dw __utf16__(`\r\n[loader] FATAL: `), 0
 s_status:           dw __utf16__(' status='), 0
 s_w_tramp:          dw __utf16__(`warning          : SMP trampoline page 0x8000 not reservable\r\n`), 0
+s_gop:              dw __utf16__('framebuffer      : '), 0
+s_x:                dw __utf16__('x'), 0
+s_gop_at:           dw __utf16__(' at '), 0
+s_gop_none:         dw __utf16__(`framebuffer      : none (no linear GOP mode): serial console only\r\n`), 0
+s_gop_bad:          dw __utf16__(`framebuffer      : GOP mode descriptor inconsistent (rows exceed the reported size): serial console only\r\n`), 0
 
 s_e_loaded_image:   dw __utf16__('LoadedImage protocol unavailable'), 0
 s_e_sfs:            dw __utf16__('boot volume has no SimpleFileSystem'), 0
@@ -1728,6 +1957,21 @@ g_desc_size:        dq 0
 g_desc_ver:         dq 0
 g_has_cmdline:      dd 0
 g_progress:         dd 0
+g_gop:              dq 0
+g_fb_addr:          dq 0
+g_fb_size:          dq 0
+g_fb_pitch:         dd 0
+g_fb_w:             dd 0
+g_fb_h:             dd 0
+g_fb_ok:            dd 0
+g_fb_bpp:           db 0
+g_fb_rpos:          db 0
+g_fb_rsize:         db 0
+g_fb_gpos:          db 0
+g_fb_gsize:         db 0
+g_fb_bpos:          db 0
+g_fb_bsize:         db 0
+                    db 0                ; keep the following qwords aligned
 g_chunk_handle:     times MAX_CHUNKS dq 0
 g_chunk_size:       times MAX_CHUNKS dq 0
 align 16
