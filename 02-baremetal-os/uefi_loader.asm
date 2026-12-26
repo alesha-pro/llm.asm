@@ -1057,6 +1057,14 @@ compute_requirements:
     mov     rax, rcx
 .use_hdr:
     mov     [rel g_ctx], rax
+    ; The kernel lowers ctx= to the file's max_seq without a word; say so here
+    cmp     rcx, rax
+    jbe     .ctx_as_asked
+    PRINT   s_ctx_clamp
+    mov     rcx, [rel g_ctx_req]        ; the ctx= value asked for (PRINT clobbered rcx)
+    call    print_dec
+    PRINT   s_ctx_clamp2
+.ctx_as_asked:
 
     mov     eax, [rbx + HDR_N_HEADS]
     mov     ecx, [rbx + HDR_HEAD_DIM]
@@ -1634,6 +1642,8 @@ s_maxseq:           dw __utf16__('  max_seq        : '), 0
 s_req:              dw __utf16__(`memory requirement (validated before allocation):\r\n`), 0
 s_req_weights:      dw __utf16__('  weights        : '), 0
 s_req_ctx:          dw __utf16__('  ctx tokens     : '), 0
+s_ctx_clamp:        dw __utf16__('warning          : ctx='), 0
+s_ctx_clamp2:       dw __utf16__(` is above this model file's max_seq: using max_seq (export with --max-seq-len to raise it)\r\n`), 0
 s_req_kv:           dw __utf16__('  KV cache fp32  : '), 0
 s_req_arena:        dw __utf16__('  runtime arena  : '), 0
 s_req_heap:         dw __utf16__('  heap region    : '), 0
