@@ -648,6 +648,9 @@ jobs:
       - name: Build the OS kernel with the token log over the network (TLOG=1 NET=1)
         run: make os TLOG=1 NET=1
 
+      - name: FAT32 file locator on the host (make test-fat32)
+        run: make test-fat32
+
       - name: Build the network test image (make nettest)
         run: make nettest
 
