@@ -54,7 +54,8 @@ $(BUILD)/q35_kernels.o: $(Q35)/build/kernels.o | $(BUILD)
 	$(NASM) -Werror -f elf64 --gprefix q35_ -I$(Q35)/ -I$(Q35)/build/ -I$(DENSE)/ -I$(SHARED)/ \
 		-o $@ $(Q35)/kernels.asm
 
-$(BUILD)/main.o: main.asm $(DENSE)/prompt_file.inc $(SHARED)/constants.inc | $(BUILD)
+$(BUILD)/main.o: main.asm slots.inc ../http-server/engine_abi.inc ../http-server/engine_abi_io.inc \
+		$(DENSE)/prompt_file.inc $(SHARED)/constants.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
 $(BUILD)/prog.o: prog.asm ops.inc | $(BUILD)

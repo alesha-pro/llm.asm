@@ -5,7 +5,7 @@
 ;
 ;   asm-llm-ops -m MODEL.gguf [-p TEXT | -f FILE] [-n N] [--gpu N]
 ;               [--max-seq N] [--raw] [--think] [--tokens] --kv-fp16
-;               [--bench-pp N] [--bench-tg N]
+;               [--bench-pp N] [--bench-tg N] | --slot-stream [--slots 2]
 ;
 ; and, for a Qwen3.5 file (general.architecture qwen35) that the op runtime
 ; serves, qwen35's:
@@ -25,7 +25,7 @@
 ; Qwen3.5 run needs no --kv-fp16), or an option above is not given as
 ; listed: --chat, --serve-abi, sampling, -n 0, ...) the file's engine runs
 ; instead, with the same arguments: asm-llm-gpu (qwen2, qwen3, llama,
-; anything else), qwen35 (qwen35, qwen35moe) or multi-arch (qwen3moe), by
+; anything else), qwen35 (qwen35, qwen35moe, qwen4exp) or multi-arch (qwen3moe), by
 ; the file's general.architecture (the probe reads it whatever the options,
 ; before or after -m: the command line is read to its end).
 ; Each is looked for in $LLM_OPS_DENSE / $LLM_OPS_HYBRID / $LLM_OPS_MULTI,
@@ -72,6 +72,7 @@ extern sys_clock_ns, sys_exit_group
 extern write_cstr, write_u64, write_f64_2dp, parse_u64, sys_write_all, str_eq
 extern ops_entry, ops_probe, ops_gguf_arch, ops_encode_prompt, ops_is_eos
 extern ops_bench_ids, ops_gpu_hung, ops_q35_prompt, ops_q35_end, logits_va, vocab
+extern ops_second_slot, ops_select_slot
 
 global _start
 
@@ -102,6 +103,8 @@ opt_table:
     OPT o_think,    0, cfg_think
     OPT o_tokens,   0, cfg_tokens
     OPT o_kv16,     0, cfg_kv16
+    OPT o_stream,   0, cfg_stream
+    OPT o_slots,    2, cfg_slots
     OPT o_bench_pp, 1, cfg_bench_pp
     OPT o_bench_tg, 4, cfg_bench_tg
     dq 0
@@ -116,6 +119,9 @@ o_raw:          db "--raw", 0
 o_think:        db "--think", 0
 o_tokens:       db "--tokens", 0
 o_kv16:         db "--kv-fp16", 0
+o_stream:       db "--slot-stream", 0
+o_slots:        db "--slots", 0
+two:            db "2", 0
 o_bench_pp:     db "--bench-pp", 0
 o_bench_tg:     db "--bench-tg", 0
 
@@ -146,6 +152,7 @@ b_multi:        db "multi-arch", 0
 t_dense:        db "/../../../kernels/sm86/dense/build/", 0
 t_hybrid:       db "/../../../kernels/sm86/qwen35-moe/build/", 0
 t_multi:        db "/../../../kernels/sm86/multi-arch/build/", 0
+a_qwen3:        db "qwen3", 0
 a_qwen35:       db "qwen35", 0
 a_qwen35moe:    db "qwen35moe", 0
 a_qwen4exp:     db "qwen4exp", 0
@@ -201,6 +208,8 @@ cfg_raw:        resq 1
 cfg_think:      resq 1
 cfg_tokens:     resq 1
 cfg_kv16:       resq 1
+cfg_stream:     resq 1
+cfg_slots:      resq 1
 cfg_bench_pp:   resq 1
 cfg_bench_tg:   resq 1
 ebyte:          resq 1
@@ -301,8 +310,27 @@ _start:
     jne .model
     mov byte [rel fallback],1
 .model:
+    cmp qword [rel cfg_stream],0
+    je .single
+    mov rdi,[rel cfg_slots]
+    test rdi,rdi
+    jz .stream_opts
+    lea rsi,[rel two]
+    call str_eq
+    test eax,eax
+    jz .delegate
+.stream_opts:
+    mov rax,[rel cfg_bench_pp]
+    or rax,[rel cfg_bench_tg]
+    jnz .delegate
+    jmp .generation
+.single:
+    cmp qword [rel cfg_slots],0
+    jne .delegate
+.generation:
     cmp qword [rel cfg_max_gen],0       ; -n 0: a prompt without the LM head
     jne .opts_ok
+.delegate:
     mov byte [rel fallback],1
 .opts_ok:
     ; rbx: why the file's engine runs (0: the op runtime may)
@@ -350,6 +378,16 @@ _start:
     lea rbx,[rel s_why_file]
     jmp run_engine
 .serve:
+    cmp qword [rel cfg_stream],0
+    je .start
+    call ops_gguf_arch
+    mov rdi,rax
+    lea rsi,[rel a_qwen3]
+    call str_eq
+    lea rbx,[rel s_why_opt]
+    test eax,eax
+    jz run_engine
+.start:
     call start_runtime
     mov r12,[rel cfg_bench_pp]
     test r12,r12
@@ -599,6 +637,8 @@ start_runtime:
     call [rel ops+LO_INFO]
     mov rax,[rel info+24]               ; LLM_INFO_CTX_MAX
     mov [rel ctx_max],rax
+    cmp qword [rel cfg_stream],0
+    jne slot_stream
     lea rdi,[rax*4+4096]
     mov ecx,262144 * 4 + 4096           ; at least ops_q35_prompt's most ids
     cmp rdi,rcx                         ; (262112 bytes' and 32), however
@@ -1231,6 +1271,7 @@ q35_bench:
     ret
 
 %include "prompt_file.inc"
+%include "slots.inc"
 
 section .bss
 alignb 8

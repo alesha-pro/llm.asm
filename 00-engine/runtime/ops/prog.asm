@@ -139,6 +139,7 @@ extern tok_init, tok_encode, tok_piece, tok_special
 extern init_rope_freqs, compute_rope_cs
 
 global ops_entry, ops_probe, ops_gguf_arch, ops_gpu_hung
+global ops_second_slot, ops_select_slot
 global fam_alloc, fam_dma, fam_submit, fam_wait, fam_qmd
 extern gpu_sm_count
 global logits_va, vocab, g_env, kv_find
@@ -2345,6 +2346,22 @@ alloc_buffers:
     pop rbx
     ret
 
+; Both prompt and decode graphs embed pointers into this allocation.
+alloc_state:
+    mov edi,16384
+    mov esi,ALLOC_SYS
+    call fam_alloc
+    mov [rel g_state_va],rax
+bind_state:
+    mov rax,[rel g_state_va]
+    test rax,rax
+    jz .r
+    lea rcx,[rax+0x100]                 ; qwen35 GEMMs also read 8 bytes before it
+    mov [rel ops_ctx+OC_STATE],rcx
+    lea rcx,[rax+0x1000]
+    mov [rel ops_ctx+OC_IDS],rcx
+.r: ret
+
 ; alloc_forms() -> rax 0 | -1: the scratch forms the pack's rows for this
 ; family read (pack_forms), the state block and the prompt ids
 alloc_forms:
@@ -2359,17 +2376,9 @@ alloc_forms:
 .mk:
     mov r12,[rel g_maxk]
     lea rbx,[rel ops_ctx]
-    ; the state block and ids: coherent system memory; the block 256 bytes
-    ; in (the qwen35 kernels' GEMMs read the state from 8 bytes before it)
-    mov edi,16384
-    mov esi,ALLOC_SYS
-    call fam_alloc
+    call alloc_state
     test rax,rax
     jz .oom
-    lea rcx,[rax+0x100]
-    mov [rbx+OC_STATE],rcx
-    lea rcx,[rax+0x1000]
-    mov [rbx+OC_IDS],rcx
     mov edi,[rel ops_ctx+OC_FAM]
     call pack_forms                     ; -> eax FMT_* set (and PF_SHARE_Q81)
     mov r12d,eax
@@ -3300,16 +3309,95 @@ record_head:
     mov dword [rel g_head_mode],0
     ret
 
-; record_decode(edi = position) -> rax 0 | -1: the persistent decode graphs
-; for the pack's regime at that position
+; The host switches only between completed calls. Graphs embed the layer
+; state addresses, so each history owns its graphs as well as its position.
+ops_select_slot:
+    cmp edi,[rel g_slot]
+    je .done
+    mov [rel g_slot],edi
+    lea rsi,[rel g_history]
+    lea rdi,[rel g_other]
+    mov ecx,HISTORY_BYTES / 8
+.swap:
+    mov rax,[rsi]
+    mov rdx,[rdi]
+    mov [rsi],rdx
+    mov [rdi],rax
+    add rsi,8
+    add rdi,8
+    dec ecx
+    jnz .swap
+    jmp bind_state
+.done:
+    ret
+
+; Called once after ops_entry, before admitting either request.
+ops_second_slot:
+    push rbx
+    mov edi,1
+    call ops_select_slot
+    call alloc_state
+    test rax,rax
+    jz .oom
+    xor ebx,ebx
+.alloc:
+    lea rcx,[rel g_st_bytes]
+    mov rdi,[rcx+rbx*8]
+    test rdi,rdi
+    jz .next
+    xor esi,esi
+    call fam_alloc
+    test rax,rax
+    jz .oom
+    lea rcx,[rel g_st_va]
+    mov [rcx+rbx*8],rax
+.next:
+    inc ebx
+    cmp ebx,MAX_ST
+    jb .alloc
+    mov byte [rel g_dual],1
+    xor edi,edi
+    pop rbx
+    jmp append_decode
+.oom:
+    mov rax,-1
+    pop rbx
+    ret
+
+; Resetting the persistent pool invalidates both histories' graphs.
 record_decode:
+    push rbx
+    mov ebx,edi
+    call ops_reset
+    cmp byte [rel g_dual],0
+    je .current
+    mov edi,[rel g_slot]
+    xor edi,1
+    call ops_select_slot
+    mov edi,[rel g_pos]
+    call append_decode
+    push rax
+    mov edi,[rel g_slot]
+    xor edi,1
+    call ops_select_slot
+    pop rax
+    test rax,rax
+    jnz .fail
+.current:
+    mov edi,ebx
+    pop rbx
+    jmp append_decode
+.fail:
+    pop rbx
+    ret
+
+append_decode:
     push rbx
     mov ebx,edi
     mov [rel ops_ctx+OC_START],ebx
     mov edi,ebx
     call pack_regime
     mov [rel g_regime],eax
-    call ops_reset
     mov dword [rel g_chunk],0
     mov edi,1
     call acts_mode
@@ -3844,15 +3932,24 @@ kv_type:        resd MAX_KV
 alignb 16
 g_opa:          resb OPA_SIZE
 g_opa2:         resb OPA_SIZE
+g_history:
 g_dec:          resb 64
 g_fwd:          resb 64
+g_st_va:        resq MAX_ST
+g_state_va:     resq 1
+g_pos:          resd 1
+g_regime:       resd 1
+HISTORY_BYTES   equ $ - g_history
+g_other:        resb HISTORY_BYTES
+g_slot:         resd 1
+g_dual:         resb 1
+alignb 16
 g_pf:           resb 64
 g_prep:         resb 64
 g_sc:           resq MAX_SC
 g_act_va:       resq MAX_ACT            ; each activation's chunk buffer
 g_act_one:      resq MAX_ACT            ; its one-row buffer
 g_act_rh:       resd MAX_ACT            ; the handle on its chunk buffer
-g_st_va:        resq MAX_ST
 g_st_stride:    resq MAX_ST
 g_st_bytes:     resq MAX_ST
 g_st_slot:      resd MAX_ST * MAX_LAYERS
@@ -3903,9 +4000,7 @@ g_head_b:       resd 1
 g_head_mode:    resd 1
 g_wsel_str:     resd 1
 g_nlayers:      resd 1
-g_pos:          resd 1
 ops_gpu_hung:   resd 1                  ; 1 after a GPU timeout
-g_regime:       resd 1
 g_stk_n:        resd 1
 g_ldy_auto:     resd 1
 g_nviews:       resd 1

@@ -32,7 +32,8 @@ bin/asm-llm-ops -m Qwen3-4B-Q4_K_M.gguf --gpu 0 --kv-fp16 --raw --tokens -n 64 -
 
 `asm-llm-ops` takes `asm-llm-gpu`'s command line: `-m`, `-p`, `-f`, `-n`,
 `--gpu`, `--max-seq`, `--raw`, `--think`, `--tokens`, `--kv-fp16`,
-`--bench-pp`, `--bench-tg`. It first asks the runtime, without the GPU,
+`--bench-pp`, `--bench-tg`. For Qwen3 it also accepts `--slot-stream` for two requests.
+It first asks the runtime, without the GPU,
 whether a graph program serves the file (`ops_probe`: the file's
 `general.architecture` is one a program names, and every tensor the program
 reads is there, of a type the program and the pack serve). If one does, the
@@ -74,6 +75,36 @@ dense Q8_0 and Q4_K_M files). A Qwen3 or Qwen2 file with Q8_0 projections, a
 Qwen3.5 file with other types, and MoE files go to their engines.
 `llm-asm` is unchanged; `LLM_ASM_DENSE=bin/asm-llm-ops` routes its dense runs
 here.
+
+## Two resident requests
+
+```sh
+make -C 00-engine/runtime/ops
+00-engine/runtime/ops/build/asm-llm-ops -m "$MODEL" --kv-fp16 --max-seq 4096 -n 32 --slot-stream
+```
+
+For Qwen3 Q4_K_M, use the [qwen35 token ID protocol](../../kernels/sm86/qwen35-moe/README.md#continuous-batching-across-resident-requests)
+with slots 0 and 1. The default and only supported width here is `--slots 2`.
+Other widths and models go to the file's engine, which must support the
+requested options. Qwen3.5 slot requests go to `qwen35`.
+
+BEGIN accepts 1 to 131072 prompt bytes without embedded NULs. The host
+uses the same chat template, `--raw` and `--think` settings as a single run.
+The prompt tokens plus `-n` must fit the context. Each STEP visits live
+slots in order. It prefills the entire prompt on the first visit and
+decodes one token on later visits. A long prefill can delay its neighbor.
+CANCEL frees the slot for another BEGIN. Drain each reply through the
+live mask before sending another command.
+
+Each slot has its own position, token buffers, KV cache and decode graphs. Both share
+weights and scratch. The host waits for each graph before switching slots.
+Startup requires space for two full KV caches and both sets of persistent
+graphs. If either allocation fails, the host exits before the ready mask.
+
+On Linux x86-64, run `make -C 00-engine/runtime/ops test-trace` from
+the repository root to check the protocol without a GPU or model download.
+The slot test uses a synthetic GGUF and traces the KV addresses across
+cancellation and reuse. The tracing driver does not compute token values.
 
 ## Ops
 
@@ -192,3 +223,12 @@ every constant-bank dword, pointers mapped one to one; and checks that the
 runs it does not take give their engine's own trace: a Qwen3-0.6B Q8_0 file
 (asm-llm-gpu), Qwen3-4B without `--kv-fp16` (asm-llm-gpu, FP32 KV), the
 Qwen3.5 file with `--kv-fp32` (qwen35).
+
+The same test checks slot replies and the K and V addresses in every
+layer across cancellation and reuse. The trace driver does not run kernels.
+To compare token IDs with real weights on a GPU, run:
+
+```sh
+python3 -B 00-engine/kernels/sm86/qwen35-moe/tests/test_slot_stream.py compare-prefill \
+  00-engine/runtime/ops/build/asm-llm-ops -m "$MODEL" --kv-fp16 --max-seq 4096
+```
