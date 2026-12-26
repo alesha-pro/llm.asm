@@ -130,6 +130,7 @@ extern cpu_pm_print_clock
 extern cpu_pm_print_banner_tail
 extern cpu_pm_enable
 extern cpu_pm_disable
+extern cpu_pm_auto
 extern cpu_pm_mark
 extern cpu_pm_effective_mhz
 extern g_pm_flags
@@ -399,7 +400,7 @@ kernel_main:
     jmp     .tp_run_selftest_halt
 %endif
     call    cpu_pm_init                 ; probe turbo/HWP/APERF
-    call    cpu_pm_enable               ; default: performance policy. /turbo off still works.
+    call    cpu_pm_auto                 ; default: HWP chooses (balanced). /turbo on|off still work.
 
 %if TLOG
     ; 4.5 Token log ring (before model_init, which sizes its arena from what is left)
@@ -669,9 +670,21 @@ kernel_main:
     call    str_eq
     test    eax, eax
     jnz     .turbo_off
+    mov     rdi, r8
+    lea     rsi, [rel cmd_turbo_auto]
+    call    str_eq
+    test    eax, eax
+    jnz     .turbo_auto
     mov     edi, 1
     lea     rsi, [rel msg_turbo_usage]
     call    write_cstr
+    jmp     .repl_loop
+.turbo_auto:
+    call    cpu_pm_auto
+    mov     edi, 1
+    lea     rsi, [rel msg_turbo_auto]
+    call    write_cstr
+    call    cpu_pm_print_clock
     jmp     .repl_loop
 .turbo_on:
     call    cpu_pm_enable
@@ -3336,7 +3349,7 @@ msg_repl_help:  db "Interactive Bare-Metal Chat (/status, /tokens"
 %endif
                 db ", /more, /clear, /new, /think, /nothink, /bench, /clock, /turbo, /keymap, /halt, /reboot, /help)", 10
 %endif
-                db "/clock reports TSC vs effective MHz;  /turbo on|off enables or parks turbo/HWP", 10
+                db "/clock reports TSC vs effective MHz;  /turbo auto|on|off: HWP chooses, forced max, parked", 10
                 db "Sampling: /temp [F]  /greedy  /top_p [F]  /top_k [N]  /seed [N]  /max [N]", 10
                 db "/system [text|clear] (applied when a conversation starts)  /stats  /ctx", 10
                 db "/clear asks for confirmation; /reset clears at once. Up/Down recall previous lines.", 10
@@ -3428,7 +3441,8 @@ msg_clk_line:   db "[asm-llm-os] clock  : TSC ", 0
 msg_clk_pf:     db " MHz, prefill ", 0
 msg_clk_dec:    db " MHz, decode ", 0
 msg_mhz_nl:     db " MHz", 10, 0
-msg_turbo_usage:    db "[turbo] usage: /turbo on | /turbo off | /turbo", 10, 0
+msg_turbo_usage:    db "[turbo] usage: /turbo auto | /turbo on | /turbo off | /turbo", 10, 0
+msg_turbo_auto:     db "[turbo] autonomous policy applied (HWP chooses, balanced preference)", 10, 0
 msg_turbo_enabled:  db "[turbo] performance policy applied (EIST/HWP or PERF_CTL)", 10, 0
 msg_turbo_disabled: db "[turbo] turbo parked at the guaranteed/base P-state", 10, 0
 msg_keymap_usage: db "[keyboard] usage: /keymap [us|fr]", 10, 0
@@ -3467,6 +3481,7 @@ cmd_clock:      db "/clock", 0
 cmd_turbo:      db "/turbo", 0
 cmd_turbo_on:   db "on", 0
 cmd_turbo_off:  db "off", 0
+cmd_turbo_auto: db "auto", 0
 cmd_keymap:     db "/keymap", 0
 cmd_keymap_fr:  db "/keymap fr", 0
 cmd_keymap_us:  db "/keymap us", 0

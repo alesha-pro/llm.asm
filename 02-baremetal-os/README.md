@@ -191,7 +191,7 @@ greater than one. In single-session builds `/new` is an alias for `/clear`.
 | `/system [text\|clear]` | System prompt, added when a conversation starts (empty history, e.g. after `/clear`). A context-full reset puts it back; a `ctx_shift` that drops old turns drops the system turn with the first one. Qwen3 builds only. |
 | `/stats`, `/ctx` | Context usage, sampling settings, system prompt, and the last reply's prefill/decode speed (`/ctx`: context usage only) |
 | `/clock` | Print TSC MHz vs effective frequency from APERF/MPERF (`0` / `n/a` when APERF does not increment, e.g. QEMU TCG) |
-| `/turbo on`, `/turbo off` | Apply or park the performance policy (EIST/HWP or `PERF_CTL`). Turbo is on at boot. Bare `/turbo` prints the current clock. |
+| `/turbo auto`, `/turbo on`, `/turbo off` | CPU clock policy. `auto` (the boot default) lets HWP choose between its lowest and highest level with the balanced energy preference, as Linux does; `on` forces the highest level; `off` parks at the guaranteed level. Bare `/turbo` prints the current clock. On a heat- or power-limited laptop `auto` ran decode 2.2x faster than `on`. |
 | `/keymap` | Show the current local keyboard layout |
 | `/keymap fr` | Select French AZERTY |
 | `/keymap us` | Select US QWERTY (default) |

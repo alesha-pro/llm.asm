@@ -14,10 +14,16 @@
 ;     as "unavailable" rather than panicking.
 ;   - Measures effective MHz via IA32_APERF / IA32_MPERF over a window:
 ;         eff_hz = tsc_hz * delta_APERF / delta_MPERF
-;   - Optionally enables EIST, clears the turbo-disable bit (IA32_MISC_ENABLE
-;     bit 38), and programmes HWP (or IA32_PERF_CTL) with a performance bias.
-;     Enable/disable is a runtime command so a /bench with turbo off can be
-;     compared against one with turbo on, without rebuilding.
+;   - Enables EIST, clears the turbo-disable bit (IA32_MISC_ENABLE bit 38)
+;     and programmes HWP (or IA32_PERF_CTL). Three policies: "auto" (the boot
+;     default) leaves the level to HWP between lowest and highest with the
+;     balanced energy preference 0x80, as Linux's intel_pstate does; "on"
+;     requests min = max = desired = highest with EPP 0; "off" parks at the
+;     guaranteed level. All three are runtime commands (/turbo auto|on|off),
+;     so a /bench can be compared across them without rebuilding. On a
+;     power- or heat-limited machine the forced maximum starves the memory
+;     side during decode: an i7-1355U laptop ran decode at 27 tok/s with
+;     "on" and 60 tok/s with "auto".
 ; ============================================================================
 
 bits 64
@@ -61,6 +67,7 @@ default rel
 %define PM_HWP_PKG              (1 << 10)
 %define PM_PERF_OK              (1 << 11)
 %define PM_ENABLED_BY_US        (1 << 12)
+%define PM_HWP_EPP              (1 << 13)       ; CPUID.6:EAX[10]: IA32_HWP_REQUEST has the EPP field
 
 extern msr_rd_safe
 extern msr_wr_safe
@@ -77,6 +84,7 @@ global cpu_pm_init_core
 global cpu_pm_probe
 global cpu_pm_enable
 global cpu_pm_disable
+global cpu_pm_auto
 global cpu_pm_measure_mhz
 global cpu_pm_mark
 global cpu_pm_effective_mhz
@@ -108,6 +116,8 @@ cpu_pm_init_core:
     je      cpu_pm_apply_on
     cmp     dword [rel g_pm_want], -1
     je      cpu_pm_apply_off
+    cmp     dword [rel g_pm_want], 2
+    je      cpu_pm_apply_auto
     ret
 
 ; ----------------------------------------------------------------------------
@@ -172,6 +182,10 @@ cpu_pm_probe:
     jz      .no_hwp_cpuid
     or      r12d, PM_HWP_CPUID
 .no_hwp_cpuid:
+    test    eax, (1 << 10)
+    jz      .no_hwp_epp
+    or      r12d, PM_HWP_EPP
+.no_hwp_epp:
     test    eax, (1 << 11)
     jz      .no_hwp_pkg
     or      r12d, PM_HWP_PKG
@@ -380,7 +394,10 @@ cpu_pm_apply_off:
     or      eax, ecx                    ; max
     shl     edx, 16
     or      eax, edx                    ; desired
-    or      eax, 0x80000000             ; EPP = 0x80
+    test    dword [rel g_pm_flags], PM_HWP_EPP
+    jz      .off_no_epp
+    or      eax, 0x80000000             ; EPP = 0x80; bits 31:24 are reserved without the EPP feature
+.off_no_epp:
     mov     rdi, rax
     mov     ecx, MSR_HWP_REQUEST
     call    msr_wr_safe
@@ -415,8 +432,64 @@ cpu_pm_apply_off:
     pop     rbx
     ret
 
+; Apply the "auto" policy on this core: HWP picks the level itself between
+; lowest and highest (desired = 0) with the balanced energy preference 0x80,
+; which is what Linux's intel_pstate runs by default. Without HWP it is the
+; performance policy.
+cpu_pm_apply_auto:
+    push    rbx
+    test    dword [rel g_pm_flags], PM_HWP_CPUID
+    jz      .auto_perf
+    mov     ecx, MSR_MISC_ENABLE        ; EIST on, turbo-disable off
+    call    msr_rd_safe
+    jc      .auto_hwp
+    or      rax, MISC_EIST
+    mov     rcx, MISC_TURBO_DIS
+    not     rcx
+    and     rax, rcx
+    mov     rdi, rax
+    mov     ecx, MSR_MISC_ENABLE
+    call    msr_wr_safe
+.auto_hwp:
+    mov     ecx, MSR_PM_ENABLE
+    call    msr_rd_safe
+    jc      .auto_done
+    test    rax, 1
+    jnz     .auto_req
+    mov     edi, 1
+    mov     ecx, MSR_PM_ENABLE
+    call    msr_wr_safe
+.auto_req:
+    mov     ecx, MSR_HWP_CAPABILITIES
+    call    msr_rd_safe
+    jc      .auto_done
+    ; rax: [7:0]=highest [31:24]=lowest
+    mov     ecx, eax
+    shr     ecx, 24
+    and     ecx, 0xFF                   ; lowest -> min, bits 7:0
+    and     eax, 0xFF                   ; highest
+    shl     eax, 8                      ; -> max, bits 15:8
+    or      eax, ecx                    ; desired, bits 23:16, stays 0: autonomous
+    test    dword [rel g_pm_flags], PM_HWP_EPP
+    jz      .auto_no_epp
+    or      eax, 0x80000000             ; EPP = 0x80, balanced; bits 31:24 are reserved without it
+.auto_no_epp:
+    mov     rdi, rax
+    mov     ecx, MSR_HWP_REQUEST
+    call    msr_wr_safe
+    test    dword [rel g_pm_flags], PM_HWP_PKG
+    jz      .auto_done
+    mov     ecx, MSR_HWP_REQUEST_PKG
+    call    msr_wr_safe
+.auto_done:
+    pop     rbx
+    ret
+.auto_perf:
+    pop     rbx
+    jmp     cpu_pm_apply_on
+
 ; ----------------------------------------------------------------------------
-; void cpu_pm_enable(void) / void cpu_pm_disable(void)
+; void cpu_pm_enable(void) / void cpu_pm_disable(void) / void cpu_pm_auto(void)
 ; Broadcast the policy to every online core, then re-probe so /clock is fresh.
 ; ----------------------------------------------------------------------------
 cpu_pm_enable:
@@ -432,6 +505,14 @@ cpu_pm_disable:
     lea     rdi, [rel cpu_pm_apply_off]
     call    tp_on_all_cores
     and     dword [rel g_pm_flags], ~PM_ENABLED_BY_US
+    call    cpu_pm_probe
+    ret
+
+cpu_pm_auto:
+    mov     dword [rel g_pm_want], 2
+    lea     rdi, [rel cpu_pm_apply_auto]
+    call    tp_on_all_cores
+    or      dword [rel g_pm_flags], PM_ENABLED_BY_US
     call    cpu_pm_probe
     ret
 
@@ -925,7 +1006,7 @@ msg_clk_noinc:      db "[clock] APERF/MPERF readable but did not increment (typi
 section .bss
 alignb 8
 g_pm_flags:         resd 1
-g_pm_want:          resd 1              ; 0 = BIOS, 1 = on, -1 = off
+g_pm_want:          resd 1              ; 0 = BIOS, 1 = on, -1 = off, 2 = auto
 g_pm_base_mhz:      resd 1
 g_pm_max_mhz:       resd 1
 g_pm_bus_mhz:       resd 1
