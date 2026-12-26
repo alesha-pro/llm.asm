@@ -38,6 +38,10 @@ $(BUILD):
 # Rebuild the objects that depend on SASS_DEFINES (e.g. -DSASS_SM120) when it changes.
 $(BUILD)/sass.flags: FORCE | $(BUILD)
 	@echo '$(SASS_DEFINES) $(GGML_COMMON)' | cmp -s - $@ || echo '$(SASS_DEFINES) $(GGML_COMMON)' > $@
+HANDOFF_DEPS := split_worker.inc serve_prefix.inc ../../../baremetal/load/sha256.inc ../../../baremetal/load/sha256_data.inc
+ifneq (,$(findstring -DQ4_HANDOFF,$(SASS_DEFINES)))
+$(BUILD)/main.o: $(HANDOFF_DEPS)
+endif
 $(BUILD)/main.o: main.asm $(BUILD)/sass.flags $(wildcard *.inc) gguf_qwen35.asm $(wildcard host_*.asm) | $(BUILD)
 	$(ASM) -o $@ $<
 $(BUILD)/q8_imma.inc: base_kernels/kernels_prefill_sm86.asm Makefile | $(BUILD)
@@ -248,6 +252,16 @@ test-window-pair:
 	$(MAKE) BUILD=$(joint_dir) SASS_DEFINES="-DQ4_DOWN_WINDOWS -DQ4_DOWN_PAIR" all
 	python3 -B tests/test_down_windows.py $(joint_dir)/kernels.o
 	python3 -B tests/test_q4_down_pair.py $(joint_dir)
+.PHONY: test-handoff
+test-decode-checks: test-handoff
+test-handoff: $(BUILD)/handoff
+	$(MAKE) BUILD=$(BUILD)/split SASS_DEFINES="-DQ4_HANDOFF -DPAGED_KV" all
+	python3 -B tests/test_handoff.py $(BUILD)/handoff $(BUILD)/split/qwen35
+
+$(BUILD)/handoff: tests/split_fixture.asm $(HANDOFF_DEPS) ../../../runtime/http-server/engine_abi.inc ../../../runtime/http-server/engine_abi_io.inc | $(BUILD)
+	# The fixture defines its own SM86 layout, independent of engine flags.
+	nasm -Werror -f elf64 -I./ -I../../../runtime/http-server/ -o $@.o $<
+	ld -nostdlib -static -z noexecstack $@.o -o $@
 
 .PHONY: test-iq4-x4
 test-iq4-x4: test_dir = $(BUILD)/iq4-x4

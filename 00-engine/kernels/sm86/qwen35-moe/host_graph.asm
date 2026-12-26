@@ -750,6 +750,11 @@ STATE_SEQ_ALIGN equ 256             ; suggested --max-seq is a multiple of this
 ;   >= 2 * attention layers * bytes per position * max_seq
 ; The process exits through fatal, which releases the probe allocations.
 fail_state:
+%ifdef Q4_HANDOFF
+    ; The CLI hint prints numbers on stdout, which carries binary frames.
+    cmp byte [pd_mode],0
+    jne fail_gpu
+%endif
     xor ebx,ebx                     ; attention layers in total
     xor r13d,r13d                   ; attention layers already allocated (index < r12)
     xor r15d,r15d                   ; DeltaNet state bytes still needed (index >= r12)

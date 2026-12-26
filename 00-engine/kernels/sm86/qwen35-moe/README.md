@@ -250,6 +250,135 @@ It fences before processing any new command, including cancellation and
 EOF. Cancellation can waste one step. MTP and sampling stay synchronous.
 Run `python3 -B tests/test_serve_replay.py` for the host protocol test.
 
+## Qwen4 prefill and decode workers
+
+Prefer local prefill for isolated requests: a split must also transfer the checkpoint.
+If a session repeatedly extends the same prompt, compare a resident
+prefill worker with the local cache policy you use in production.
+Use `--prefill-append` only when the same decoder receives every frame
+in order. Otherwise use `--prefill-worker` for self-contained frames.
+
+Build with `make BUILD=build/split SASS_DEFINES="-DQ4_HANDOFF -DPAGED_KV"`.
+`make test-decode-checks` runs the host protocol and CLI tests. For a
+sequential comparison with standalone greedy decoding on one GPU, run:
+
+```sh
+python3 -B tests/test_handoff_gpu.py build/split/qwen35 "$MODEL" "$PLE" --gpu 0
+```
+
+For a trusted local pipe, start two copies with the same binary, model,
+PLE shard, KV precision, prefill chunk size and math options. Set `--gpu N`
+for each process. Each needs its own model allocation. Pipe stdout from
+`--prefill-worker` to stdin of `--decode-worker`. Both use greedy decoding
+with MTP off. Worker modes cannot share a process with `--serve-abi`,
+`--slot-stream` or `--slot-http`. Use the file transport in the test
+to run them in sequence.
+
+In a session that appends tokens, the producer can keep the previous
+prompt in VRAM because only the decoder advances past the prompt. It
+compares all earlier token IDs. An exact repeat skips prefill. An extension
+reuses the state only at a complete prefill chunk boundary to preserve
+the reduction order. `--prefill-worker` sends the entire frame in both
+cases. Use one stream per trust boundary.
+
+All integers are little endian. Send a u64 request ID, then four u32
+values (prompt length, output limit, stop ID, zero), followed by u32 token
+IDs. Both counts must be positive and their sum must fit `--max-seq`.
+The decoder returns a u64 request ID, u32 index starting at zero and u32
+token for each step, including the stop ID. Use 0xffffffff for no stop.
+
+Each Q4PDv001 frame has a 256-byte [header](split_worker.inc), the active
+K and V rows or convolution and SSM state of each layer in order, nine
+PLE rows, the last HC row and a SHA-256 digest of the header and payload.
+For indexed Qwen4, the u64 at offset 56 is one instead of zero. Between
+the layer planes and PLE, each attention layer in order contributes one
+128-element FP16 index row per completed group of four tokens and a raw
+row for each of the last zero to three tokens. On append, only complete
+groups within the previous prompt are omitted. A decoder rejects a stream
+whose index layout does not match its own.
+Workers hash the model, PLE file and kernels once at startup. Each uses
+a 4 MiB transfer buffer. Invalid frames terminate the stream before any
+reply for that request. Check stderr for the rejected field or pipe error.
+Only close stdin between complete requests.
+
+For a single ordered producer/decoder pipe, use `--prefill-append` instead
+of `--prefill-worker` to omit the previous prompt's KV rows on an aligned
+extension. Only the KV suffix is sent; recurrent state, PLE and residual
+are replaced in full. The decoder overwrites any rows generated since
+the previous prompt. The first request, repeats, changes and unaligned
+extensions use complete frames. An append frame (`Q4PDa001`) uses the
+same header with the reduced payload length. Its digest covers that header,
+the transmitted state and the previous frame's 32-byte digest, in order.
+Do not reorder, filter or split this stream between decoders. A missing or
+different predecessor terminates the stream before the affected reply.
+Use `--prefill-worker` with a decoder that only understands `Q4PDv001`.
+
+### Measure a live handoff on Linux
+
+Use two GPUs in PCI address order. The test checks the open device nodes
+in `/proc`. It first runs `--local-worker` on the decode GPU with the same
+requests. Both paths use the serving prefix cache. The test then connects
+the two resident workers by pipe and checks all three token IDs per request.
+
+Use shards 1 and 2 of [Qwen4-35B-A3B UD-IQ4_XS](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/3260a77d6f04ad2a5b227b1915b6a1d148140fad/UD-IQ4_XS)
+as `main.gguf` and `ple.gguf`, respectively. Replace 6 and 7 with the
+prefill and decode PCI indices on your host.
+
+```sh
+make BUILD=build/split SASS_DEFINES="-DQ4_HANDOFF -DPAGED_KV" all
+python3 -Bu tests/test_handoff_gpu.py build/split/qwen35 main.gguf ple.gguf \
+    --gpu 7 --prefill-gpu 6 --append --repeat 3 --timeout 100
+```
+
+Append `--pipeline` to measure a queue instead of isolated requests. Each
+burst contains a 3,072-token prompt, a 32-token extension and two other
+3,072-token prompts. The client queues the next request at the first
+token of the current one. The producer can prefill it while the decoder
+generates the other 159 tokens. The pipe applies backpressure. The test
+reports first-token times from burst start and total elapsed seconds,
+including the final drain, and compares every token with the local run.
+
+Both local and split runs can reuse the aligned prefix. This saves prefill
+work locally and on the producer. Only a hit on the immediately preceding
+frame permits skipping KV bytes on the wire. An older ancestor may be
+cached by the producer without being present on the decoder.
+
+### Measure worker startup separately
+
+On one RTX 3090 (driver 595.91.07, Core i9-10900K), starting the prefill
+worker on the same two UD-IQ4_XS files took over 100 seconds longer than
+starting the plain engine, even with both files resident. Keep the worker
+running across requests. One launch per cell, seconds to the first input read:
+
+| Mode (`PAGED_KV` on both) | Cold | Warm |
+| --- | ---: | ---: |
+| Plain `--serve-abi` | 10.485 | 4.430 |
+| `--prefill-worker` | 118.715 | 110.411 |
+
+Both workers hash both files before receiving a request. The numbers above
+include the entire launch, not just the hashes. The run budget ended the
+startup comparison before a decode-worker sample completed.
+
+Use local files you own and enough RAM to cache both shards. Build the
+plain engine with the same KV allocation policy:
+
+```sh
+make BUILD=build/plain SASS_DEFINES=-DPAGED_KV
+python3 -Bu tests/test_handoff_gpu.py build/split/qwen35 main.gguf ple.gguf \
+    --gpu 7 --startup build/plain/qwen35 --timeout 300
+```
+
+The test requests one cold and one warm start for plain `--serve-abi`,
+`--prefill-worker` and `--decode-worker` on the same GPU. It times
+process launch to the first blocking stdin read, sampled every millisecond.
+It syncs both files before requesting eviction with `POSIX_FADV_DONTNEED`
+and reads them back before each warm run. It checks both files with
+`mincore` before launch. Cold requires zero resident pages and warm requires
+all pages. If residency differs from the request, the test prints the page
+counts, skips that sample and exits nonzero after the remaining runs.
+Compare each role with plain startup at the same residency. The times
+include upload and allocation as well as any hashing.
+
 ## Repeat a raw serving prompt
 
 Build with `make BUILD=build/replay SASS_DEFINES=-DSERVE_REPLAY` and use
