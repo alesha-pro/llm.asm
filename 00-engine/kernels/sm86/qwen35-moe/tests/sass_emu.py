@@ -641,6 +641,10 @@ class Cta:
                 y = 1.0 / np.sqrt(x)
             elif m[0] == "LG2":
                 y = np.log2(x)
+            elif m[0] == "SIN":
+                y = np.sin(2 * np.pi * x)
+            elif m[0] == "COS":
+                y = np.cos(2 * np.pi * x)
             elif m[0] == "SQRT":
                 y = np.sqrt(x)
             elif m[0] == "TANH":

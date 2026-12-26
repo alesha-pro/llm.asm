@@ -374,6 +374,91 @@ consuming NEXT through END each time. Check the second READY for a full hit
 and compare every TOKEN frame with a stock cold run using identical MTP,
 context and prefill options.
 
+## Qwen4 tree verification on SM86
+
+Build the optional worker and pipe the engine's decimal prompt IDs to the
+history proposer. This example uses Qwen4-35B-A3B and its PLE sidecar.
+Set `--eos` to the model's `<|im_end|>` ID to omit the stop token.
+
+```sh
+make BUILD=build/tree SASS_DEFINES=-DQ4_TREE_ATTN
+build/tree/qwen35 -m "$MODEL" --tokenize -p 'Continue: 0, 1, 2, 3, 4,' |
+  python3 -B tree_budget.py -n 128 --eos 248046 --worker build/tree/qwen35 \
+    -m "$MODEL" --ple-gguf "$PLE" --gpu 0 --kv-fp16 --max-seq 2051
+```
+
+`tree_budget.py` proposes continuations from repeated suffixes and numeric
+sequences in the prompt and generated IDs. Set `--budget` to 1–15 unique
+nodes including the known root. Two wins at one rank select that proposal
+alone. Two misses trigger `--backoff` greedy steps (2–64, default 8), then a
+one-edge probe. When no path is available, the worker returns up to
+one backoff window of ordinary greedy steps per round trip. This supplies
+no feedback to the ranker or miss counter. Only target winners
+advance the output. A process can serve multiple requests via
+`generate(query, prompt, count, propose, ...)` in `tree_budget.py`.
+
+For long runs of repeated tokens, add `--native` before `--worker`.
+The worker looks back up to 512 IDs for a matching suffix of 3 to 32 IDs.
+It packs up to four rows, including the known root and a second successor
+when the history gives competing predictions. A complete winning path
+to the last node keeps the live state. After a miss, the worker restores
+the checkpoint and probes one edge at a time. Two misses trigger eight
+greedy steps. No proposal leaves the miss counter alone. Four-row chains
+on the 40-layer model reuse one graph for the trunk and all four heads.
+The native policy uses a fixed output length. The client trims the output
+at `--eos` after receiving the whole reply.
+
+### Worker protocol
+
+Start `build/tree/qwen35 --tree-worker` with the same model and device flags.
+This mode uses greedy decoding, disables MTP, and requires Qwen4 with width
+2048 and 256-wide attention heads. The worker rejects GSQ MMQ weights
+because their last FFN only computes the final row. For indexed Qwen4, set `--max-seq`
+to at most 2051. At 2052 tokens the 513th four-token pool requires sparse
+selection. The worker rejects that capacity before GPU setup. Within the
+dense range it stores index keys and completed pools in the last leaf's
+path order. Probes write only beyond the committed prefix.
+
+Write little-endian u32 words
+`opcode, count, ids[count]` to stdin. Read u32 replies from stdout.
+
+| Opcode | Request | Reply |
+| --- | --- | --- |
+| 1 | Replace the checkpoint with a nonempty prompt | Next ID |
+| 2 | Score a path | Next ID after each input |
+| 3 | Commit a path | Next ID after each input |
+| 4 | Decode from the first ID, padding the request with zeros | One winner per step |
+| 5 | Score 1–15 nodes followed by one signed i32 parent per node | Next ID per node |
+| 6 | Check a path starting with the known winner | Consumed count and next ID |
+
+Opcode 7 is a terminal continuation. Immediately after opcode 1, send
+just `7, count`. The count includes the first winner already returned.
+Read the remaining `count - 1` IDs, then five u32 counters for batches,
+branched batches, accepted input rows, rejected batches and greedy steps.
+Send a new prompt to start another request.
+
+For opcodes 1 through 6, only 1 and 3 change the checkpoint. After
+the prompt, each request holds 1–64 IDs. The checkpoint plus the entire
+request must fit `--max-seq`. A parent of -1 starts at the checkpoint;
+other parents must index earlier nodes. This bounds depth at 14 and keeps
+all KV rows inside the allocation. Each node attends to the prefix, its
+ancestors, and itself. Siblings at equal depth use the same RoPE angles.
+
+On IQ4_XS Gate/Up layers, a complete path to the last physical leaf can
+reuse its state if each edge matches the target and all positions precede
+the split-K transition. Otherwise the worker restores the checkpoint and
+decodes serially. Opcode 6 stops before the first rejected input. Send 3
+to retain the confirmed path. Close stdin between requests to exit. A
+malformed request terminates the process with a diagnostic on stderr.
+
+Run `make test-tree` without a GPU for the protocol, controller, RoPE, and
+attention checks. With a GPU, compare two 64-token native continuations,
+sibling probes, commits and resets to the same worker's serial decode:
+
+```sh
+PYTHONPATH=. python3 -B tests/test_tree_worker.py build/tree/qwen35 --gpu 0 --model "$MODEL" --ple "$PLE"
+```
+
 ## Demand-backed KV planes
 
 Build with `SASS_DEFINES=-DPAGED_KV` and run with `--no-mtp`. Reserve the
