@@ -18,7 +18,7 @@ HDR = ['version', 'family', 'tokenizer', 'layout',
        'nscalar', 'scalars', 'ntensor', 'tensors', 'ntref', 'trefs', 'nact', 'acts',
        'nstate', 'states', 'nrope', 'ropes', 'narch', 'arch',
        'forward', 'forward_len', 'head', 'head_len',
-       'cap', 'per_pos', 'reserve', 'flags', 'short', 'scratch', 'tmask']
+       'cap', 'per_pos', 'reserve', 'flags', 'short', 'scratch', 'tmask', 'ext']
 OPS = {1: 'embed', 2: 'norm', 3: 'matmul', 4: 'rope_kv', 5: 'attention', 6: 'swiglu',
        7: 'argmax', 8: 'last_row', 10: 'conv_l2', 11: 'delta', 12: 'gated_norm', 13: 'ffn_glu'}
 # field kinds: 1 u32, 2 f32, 3 W0, 4 W1, 5 W2, 6 tensor, 7 activation, 8 state, 9 RoPE
@@ -54,10 +54,10 @@ class Prog:
         self.b = b
         need(len(b) >= 160 and b[:8] == MAGIC, 'not a TIEOPG1 program')
         need(len(b) % 8 == 0, 'length %d not a multiple of 8' % len(b))
-        self.h = dict(zip(HDR, struct.unpack_from('<35I', b, 8)))
+        self.h = dict(zip(HDR, struct.unpack_from('<36I', b, 8)))
         h = self.h
         need(h['version'] == 1, 'version %d' % h['version'])
-        need(not any(b[148:160]), 'header padding not zero')
+        need(not any(b[152:160]), 'header padding not zero')
         self.secs = []
         self.strtab = self.table('str_tab', h['nstr'], '<I')
         self.exprtab = self.table('expr_tab', h['nexpr'], '<I')
@@ -69,6 +69,21 @@ class Prog:
         self.ropes = self.table('ropes', h['nrope'], '<III')
         self.arch = self.table('arch', h['narch'], '<I')
         self.tmask = self.table('tmask', h['ntensor'], '<I')
+        # the extensions: a count of offsets, then the RoPE tables' freqs (tensor
+        # references) and the tensors' perm pairs (hd expressions)
+        self.freqs, self.perm = [(NONE,)] * h['nrope'], [(NONE,)] * h['ntensor']
+        self.extsecs = []
+        if h['ext']:
+            ((n, h['rx'], h['tx']),) = self.table('ext', 1, '<III')
+            need(n == 2, 'extension count %d' % n)
+            need(h['rx'] or h['tx'], 'an empty extension table')
+            self.extsecs.append('ext')
+            if h['rx']:
+                self.freqs = self.table('rx', h['nrope'], '<I')
+                self.extsecs.append('rx')
+            if h['tx']:
+                self.perm = self.table('tx', h['ntensor'], '<I')
+                self.extsecs.append('tx')
         sd = h['str_dat']
         self.strings = []
         end = sd
@@ -113,6 +128,14 @@ class Prog:
             need(k in (1, 2), 'rope kind %d' % k)
             self.eref(t)
             self.eref(d)
+        for (k, _, _), (f,) in zip(self.ropes, self.freqs):
+            if f != NONE:
+                need(k == 1, 'freqs of a table that is not static')
+                self.tref(f)
+        for (e,) in self.perm:
+            if e != NONE:
+                need(h['layout'] == 0, 'perm in a program that uploads the file as it is')
+                self.eref(e)
         for (a,) in self.arch:
             self.sref(a)
         for e in ('cap', 'per_pos', 'reserve'):
@@ -131,7 +154,7 @@ class Prog:
 
     def check_layout(self):
         order = ['str_tab', 'str_dat', 'expr_tab', 'expr_dat', 'scalars', 'tensors', 'trefs',
-                 'acts', 'states', 'ropes', 'arch', 'tmask', 'forward', 'head']
+                 'acts', 'states', 'ropes', 'arch', 'tmask'] + self.extsecs + ['forward', 'head']
         by = dict((n, (a, z)) for n, a, z in self.secs)
         pos = 160
         for n in order:
@@ -288,10 +311,11 @@ class Prog:
         o.append('strings ' + ' '.join('%d:"%s"' % x for x in enumerate(self.strings)))
         for i, (e, f) in enumerate(self.scalars):
             o.append('%s s%d = %s' % ('f32' if f else 'u32', i, self.eref(e)))
-        for i, ((n, l, opt), (m,)) in enumerate(zip(self.tensors, self.tmask)):
+        for i, ((n, l, opt), (m,), (e,)) in enumerate(zip(self.tensors, self.tmask, self.perm)):
             ty = [GTYPES.get(t, str(t)) for t in range(32) if m >> t & 1]
-            o.append('%s t%d %s%s%s' % ('ltensor' if l else 'tensor', i, self.sref(n),
-                                         ' optional' if opt else '', (' types ' + ' '.join(ty)) if ty else ''))
+            o.append('%s t%d %s%s%s%s' % ('ltensor' if l else 'tensor', i, self.sref(n),
+                                         ' optional' if opt else '', (' types ' + ' '.join(ty)) if ty else '',
+                                         '' if e == NONE else ' perm pairs hd=' + self.eref(e)))
         for i, (e, r, base) in enumerate(self.acts):
             if r == 2:
                 o.append('view a%d = a%d + %s' % (i, base, self.eref(e)))
@@ -300,8 +324,9 @@ class Prog:
         for i, (e, w, z) in enumerate(self.states):
             o.append('state st%d %s%s%s' % (i, self.eref(e), '' if w == NONE else ' when ' + self.eref(w),
                                              ' zero' if z else ''))
-        for i, (k, t, d) in enumerate(self.ropes):
-            o.append('rope r%d %s theta=%s dims=%s' % (i, {1: 'static', 2: 'angles'}[k], self.eref(t), self.eref(d)))
+        for i, ((k, t, d), (f,)) in enumerate(zip(self.ropes, self.freqs)):
+            o.append('rope r%d %s theta=%s dims=%s%s' % (i, {1: 'static', 2: 'angles'}[k], self.eref(t), self.eref(d),
+                                                         '' if f == NONE else ' freqs=' + self.tref(f)))
         for g in ('forward', 'head'):
             o.append('graph ' + g)
             o += self.code[g]

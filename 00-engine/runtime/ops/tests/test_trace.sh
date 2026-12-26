@@ -4,7 +4,11 @@
 #  1. Qwen3-4B Q4_K_M, asm-llm-ops vs asm-llm-gpu --kv-fp16: a short prompt
 #     (one chunk) and a long one (two chunks), 8 tokens each; --bench-pp 513
 #     --bench-tg 4 (a one-token last chunk). cmp.py: no difference. The same
-#     two prompts on Qwen2.5-3B Q4_K_M (the q / k / v bias rows).
+#     two prompts on Qwen2.5-3B Q4_K_M (the q / k / v bias rows) and on the
+#     first 8 layers of Llama-3-8B and Llama-3.2-3B Q4_K_M (the second with
+#     rope_freqs.weight), there the short one with --max-seq 64: from its
+#     traces check_upload.py reads what the launches do not show, the q / k
+#     rows' order and the RoPE table.
 #  2. Qwen3.5-0.8B Q8_0, asm-llm-ops vs qwen35 (whose KV cache is FP16 by
 #     default): the short and the long prompt, 8 tokens each, a one-token
 #     prompt, and --bench. Qwen3.5-4B Q4_K_M (the K-quant rows: Q4_K / Q5_K /
@@ -30,8 +34,8 @@ export LLM_OPS_DENSE="$dense" LLM_OPS_HYBRID="$q35"    # (the fallbacks: the tra
 make -s -C "$e/kernels/sm86/dense" build/asm-llm-gpu-trace
 make -s -C "$e/kernels/sm86/qwen35-moe" build/qwen35-trace
 mkdir -p "$tr/build"
-for m in qwen3-4b qwen3-0.6b qwen2.5-3b qwen35-0.8b qwen35-4b; do
-	[ -f "$tr/build/$m.gguf" ] || (cd "$tr" && python3 -B synth_gguf.py $m build/$m.gguf)
+for m in qwen3-4b qwen3-0.6b qwen2.5-3b llama-3-8b-L8 llama-3.2-3b-L8 qwen35-0.8b qwen35-4b; do
+	[ -f "$tr/build/$m.gguf" ] || (cd "$tr" && python3 -B synth_gguf.py ${m%-L8} build/$m.gguf $(case $m in *-L8) echo --layers 8;; esac))
 done
 out=$ops/build/trace
 rm -rf "$out"
@@ -76,6 +80,12 @@ dpair() {
 m25=$tr/build/qwen2.5-3b.gguf
 dpair 25-short -m "$m25" --gpu 0 --kv-fp16 --raw --tokens -n 8 -p "$short"
 dpair 25-long -m "$m25" --gpu 0 --kv-fp16 --raw --tokens -n 8 -p "$long"
+for m in llama-3-8b llama-3.2-3b; do
+	g=$tr/build/$m-L8.gguf
+	dpair $m-long -m "$g" --gpu 0 --kv-fp16 --raw --tokens -n 8 -p "$long"
+	dpair $m-64 -m "$g" --gpu 0 --kv-fp16 --raw --tokens -n 8 --max-seq 64 -p "$short"
+	python3 -B "$ops/tests/check_upload.py" $m 64 "$out/dense-$m-64/trace.bin" "$out/ops-$m-64/trace.bin" || rc=1
+done
 # 2. Qwen3.5 (the engine fallback disabled: a fallback by mistake fails)
 m35=$tr/build/qwen35-0.8b.gguf
 pair() {

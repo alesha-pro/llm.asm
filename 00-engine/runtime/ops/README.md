@@ -66,12 +66,13 @@ since `qwen35`'s KV cache is FP16 too. Anything else (another option, no
 by the rules above: the file's engine runs it (`qwen35`, when the probe
 read the file's architecture). A GPU timeout exits 1 here too.
 
-Today there are three programs on sm86: `qwen3` and `qwen2` with the dense
-family's rows, Q4_K and Q6_K projections (Qwen3, Qwen2 and Qwen2.5 Q4_K_M
-files with a head dim of 128, as the dense engine takes), and `qwen35` with
-the qwen35 engine's rows, Q8_0, Q4_K, Q5_K and Q6_K projections (Qwen3.5
-dense Q8_0 and Q4_K_M files). A Qwen3 or Qwen2 file with Q8_0 projections, a
-Qwen3.5 file with other types, and MoE files go to their engines.
+Today there are four programs on sm86: `qwen3`, `qwen2` and `llama` with the
+dense family's rows, Q4_K and Q6_K projections (Qwen3, Qwen2, Qwen2.5 and
+Llama 3.x Q4_K_M files with a head dim of 128, as the dense engine takes),
+and `qwen35` with the qwen35 engine's rows, Q8_0, Q4_K, Q5_K and Q6_K
+projections (Qwen3.5 dense Q8_0 and Q4_K_M files). A Qwen3, Qwen2 or Llama
+file with Q8_0 projections, a Qwen3.5 file with other types, and MoE files go
+to their engines.
 `llm-asm` is unchanged; `LLM_ASM_DENSE=bin/asm-llm-ops` routes its dense runs
 here.
 
@@ -115,7 +116,13 @@ tensors with the types served, activations (`rows`: one per token of a
 chunk), per-layer state (the KV cache), RoPE tables, the context's size, and
 the `forward` and `head` graphs (op calls, `for L in ...`, `if ... else ...
 end`; `B` is the graph's rows, `CHUNK` 1 in a prompt chunk's graph).
-`qwen2` is `qwen3` with q, k and v biases and no q / k norm.
+`qwen2` is `qwen3` with q, k and v biases and no q / k norm. `llama` has
+neither, and turns adjacent pairs where the dense kernels turn halves, so it
+asks for its q and k rows in halves at upload (`perm pairs hd=E`: in each
+group of E rows, the file's rows 0, 2, 4 .. then 1, 3, 5 ..), as the dense
+engine does; `freqs=T` on its RoPE table divides the inverse frequencies by
+`rope_freqs.weight` (Llama 3.1+). The two sit in an extension table (the
+header's dword at 148, 0 in a program without them).
 
 `tests/opdump.py PROGRAM.opb` prints a program with every expression written
 out and checks every count, offset and reference; `make test-programs`
@@ -185,8 +192,8 @@ encoder.
 
 `make -C 00-engine/runtime/ops test-trace` (CI, engine job) links
 `asm-llm-ops` against `tools/trace`'s tracing NVRM and compares its launch
-stream with `asm-llm-gpu --kv-fp16` on the same synthetic Qwen3-4B and
-Qwen2.5-3B Q4_K_M files, and with `qwen35` on a synthetic Qwen3.5-0.8B Q8_0 file (`--bench`
+stream with `asm-llm-gpu --kv-fp16` on the same synthetic Qwen3-4B,
+Qwen2.5-3B, Llama-3-8B and Llama-3.2-3B Q4_K_M files, and with `qwen35` on a synthetic Qwen3.5-0.8B Q8_0 file (`--bench`
 too): kernel, grid, block, registers, shared memory, carveout, prefetch and
 every constant-bank dword, pointers mapped one to one; and checks that the
 runs it does not take give their engine's own trace: a Qwen3-0.6B Q8_0 file

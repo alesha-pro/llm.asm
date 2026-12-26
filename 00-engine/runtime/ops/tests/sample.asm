@@ -14,6 +14,7 @@ ltensor nrm      "blk.%d.attn_norm.weight"  types f32 bf16 f16
 ltensor wq       "blk.%d.attn_q.weight" optional
 ltensor wk       "blk.%d.attn_k.weight" optional types q5_k
 tensor  head     "output.weight" optional  types q4_k
+tensor  rf       "rope_freqs.weight" optional  types f32
 
 u32 dim   = meta(@embedding_length)
 u32 nh    = meta_or(@attention.head_count, dim >> 7)
@@ -36,7 +37,7 @@ view qh    = q + hd
 state kc   hd * MAXSEQ * 2 when L % 2 == 0
 state cs   dim * 4 when (L + 1) % 4 != 0 zero
 state rs   dim zero
-rope  rp   static dims=hd theta=theta
+rope  rp   static dims=hd theta=theta freqs=rf
 rope  ra   angles theta=10000.0 dims=hd/2
 
 graph head

@@ -100,6 +100,10 @@ default rel
 %define PH_SHORT        136
 %define PH_SCRATCH      140
 %define PH_TMASK        144             ; u32 per tensor decl: GGUF types served (0: any)
+%define PH_EXT          148             ; u32 the extensions' offset (0: none): a count,
+                                        ; then the offsets (0: none) of:
+%define EXT_RX          4               ; u32 per RoPE table: its freqs' tensor ref (-1: none)
+%define EXT_TX          8               ; u32 per tensor decl: perm pairs' hd (-1: none)
 
 ; field kinds
 %define K_U32           1
@@ -293,10 +297,11 @@ ops_entry:
 
 ; ---------------------------------------------------------------------------
 ; ops_probe(rdi = bm_env) -> rax 0: a program serves the GGUF (its
-; architecture, every tensor it reads present, of a type it serves and the
-; pack has a layout for); 1: none does; -1: not a GGUF this reads. Touches
-; no GPU memory and says nothing: a host asks before it commits to the op
-; runtime (main.asm: asm-llm-ops runs the file's engine when none does).
+; architecture, the metadata it asks for, every tensor it reads present, of
+; a type it serves and the pack has a layout for, RoPE divisors it can
+; use); 1: none does; -1: not a GGUF this reads. Touches no GPU memory and
+; says nothing: a host asks before it commits to the op runtime (main.asm:
+; asm-llm-ops runs the file's engine when none does).
 ; Reads only bm_env's GGUF base and size.
 ; ---------------------------------------------------------------------------
 ops_probe:
@@ -310,10 +315,16 @@ ops_probe:
     jz .no
     mov [rel g_prog],rax
     mov qword [rel g_miss],0
+    call eval_scalars                   ; (perm and the RoPE tables use them)
+    test rax,rax
+    jnz .no
     call plan_tensors
     test rax,rax
     jnz .no
     call q35_schedule
+    test eax,eax
+    jnz .no
+    call ropes_ok
     test eax,eax
     jnz .no
     xor eax,eax
@@ -618,6 +629,7 @@ gguf_index:
     mov qword [r14+TR_VA0],0
     mov dword [r14+TR_STRIDE],0         ; placed by plan_tensors (a probe may have run)
     mov dword [r14+TR_LAY],0
+    mov dword [r14+TR_PHD],0
     ; file row stride (0: a type this does not know)
     mov edi,[r14+TR_TYPE]
     mov rsi,[r14+TR_NE0]
@@ -1550,6 +1562,7 @@ plan_tensors:
 .g1:
     mov rdi,rax
     mov esi,ebx
+    mov [rel g_pdecl],esi
     call type_ok
     test eax,eax
     jz .bad
@@ -1596,6 +1609,7 @@ plan_tensors:
 .gp:
     mov rdi,rax
     mov esi,r15d
+    mov [rel g_pdecl],esi
     call type_ok
     test eax,eax
     jz .bad
@@ -1708,6 +1722,11 @@ place:
     add rax,rcx
     not rcx
     and rax,rcx
+    cmp rax,STAGE_BYTES                 ; the upload converts whole rows in
+    ja .bad                             ; the staging buffer
+    mov ecx,[rbx+TR_SRCSTR]
+    cmp rcx,STAGE_BYTES
+    ja .bad
     mov [rbx+TR_STRIDE],eax
     imul rax,[rbx+TR_NE1]
     mov rcx,[rel g_wts_bytes]
@@ -1716,6 +1735,9 @@ place:
     mov [rbx+TR_VA],rcx                 ; an offset until the upload
     add rcx,rax
     mov [rel g_wts_bytes],rcx
+    call plan_perm
+    test eax,eax
+    jnz .bad
 .ok:
     xor eax,eax
     pop rbx
@@ -1724,6 +1746,56 @@ place:
     mov rax,-1
     pop rbx
     ret
+
+; plan_perm(rbx = tensor record, g_pdecl = its decl) -> eax 0 | -1: TR_PHD
+; when the program asks for perm pairs: hd, even, and the rows a multiple
+plan_perm:
+    mov rdx,[rel g_prog]
+    mov eax,[rdx+PH_EXT]
+    test eax,eax
+    jz .r
+    mov eax,[rdx+rax+EXT_TX]
+    test eax,eax
+    jz .r
+    add rdx,rax
+    mov ecx,[rel g_pdecl]
+    mov edi,[rdx+rcx*4]
+    xor eax,eax
+    cmp edi,-1
+    je .r
+    call eval
+    test eax,eax
+    jz .bad
+    test eax,1
+    jnz .bad
+    mov [rbx+TR_PHD],eax
+    mov ecx,eax
+    mov rax,[rbx+TR_NE1]
+    xor edx,edx
+    div rcx
+    xor eax,eax
+    test rdx,rdx
+    jz .r
+.bad:
+    mov eax,-1
+.r: ret
+
+; perm_src(rbx = tensor record, rax = device row) -> rax = the file's row at
+; it: in each group of hd rows, row j < hd/2 is the file's 2j and row
+; hd/2 + j its 2j + 1 (llama.cpp's llama q / k rows are RoPE pairs, the
+; kernels rotate halves). Clobbers rcx, rdx
+perm_src:
+    mov ecx,[rbx+TR_PHD]
+    xor edx,edx
+    div rcx                             ; rax group, rdx its row
+    imul rax,rcx
+    add rdx,rdx
+    add rax,rdx
+    cmp rdx,rcx
+    jb .r
+    sub rax,rcx                         ; hd/2 + j: 2j + 1
+    inc rax
+.r: ret
 
 ; layout_of(edi = type) -> rax = pack layout row or 0
 layout_of:
@@ -1954,6 +2026,7 @@ up_one:
     add r12,[rel g_data]                ; source row
     mov r13,[rbx+TR_VA]                 ; device row
     mov r14,[rbx+TR_NE1]
+    mov qword [rel g_urow],0
 .chunk:
     test r14,r14
     jz .done
@@ -1971,6 +2044,16 @@ up_one:
     push rcx
     push rdi
     mov rsi,r12
+    cmp dword [rbx+TR_PHD],0            ; perm pairs: another of the file's rows
+    je .cv
+    mov rax,[rel g_urow]
+    call perm_src
+    mov esi,[rbx+TR_SRCSTR]
+    imul rsi,rax
+    add rsi,[rbx+TR_OFF]
+    add rsi,[rel g_data]
+.cv:
+    inc qword [rel g_urow]
     mov rdx,[rbx+TR_NE0]
     call [r15+PL_CONVERT]
     pop rdi
@@ -2517,7 +2600,85 @@ alloc_ropes:
     pop rbx
     ret
 
-; rope_static() -> rax 0 | -1: g_tmp_cos / g_tmp_sin (the dense engine's tables)
+; ropes_ok() -> eax 0 | -1: each RoPE table's freqs, for the probe
+ropes_ok:
+    push rbx
+    push r12
+    mov r12,[rel g_prog]
+    xor ebx,ebx
+    mov eax,[r12+PH_EXT]
+    test eax,eax
+    jz .r
+.t: xor eax,eax
+    cmp ebx,[r12+PH_NRO]
+    jae .r
+    mov eax,[r12+PH_RO]
+    imul ecx,ebx,12
+    add rax,rcx
+    mov edi,[r12+rax+8]
+    call eval
+    mov rsi,rax
+    mov edi,ebx
+    call rope_freqs
+    inc ebx
+    test eax,eax
+    jz .t
+.r: pop r12
+    pop rbx
+    ret
+
+; rope_freqs(edi = RoPE table, rsi = its dims) -> eax 0 | -1, rdx = the
+; file's divisors of its inverse frequencies (the program's freqs), 0 for
+; none. A tensor the file has must be one row of exactly dims / 2 f32
+; values, each finite and above zero, as the dense engine asks
+rope_freqs:
+    push rbx
+    mov rbx,rsi
+    xor edx,edx
+    mov rcx,[rel g_prog]
+    mov eax,[rcx+PH_EXT]
+    test eax,eax
+    jz .none
+    mov eax,[rcx+rax+EXT_RX]
+    test eax,eax
+    jz .none
+    add rcx,rax
+    mov edi,[rcx+rdi*4]
+    cmp edi,-1
+    je .none
+    mov dword [rel g_L],0
+    call tref_rec
+    xor edx,edx
+    test rax,rax
+    jz .none                            ; optional, and the file has none
+    shr rbx,1
+    jz .bad
+    cmp dword [rax+TR_TYPE],WT_F32
+    jne .bad
+    cmp qword [rax+TR_NE1],1
+    jne .bad
+    cmp [rax+TR_NE0],rbx
+    jne .bad
+    mov rdx,[rax+TR_OFF]
+    add rdx,[rel g_data]
+.v: dec rbx
+    js .none
+    mov eax,[rdx+rbx*4]
+    dec eax
+    cmp eax,0x7f7fffff                  ; bits 1 .. 0x7f7fffff: > 0, finite
+    jb .v
+.bad:
+    mov eax,-1
+    pop rbx
+    ret
+.none:
+    xor eax,eax
+    pop rbx
+    ret
+
+; rope_static(ebx = the RoPE table) -> rax 0 | -1: g_tmp_cos / g_tmp_sin (the
+; dense engine's tables), each inverse frequency divided by freqs' value
+; when the file has them
 rope_static:
     push rbx
     push r12
@@ -2528,6 +2689,24 @@ rope_static:
     mov rsi,[rel g_rope_dims]
     movd xmm0,[rel g_rope_theta]
     call init_rope_freqs
+    mov edi,ebx
+    mov rsi,[rel g_rope_dims]
+    call rope_freqs
+    test eax,eax
+    jnz .oom
+    test rdx,rdx
+    jz .plain
+    lea rdi,[rel inv_freq]
+    mov rcx,[rel g_rope_dims]
+    shr rcx,1
+.div:
+    cvtss2sd xmm0,[rdx+rcx*4-4]
+    movsd xmm1,[rdi+rcx*8-8]
+    divsd xmm1,xmm0
+    movsd [rdi+rcx*8-8],xmm1
+    dec rcx
+    jnz .div
+.plain:
     mov r12,[rel g_rope_dims]
     shl r12,1                           ; bytes per position (dims/2 x 4)
     mov r13,r12
@@ -3889,6 +4068,7 @@ g_stage:        resq 1
 g_max_seq:      resq 1
 g_maxk:         resq 1
 g_cur_va:       resq 1
+g_urow:         resq 1                  ; up_one: the device row being converted
 g_dtmp:         resq 1
 g_rope_dims:    resq 1
 g_tmp_cos:      resq 1
@@ -3897,6 +4077,7 @@ g_angles_va:    resq 1
 logits_va:      resq 1
 vocab:          resq 1
 g_lay:          resd 1
+g_pdecl:        resd 1                  ; plan_tensors: the decl being placed
 g_L:            resd 1
 g_rows:         resd 1
 g_head_b:       resd 1
