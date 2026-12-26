@@ -2759,9 +2759,15 @@ print_model_name:
 .not_q35:
 %endif
 
-    ; P_emb = vocab * dim (tied: no separate LM head)
+    ; P_emb = vocab * dim, counted twice when the LM head is its own matrix
+    ; (Qwen3-8B: CTX_LMHEAD_PTR then differs from the embedding)
     mov     rax, [rbx + CTX_VOCAB_SIZE]
     imul    rax, [rbx + CTX_DIM]
+    mov     rcx, [rbx + CTX_LMHEAD_PTR]
+    cmp     rcx, [rbx + CTX_EMB_PTR]
+    je      .head_tied
+    add     rax, rax
+.head_tied:
 
     ; per layer: Q+O + K+V + SwiGLU + 2x RMSNorm + q_norm/k_norm
     mov     rcx, [rbx + CTX_DIM]
