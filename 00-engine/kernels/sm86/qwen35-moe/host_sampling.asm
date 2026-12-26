@@ -72,7 +72,11 @@ sample_numbers:
     mov r15,[gen_count]
 .loop:
     test r15,r15
+%ifdef SPEC_NGRAM
+    jz generation_done
+%else
     jz success
+%endif
     mov edi,[first_id]
     mov rcx,[position]
     cmp rcx,[max_seq]

@@ -14,6 +14,7 @@ endif
 ifneq ($(GGML_COMMON),)
 ASM += -DQWEN4_GSQ
 $(BUILD)/main.o: $(BUILD)/iq.bin
+test-ngram: | $(BUILD)/iq.bin
 $(BUILD)/iq.bin: tests/iq_tables.py $(GGML_COMMON) $(BUILD)/sass.flags | $(BUILD)
 	python3 -B $< "$(GGML_COMMON)" $@ $(if $(findstring -DGSQ_MMQ,$(SASS_DEFINES)),--xs)
 endif
@@ -79,7 +80,7 @@ endif
 endif
 SCHED := ../../../runtime/scheduler
 $(BUILD)/main.o: $(SCHED)/scheduler_abi.inc
-$(BUILD)/qwen35 $(BUILD)/qwen35-trace: $(BUILD)/scheduler.o
+$(BUILD)/qwen35 $(BUILD)/qwen35-trace test-ngram: $(BUILD)/scheduler.o
 $(BUILD)/scheduler.o: $(SCHED)/scheduler.asm $(wildcard $(SCHED)/*.inc) | $(BUILD)
 	nasm -Werror -f elf64 -I$(SCHED)/ -o $@ $<
 endif
@@ -362,3 +363,32 @@ test-decode-checks: test-wide-plan
 test-wide-plan:
 	$(MAKE) BUILD=$(BUILD)/wide SASS_DEFINES="-DQ4_MIXED -DQ4_HTTP -DQ4_BATCH_WIDE" $(BUILD)/wide/slot-wide
 	python3 -B tests/test_slot_wide.py $(BUILD)/wide/slot-wide
+
+.PHONY: test-ngram
+test-decode-checks: test-ngram
+# The eager fixture must drop the modes that require the omitted allocators too.
+test-ngram: lookup_asm = $(filter-out -DMTP_K% -DSPEC_NGRAM% -DPAGED_KV% -DPAGED_MTP% -DQ4_BLOCKS% -DQ4_RADIX%,$(ASM))
+test-ngram: $(filter-out $(BUILD)/main.o,$(OBJS))
+	@if $(filter-out -DQ4_BATCH_WIDE%,$(lookup_asm)) -DSPEC_NGRAM -DQ4_BLOCKS -o $(BUILD)/ngram-blocks.o main.asm 2>$(BUILD)/ngram-blocks.err; then \
+	    echo "unexpectedly accepted SPEC_NGRAM with Q4_BLOCKS"; exit 1; \
+	fi
+	grep -q 'SPEC_NGRAM verification needs eager KV allocation; omit Q4_BLOCKS' $(BUILD)/ngram-blocks.err
+	@set -e; for k in 1 2 3; do \
+	    $(lookup_asm) -DMTP_K=$$k -o $(BUILD)/test_ngram.o tests/test_ngram.asm; \
+	    ld -static -nostdlib -z noexecstack -e test_start -o $(BUILD)/test_ngram $(BUILD)/test_ngram.o $^; \
+	    $(BUILD)/test_ngram; \
+	    t="$(BUILD)/test_ngram -m fixture --gpu 0"; \
+	    $$t --ngram --token 99 -n 7 --stats > $(BUILD)/ngram.out; \
+	    grep -q '^position = 7 .*ngram_acc = 0 / 1, ngram_single = 6$$' $(BUILD)/ngram.out; \
+	    $$t --token 99 -n 7 > $(BUILD)/ngram.out; \
+	    test "$$(grep -cx 99 $(BUILD)/ngram.out)" = 7; \
+	    if $$t --ngram --no-mtp --token 99 -n 7 > $(BUILD)/ngram.out; then exit 1; fi; \
+	    grep -q '^qwen35 ' $(BUILD)/ngram.out; \
+	    if $$t --ngram --serve-abi </dev/null > $(BUILD)/ngram.out; then exit 1; fi; \
+	    grep -q '^qwen35 ' $(BUILD)/ngram.out; \
+	    $$t --token 99 -n 7 --no-mtp > $(BUILD)/ngram.out; \
+	    test "$$(grep -cx 99 $(BUILD)/ngram.out)" = 7; \
+	    printf '/stats\n/quit\n' | $$t --ngram --chat > $(BUILD)/ngram.out; \
+	    grep -q '^position = 0 .*ngram_acc = 0 / 0, ngram_single = 0$$' $(BUILD)/ngram.out; \
+	    echo "SPEC_NGRAM K=$$k passed"; \
+	done
