@@ -1,4 +1,5 @@
-; Reject shortlist and sysmem allocations once each and change the winning logit between draws.
+; Reject shortlist and sysmem allocations once each and change the winning logit between draws,
+; then draw densely with k above the single pass's limit.
 bits 64
 default rel
 global _start
@@ -23,6 +24,12 @@ _start:
     cmp eax,3
     jne failed
     cmp dword [attempts],2
+    jne failed
+    ; k above SAMPLE_TOPK_MAX on the dense way: the full heap must not read tile IDs
+    mov dword [sample_k],300
+    mov dword [scores+100*4],__?float32?__(40.0)  ; outside the first tile
+    call sample_logits
+    cmp eax,100
     jne failed
     xor edi,edi
     jmp exit
