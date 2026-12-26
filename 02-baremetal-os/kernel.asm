@@ -23,11 +23,9 @@ default rel
 %ifndef SSE2
 %define SSE2 0
 %endif
-%ifdef QWEN35
+; model_check's own "error: ..." line is printed in every build: the strings are
+; in shared/transformer.asm regardless, so this costs the default kernel 16 bytes.
 %define REPORT_MODEL_ERROR
-%elif SSE2 || AVX1 || FAST_Q8 == 0
-%define REPORT_MODEL_ERROR
-%endif
 
 %ifndef MAX_CHAT_SESSIONS
 %define MAX_CHAT_SESSIONS 1
