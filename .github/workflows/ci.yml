@@ -148,8 +148,6 @@ jobs:
           make -C 00-engine/kernels/sm70/dense test-gguf-cpu test-sampling
       - name: Test SASS codec and instruction hazards
         run: python3 -B -m unittest discover -s 00-engine/tools/sass-toolchain
-      - name: Test functional SASS emulator against in-tree dense kernels
-        run: make -C 00-engine/kernels/sm86/qwen35-moe test-emu
       - name: Compare fused SM120 RMSNorm and Q4_K Gate/Up in the emulator
         run: |
           # The in-tree object decoder has no SM120 forms. SHA from CUDA 12.9.1 redistrib.
@@ -163,8 +161,6 @@ jobs:
         run: make -C 00-engine/kernels/sm86/qwen35-moe test-decode-checks
       - name: Test SM120 PDL QMD v5 baker and relink boundary safety
         run: make -C 00-engine/kernels/sm86/qwen35-moe test-pdl
-      - name: Test SM120 prefill references (Chunkwise WY DeltaNet + MoE HMMA simulator)
-        run: make -C 00-engine/kernels/sm86/qwen35-moe test-prefill-ref
       - name: Assemble the op runtime's graph programs and read them back
         run: make -C 00-engine/runtime/ops test-programs
       - name: Probe malformed GGUFs with the op runtime (no GPU)
@@ -208,6 +204,21 @@ jobs:
       - name: Run GB202 engine HAL QEMU/OVMF test (ehsim)
         working-directory: 00-engine/baremetal
         run: make ehsim-test
+
+  engine-reference:
+    name: 00-engine SASS emulator and prefill references
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends nasm binutils python3-numpy
+      - name: Test functional SASS emulator against in-tree dense kernels
+        run: make -C 00-engine/kernels/sm86/qwen35-moe test-emu
+      - name: Test SM120 prefill references (Chunkwise WY DeltaNet + MoE HMMA simulator)
+        run: make -C 00-engine/kernels/sm86/qwen35-moe test-prefill-ref
 
   bmb-sim:
     name: GB202 BM-B M1 QEMU/OVMF sim suite
