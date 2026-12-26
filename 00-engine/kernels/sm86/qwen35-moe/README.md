@@ -801,3 +801,64 @@ python3 -B tests/test_slot_radix.py gpu build/cold/qwen35 build/paged/qwen35 \
 
 Run `make test-slot-radix` on Linux x86-64 to exercise the real scheduler and page
 tables with a CPU copy backend, six physical blocks and a no-snapshot fallback.
+
+## Linux x86-64 shared Engine ABI queue
+
+`make BUILD=build/ring SASS_DEFINES=-DSERVE_RING` enables `--serve-ring`
+alongside `--serve-abi`. NEXT, PULL and CANCEL must use the ID of the
+most recent successful BEGIN. Stale commands return ERROR without touching
+the active generation. ABI_AHEAD remains specific to the pipe transport. A trusted parent supplies a shared memfd as stdin
+with shrink/grow seals and exactly four 131136-byte slots. Each slot has an
+aligned little-endian u32 state at +0, the ordinary ABI v1 header at +8
+and its payload at +24. Capture the parent's PID before creating the memfd.
+Zero the slots and write that PID as a little-endian u32 in the last four
+bytes of the memfd (slot padding) before spawning the engine. Keep it there.
+The engine checks its parent after arming the parent-death signal and exits
+on mismatch. Advance in FIFO order
+modulo four. The client publishes command state 1, the engine replaces the
+frame with its reply and publishes 2, and the client releases it to 0.
+Publish 3 at the next command slot for shutdown. Wake the peer with a shared
+futex on publication. Never mutate a published header or payload. The engine reads
+prompt bytes and decodes TOKEN bytes directly in the slot. The Python
+benchmark copies pieces out for comparison. There is one active request.
+
+To overlap output handling with the next decode, post up to four ring-only
+`PULL` commands (0x1004, zero payload) after READY. Each grants one token
+of lookahead for that request ID. A mismatched ID returns ERROR without
+advancing the active request. Collect replies in order and refill only
+released slots. Drain any extra END replies after an early stop. Pipe
+ABI v1 still allows exactly one outstanding command.
+
+Clear the u32 at +4 before publishing a slot. During cancellation only,
+set that word to 1 on outstanding PULLs. Unclaimed pulls then return ACK
+without decoding. Already claimed pulls may still return tokens. Discard
+all outstanding replies, then send CANCEL and wait for its ACK before
+starting another request. If BEGIN is still pending, wait for its reply:
+send CANCEL only on READY. On ERROR the client completes cancellation
+locally with ACK. Cancellation does not roll back sampling RNG.
+
+The reference client in `tests/ring_client.py` has a single owner.
+`ring.start(proc, rid, payload, depth=2)` posts BEGIN. Call
+`stream.recv(wait=False)` to poll: None means no frame is available.
+Receiving READY or TOKEN replenishes the window before returning.
+`stream.cancel(wait=False)` starts cancellation; if it returns None,
+continue polling until ACK. Both methods wait by default.
+
+```sh
+make test-serve-ring
+make
+python3 tests/bench_serve.py --engine build/qwen35 -m "$MODEL" --ple-gguf "$PLE" --gpu 0 --no-mtp --repeat 1 > stock.jsonl
+python3 tests/bench_serve.py --engine build/ring/qwen35 -m "$MODEL" --ple-gguf "$PLE" --gpu 0 --no-mtp --ring --depth 2 --reference stock.jsonl
+```
+
+Depth 1 (default) uses synchronous NEXT. Depths 2–4 require the new ring
+engine. `peak_inflight` counts submitted, uncollected pulls including END,
+not concurrent GPU kernels. The client warms up with four tokens, then requests up to 2048 greedy tokens
+of Python code per trial. Use `--prompt` or `--prompt-file` for another input,
+`--raw` for preformatted ChatML and `--dry-run` to print the command.
+Each JSON line reports READY counts, time to first token, decode rate
+excluding the first token, relative microseconds and IDs inferred from
+individual GGUF vocabulary pieces (null if ambiguous). Comparison checks
+the length-framed piece digest as well as IDs. Check the actual token count
+for early EOS or context exhaustion. The host test uses the GGUF tokenizer
+and a deterministic stand-in for GPU inference.

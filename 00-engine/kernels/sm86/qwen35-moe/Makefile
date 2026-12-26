@@ -271,7 +271,14 @@ test-gguf-ple: tests/test_gguf_ple.asm gguf_qwen35.asm | $(BUILD)
 test-serve-replay: $(BUILD)/syscalls.o $(BUILD)/tokenizer.o $(BUILD)/pretok.o
 	python3 -B tests/test_serve_replay.py $(BUILD)
 
-test-decode-checks: test-serve-replay
+test-decode-checks: test-serve-replay test-serve-ring
+
+.PHONY: test-serve-ring
+test-serve-ring: $(BUILD)/syscalls.o $(BUILD)/tokenizer.o $(BUILD)/pretok.o
+	nasm -Werror -felf64 -I./ -I$(SHARED)/ -I../../../runtime/http-server/ -o $(BUILD)/serve-ring.o tests/serve_ring_host.asm
+	ld -static -nostdlib -z noexecstack -o $(BUILD)/serve-ring $(BUILD)/serve-ring.o $^
+	python3 -B tests/test_serve_ring.py $(BUILD)/serve-ring
+
 .PHONY: test-decode-checks test-kv-cover
 test-kv-cover: tests/test_kv_cover.asm kv_cover.inc | $(BUILD)
 	$(ASM) -o $(BUILD)/kv-cover.o $<

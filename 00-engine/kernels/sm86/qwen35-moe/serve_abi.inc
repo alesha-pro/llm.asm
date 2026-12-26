@@ -10,6 +10,12 @@
 %ifdef SERVE_PREFIX
 %include "serve_prefix.inc"
 %endif
+%ifdef SERVE_RING
+%include "serve_ring.inc"
+%define serve_send ring_send
+%else
+%define serve_send abi_send_frame
+%endif
 
 section .bss
 alignb 8
@@ -39,6 +45,13 @@ serve_abi_loop:
     mov     dword [rel abi_active], 0
     mov     dword [rel abi_need_step], 0
 .cmd_lp:
+%ifdef SERVE_RING
+    cmp     byte [ring_enabled], 0
+    je      .pipe
+    call    ring_receive
+    jmp     .header
+.pipe:
+%endif
     lea     rdi, [rel abi_hdr_rx]
     mov     esi, ABI_HEADER
     call    abi_read_exact
@@ -73,6 +86,9 @@ serve_abi_loop:
     mov     eax, [rel abi_hdr_rx + 0]   ; kind
     mov     edx, [rel abi_hdr_rx + 4]   ; payload len
     mov     rcx, [rel abi_hdr_rx + 8]   ; req_id
+%ifdef SERVE_RING
+.header:
+%endif
     mov     [rel abi_pay_len], rdx
     mov     [rel abi_req_id], rcx
 
@@ -88,6 +104,10 @@ serve_abi_loop:
     ja      .exit_err
     test    rdx, rdx
     jz      .send_err
+%ifdef SERVE_RING
+    cmp     byte [ring_enabled], 0
+    jne     .send_err
+%endif
     lea     rdi, [rel abi_rx_buf]
     mov     rsi, rdx
     call    abi_read_exact
@@ -104,7 +124,7 @@ serve_abi_loop:
     xor     esi, esi
     xor     edx, edx
     mov     rcx, [rel abi_req_id]
-    call    abi_send_frame
+    call    serve_send
     test    rax, rax
     js      .exit_err
     jmp     .cmd_lp
@@ -117,6 +137,12 @@ serve_abi_loop:
     jb      .exit_err
     cmp     rdx, 8 + ABI_MAX_PROMPT
     ja      .exit_err
+%ifdef SERVE_RING
+    mov     rbx, [ring_slot]
+    add     rbx, 24
+    cmp     byte [ring_enabled], 0
+    jne     .begin_payload
+%endif
     lea     rdi, [rel abi_rx_buf]
     mov     rsi, rdx
     call    abi_read_exact
@@ -124,9 +150,19 @@ serve_abi_loop:
     jne     .exit_err
 
     ; Save max_tokens and configure per-request temperature
+%ifdef SERVE_RING
+    mov     ebx, abi_rx_buf
+.begin_payload:
+    mov     eax, [rbx]
+%else
     mov     eax, [rel abi_rx_buf + 0]
+%endif
     mov     [rel abi_remaining], rax
+%ifdef SERVE_RING
+    mov     eax, [rbx+4]
+%else
     mov     eax, [rel abi_rx_buf + 4]
+%endif
     and     eax, 0x7fffffff             ; clear -0.0 sign bit
     mov     [rel temperature], eax
     mov     dword [rel abi_use_sample], 0
@@ -142,9 +178,16 @@ serve_abi_loop:
     call    clear_state
 %endif
 
-    ; Encode raw UTF-8 prompt bytes [abi_rx_buf+8 .. +abi_pay_len) via encode_raw
+    ; Encode raw UTF-8 directly from the request payload.
     lea     rdi, [rel text_ids]
     lea     rsi, [rel abi_rx_buf + 8]
+%ifdef SERVE_RING
+    cmp     byte [ring_enabled], 0
+    je      .prompt
+    mov     rsi, [ring_slot]
+    add     rsi, 32
+.prompt:
+%endif
     mov     rdx, [rel abi_pay_len]
     sub     rdx, 8
     test    rdx, rdx
@@ -229,7 +272,7 @@ serve_abi_loop:
     lea     rsi, [rel abi_ready_pay]
     mov     edx, 8
     mov     rcx, [rel abi_req_id]
-    call    abi_send_frame
+    call    serve_send
     test    rax, rax
     js      .exit_err
     jmp     .cmd_lp
@@ -272,6 +315,11 @@ serve_abi_loop:
     mov     [rdx + rcx*4], eax
 .no_hist:
 %ifdef ABI_AHEAD
+%ifdef SERVE_RING
+    ; The ring consumes credits in place and bypasses the pipe read fence.
+    cmp     byte [ring_enabled], 0
+    jne     .render
+%endif
     ; The GPU owns the next token, while the CPU renders and writes
     ; the current one. Keep abi_pending_tok until the completion fence.
     cmp     qword [abi_remaining], 1
@@ -290,14 +338,23 @@ serve_abi_loop:
 .render:
 %endif
     mov     edi, eax
-    call    decode_token_piece          ; returns rsi = merge_buf, rdx = len
+%ifdef SERVE_RING
+    cmp     byte [ring_enabled], 0
+    je      .pipe_piece
+    mov     r10, [ring_slot]
+    add     r10, 24
+    call    decode_token_into
+    jmp     .piece_ok
+.pipe_piece:
+%endif
+    call    decode_token_piece
     cmp     rdx, ABI_MAX_PIECE
     jbe     .piece_ok
     mov     rdx, ABI_MAX_PIECE
 .piece_ok:
     mov     edi, ABI_TOKEN
     mov     rcx, [rel abi_req_id]
-    call    abi_send_frame
+    call    serve_send
     test    rax, rax
 %ifdef ABI_AHEAD
     js      .drain                    ; preserve the write error across the fence
@@ -318,7 +375,7 @@ serve_abi_loop:
     xor     esi, esi
     xor     edx, edx
     mov     rcx, [rel abi_req_id]
-    call    abi_send_frame
+    call    serve_send
     test    rax, rax
     js      .exit_err
     jmp     .cmd_lp
@@ -330,7 +387,7 @@ serve_abi_loop:
     xor     esi, esi
     xor     edx, edx
     mov     rcx, [rel abi_req_id]
-    call    abi_send_frame
+    call    serve_send
     test    rax, rax
     js      .exit_err
     jmp     .cmd_lp
