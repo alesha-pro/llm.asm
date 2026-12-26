@@ -91,6 +91,9 @@ extern tlog_append
 %if NET
 extern netcmd
 extern netcmd_opt
+extern logmirror_cmd
+extern logmirror_opt
+extern logmirror_flush_all
 %endif
 extern console_write
 extern console_write_cstr
@@ -794,6 +797,10 @@ kernel_main:
     call    netcmd
     test    eax, eax
     jnz     .repl_loop
+    mov     rdi, r12                    ; /log ...
+    call    logmirror_cmd
+    test    eax, eax
+    jnz     .repl_loop
 %endif
     mov     rdi, r12                    ; /pci: list the PCI functions
     call    pci_cmd
@@ -1152,6 +1159,9 @@ kernel_main:
     mov     edi, 1
     lea     rsi, [rel msg_reboot]
     call    write_cstr
+%if NET
+    call    logmirror_flush_all         ; /log: the last lines, this message included
+%endif
     call    machine_reboot
 
 .do_halt:
@@ -1160,6 +1170,9 @@ kernel_main:
     mov     edi, 1
     lea     rsi, [rel msg_poweroff]
     call    write_cstr
+%if NET
+    call    logmirror_flush_all         ; /log: the last lines, this message included
+%endif
     call    tp_shutdown
     call    qemu_shutdown
 
@@ -3255,6 +3268,9 @@ parse_cmdline:
     lea     rdi, [rel cmd_key_buf]      ; ip= gw= nic=
     lea     rsi, [rel cmd_val_buf]
     call    netcmd_opt
+    lea     rdi, [rel cmd_key_buf]      ; log_host= log_port=
+    lea     rsi, [rel cmd_val_buf]
+    call    logmirror_opt
 %endif
     jmp     .tok_lp
 %endif
@@ -3323,7 +3339,7 @@ msg_repl_help:  db "Chat: /new /sessions /use N /status /tokens"
                 db " /tlog"
 %endif
 %if NET
-                db " /net"
+                db " /net /log"
 %endif
                 db " /more /clear /think /nothink /bench /clock /turbo /keymap /halt /reboot /help", 10
 %else
@@ -3332,7 +3348,7 @@ msg_repl_help:  db "Interactive Bare-Metal Chat (/status, /tokens"
                 db ", /tlog"
 %endif
 %if NET
-                db ", /net"
+                db ", /net, /log"
 %endif
                 db ", /more, /clear, /new, /think, /nothink, /bench, /clock, /turbo, /keymap, /halt, /reboot, /help)", 10
 %endif
@@ -3513,6 +3529,7 @@ completion_commands:
 %endif
 %if NET
     dq completion_net, 4
+    dq completion_log, 4
 %endif
 %if TLOG
     dq completion_tlog, 5
@@ -3521,6 +3538,7 @@ completion_commands:
 
 %if NET
 completion_net:  db "/net"
+completion_log:  db "/log"
 %endif
 %if TLOG
 completion_tlog: db "/tlog"

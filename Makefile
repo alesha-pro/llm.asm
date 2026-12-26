@@ -255,7 +255,7 @@ endif
 NET_CORE    := nic nicutil netstack dhcp
 NET_DRIVERS := e1000 r8169 rtl8139 virtio_net i219 usb_ecm
 ifeq ($(NET),1)
-OS_OBJS += $(OS_BUILD)/netcmd.o $(foreach m,$(NET_CORE) $(NET_DRIVERS),$(OS_BUILD)/$(m).o) $(OS_BUILD)/xhci_drivers_net.o
+OS_OBJS += $(OS_BUILD)/netcmd.o $(OS_BUILD)/logmirror.o $(foreach m,$(NET_CORE) $(NET_DRIVERS),$(OS_BUILD)/$(m).o) $(OS_BUILD)/xhci_drivers_net.o
 else
 OS_OBJS += $(OS_BUILD)/xhci_drivers_hid.o
 endif
@@ -446,6 +446,9 @@ $(OS_BUILD)/tlognet.o: $(P2_DIR)/tlog/tlognet.asm | $(OS_BUILD)
 	$(NASM) $(OS_AFLAGS) $< -o $@
 
 $(OS_BUILD)/netcmd.o: $(P2_DIR)/net/netcmd.asm | $(OS_BUILD)
+	$(NASM) $(OS_AFLAGS) $< -o $@
+
+$(OS_BUILD)/logmirror.o: $(P2_DIR)/net/logmirror.asm | $(OS_BUILD)
 	$(NASM) $(OS_AFLAGS) $< -o $@
 
 $(OS_BUILD)/tokxfer.o: $(SHARED_DIR)/net/tokxfer.asm | $(OS_BUILD)
