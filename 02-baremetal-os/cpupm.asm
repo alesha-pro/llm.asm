@@ -40,6 +40,10 @@ default rel
 %define MSR_MISC_ENABLE         0x000001A0
 %define MSR_TURBO_RATIO_LIMIT   0x000001AD
 %define MSR_PM_ENABLE           0x00000770
+%define MSR_PKG_THERM_STATUS    0x000001B1      ; read-only here
+%define MSR_RAPL_POWER_UNIT     0x00000606      ; read-only here
+%define MSR_PKG_POWER_LIMIT     0x00000610      ; read-only here
+%define MSR_CORE_PERF_LIMIT_REASONS 0x0000064F  ; read-only here
 %define MSR_HWP_CAPABILITIES    0x00000771
 %define MSR_HWP_REQUEST_PKG     0x00000772
 %define MSR_HWP_REQUEST         0x00000774
@@ -69,6 +73,7 @@ extern g_tsc_mhz
 extern timer_ns
 extern write_cstr
 extern write_u64
+extern write_hex64_raw
 extern pit_delay_us
 extern tp_on_all_cores
 
@@ -83,6 +88,7 @@ global cpu_pm_effective_mhz
 global cpu_pm_print_clock
 global cpu_pm_print_banner_tail
 global cpu_pm_busy_spin
+global cpu_pm_print_limits
 global g_pm_flags
 global g_pm_base_mhz
 global g_pm_max_mhz
@@ -880,6 +886,170 @@ cpu_pm_print_clock:
     call    write_cstr
 
 .done:
+    call    cpu_pm_print_limits
+    pop     r12
+    pop     rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; void cpu_pm_print_limits(void): read-only diagnostics for the power question.
+; The HWP request this core runs under, the package power limits (RAPL) and
+; the sticky "why was the clock limited" log bits. Nothing is written.
+; ----------------------------------------------------------------------------
+cpu_pm_print_limits:
+    push    rbx
+    push    r12
+    test    dword [rel g_pm_flags], PM_HWP_CPUID
+    jz      .rapl
+    mov     ecx, MSR_HWP_REQUEST
+    call    msr_rd_safe
+    jc      .rapl
+    mov     rbx, rax
+    mov     edi, 1
+    lea     rsi, [rel msg_lim_req]
+    call    write_cstr
+    mov     rdi, rbx
+    call    write_hex64_raw
+    mov     edi, 1
+    lea     rsi, [rel msg_lim_min]
+    call    write_cstr
+    movzx   esi, bl                     ; min
+    mov     edi, 1
+    call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel msg_lim_max]
+    call    write_cstr
+    movzx   esi, bh                     ; max
+    mov     edi, 1
+    call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel msg_lim_des]
+    call    write_cstr
+    mov     rsi, rbx
+    shr     rsi, 16
+    and     esi, 0xFF                   ; desired (0 = autonomous)
+    mov     edi, 1
+    call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel msg_lim_epp]
+    call    write_cstr
+    mov     rsi, rbx
+    shr     rsi, 24
+    and     esi, 0xFF                   ; EPP
+    mov     edi, 1
+    call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel msg_paren_nl]
+    call    write_cstr
+.rapl:
+    mov     ecx, MSR_RAPL_POWER_UNIT
+    call    msr_rd_safe
+    jc      .reasons
+    mov     r12d, eax
+    and     r12d, 0x0F                  ; power unit: 1/2^r12 W
+    mov     ecx, MSR_PKG_POWER_LIMIT
+    call    msr_rd_safe
+    jc      .reasons
+    mov     rbx, rax
+    mov     edi, 1
+    lea     rsi, [rel msg_lim_rapl]
+    call    write_cstr
+    mov     rsi, rbx
+    and     esi, 0x7FFF
+    mov     ecx, r12d
+    shr     rsi, cl                     ; PL1 in W
+    mov     edi, 1
+    call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel msg_lim_pl2]
+    call    write_cstr
+    mov     rsi, rbx
+    shr     rsi, 32
+    and     esi, 0x7FFF
+    mov     ecx, r12d
+    shr     rsi, cl                     ; PL2 in W
+    mov     edi, 1
+    call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel msg_lim_raw]
+    call    write_cstr
+    mov     rdi, rbx
+    call    write_hex64_raw
+    mov     edi, 1
+    lea     rsi, [rel msg_paren_nl]
+    call    write_cstr
+.reasons:
+    mov     ecx, MSR_CORE_PERF_LIMIT_REASONS
+    call    msr_rd_safe
+    jc      .therm
+    mov     rbx, rax
+    mov     edi, 1
+    lea     rsi, [rel msg_lim_why]
+    call    write_cstr
+    mov     rdi, rbx
+    call    write_hex64_raw
+    mov     edi, 1
+    lea     rsi, [rel msg_lim_log]
+    call    write_cstr
+    test    ebx, 1 << 16                ; sticky log bits = status bit + 16
+    jz      .l1
+    mov     edi, 1
+    lea     rsi, [rel msg_lim_prochot]
+    call    write_cstr
+.l1:
+    test    ebx, 1 << 17
+    jz      .l2
+    mov     edi, 1
+    lea     rsi, [rel msg_lim_thermal]
+    call    write_cstr
+.l2:
+    test    ebx, 1 << 26
+    jz      .l3
+    mov     edi, 1
+    lea     rsi, [rel msg_lim_pl1]
+    call    write_cstr
+.l3:
+    test    ebx, 1 << 27
+    jz      .l4
+    mov     edi, 1
+    lea     rsi, [rel msg_lim_pl2log]
+    call    write_cstr
+.l4:
+    test    ebx, 1 << 28
+    jz      .l5
+    mov     edi, 1
+    lea     rsi, [rel msg_lim_turbo]
+    call    write_cstr
+.l5:
+    mov     edi, 1
+    lea     rsi, [rel msg_nl]
+    call    write_cstr
+.therm:
+    mov     ecx, MSR_PKG_THERM_STATUS
+    call    msr_rd_safe
+    jc      .ret
+    mov     rbx, rax
+    mov     edi, 1
+    lea     rsi, [rel msg_lim_therm]
+    call    write_cstr
+    mov     rdi, rbx
+    call    write_hex64_raw
+    test    ebx, 1 << 11                ; power-limit log
+    jz      .t1
+    mov     edi, 1
+    lea     rsi, [rel msg_lim_pl_log]
+    call    write_cstr
+.t1:
+    test    ebx, 1 << 3                 ; PROCHOT log
+    jz      .t2
+    mov     edi, 1
+    lea     rsi, [rel msg_lim_prochot]
+    call    write_cstr
+.t2:
+    mov     edi, 1
+    lea     rsi, [rel msg_nl]
+    call    write_cstr
+.ret:
     pop     r12
     pop     rbx
     ret
@@ -906,6 +1076,23 @@ msg_mhz_nl:         db " MHz", 10, 0
 msg_invariant:      db " (invariant TSC)", 0
 msg_hypervisor:     db " [hypervisor]", 0
 msg_unavail:        db "n/a", 10, 0
+msg_lim_req:        db "[clock] HWP req  : 0x", 0
+msg_lim_min:        db " (min ", 0
+msg_lim_max:        db " max ", 0
+msg_lim_des:        db " desired ", 0
+msg_lim_epp:        db " epp ", 0
+msg_lim_rapl:       db "[clock] RAPL     : PL1 ", 0
+msg_lim_pl2:        db " W, PL2 ", 0
+msg_lim_raw:        db " W (0x610=0x", 0
+msg_lim_why:        db "[clock] limited  : 0x64F=0x", 0
+msg_lim_log:        db " log:", 0
+msg_lim_prochot:    db " PROCHOT", 0
+msg_lim_thermal:    db " thermal", 0
+msg_lim_pl1:        db " PL1", 0
+msg_lim_pl2log:     db " PL2", 0
+msg_lim_turbo:      db " turbo-max", 0
+msg_lim_therm:      db "[clock] pkg therm: 0x1B1=0x", 0
+msg_lim_pl_log:     db " power-limit-log", 0
 
 msg_clk_tsc:        db "[clock] TSC      : ", 0
 msg_clk_cpuid:      db "[clock] CPUID.16 : base ", 0
