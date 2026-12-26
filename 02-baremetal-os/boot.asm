@@ -36,6 +36,7 @@ global idt_load
 global gdt64_ptr
 global idt64_ptr
 global pml4_table
+global pat_init
 global g_mb_magic
 global g_mb_info
 global g_boot_tsc
@@ -213,6 +214,7 @@ long_mode_start:
 
     ; Build & load minimal 32-entry exception IDT (catches any CPU fault cleanly)
     call    idt_setup_and_load
+    call    pat_init
 
     ; Check CPUID for XSAVE + AVX + FMA + AVX2 (AVX1=1: XSAVE + AVX + SSSE3 + SSE4.1)
     call    check_cpu_features
@@ -398,6 +400,18 @@ check_cpu_features:
 .no:
     xor     eax, eax
     pop     rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; void pat_init(void)
+; Makes PAT entry 4 write-combining for the framebuffer window (fbcon.asm). No
+; other mapping selects entry 4. Every core runs it, so they agree on the type.
+; ----------------------------------------------------------------------------
+pat_init:
+    mov     ecx, 0x277                  ; IA32_PAT
+    rdmsr
+    mov     dl, 0x01                    ; PA4 = WC
+    wrmsr
     ret
 
 ; ----------------------------------------------------------------------------
