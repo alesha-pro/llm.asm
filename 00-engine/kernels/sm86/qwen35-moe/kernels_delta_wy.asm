@@ -27,8 +27,6 @@
 ; SM86/SM89 share the same >=2-cycle scoreboard registration rule as SM120 on
 ; instructions setting a barrier, and need STS/STG read barriers before BAR.SYNC/LDS.
 %define SASS_STALL(st, wr, rd) ((st) + ((((st) & 15) < 2) && ((((wr) & 7) != 7) || (((rd) & 7) != 7))) * (2 - ((st) & 15)))
-%define RB120(bar)  (bar)
-%define WB120(mask) (mask)
 %endif
 %define DWY_REC     34832
 %define DWY_OFF_Q   8192
@@ -1046,7 +1044,5 @@ KERNEL k_delta_chunk_state
     FINISH
 %ifndef SASS_SM120
 %define SASS_STALL(st, wr, rd) (st)
-%define RB120(bar)  7
-%define WB120(mask) 0
 %endif
 %endif
