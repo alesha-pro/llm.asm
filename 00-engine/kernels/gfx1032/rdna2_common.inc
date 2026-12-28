@@ -381,7 +381,9 @@ upload_k:
     jmp     .out
 
 
-; pk_add(rdi = kd VA, esi = grid, edx = wg, ecx = lds) -> rax = kernarg slot (zeroed)
+; pk_add(rdi = kd VA, esi = grid, edx = wg,
+;        rcx = low 32 bits LDS bytes | high 32 bits grid_size_y (0 or 1 -> 1D, >=2 -> 2D))
+; -> rax = kernarg slot (zeroed)
 pk_add:
 %ifdef PK_HCC_PEND
     cmp     qword [hcc_pend], 0             ; anything else first emits a pending HCCOMB

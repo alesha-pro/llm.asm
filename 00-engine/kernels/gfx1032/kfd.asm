@@ -830,7 +830,8 @@ kfd_free_bo:
 %endif
 
 ; -------------------------------------------------------------- dispatch ---
-; kfd_dispatch(rdi = kd VA, rsi = kernarg VA, edx = grid_x, ecx = wg_x, r8d = LDS)
+; kfd_dispatch(rdi = kd VA, rsi = kernarg VA, edx = grid_x, ecx = wg_x,
+;              r8 = low 32 bits LDS bytes | high 32 bits grid_size_y (0 or 1 -> 1D, >=2 -> 2D))
 ; Completion: amd_signal_t at g_kfd.SIGNAL counts down to 0.
 ; -> rax = 0, or -EAGAIN if the ring stayed full. On error nothing was
 ; enqueued and the signal was not armed, so the caller must not kfd_wait:
@@ -843,7 +844,8 @@ kfd_dispatch:
     ret
 
 ; kfd_enqueue(rdi = kernel descriptor VA, rsi = kernarg VA, edx = grid_x,
-;             ecx = workgroup_x, r8d = LDS bytes, r9d = KQ_* flags)
+;             ecx = workgroup_x, r8 = low 32 bits LDS bytes | high 32 bits grid_size_y
+;             (0 or 1 -> 1D, >=2 -> 2D), r9d = KQ_* flags)
 ; Writes one barrier-ordered dispatch packet; the CP sees it at kfd_submit.
 ; Waits for ring space if the CP is a full ring behind.
 kfd_enqueue:
@@ -894,9 +896,9 @@ kfd_enqueue:
     mov     word [rax + 10], 0
     mov     [rax + 12], edx                 ; grid_size_x
     mov     r11, r8
-    shr     r11, 32                         ; grid_size_y (0 -> 1D, >=2 -> 2D)
-    test    r11d, r11d
-    jnz     .gy2d
+    shr     r11, 32                         ; grid_size_y (0 or 1 -> 1D, >=2 -> 2D)
+    cmp     r11d, 2
+    jae     .gy2d
     mov     dword [rax + 16], 1
     jmp     .gyd
 .gy2d:
@@ -926,8 +928,8 @@ kfd_enqueue:
     jz      .hdr
     mov     ecx, AQL_DISPATCH_HDR | (1 << 16)
 .hdr:
-    test    r11d, r11d
-    jz      .hdr1d
+    cmp     r11d, 2
+    jb      .hdr1d
     add     ecx, (1 << 16)                  ; setup dims = 2 (2D dispatch)
 .hdr1d:
 %ifdef QWEN4
@@ -937,7 +939,7 @@ kfd_enqueue:
 .bar:
 %endif
     sfence
-    mov     [rax], ecx                      ; publish header + setup(dims = 1) in one store
+    mov     [rax], ecx                      ; publish header + setup(dims = 1 or 2) in one store
     inc     r10
     mov     [g_kfd + KFD_WPTR], r10
     xor     eax, eax
