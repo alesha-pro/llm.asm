@@ -23,8 +23,6 @@ extern sys_mmap_anon
 extern silu_mul_avx2
 
 global cm_init, cm_check_isa, cm_layer, cm_prof, cm_batch, cb_prof, cb_nue, cb_ue, cb_ucnt, cm_run_parallel
-global cb_gp_tab, cb_gp_xq, cb_gp_xd, cb_gp_y, cb_gp_launch_fn, cb_gp_join_fn
-global cb_gp_nue, cb_gp_ue, cb_gp_uoff, cb_gp_ucnt, cb_gp_ng
 
 %ifndef CM_T
 %define CM_T        8                   ; threads (caller + workers)
@@ -40,9 +38,6 @@ global cb_gp_nue, cb_gp_ue, cb_gp_uoff, cb_gp_ucnt, cb_gp_ng
 %define HSUM        16384               ; hsum offset in it
 %ifndef PF_T
 %define PF_T        512                 ; tokens per cm_batch call (as in qwen4_model.asm)
-%endif
-%ifndef GP_MIN_CNT
-%define GP_MIN_CNT  1                   ; min hits per expert in half-chunk for GPU MoE offload
 %endif
 %define CB_HX       16384               ; cm_batch slot strides
 %define CB_HY       8192
@@ -96,20 +91,8 @@ cb_n:       resd 1
 cb_nue:     resd 1
 cb_ncpu:    resd 1
 cb_hx:      resq 1
-cb_next:    resd 16 * 6                 ; work counters: p1, ph, p2, p4, p0(cpt), p05(gather)
-cb_bar:     resd 16 * 7                 ; barriers: p1, ph, p2, gpj, p0, sort, p05
-cb_gp_tab:  resq 1                      ; L_TAB VA (or 0 to disable GPU MoE offload)
-cb_gp_xq:   resq 1                      ; KA_PUBLIC int8[2048][2048]
-cb_gp_xd:   resq 1                      ; KA_PUBLIC f32[2048][8]
-cb_gp_y:    resq 1                      ; KA_HOST   f32[2048][2048]
-cb_gp_launch_fn: resq 1                 ; void pf_gpu_moe_go()
-cb_gp_join_fn:   resq 1                 ; void pf_gpu_moe_join()
-cb_gp_nue:  resd 1
-cb_gp_ng:   resd 1
-cb_gp_ue:   resd Q_NE_CB
-cb_gp_uoff: resd Q_NE_CB
-cb_gp_ucnt: resd Q_NE_CB
-cb_gp_tok:  resd CB_Q                   ; token index t for each GPU pair g
+cb_next:    resd 16 * 5                 ; work counters: p1, ph, p2, p4, p0(cpt)
+cb_bar:     resd 16 * 5                 ; barriers: p1, ph, p2, p0, sort
 cb_cnt:     resd Q_NE_CB
 cb_ue:      resd Q_NE_CB                ; used experts
 cb_uoff:    resd Q_NE_CB                ; their first pair
@@ -125,7 +108,6 @@ cb_Y:       resd CB_Q * 2048
 cb_hy:      resq 1
 ; int8 activations (Q8_K style: one f32 scale per 256 values)
 alignb 64
-cb_xtmp:    resd 2048                   ; one token's x, cached
 cb_xq:      resb PF_T * 2048
 cb_xd:      resd PF_T * 8
 cb_hq:      resb CB_Q * 512
@@ -748,8 +730,8 @@ q4k_row:
 
 ; ================================================================ batched ===
 ; cm_batch(rdi = in slots, rsi = out slots, rdx = desc, ecx = n <= PF_T)
-;   in slot t (stride CB_HX): x f32[2048] | ids u32[8] at +8192 | wts f32[8] at +8448
-;   out slot t (stride CB_HY): f32[2048] = sum_k wts[k] * expert_{ids[k]}(x_t)
+;   in slot t (stride CB_HX, 32-byte aligned): x f32[2048] | ids u32[8] at +8192 | wts f32[8] at +8448
+;   out slot t (stride CB_HY, 32-byte aligned): f32[2048] = sum_k wts[k] * expert_{ids[k]}(x_t)
 ; Each picked expert's rows are read once for all the tokens that picked it.
 cm_batch:
     push    rbx
@@ -768,11 +750,10 @@ cm_batch:
     mov     [cm_desc + 8], rax
     mov     rax, [rdx + 16]
     mov     [cm_desc + 16], rax
-    ; Wake all 8 threads immediately: Phase 0 (.cpt), Sort (t0), Phase 0.5 (gather),
-    ; GPU MoE launch (t0) || Phases 1/H/2, GPU join (t0), Phase 4 (merge).
+    ; Wake all threads immediately: Phase 0 (.p0), Sort (t0), Phases 1/H/2, Phase 4 (merge).
     lea     rdi, [cb_next]
     xor     eax, eax
-    mov     ecx, 16 * 13
+    mov     ecx, 16 * 10
     rep stosd
     mov     dword [cm_job], 1
     mov     ebx, [cm_gen]
@@ -881,7 +862,7 @@ cb_work:
     push    r13
     push    r14
     push    r15
-    sub     rsp, 8440                       ; 248 + 8192 (per-thread xtmp at [rsp + 256])
+    sub     rsp, 8456                       ; 256 + 8192 (per-thread xtmp at [rsp + 256]; +8 keeps 16B alignment)
     mov     [rsp + 208], edi                ; tid
     ; ---- phase 0: parallel copy hx + q8k_quant across all 8 threads
 .p0:
@@ -925,9 +906,9 @@ cb_work:
     call    q8k_quant
     jmp     .p0
 .p0d:
-    lea     rdi, [cb_bar + 256]
+    lea     rdi, [cb_bar + 192]
     call    cb_sync
-    ; ---- thread 0: counting sort + partition CPU vs GPU experts
+    ; ---- thread 0: counting sort of picked experts
     cmp     dword [rsp + 208], 0
     jne     .sort_bar
     lea     rdi, [cb_cnt]
@@ -952,9 +933,6 @@ cb_work:
     xor     ecx, ecx
     xor     edx, edx
     xor     r11d, r11d
-    xor     r14d, r14d
-    xor     r15d, r15d
-    mov     r12, [cb_gp_tab]
     lea     rsi, [cb_ue]
     lea     rdi, [cb_uoff]
     lea     rbx, [cb_ucnt]
@@ -962,25 +940,6 @@ cb_work:
     mov     eax, [r9 + rcx * 4]
     test    eax, eax
     jz      .uen
-    test    r12, r12
-    jz      .ue_cpu
-    cmp     eax, GP_MIN_CNT
-    jb      .ue_cpu
-    cmp     qword [r12 + rcx * 8], 0
-    je      .ue_cpu
-    lea     rbp, [cb_gp_ue]
-    mov     [rbp + r15 * 4], ecx
-    lea     rbp, [cb_gp_uoff]
-    mov     [rbp + r15 * 4], r14d
-    lea     rbp, [cb_gp_ucnt]
-    mov     [rbp + r15 * 4], eax
-    mov     ebp, r14d
-    or      ebp, 0x80000000
-    mov     [r9 + rcx * 4], ebp
-    add     r14d, eax
-    inc     r15d
-    jmp     .uen
-.ue_cpu:
     mov     [r9 + rcx * 4], edx
     mov     [rsi + r11 * 4], ecx
     mov     [rdi + r11 * 4], edx
@@ -993,15 +952,12 @@ cb_work:
     jb      .ue
     mov     [cb_nue], r11d
     mov     [cb_ncpu], edx
-    mov     [cb_gp_nue], r15d
-    mov     [cb_gp_ng], r14d
 %ifdef CBPROF
     add     [cb_prof + 32], r11
     inc     qword [cb_prof + 40]
 %endif
     lea     rsi, [cb_q]
     lea     rdi, [cb_qof]
-    lea     rbx, [cb_gp_tok]
     xor     ecx, ecx
 .fill:
     cmp     ecx, r10d
@@ -1010,66 +966,12 @@ cb_work:
     mov     edx, [r9 + rax * 4]
     inc     dword [r9 + rax * 4]
     mov     [rdi + rcx * 4], edx
-    test    edx, edx
-    js      .fill_gp
     mov     [rsi + rdx * 4], ecx
     inc     ecx
     jmp     .fill
-.fill_gp:
-    and     edx, 0x7fffffff
-    mov     eax, ecx
-    shr     eax, 3
-    mov     [rbx + rdx * 4], eax
-    inc     ecx
-    jmp     .fill
 .sort_bar:
-    lea     rdi, [cb_bar + 320]
+    lea     rdi, [cb_bar + 256]
     call    cb_sync
-    ; ---- phase 0.5: parallel gather cb_xq/cb_xd -> KA_PUBLIC ReBAR VRAM
-    mov     ebp, [cb_gp_ng]
-    test    ebp, ebp
-    jz      .p05_skip
-.p05:
-    mov     eax, 1
-    lock xadd [cb_next + 320], eax
-    cmp     eax, ebp
-    jae     .p05d
-    mov     edx, eax                        ; GPU pair g
-    lea     rcx, [cb_gp_tok]
-    mov     eax, [rcx + rdx * 4]            ; token t
-    mov     r11, rax
-    shl     r11, 11
-    lea     r12, [cb_xq]
-    add     r11, r12
-    mov     r12, rdx
-    shl     r12, 11
-    add     r12, [cb_gp_xq]
-    xor     ebx, ebx
-.gxq:
-    vmovdqa ymm0, [r11 + rbx]
-    vmovdqa ymm1, [r11 + rbx + 32]
-    vmovntdq [r12 + rbx], ymm0
-    vmovntdq [r12 + rbx + 32], ymm1
-    add     ebx, 64
-    cmp     ebx, 2048
-    jb      .gxq
-    shl     rax, 5
-    lea     r11, [cb_xd]
-    vmovdqa ymm0, [r11 + rax]
-    shl     rdx, 5
-    add     rdx, [cb_gp_xd]
-    vmovntdq [rdx], ymm0
-    jmp     .p05
-.p05d:
-    sfence
-    lea     rdi, [cb_bar + 384]
-    call    cb_sync
-    ; thread 0 launches GPU MoE asynchronously while threads 1..7 immediately start phase 1!
-    cmp     dword [rsp + 208], 0
-    jne     .p05_skip
-    vzeroupper
-    call    [cb_gp_launch_fn]
-.p05_skip:
 %ifdef CBPROF
     cmp     dword [rsp + 208], 0
     jne     .nopt
@@ -1462,17 +1364,7 @@ cb_work:
     mov     [cb_t], rcx
 .np2:
 %endif
-    ; ---- wait for GPU MoE (thread 0 joins, then all 8 threads merge in phase 4)
-    cmp     dword [rsp + 208], 0
-    jne     .gpj_bar
-    cmp     dword [cb_gp_ng], 0
-    je      .gpj_bar
-    vzeroupper
-    call    [cb_gp_join_fn]
-.gpj_bar:
-    lea     rdi, [cb_bar + 192]
-    call    cb_sync
-    ; ---- phase 4: out_t = sum_k wts * (CPU cb_Y or GPU cb_gp_y) -> pf_hy (single WC write!)
+    ; ---- phase 4: out_t = sum_k wts * cb_Y -> pf_hy (single WC write, 32-byte aligned)
 .p4:
     mov     eax, 1
     lock xadd [cb_next + 192], eax
@@ -1488,22 +1380,12 @@ cb_work:
     add     r8, rax
     lea     r9, [cb_w]
     add     r9, rax
-    ; resolve the 8 source pointers (CPU cb_Y or GPU cb_gp_y) once per token
     lea     r10, [cb_Y]
-    mov     r11, [cb_gp_y]
 %assign k 0
 %rep 8
     mov     eax, [r8 + 4 * k]
-    test    eax, eax
-    js      .gp_p4_%+k
     shl     rax, 13
     add     rax, r10
-    jmp     .st_p4_%+k
-.gp_p4_%+k:
-    and     eax, 0x7fffffff
-    shl     rax, 13
-    add     rax, r11
-.st_p4_%+k:
     mov     [rsp + 16 + 8 * k], rax
 %assign k k + 1
 %endrep
@@ -1513,9 +1395,8 @@ cb_work:
 %assign k 0
 %rep 8
     mov     rax, [rsp + 16 + 8 * k]
-    vmovntdqa ymm2, [rax + rcx]
     vbroadcastss ymm1, [r9 + 4 * k]
-    vfmadd231ps ymm0, ymm1, ymm2
+    vfmadd231ps ymm0, ymm1, [rax + rcx]
 %assign k k + 1
 %endrep
     vmovntps [rdi + rcx], ymm0
@@ -1537,7 +1418,7 @@ cb_work:
 .np3:
 %endif
     vzeroupper
-    add     rsp, 8440
+    add     rsp, 8456
     pop     r15
     pop     r14
     pop     r13

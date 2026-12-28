@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """gen_cpu_q8.py - write cpu_q8_kernels.inc: the int8 (Q8_K-style activation) row
-kernels of cm_batch (cpu_moe.asm), one variant per token count 1..4.
+kernels of cm_batch (cpu_moe.asm), variants for token counts 1..4 and 8.
 
-iq4_row{n}q(rsi = IQ4_XS row of 2048, r9 -> 4 int8 x pointers, then their 4 f32
+iq4_row{n}q(rsi = IQ4_XS row of 2048, r9 -> n int8 x pointers, then their n f32
   per-256 scale pointers) -> xmm0..xmm{n-1} = row . x_j
-q4k_row{n}q(rsi = Q4_K row of 512, r9 -> 4 int8 h pointers, their 4 f32 per-256
-  scale pointers, their 4 int16 per-32 sum pointers) -> xmm0.. = row . h_j
-Both keep rbx, rbp, r12..r15 and jump to cb_red4 (ymm6..9 -> xmm0..3).
+q4k_row{n}q(rsi = Q4_K row of 512, r9 -> n int8 h pointers, their n f32 per-256
+  scale pointers, their n int16 per-32 sum pointers) -> xmm0..xmm{n-1} = row . h_j
+Variants 1..4 keep rbx, rbp, r12..r15 and jump to cb_red4 (ymm6..9 -> xmm0..3).
+Variants 8 (iq4_row8q, q4k_row8q) keep rbx, rbp, r12..r15 and reduce into xmm0..7.
 """
 T = ["rdi", "rdx", "rcx", "rax"]
 D = ["r12", "r13", "r14", "r15"]
@@ -145,7 +146,7 @@ def iq4_8():
     # -> xmm0..xmm7 = row . x_j (for 8 tokens in ONE pass over weights!)
     a("iq4_row8q:")
     a("    push    rbx\n    push    rbp\n    push    r12\n    push    r13\n    push    r14\n    push    r15")
-    # frame = 448 bytes:
+    # frame = 400 bytes:
     #   +0..31:   8 scales (dwords)
     #   +32..159: acc_f[4..7] (4 x 32B)
     #   +160..287: acc_i[4..7] (4 x 32B)
