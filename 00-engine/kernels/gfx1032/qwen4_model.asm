@@ -5990,6 +5990,10 @@ pf_gemm:
     mov     r15, [pf_nb]
     sub     r15, r14
     mov     eax, 4
+    cmp     dword [rbx], PF_HCUP
+    jne     .g_cap
+    mov     eax, 8                          ; hcup_mt handles up to 8 tokens per launch
+.g_cap:
     cmp     r15, rax
     cmova   r15, rax                        ; tokens in this launch
     mov     eax, [rbx]
@@ -6071,6 +6075,8 @@ pf_gemm:
     mov     [rax + 44], r13d
     mov     [rax + 48], ebp
     mov     [rax + 52], r15d
+    add     r14, 8
+    jmp     .g
 .n:
     add     r14, 4
     jmp     .g
