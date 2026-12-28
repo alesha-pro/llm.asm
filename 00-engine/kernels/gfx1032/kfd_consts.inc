@@ -165,7 +165,7 @@
 %ifdef QWEN4
 %define KFD_RING_BYTES      0x40000         ; 4096 AQL packets (Q4TS doubles the 1.1K chain)
 %else
-%define KFD_RING_BYTES      0x10000         ; 1024 AQL packets (a decode step is ~260)
+%define KFD_RING_BYTES      0x40000         ; 4096 AQL packets (dense + GPU MoE overlap)
 %endif
 %define KFD_EOP_BYTES       0x1000
 %define KFD_VA_RESERVE      0x1000000000      ; 64 GiB shared CPU/GPU VA window

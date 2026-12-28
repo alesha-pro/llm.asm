@@ -310,6 +310,7 @@
 %define RSRC1_GFX10(vgprs)  (0xE0AC0000 | ((((vgprs) + 7) / 8) - 1))
 ; rsrc2: USER_SGPR_COUNT=2 (kernarg ptr in s[0:1]), TGID_X_EN (wg id x in s2)
 %define RSRC2_KARG_TGIDX    0x00000084
+%define RSRC2_KARG_TGIDXY   0x00000184
 
 %macro AMD_KD 6
 align 256
@@ -383,3 +384,11 @@ align 256
 %define VOP1_CVT_I32_F32         0x08
 %define VOP1_RNDNE_F32           0x23
 %define VOP2_MIN_F32             0x0f
+%macro V_VOP3P 7
+    dd (0x33 << 26) | ((%1) << 16) | ((%6) << 8) | (%2)
+    dd ((%7) << 27) | ((%5) << 18) | ((%4) << 9) | (%3)
+%endmacro
+%define VOP3P_DOT4_I32_I8        0x16
+%define VOP2_OR_B32              0x1c
+%define VOP3_MAX_F32             0x110
+%define VOP3_MIN_F32             0x10f

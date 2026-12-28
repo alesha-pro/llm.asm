@@ -893,7 +893,15 @@ kfd_enqueue:
     mov     word [rax + 8], 1
     mov     word [rax + 10], 0
     mov     [rax + 12], edx                 ; grid_size_x
+    mov     r11, r8
+    shr     r11, 32                         ; grid_size_y (0 -> 1D, >=2 -> 2D)
+    test    r11d, r11d
+    jnz     .gy2d
     mov     dword [rax + 16], 1
+    jmp     .gyd
+.gy2d:
+    mov     [rax + 16], r11d
+.gyd:
     mov     dword [rax + 20], 1
     mov     dword [rax + 24], 0             ; private_segment_size
     mov     [rax + 28], r8d                 ; group_segment_size
@@ -910,7 +918,7 @@ kfd_enqueue:
     test    r9d, KQ_SIGNAL
     jz      .nosig
     mov     rcx, [g_kfd + KFD_SIGNAL]
-    mov     qword [rcx + SIG_VALUE], 1
+    lock inc qword [rcx + SIG_VALUE]
 .nosig:
     mov     [rax + 56], rcx                 ; completion_signal (0 = none)
     mov     ecx, AQL_DISPATCH_HDR_AGENT | (1 << 16)
@@ -918,6 +926,10 @@ kfd_enqueue:
     jz      .hdr
     mov     ecx, AQL_DISPATCH_HDR | (1 << 16)
 .hdr:
+    test    r11d, r11d
+    jz      .hdr1d
+    add     ecx, (1 << 16)                  ; setup dims = 2 (2D dispatch)
+.hdr1d:
 %ifdef QWEN4
     test    r9d, KQ_NOBAR
     jz      .bar

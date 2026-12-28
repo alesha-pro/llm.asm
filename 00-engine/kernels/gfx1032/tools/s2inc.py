@@ -131,6 +131,13 @@ class Tr:
             r = (f"V_VOP3 {self.op('VOP3', mnem, (d0 >> 16) & 0x3FF)}, {d0 & 0xFF}, {src(s0)}, "
                  f"{src(s1)}, {src(s2)}, {(d0 >> 8) & 0xFF:#x}, {d1 >> 27:#x}")
             return r, None
+        if top6 == 0x33:                                    # VOP3P (e.g. v_dot4_i32_i8)
+            s0, s1, s2 = d1 & 0x1FF, (d1 >> 9) & 0x1FF, (d1 >> 18) & 0x1FF
+            if 255 in (s0, s1, s2):
+                sys.exit(f"s2inc: VOP3P literals not supported; use an SGPR: {mnem} {ops}")
+            r = (f"V_VOP3P {self.op('VOP3P', mnem, (d0 >> 16) & 0x7F)}, {d0 & 0xFF}, {src(s0)}, "
+                 f"{src(s1)}, {src(s2)}, {(d0 >> 8) & 0xFF:#x}, {d1 >> 27:#x}")
+            return r, None
         if top6 == 0x36:                                    # DS
             if (d0 >> 17) & 1:
                 sys.exit(f"s2inc: GDS not supported: {mnem}")
