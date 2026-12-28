@@ -196,6 +196,10 @@ rk_start:
 %include "gemv_iq4xs_q8_mt_kernel.inc"
 %include "gemv_q4k_512_q8_mt_kernel.inc"
 %include "q8k_512_quant_kernel.inc"
+%include "gemv_q8_dp4a_mt_kernel.inc"
+%include "gemv_q8_512_dp4a_mt_kernel.inc"
+%include "gemv_q5k_dp4a_mt_kernel.inc"
+%include "q8_32_quant_kernel.inc"
 %endif
 %include "q4ew_kernel.inc"
 %include "q4ew_mt_kernel.inc"
@@ -429,6 +433,8 @@ m_gp_hd:    resq 1                      ; KA_VRAM   f32[GP_MAX_PAIRS][2]
 m_gp_hbs:   resq 1                      ; KA_VRAM   f32[GP_MAX_PAIRS][16]
 m_gp_y:     resq 1                      ; KA_HOST   f32[GP_MAX_PAIRS][2048]
 pf_gp_tab:  resq 1                      ; L_TAB VA for active pf_gpu_moe_go
+m_pf_xq:    resq 1                      ; KA_VRAM   int8[PF_W][8192] (512 KiB)
+m_pf_xd:    resq 1                      ; KA_VRAM   f32[PF_W][512]   (128 KiB)
 %endif
 pf_sv:      resq 5                      ; decode m_slot, m_P, m_xfer, m_hx, m_hy
 pf_n:       resq 1
@@ -2940,6 +2946,20 @@ gpu_model_init:
     mov     ecx, -40
     js      .fail_ecx
     mov     [pf_hy], rax
+%ifndef GFX1100
+    mov     edi, PF_W * 8192
+    mov     esi, KA_VRAM
+    call    valloc
+    mov     ecx, -40
+    js      .fail_ecx
+    mov     [m_pf_xq], rax
+    mov     edi, PF_W * 2048
+    mov     esi, KA_VRAM
+    call    valloc
+    mov     ecx, -40
+    js      .fail_ecx
+    mov     [m_pf_xd], rax
+%endif
 
     ; ---- global weights
     mov     edi, -1
@@ -6496,7 +6516,8 @@ pf_emit:
     syscall
 
 ; pf_gemm(rdi = token 0's marker, rsi = token 1's marker): the marker's GEMV
-; (4 tokens per launch) or hcup (8 tokens per launch) for all [pf_nb] tokens;
+; (4 per launch on the f32-activation path, 8 per launch on the RDNA2 DP4A path)
+; or hcup (8 tokens per launch) for all [pf_nb] tokens;
 ; strides from the two tokens' pointers
 pf_gemm:
     push    rbx
@@ -6513,6 +6534,199 @@ pf_gemm:
     sub     r13, [rbx + 32]                 ; p1 stride
     mov     rbp, [rsi + 40]
     sub     rbp, [rbx + 40]                 ; p2 stride
+%ifndef GFX1100
+    ; Fast path (gfx1032 only): Q8_0 (K=512 or K>=1024) or Q5_K (K>=1024) -> q8_32_quant + NT=8 DP4A
+    mov     eax, [rbx]
+    cmp     eax, GGML_Q8_0
+    je      .dp4a_q8chk
+    cmp     eax, GGML_Q5_K
+    jne     .reg_init
+    test    dword [rbx + 8], 1023           ; Q5_K needs K % 1024 == 0
+    jnz     .reg_init
+    cmp     dword [rbx + 8], 1024
+    jb      .reg_init
+    jmp     .dp4a_chk
+.dp4a_q8chk:
+    cmp     dword [rbx + 8], 512
+    je      .dp4a_512chk
+    test    dword [rbx + 8], 1023
+    jnz     .reg_init
+    cmp     dword [rbx + 8], 1024
+    jb      .reg_init
+    jmp     .dp4a_chk
+.dp4a_512chk:
+    test    dword [rbx + 4], 31             ; K=512 HALFK needs N % 32 == 0
+    jnz     .reg_init
+.dp4a_chk:
+    test    dword [rbx + 4], 1              ; N % 2 == 0 (2 rows/wave)
+    jnz     .reg_init
+    cmp     dword [rbx + 8], 8192           ; K <= 8192
+    ja      .reg_init
+    call    pf_room
+    KD      rdi, q8_32_quant
+    mov     esi, [pf_nb]
+    shl     esi, 6                          ; pf_nb * 64 threads (WG=64, 512 floats/iter)
+    mov     edx, 64
+    xor     ecx, ecx
+    call    pk_add
+    mov     rcx, [rbx + 24]
+    mov     [rax + 0], rcx                  ; x (token 0)
+    mov     rcx, [m_pf_xq]
+    mov     [rax + 8], rcx                  ; xq
+    mov     rcx, [m_pf_xd]
+    mov     [rax + 16], rcx                 ; xd (interleaved d, bs)
+    mov     ecx, [rbx + 8]
+    mov     [rax + 24], ecx                 ; K
+    mov     [rax + 28], r12d                ; xstr
+    xor     r14d, r14d
+    cmp     dword [rbx], GGML_Q5_K
+    je      .q5d_g
+    cmp     dword [rbx + 8], 512
+    je      .q8d512_g
+.q8d_g:
+    cmp     r14, [pf_nb]
+    jae     .d
+    call    pf_room
+    mov     r15, [pf_nb]
+    sub     r15, r14
+    mov     eax, 8
+    cmp     r15, rax
+    cmova   r15, rax                        ; ntok (1..8)
+    KD      rdi, gemv_q8_dp4a_mt
+    mov     esi, [rbx + 4]
+    shl     esi, 4                          ; N * 16 threads (16 rows/WG of 256)
+    mov     edx, 256
+    xor     ecx, ecx
+    call    pk_add
+    mov     rcx, [rbx + 16]
+    mov     [rax + 0], rcx                  ; W0
+    mov     r9d, [rbx + 4]
+    mov     r8d, [rbx + 8]
+    imul    r9, r8                          ; N * K
+    add     rcx, r9
+    mov     [rax + 8], rcx                  ; W1
+    mov     rcx, r14
+    imul    rcx, r8                         ; r14 * K
+    add     rcx, [m_pf_xq]
+    mov     [rax + 16], rcx                 ; xq
+    mov     rcx, r14
+    imul    rcx, r8
+    shr     rcx, 2                          ; r14 * (K / 4)
+    add     rcx, [m_pf_xd]
+    mov     [rax + 24], rcx                 ; xd
+    mov     rcx, r13
+    imul    rcx, r14
+    add     rcx, [rbx + 32]
+    mov     [rax + 32], rcx                 ; y
+    mov     [rax + 40], r8d                 ; K
+    mov     [rax + 44], r15d                ; ntok
+    mov     [rax + 48], r13d                ; ystr
+    test    r14, r14
+    jz      .q8d_n
+    NOBAR
+.q8d_n:
+    add     r14, 8
+    jmp     .q8d_g
+.q8d512_g:
+    cmp     r14, [pf_nb]
+    jae     .d
+    call    pf_room
+    mov     r15, [pf_nb]
+    sub     r15, r14
+    mov     eax, 8
+    cmp     r15, rax
+    cmova   r15, rax
+    KD      rdi, gemv_q8_512_dp4a_mt
+    mov     esi, [rbx + 4]
+    shl     esi, 3                          ; N * 8 threads (32 rows/WG of 256)
+    mov     edx, 256
+    xor     ecx, ecx
+    call    pk_add
+    mov     rcx, [rbx + 16]
+    mov     [rax + 0], rcx                  ; W0
+    mov     r9d, [rbx + 4]
+    shl     r9, 9                           ; N * 512
+    add     rcx, r9
+    mov     [rax + 8], rcx                  ; W1
+    mov     rcx, r14
+    shl     rcx, 9                          ; r14 * 512
+    add     rcx, [m_pf_xq]
+    mov     [rax + 16], rcx                 ; xq
+    mov     rcx, r14
+    shl     rcx, 7                          ; r14 * 128
+    add     rcx, [m_pf_xd]
+    mov     [rax + 24], rcx                 ; xd
+    mov     rcx, r13
+    imul    rcx, r14
+    add     rcx, [rbx + 32]
+    mov     [rax + 32], rcx                 ; y
+    mov     dword [rax + 40], 512           ; K
+    mov     [rax + 44], r15d                ; ntok
+    mov     [rax + 48], r13d                ; ystr
+    test    r14, r14
+    jz      .q8d512_n
+    NOBAR
+.q8d512_n:
+    add     r14, 8
+    jmp     .q8d512_g
+.q5d_g:
+    cmp     r14, [pf_nb]
+    jae     .d
+    call    pf_room
+    mov     r15, [pf_nb]
+    sub     r15, r14
+    mov     eax, 8
+    cmp     r15, rax
+    cmova   r15, rax                        ; ntok (1..8)
+    KD      rdi, gemv_q5k_dp4a_mt
+    mov     esi, [rbx + 4]
+    shl     esi, 4                          ; N * 16 threads (16 rows/WG of 256)
+    mov     edx, 256
+    xor     ecx, ecx
+    call    pk_add
+    mov     rcx, [rbx + 16]
+    mov     [rax + 0], rcx                  ; W0 (Q)
+    mov     r9d, [rbx + 4]
+    mov     r8d, [rbx + 8]
+    imul    r9, r8                          ; N * K
+    mov     r10, r9
+    shr     r10, 1
+    add     rcx, r10
+    mov     [rax + 8], rcx                  ; W1 (QH)
+    mov     r10, r9
+    shr     r10, 3
+    add     rcx, r10
+    mov     [rax + 16], rcx                 ; W2 (S)
+    mov     r10, r9
+    shr     r10, 4
+    add     rcx, r10
+    mov     [rax + 24], rcx                 ; W3 (D)
+    mov     rcx, r14
+    imul    rcx, r8                         ; r14 * K
+    add     rcx, [m_pf_xq]
+    mov     [rax + 32], rcx                 ; xq
+    mov     rcx, r14
+    imul    rcx, r8
+    shr     rcx, 2                          ; r14 * (K / 4)
+    add     rcx, [m_pf_xd]
+    mov     [rax + 40], rcx                 ; xd (interleaved d, bs)
+    mov     rcx, r13
+    imul    rcx, r14
+    add     rcx, [rbx + 32]
+    mov     [rax + 48], rcx                 ; y
+    mov     ecx, r15d
+    shl     ecx, 16
+    or      ecx, r8d                        ; K | (ntok << 16)
+    mov     [rax + 56], ecx
+    mov     [rax + 60], r13d                ; ystr
+    test    r14, r14
+    jz      .q5d_n
+    NOBAR
+.q5d_n:
+    add     r14, 8
+    jmp     .q5d_g
+.reg_init:
+%endif
     xor     r14d, r14d                      ; first token of the launch
 .g:
     cmp     r14, [pf_nb]
