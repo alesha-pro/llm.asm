@@ -37,7 +37,7 @@ default rel
 %define GPU_HCTXSHARE       40
 %define GPU_HCH_COMP        48
 %define GPU_HOBJ_COMP       52
-%define GPU_TOKEN_COMP      64
+%define GPU_ALLOC_STEP      64
 %define GPU_MINOR           72
 %define GPU_DEV_INST        76
 %define GPU_ID              80
@@ -414,7 +414,7 @@ gpu_alloc:
     mov     rdx, rsp
     mov     ecx, NVMEMALLOC_SIZE
     mov     r8d, [rbx + GPU_HROOT]
-    mov     dword [rbx + GPU_TOKEN_COMP], 1
+    mov     dword [rbx + GPU_ALLOC_STEP], 1
     call    rm_alloc
     test    eax, eax
     jz      .fail
@@ -422,7 +422,7 @@ gpu_alloc:
 
     test    r13d, GPU_ALLOC_CPU
     jz      .uvm_map
-    mov     dword [rbx + GPU_TOKEN_COMP], 2
+    mov     dword [rbx + GPU_ALLOC_STEP], 2
     mov     edi, ebp
     mov     rsi, r12
     mov     rdx, r15
@@ -438,7 +438,7 @@ gpu_alloc:
     jne     .release_unmapped
 
 .uvm_map:
-    mov     dword [rbx + GPU_TOKEN_COMP], 3
+    mov     dword [rbx + GPU_ALLOC_STEP], 3
     lea     rdi, [rsp + 128]
     mov     rcx, UVM_EXTRANGE_SIZE
     call    zero_mem
@@ -455,7 +455,7 @@ gpu_alloc:
     test    eax, eax
     jnz     .fail
 
-    mov     dword [rbx + GPU_TOKEN_COMP], 5
+    mov     dword [rbx + GPU_ALLOC_STEP], 5
 
     lea     rdi, [rel g_uvm_mapext]
     mov     rcx, UVM_MAPEXT_SIZE

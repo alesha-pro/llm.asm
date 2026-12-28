@@ -94,7 +94,7 @@ _start:
     lea     rdi, [rel msg_rmstat]
     call    sys_write_str
     lea     rax, [rel g_gpu]
-    mov     edi, [rax + 64]             ; GPU_TOKEN_COMP (substep)
+    mov     edi, [rax + 64]             ; GPU_ALLOC_STEP (substep)
     call    sys_print_u64
     lea     rdi, [rel msg_nl]
     call    sys_write_str
