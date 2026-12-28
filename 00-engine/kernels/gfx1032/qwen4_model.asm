@@ -36,7 +36,7 @@ extern sample_temp
 extern cm_init, cm_check_isa, cm_layer, cm_batch, cm_prof, cb_prof, cb_nue, cb_ue, cb_ucnt, cm_run_parallel, kfd_csig, kfd_enqueue_barrier, kfd_now_ns, kfd_free_bo, kfd_last_handle
 
 global g_ctx, g_gmod, g_gpu, kv_fp16, pp_serial
-global gpu_model_init, gpu_forward, gpu_prefill_batch, gpu_dma_copy, gpu_reset_state, q4_index
+global gpu_model_init, gpu_forward, gpu_prefill_batch, gpu_dma_copy, gpu_reset_state, gpu_save_state, gpu_restore_state, q4_index
 global hc_pick, hc_learn, hc_repart, hc_slot, hc_exp, hc_score, hc_Cl, hc_Ntot, hc_qn, hc_q, m_expv, m_hx, m_lw
 
 %define GGML_Q5_K       13
@@ -432,6 +432,7 @@ m_npk_body: resq 1
 m_wbytes:   resq 1
 m_expv:     resq 1                      ; layers whose experts are in VRAM
 m_ple_ring: resq 1
+m_ckpt_buf: resq 1                      ; host GTT buffer (~64 MiB) for GDN/PLE/QSA state checkpoint
 m_base1:    resq 1                      ; main GGUF mapping
 m_base2:    resq 1                      ; PLE GGUF mapping
 m_nt1:      resq 1
@@ -5183,6 +5184,158 @@ gpu_reset_state:
     pop     qword [m_pk0]
     pop     r13
     pop     r12
+    pop     rbx
+    ret
+
+; pk_copy(rdi = src, rsi = dst, edx = n_dwords) (n_dwords must be multiple of 256)
+pk_copy:
+    push    rbx
+    push    r12
+    sub     rsp, 8
+    mov     rbx, rdi
+    mov     r12, rsi
+    mov     esi, edx
+    KD      rdi, copy
+    mov     edx, 256
+    xor     ecx, ecx
+    call    pk_add
+    mov     [rax + 0], rbx
+    mov     [rax + 8], r12
+    add     rsp, 8
+    pop     r12
+    pop     rbx
+    ret
+
+; gpu_copy_state(edi = dir): dir=0 save VRAM->host, dir=1 restore host->VRAM
+; Copies all GDN conv/recurrent states, QSA indexer key rings, and PLE ring.
+; Returns: 0 on success, -1 on pre-dispatch error (alloc fail / no buffer),
+;          -2 on post-dispatch GPU error/timeout (queue may still be in flight).
+gpu_save_state:
+    xor     edi, edi
+    jmp     gpu_copy_state
+gpu_restore_state:
+    mov     edi, 1
+gpu_copy_state:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    mov     ebx, edi                        ; ebx = dir (0=save, 1=restore)
+    mov     r14, [m_ckpt_buf]
+    test    r14, r14
+    jnz     .have_buf
+    test    ebx, ebx
+    jnz     .no_buf                         ; cannot restore before first save
+    ; Compute exact checkpoint size from loaded L_RECR flags (no fixed 30/10 assumption)
+    mov     rdi, 9 * Q_HCD * 4              ; PLE ring
+    xor     r12d, r12d
+.sz_lp:
+    cmp     r12d, Q_NL
+    jae     .sz_alloc
+    imul    r13, r12, L_SIZE
+    lea     rax, [m_lw]
+    cmp     qword [rax + r13 + L_RECR], 0
+    je      .sz_qsa
+    add     rdi, (3 * Q_HCD * 4) + (32 * 128 * 128 * 4)
+    jmp     .sz_next
+.sz_qsa:
+    add     rdi, 4 * 128 * 4
+.sz_next:
+    inc     r12d
+    jmp     .sz_lp
+.sz_alloc:
+    mov     esi, KA_HOST
+    call    kfd_alloc
+    test    rax, rax
+    js      .no_buf
+    mov     [m_ckpt_buf], rax
+    mov     r14, rax
+.have_buf:
+    push    qword [m_pk0]
+    push    qword [m_npk]
+    mov     qword [m_pk0], DEC_PKTS
+    mov     qword [m_npk], DEC_PKTS
+    mov     qword [m_service], 0
+    xor     r12d, r12d
+.cl:
+    cmp     r12d, Q_NL
+    jae     .cring
+    imul    r13, r12, L_SIZE
+    lea     rax, [m_lw]
+    add     r13, rax
+    cmp     qword [r13 + L_RECR], 0
+    je      .cqsa
+    ; GDN conv state: 3 * Q_HCD dwords (98304 bytes)
+    mov     rdi, [r13 + L_CST]
+    mov     rsi, r14
+    test    ebx, ebx
+    jz      .cst_go
+    xchg    rdi, rsi
+.cst_go:
+    mov     edx, 3 * Q_HCD
+    call    pk_copy
+    add     r14, 3 * Q_HCD * 4
+    ; GDN recurrent state: 32 * 128 * 128 dwords (2097152 bytes)
+    mov     rdi, [r13 + L_SST]
+    mov     rsi, r14
+    test    ebx, ebx
+    jz      .sst_go
+    xchg    rdi, rsi
+.sst_go:
+    mov     edx, 32 * 128 * 128
+    call    pk_copy
+    add     r14, 32 * 128 * 128 * 4
+    jmp     .cln
+.cqsa:
+    ; QSA indexer raw key ring: 4 * 128 dwords (2048 bytes)
+    mov     rdi, [r13 + L_IKR]
+    mov     rsi, r14
+    test    ebx, ebx
+    jz      .ikr_go
+    xchg    rdi, rsi
+.ikr_go:
+    mov     edx, 4 * 128
+    call    pk_copy
+    add     r14, 4 * 128 * 4
+.cln:
+    inc     r12d
+    jmp     .cl
+.cring:
+    ; PLE ring: 9 * Q_HCD dwords (294912 bytes)
+    mov     rdi, [m_ple_ring]
+    mov     rsi, r14
+    test    ebx, ebx
+    jz      .ple_go
+    xchg    rdi, rsi
+.ple_go:
+    mov     edx, 9 * Q_HCD
+    call    pk_copy
+    call    q4_run
+    test    rax, rax
+    js      .post_err
+    test    ebx, ebx
+    jz      .cdone
+    mov     qword [qsa_ilist_done], 0
+.cdone:
+    pop     qword [m_npk]
+    pop     qword [m_pk0]
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+.post_err:
+    mov     rax, -2
+    jmp     .cdone
+.no_buf:
+    mov     rax, -1
+.ret_err:
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
     pop     rbx
     ret
 

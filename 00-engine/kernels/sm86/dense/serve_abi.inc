@@ -8,7 +8,7 @@
 %include "engine_abi_io.inc"
 
 %ifdef QWEN4
-extern gpu_reset_state
+extern gpu_reset_state, gpu_save_state, gpu_restore_state
 %define ABI_CACHE_CAP   131072
 %define ABI_PROMPT_CAP  1048576
 %else
@@ -21,6 +21,11 @@ alignb 8
 abi_rx_buf:         resb 8 + ABI_PROMPT_CAP + 8
 abi_prev_ids:       resd ABI_CACHE_CAP
 abi_prev_len:       resq 1
+%ifdef QWEN4
+abi_ckpt_ids:       resd ABI_CACHE_CAP
+abi_ckpt_len:       resq 1
+abi_cached_rep:     resq 1
+%endif
 abi_kv_pos:         resq 1
 abi_remaining:      resq 1
 abi_req_id:         resq 1
@@ -32,6 +37,9 @@ abi_need_step:      resd 1
 section .text
 serve_abi_loop:
     mov     qword [rel abi_prev_len], 0
+%ifdef QWEN4
+    mov     qword [rel abi_ckpt_len], 0
+%endif
     mov     qword [rel abi_kv_pos], 0
     mov     dword [rel abi_active], 0
     mov     dword [rel abi_need_step], 0
@@ -152,25 +160,55 @@ serve_abi_loop:
 .pfx_done:
 %ifdef QWEN4
     ; Hybrid GDN recurrent layers cannot rewind mid-sequence:
-    ; reuse prefix only when the new prompt strictly extends abi_kv_pos.
-    ; Otherwise reset GDN/PLE state and run a clean prefill from pos 0.
+    ; 1. Reuse full prefix when new prompt strictly extends abi_kv_pos.
+    ; 2. Else if system-prompt checkpoint matches prompt[0..abi_ckpt_len-1],
+    ;    restore GDN/PLE/QSA state (~6 ms) and resume from abi_ckpt_len!
+    ; 3. Else invalidate checkpoint, reset GDN/PLE state, and prefill from pos 0.
     cmp     qword [rel abi_kv_pos], 0
-    je      .q4_pfx_zero
+    je      .q4_try_ckpt
     cmp     rcx, [rel abi_kv_pos]
-    jne     .q4_reset
+    jne     .q4_try_ckpt
     cmp     rcx, r14
     jb      .pfx_ok
+.q4_try_ckpt:
+    mov     rax, [rel abi_ckpt_len]
+    test    rax, rax
+    jz      .q4_reset
+    cmp     rax, r14
+    jae     .q4_reset                   ; need at least 1 uncached token after checkpoint
+    lea     rsi, [rel abi_ckpt_ids]
+    xor     ecx, ecx
+.ckpt_cmp:
+    cmp     rcx, rax
+    jae     .ckpt_hit
+    mov     edx, [rbp + rcx*4]
+    cmp     edx, [rsi + rcx*4]
+    jne     .q4_reset
+    inc     rcx
+    jmp     .ckpt_cmp
+.ckpt_hit:
+    push    rax
+    push    rbp
+    call    gpu_restore_state
+    pop     rbp
+    pop     rcx                         ; rcx = abi_ckpt_len
+    cmp     rax, -1
+    jl      .exit_err                   ; post-dispatch GPU timeout/fault: queue not quiescent
+    test    rax, rax
+    js      .q4_reset                   ; pre-dispatch error (-1): safe to reset
+    mov     [rel abi_kv_pos], rcx
+    jmp     .pfx_ok
 .q4_reset:
     mov     qword [rel abi_kv_pos], 0
     mov     qword [rel abi_prev_len], 0
-    push    rcx
+    mov     qword [rel abi_ckpt_len], 0
+    sub     rsp, 8
     push    rbp
     call    gpu_reset_state
     pop     rbp
-    pop     rcx
+    add     rsp, 8
     test    rax, rax
     js      .send_err
-.q4_pfx_zero:
     xor     ecx, ecx
     jmp     .pfx_ok
 %endif
@@ -210,6 +248,62 @@ serve_abi_loop:
     jmp     .rem_lp
 
 .do_prefill:
+%ifdef QWEN4
+    mov     [rel abi_cached_rep], r15
+    ; When starting a fresh prefill from pos 0 on a large prompt (>=256 tokens),
+    ; find the end of the first block (system + tools, ending at gg_im_end),
+    ; prefill up to that boundary, and save a GDN/PLE/QSA checkpoint in host RAM.
+    test    r15, r15
+    jnz     .q4_no_ckpt_save
+    cmp     qword [rel cfg_pp_serial], 0
+    jne     .q4_no_ckpt_save
+    cmp     r14, 256
+    jb      .q4_no_ckpt_save
+    mov     eax, [rel gg_im_end]
+    test    eax, eax
+    jz      .q4_no_ckpt_save
+    xor     ecx, ecx
+.find_sys:
+    lea     rdx, [rcx + 1]
+    cmp     rdx, r14
+    jae     .q4_no_ckpt_save
+    cmp     [rbp + rcx*4], eax
+    je      .found_sys
+    inc     rcx
+    jmp     .find_sys
+.found_sys:
+    inc     rcx                         ; S = index past first <|im_end|>
+    cmp     rcx, 128
+    jb      .q4_no_ckpt_save
+    cmp     rcx, ABI_CACHE_CAP
+    ja      .q4_no_ckpt_save
+    cmp     rcx, r14
+    jae     .q4_no_ckpt_save
+    ; Part 1: prefill prompt[0..S-1] without logits, then save state checkpoint
+    sub     rsp, 8
+    push    rcx
+    mov     rdi, rbp
+    mov     rsi, rcx
+    xor     edx, edx
+    xor     ecx, ecx                    ; compute_logits = 0
+    call    gpu_prefill_batch
+    call    gpu_save_state
+    pop     rcx
+    add     rsp, 8
+    cmp     rax, -1
+    jl      .exit_err                   ; post-dispatch GPU timeout/fault: do not reuse DEC_PKTS
+    test    rax, rax
+    js      .q4_ckpt_done               ; alloc failure (-1): nothing dispatched, part 1 is in KV/GDN
+    mov     [rel abi_ckpt_len], rcx
+    push    rcx
+    lea     rdi, [rel abi_ckpt_ids]
+    mov     rsi, rbp
+    rep     movsd
+    pop     rcx
+.q4_ckpt_done:
+    mov     r15, rcx                    ; Part 2 resumes from S
+.q4_no_ckpt_save:
+%endif
     mov     r12, r14
     sub     r12, r15                    ; r12 = delta_tokens >= 1
     cmp     qword [rel cfg_pp_serial], 0
@@ -256,7 +350,12 @@ serve_abi_loop:
 
     ; Send ABI_READY (prompt_tokens, cached_tokens)
     mov     [rel abi_ready_pay + 0], r14d
+%ifdef QWEN4
+    mov     eax, [rel abi_cached_rep]
+    mov     [rel abi_ready_pay + 4], eax
+%else
     mov     [rel abi_ready_pay + 4], r15d
+%endif
     mov     edi, ABI_READY
     lea     rsi, [rel abi_ready_pay]
     mov     edx, 8
