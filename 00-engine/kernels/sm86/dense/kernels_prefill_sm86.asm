@@ -3805,6 +3805,10 @@ k_causal_gqa_hmma_batch:
 %assign OUT_HALF 1
 %endrep
 
+%ifndef SASS_SM120
+%include "kernels_gqa_hmma_4w_sm86.inc"
+%endif
+
 
 ; ============================================================================
 ; PREFILL KERNEL 8: k_copy_last_x

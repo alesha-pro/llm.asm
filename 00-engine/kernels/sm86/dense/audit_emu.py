@@ -65,10 +65,10 @@ def gemm(k, wt, M, K, B, n_ctas, order, rng):
     return {"gemm": mem.read(Y, B * M * 4)}
 
 
-def chunk(k, B, start, order, rng):
+def chunk(k, B, start, order, rng, nh=4, nkv=2):
     """One layer's other prompt kernels on small shapes: -> {name: output bytes}"""
     mem = emu.Memory()
-    dim, nh, nkv, hd, ff, maxseq = 256, 4, 2, 128, 512, 1024
+    dim, hd, ff, maxseq = 256, 128, 512, 1024
     qkvd = (nh + 2 * nkv) * hd
     Bp = bpad(B)
     st = np.zeros(16, np.uint32)
@@ -97,16 +97,30 @@ def chunk(k, B, start, order, rng):
     k.launch("k_qk_norm_rope_kv_batch_f16", (nh + nkv, B, 1), 32, p.bytes(), mem, ctas=reverse(order, nh + nkv, B))
     out["qk_norm_rope_kv"] = mem.read(QKV, Bp * qkvd * 4) + mem.read(KC, nkv * maxseq * hd * 2) + \
         mem.read(VC, nkv * maxseq * hd * 2)
-    pair = 2
+    group = nh // nkv
+    pair = 2 if group % 2 == 0 else 1
+    quad = 4 if group % 4 == 0 else pair
+    recip = (65536 + group - 1) // group
     p = (emu.Params().q(0x160, Q8).q(0x168, SC).q(0x170, QKV).q(0x178, KC).q(0x180, VC).q(0x188, ST)
-         .d(0x190, qkvd).d(0x194, nh * hd).d(0x198, maxseq * hd * 2).d(0x19c, (65536 + 1) // 2)
-         .f(0x1a0, hd ** -0.5).d(0x1a4, pair))
+         .d(0x190, qkvd).d(0x194, nh * hd).d(0x198, maxseq * hd * 2).d(0x19c, recip)
+         .f(0x1a0, hd ** -0.5).d(0x1a4, pair).d(0x1a8, quad))
     if B > 32:
         name, grid, block = "k_causal_gqa_hmma_batch_f16", (nh // pair, (B + 15) // 16), 64
+        k.launch(name, grid, block, p.bytes(), mem, shmem=0x4000, ctas=reverse(order, *grid))
+        q8_2w = mem.read(Q8, B * nh * hd)
+        out[name[2:]] = q8_2w + mem.read(SC, B * nh * hd // 8)
+        br4 = 64 // quad
+        name4, grid4, block4 = "k_causal_gqa_hmma_4w_batch_f16", (nh // quad, (B + br4 - 1) // br4), 128
+        k.launch(name4, grid4, block4, p.bytes(), mem, shmem=0x4000, regs=168, ctas=reverse(order, *grid4))
+        q8_4w = mem.read(Q8, B * nh * hd)
+        out[name4[2:]] = q8_4w + mem.read(SC, B * nh * hd // 8)
+        max_diff = int(np.max(np.abs(np.frombuffer(q8_4w, np.int8).astype(np.int16)
+                                     - np.frombuffer(q8_2w, np.int8).astype(np.int16))))
+        assert max_diff <= 1, f"{name4} vs {name} (nh={nh} nkv={nkv} B={B}): max Q8 byte diff {max_diff} > 1" 
     else:
         name, grid, block = "k_causal_gqa_batch_f16", (nh // pair, (B + 3) // 4), 256
-    k.launch(name, grid, block, p.bytes(), mem, shmem=0x4000, ctas=reverse(order, *grid))
-    out[name[2:]] = mem.read(Q8, B * nh * hd) + mem.read(SC, B * nh * hd // 8)
+        k.launch(name, grid, block, p.bytes(), mem, shmem=0x4000, ctas=reverse(order, *grid))
+        out[name[2:]] = mem.read(Q8, B * nh * hd) + mem.read(SC, B * nh * hd // 8)
     GU = mem.put(rng.standard_normal((Bp, 2 * ff)).astype(np.float32))
     p = emu.Params().q(0x160, Q8).q(0x168, SC).q(0x170, GU).q(0x178, ST).d(0x180, ff)
     k.launch("k_swiglu_quant_q8_batch", (Bp, 1, 1), 256, p.bytes(), mem, ctas=reverse(order, Bp, 1))
@@ -116,6 +130,9 @@ def chunk(k, B, start, order, rng):
 
 CASES = [("chunk B=%d start=%d" % (B, s), lambda k, o, B=B, s=s: chunk(k, B, s, o, np.random.default_rng(9)))
          for B, s in [(19, 0), (48, 0), (40, 100)]]
+CASES += [("chunk B=%d start=%d nh=%d nkv=%d" % (B, s, nh, nkv),
+           lambda k, o, B=B, s=s, nh=nh, nkv=nkv: chunk(k, B, s, o, np.random.default_rng(9), nh=nh, nkv=nkv))
+          for B, s, nh, nkv in [(48, 0, 8, 2), (48, 0, 3, 1)]]
 CASES += [("%s M=%d K=%d B=%d stream-K CTAs=%d" % (wt, M, K, B, n),
            lambda k, o, wt=wt, M=M, K=K, B=B, n=n: gemm(k, wt, M, K, B, n, o, np.random.default_rng(5)))
           for wt in ("q4k", "q6k") for M, K, B, n in [(128, 512, 100, 0), (128, 512, 100, 3), (192, 768, 200, 5)]]

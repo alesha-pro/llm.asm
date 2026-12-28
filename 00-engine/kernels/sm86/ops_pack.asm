@@ -46,6 +46,7 @@ extern k_gemm_q4_k_hmma_64x128, k_gemm_q6_k_hmma_64x128
 extern k_qk_norm_rope_kv_batch_f16
 extern k_causal_gqa_batch_f16, k_causal_gqa_hmma_batch_f16
 extern k_causal_gqa_batch_f16_outf16, k_causal_gqa_hmma_batch_f16_outf16
+extern k_causal_gqa_hmma_4w_batch_f16, k_causal_gqa_hmma_4w_batch_f16_outf16
 extern k_gemm_kq4_imma_64x128, k_gemm_kq6_imma_64x128, k_q8_sums_batch
 extern k_swiglu_quant_q8_batch, pack_prefill_gemm_tab, pack_prefill_gemm_n
 extern k_swiglu_batch_outf16, k_copy_last_x
@@ -576,6 +577,14 @@ a_attn_b_common:
     mov [rdi+0x1a0],eax
     mov eax,[rdx+OC_GQA_PAIR]
     mov [rdi+0x1a4],eax
+    ; 4-warp HMMA FlashAttention shares a KV head across 4/2/1 Q-heads (Br=16/32/64)
+    mov eax,[rdx+OC_GQA_GROUP]
+    mov ecx,4
+    test eax,3
+    jz .quad
+    mov ecx,[rdx+OC_GQA_PAIR]
+.quad:
+    mov [rdi+0x1a8],ecx
     ret
 a_attn_b_f16p:
     mov rax,[rdx+OC_F16P]
@@ -740,14 +749,16 @@ s_gemm_hmma:
 ; batched attention: the FP32 kernel up to 32 tokens, the HMMA one above
 s_attn_f16p:
     lea rax,[rel k_causal_gqa_batch_f16_outf16]
-    lea r11,[rel k_causal_gqa_hmma_batch_f16_outf16]
+    lea r11,[rel k_causal_gqa_hmma_4w_batch_f16_outf16]
     jmp s_attn
 s_attn_q8:
     lea rax,[rel k_causal_gqa_batch_f16]
-    lea r11,[rel k_causal_gqa_hmma_batch_f16]
+    lea r11,[rel k_causal_gqa_hmma_4w_batch_f16]
 s_attn:
     push rbx
     mov ebx,[rsi+ATA_NH]
+    cmp edx,32
+    ja .hmma
     push rax
     push rdx
     mov eax,ebx
@@ -756,8 +767,6 @@ s_attn:
     mov ebx,eax                         ; gx = heads / pair
     pop rdx
     pop rax
-    cmp edx,32
-    ja .hmma
     mov rsi,rax
     lea ecx,[rdx+3]
     shr ecx,2
@@ -769,13 +778,38 @@ s_attn:
     pop rbx
     ret
 .hmma:
-    mov rsi,r11
+    mov eax,[rcx+OC_GQA_GROUP]
+    mov r8d,4
+    test eax,3
+    jz .hmma_q
+    mov r8d,[rcx+OC_GQA_PAIR]
+.hmma_q:
+    push rdx                            ; save B
+    mov eax,ebx
+    xor edx,edx
+    div r8d
+    mov ebx,eax                         ; gx = heads / gqa_quad
+    pop rdx                             ; restore B
+    cmp r8d,4
+    jne .hmma_q2
     lea ecx,[rdx+15]
-    shr ecx,4
+    shr ecx,4                           ; gy = ceil(B / 16)
+    jmp .hmma_go
+.hmma_q2:
+    cmp r8d,2
+    jne .hmma_q1
+    lea ecx,[rdx+31]
+    shr ecx,5                           ; gy = ceil(B / 32)
+    jmp .hmma_go
+.hmma_q1:
+    lea ecx,[rdx+63]
+    shr ecx,6                           ; gy = ceil(B / 64)
+.hmma_go:
+    mov rsi,r11
     mov edx,ebx
     mov r8d,0x34444000
-    mov r9d,0x00400030
-    mov r10d,0x00228001
+    mov r9d,0x00800030                  ; block_x = 128 (4 warps)
+    mov r10d,0x0022a801                 ; regs = 168 (3 CTAs/SM = 12 warps/SM)
     call patch_kernel
     pop rbx
     ret
