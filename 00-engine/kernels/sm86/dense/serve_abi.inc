@@ -15,6 +15,10 @@ extern gpu_reset_state, gpu_save_state, gpu_restore_state
 %define ABI_CACHE_CAP   32768
 %define ABI_PROMPT_CAP  ABI_MAX_PROMPT
 %endif
+%ifndef NO_EMBED
+%define ABI_EMBED_MAX_BATCH   256
+%define ABI_EMBED_MAX_PAYLOAD (4 * 1024 * 1024)
+%endif
 
 section .bss
 alignb 8
@@ -33,6 +37,26 @@ abi_pending_tok:    resd 1
 abi_prev_tok:       resd 1
 abi_active:         resd 1
 abi_need_step:      resd 1
+%ifndef NO_EMBED
+alignb 8
+abi_embed_ok_hdr:   resd 4
+abi_embed_in_ptr:   resq 1
+abi_embed_in_len:   resq 1
+abi_embed_out_ptr:  resq 1
+abi_embed_out_len:  resq 1
+abi_embed_str_ptr:  resq 1
+abi_embed_str_len:  resq 1
+abi_embed_tok_ptr:  resq 1
+abi_embed_tok_len:  resq 1
+abi_embed_tok_cap:  resq 1
+abi_embed_cur:      resq 1
+abi_embed_total:    resq 1
+abi_embed_limit:    resq 1
+abi_embed_flags:    resd 1
+abi_embed_count:    resd 1
+abi_embed_idx:      resd 1
+abi_embed_want_eos: resd 1
+%endif
 
 section .text
 serve_abi_loop:
@@ -62,6 +86,10 @@ serve_abi_loop:
     je      .do_next
     cmp     eax, ABI_CANCEL
     je      .do_cancel
+%ifndef NO_EMBED
+    cmp     eax, ABI_EMBED
+    je      .do_embed
+%endif
 
     ; Unknown command: drain payload if small, then send ERROR
     cmp     r12d, 8 + ABI_PROMPT_CAP
@@ -101,6 +129,8 @@ serve_abi_loop:
     call    abi_read_exact
     cmp     rax, 1
     jne     .exit_err
+    cmp     dword [rel cfg_embed], 0
+    jne     .send_err
 
     ; NUL-terminate prompt bytes and scrub embedded NULs to spaces for C-string tokenizer
     lea     rdi, [rel abi_rx_buf + 8]
@@ -480,3 +510,359 @@ serve_abi_loop:
 .exit_err:
     mov     edi, 1
     call    sys_exit_group
+
+%ifndef NO_EMBED
+.do_embed:
+    mov     dword [rel abi_active], 0
+    mov     dword [rel abi_need_step], 0
+    mov     qword [rel abi_prev_len], 0
+    mov     qword [rel abi_kv_pos], 0
+    mov     qword [rel abi_embed_in_ptr], 0
+    mov     qword [rel abi_embed_out_ptr], 0
+    mov     qword [rel abi_embed_str_ptr], 0
+    mov     qword [rel abi_embed_tok_ptr], 0
+
+    ; Reject if embed mode disabled, payload too short (<8), or too large (>4 MiB)
+    cmp     dword [rel cfg_embed], 0
+    je      .embed_drain_err
+    cmp     r12d, 8
+    jb      .embed_drain_err
+    cmp     r12d, ABI_EMBED_MAX_PAYLOAD
+    ja      .embed_drain_err
+
+    ; Allocate input buffer and read full payload
+    mov     edi, r12d
+    mov     [rel abi_embed_in_len], rdi
+    call    sys_mmap_anon
+    test    rax, rax
+    js      .embed_drain_err
+    mov     [rel abi_embed_in_ptr], rax
+
+    mov     rdi, rax
+    mov     esi, r12d
+    call    abi_read_exact
+    cmp     rax, 1
+    jne     .embed_fatal_cleanup
+
+    ; Validate header: <II (flags, count) + count * (<I slen + bytes) with no trailing bytes
+    mov     rsi, [rel abi_embed_in_ptr]
+    mov     eax, [rsi + 0]              ; flags
+    test    eax, ~7                     ; bits 3..31 reserved
+    jnz     .embed_err_cleanup
+    mov     [rel abi_embed_flags], eax
+    mov     ecx, [rsi + 4]              ; count
+    cmp     ecx, ABI_EMBED_MAX_BATCH
+    ja      .embed_err_cleanup
+    mov     [rel abi_embed_count], ecx
+
+    mov     r8d, r12d                   ; r8 = total payload_len (64-bit zero-ext)
+    mov     r9, 8                       ; r9 = offset
+    xor     r14, r14                    ; r14 = max_slen (callee-saved across mmaps)
+    xor     edx, edx                    ; edx = i
+.embed_val_lp:
+    cmp     edx, ecx
+    jae     .embed_val_done
+    lea     rax, [r9 + 4]
+    cmp     rax, r8
+    ja      .embed_err_cleanup
+    mov     r11d, [rsi + r9]            ; slen (64-bit zero-ext)
+    mov     r9, rax
+    mov     rax, r8
+    sub     rax, r9                     ; remaining bytes
+    cmp     r11, rax
+    ja      .embed_err_cleanup
+    add     r9, r11
+    cmp     r11, r14
+    cmova   r14, r11                    ; max_slen = max(max_slen, slen)
+    inc     edx
+    jmp     .embed_val_lp
+.embed_val_done:
+    cmp     r9, r8
+    jne     .embed_err_cleanup          ; reject leftover trailing bytes
+
+    ; Handle count == 0 cleanly
+    test    ecx, ecx
+    jnz     .embed_nonempty
+    lea     rbx, [rel g_ctx]
+    mov     dword [rel abi_embed_ok_hdr + 0], 0
+    mov     eax, [rbx + CTX_DIM]
+    mov     [rel abi_embed_ok_hdr + 4], eax
+    mov     dword [rel abi_embed_ok_hdr + 8], 0
+    mov     dword [rel abi_embed_ok_hdr + 12], 0
+    call    .embed_cleanup
+    mov     edi, ABI_EMBED_OK
+    lea     rsi, [rel abi_embed_ok_hdr]
+    mov     edx, 16
+    mov     rcx, [rel abi_req_id]
+    call    abi_send_frame
+    test    rax, rax
+    js      .exit_err
+    jmp     .cmd_lp
+
+.embed_nonempty:
+    lea     rbx, [rel g_ctx]
+    ; Allocate output buffer: 16 + count * dim * 4
+    mov     eax, [rel abi_embed_count]
+    imul    rax, [rbx + CTX_DIM]
+    shl     rax, 2
+    add     rax, 16
+    mov     [rel abi_embed_out_len], rax
+    mov     rdi, rax
+    call    sys_mmap_anon
+    test    rax, rax
+    js      .embed_err_cleanup
+    mov     [rel abi_embed_out_ptr], rax
+
+    ; Allocate NUL-terminated string scratch: max_slen + 16
+    lea     rdi, [r14 + 16]
+    mov     [rel abi_embed_str_len], rdi
+    call    sys_mmap_anon
+    test    rax, rax
+    js      .embed_err_cleanup
+    mov     [rel abi_embed_str_ptr], rax
+
+    ; Allocate token scratch: cap = max(CTX_MAX_SEQ + 16, max_slen + 16)
+    mov     rax, [rbx + CTX_MAX_SEQ]
+    add     rax, 16
+    lea     rcx, [r14 + 16]
+    cmp     rcx, rax
+    cmova   rax, rcx
+    mov     [rel abi_embed_tok_cap], rax
+    shl     rax, 2
+    mov     [rel abi_embed_tok_len], rax
+    mov     rdi, rax
+    call    sys_mmap_anon
+    test    rax, rax
+    js      .embed_err_cleanup
+    mov     [rel abi_embed_tok_ptr], rax
+
+    ; Determine want_eos = ((flags & 4) != 0) && (gg_add_eos != 0 || gg_pooling_type == 3)
+    xor     eax, eax
+    test    dword [rel abi_embed_flags], 4
+    jz      .embed_eos_set
+    cmp     dword [rel gg_add_eos], 0
+    jne     .embed_eos_yes
+    cmp     dword [rel gg_pooling_type], 3
+    jne     .embed_eos_set
+.embed_eos_yes:
+    mov     eax, 1
+.embed_eos_set:
+    mov     [rel abi_embed_want_eos], eax
+    mov     rdx, [rbx + CTX_MAX_SEQ]
+    sub     rdx, rax                    ; limit = CTX_MAX_SEQ - want_eos
+    mov     [rel abi_embed_limit], rdx
+
+    mov     rax, [rel abi_embed_in_ptr]
+    add     rax, 8
+    mov     [rel abi_embed_cur], rax
+    mov     qword [rel abi_embed_total], 0
+    mov     dword [rel abi_embed_idx], 0
+
+.embed_item_lp:
+    mov     eax, [rel abi_embed_idx]
+    cmp     eax, [rel abi_embed_count]
+    jae     .embed_send_ok
+
+    mov     rsi, [rel abi_embed_cur]
+    mov     ecx, [rsi]                  ; slen (64-bit zero-ext)
+    add     rsi, 4                      ; src bytes
+    lea     rax, [rsi + rcx]
+    mov     [rel abi_embed_cur], rax
+
+    ; If byte_len == 0: n = 0; else copy, scrub embedded NULs, and tokenize
+    xor     r14, r14                    ; r14 = n_tokens
+    test    rcx, rcx
+    jz      .embed_tok_done
+
+    mov     rdi, [rel abi_embed_str_ptr]
+    xor     edx, edx
+.embed_copy_lp:
+    cmp     rdx, rcx
+    jae     .embed_copy_done
+    mov     al, [rsi + rdx]
+    test    al, al
+    jnz     .embed_copy_ok
+    mov     al, ' '
+.embed_copy_ok:
+    mov     [rdi + rdx], al
+    inc     rdx
+    jmp     .embed_copy_lp
+.embed_copy_done:
+    mov     byte [rdi + rcx], 0
+
+    mov     rsi, [rel abi_embed_tok_ptr]
+    mov     rdx, [rel abi_embed_tok_cap]
+    mov     ecx, 1                      ; raw = 1
+    xor     r8d, r8d                    ; think = 0
+    cmp     qword [rel gg_arch], 0
+    jne     .embed_enc_gguf
+    call    tok_build_chat_prompt
+    jmp     .embed_enc_chk
+.embed_enc_gguf:
+    mov     r9d, 1                      ; add_bos = 1 (gg_encode_prompt checks gg_add_bos)
+    call    gg_encode_prompt
+.embed_enc_chk:
+    test    rax, rax
+    js      .embed_err_cleanup
+    mov     r14, rax
+
+.embed_tok_done:
+    ; Enforce limit: if n > limit -> clamp if truncate (flags & 2), else ABI_ERROR
+    mov     rax, [rel abi_embed_limit]
+    cmp     r14, rax
+    jbe     .embed_len_ok
+    test    dword [rel abi_embed_flags], 2
+    jz      .embed_err_cleanup
+    mov     r14, rax
+.embed_len_ok:
+    lea     rbx, [rel g_ctx]
+    mov     rbp, [rel abi_embed_tok_ptr]
+    cmp     dword [rel abi_embed_want_eos], 0
+    je      .embed_no_append_eos
+    mov     eax, [rbx + CTX_EOS_1]
+    mov     [rbp + r14*4], eax
+    inc     r14
+.embed_no_append_eos:
+    test    r14, r14
+    jnz     .embed_run_gpu
+    mov     eax, [rbx + CTX_EOS_1]
+    mov     [rbp], eax
+    mov     r14d, 1
+
+.embed_run_gpu:
+    cmp     r14, 1
+    je      .embed_single
+    cmp     qword [rel cfg_pp_serial], 0
+    jne     .embed_serial
+    mov     rdi, rbp                    ; prompt_ids
+    mov     rsi, r14                    ; n_tokens
+    xor     edx, edx                    ; start_pos = 0 (zero prefix reuse)
+    mov     ecx, 1                      ; compute_logits = 1 (k_copy_last_x + final RMSNorm)
+    call    gpu_prefill_batch
+    cmp     eax, -1
+    je      .embed_err_cleanup
+    jmp     .embed_read
+
+.embed_single:
+    mov     edi, [rbp]                  ; token_id
+    xor     esi, esi                    ; pos = 0
+    mov     edx, 1                      ; compute_logits = 1 (final RMSNorm)
+    call    gpu_forward
+    cmp     eax, -1
+    je      .embed_err_cleanup
+    jmp     .embed_read
+
+.embed_serial:
+    xor     r15d, r15d                  ; pos = 0
+.embed_ser_lp:
+    cmp     r15, r14
+    jae     .embed_read
+    mov     edi, [rbp + r15*4]
+    mov     rsi, r15
+    xor     edx, edx
+    lea     rax, [r15 + 1]
+    cmp     rax, r14
+    jne     .embed_ser_go
+    mov     edx, 1
+.embed_ser_go:
+    call    gpu_forward
+    cmp     eax, -1
+    je      .embed_err_cleanup
+    inc     r15
+    jmp     .embed_ser_lp
+
+.embed_read:
+    ; dst = out_ptr + 16 + idx * dim * 4
+    mov     eax, [rel abi_embed_idx]
+    imul    rax, [rbx + CTX_DIM]
+    shl     rax, 2
+    add     rax, [rel abi_embed_out_ptr]
+    lea     rdi, [rax + 16]
+    mov     esi, [rel abi_embed_flags]
+    and     esi, 1                      ; bit 0 = l2_normalize
+    call    gpu_read_embedding
+
+    add     [rel abi_embed_total], r14
+    inc     dword [rel abi_embed_idx]
+    jmp     .embed_item_lp
+
+.embed_send_ok:
+    lea     rbx, [rel g_ctx]
+    mov     rsi, [rel abi_embed_out_ptr]
+    mov     eax, [rel abi_embed_count]
+    mov     [rsi + 0], eax
+    mov     eax, [rbx + CTX_DIM]
+    mov     [rsi + 4], eax
+    mov     rax, [rel abi_embed_total]
+    mov     [rsi + 8], eax
+    mov     dword [rsi + 12], 0
+
+    mov     edi, ABI_EMBED_OK
+    mov     edx, [rel abi_embed_out_len]
+    mov     rcx, [rel abi_req_id]
+    call    abi_send_frame
+    mov     r15, rax                    ; preserve send status
+    call    .embed_cleanup
+    test    r15, r15
+    js      .exit_err
+    jmp     .cmd_lp
+
+.embed_drain_err:
+    ; Drain r12d bytes from stdin in chunks so framing stays synchronized, then send ABI_ERROR
+    mov     r15d, r12d
+    cmp     r15, 64 * 1024 * 1024
+    ja      .exit_err
+.embed_drain_lp:
+    test    r15, r15
+    jz      .send_err
+    mov     r14, r15
+    mov     rax, ABI_PROMPT_CAP
+    cmp     r14, rax
+    cmova   r14, rax
+    lea     rdi, [rel abi_rx_buf]
+    mov     rsi, r14
+    call    abi_read_exact
+    cmp     rax, 1
+    jne     .exit_err
+    sub     r15, r14
+    jmp     .embed_drain_lp
+
+.embed_err_cleanup:
+    call    .embed_cleanup
+    jmp     .send_err
+
+.embed_fatal_cleanup:
+    call    .embed_cleanup
+    jmp     .exit_err
+
+.embed_cleanup:
+    mov     rdi, [rel abi_embed_tok_ptr]
+    test    rdi, rdi
+    jz      .ec_str
+    mov     rsi, [rel abi_embed_tok_len]
+    call    sys_munmap
+    mov     qword [rel abi_embed_tok_ptr], 0
+.ec_str:
+    mov     rdi, [rel abi_embed_str_ptr]
+    test    rdi, rdi
+    jz      .ec_out
+    mov     rsi, [rel abi_embed_str_len]
+    call    sys_munmap
+    mov     qword [rel abi_embed_str_ptr], 0
+.ec_out:
+    mov     rdi, [rel abi_embed_out_ptr]
+    test    rdi, rdi
+    jz      .ec_in
+    mov     rsi, [rel abi_embed_out_len]
+    call    sys_munmap
+    mov     qword [rel abi_embed_out_ptr], 0
+.ec_in:
+    mov     rdi, [rel abi_embed_in_ptr]
+    test    rdi, rdi
+    jz      .ec_ret
+    mov     rsi, [rel abi_embed_in_len]
+    call    sys_munmap
+    mov     qword [rel abi_embed_in_ptr], 0
+.ec_ret:
+    ret
+%endif

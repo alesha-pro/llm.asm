@@ -9,10 +9,12 @@
 %define ABI_BEGIN  0x1001       ; u32 max_tokens, f32 temperature, rendered UTF-8
 %define ABI_NEXT   0x1002       ; empty
 %define ABI_CANCEL 0x1003       ; empty
+%define ABI_EMBED  0x1006       ; u32 flags, u32 count, count * (u32 len, utf8 bytes)
 %define ABI_READY  0x1101       ; u32 prompt_tokens, u32 cached_tokens
 %define ABI_TOKEN  0x1102       ; raw bytes of exactly one token (can split UTF-8)
 %define ABI_END    0x1103       ; empty (model EOS)
 %define ABI_ACK    0x1104       ; empty
 %define ABI_ERROR  0x1105       ; empty (recoverable request error, context closed)
+%define ABI_EMBED_OK 0x1107     ; u32 count, u32 dim, u32 total_prompt_tokens, u32 reserved, count*dim f32
 %define ABI_MAX_PROMPT 131072
 %define ABI_MAX_PIECE 4096

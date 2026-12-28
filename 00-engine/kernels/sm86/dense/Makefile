@@ -75,7 +75,7 @@ $(BUILD)/tokenizer_gguf.o: tokenizer_gguf.asm pretokenizer.inc unicode_categorie
 $(BUILD)/gpu_model.o: gpu_model.asm $(BUILD)/sass.flags $(BUILD)/isa.flags $(BUILD)/q4k.flags gguf_consts.inc nvrm_consts.inc $(SHARED)/constants.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
-$(BUILD)/main.o: main.asm $(BUILD)/sass.flags $(BUILD)/isa.flags prompt_file.inc chat_io.inc $(SHARED)/constants.inc | $(BUILD)
+$(BUILD)/main.o: main.asm $(BUILD)/sass.flags $(BUILD)/isa.flags prompt_file.inc chat_io.inc serve_abi.inc ../../../runtime/http-server/engine_abi.inc ../../../runtime/http-server/engine_abi_io.inc $(SHARED)/constants.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
 $(BUILD)/syscalls.o: $(SHARED)/syscalls.asm $(SHARED)/constants.inc $(BUILD)/isa.flags | $(BUILD)
@@ -101,7 +101,7 @@ $(BUILD)/test_gguf_loader: $(BUILD)/test_gguf_loader.o $(BUILD)/math.o $(BUILD)/
 	$(LD) $(LDFLAGS) -o $@ $^
 
 test-gguf-cpu: $(BUILD)/test_gguf_loader
-	python3 test_gguf_loader.py $< $(Q4K_TEST_FLAGS)
+	python3 test_gguf_loader.py $< $(Q4K_TEST_FLAGS) --check-embed
 
 test-sampling: $(BUILD)/sampling.o $(BUILD)/math.o $(BUILD)/syscalls.o
 	$(LD) -shared -Bsymbolic -z noexecstack -o $(BUILD)/test-sampling.so $^
@@ -158,7 +158,7 @@ test-sse2-westmere:
 	$(MAKE) BUILD=$(WESTMERE_BUILD) SSE2=1 test-gguf-cpu test-sampling test-f16-sse2
 	printf '#!/bin/sh\nexec $(QEMU) %s "$$@"\n' "$(abspath $(WESTMERE_BUILD))/test_gguf_loader" > $(WESTMERE_BUILD)/test_gguf_loader.westmere
 	chmod +x $(WESTMERE_BUILD)/test_gguf_loader.westmere
-	python3 test_gguf_loader.py $(WESTMERE_BUILD)/test_gguf_loader.westmere $(Q4K_TEST_FLAGS)
+	python3 test_gguf_loader.py $(WESTMERE_BUILD)/test_gguf_loader.westmere $(Q4K_TEST_FLAGS) --check-embed
 	$(QEMU) $$(command -v python3) test_sampling.py $(WESTMERE_BUILD)/test-sampling.so
 	$(QEMU) $$(command -v python3) test_f16_sse2.py $(WESTMERE_BUILD)/test-f16-sse2.so
 

@@ -15,7 +15,7 @@ default rel
 %include "gguf_consts.inc"
 extern gg_parse, gg_upload, gg_layer_tensors, gg_has_norm, gg_has_bias, gg_arch
 extern gg_weights_size, gg_layers_offset, gg_norm_offset, gg_output_offset
-extern gg_emb, gg_out, gg_tied_embeddings
+extern gg_emb, gg_out, gg_tied_embeddings, cfg_embed
 extern k_matvec_128, k_swiglu_128
 extern k_matvec_swiglu_q8_0
 extern k_swiglu_vec
@@ -373,6 +373,9 @@ global g_gmod
 g_gmod:         resb GMOD_SIZE
 
 section .rodata
+align 8
+d_one_const:    dq 1.0
+d_eps_const:    dq 1.0e-12
 align 4
 f_one_const:    dd 0x3f800000           ; 1.0f
 
@@ -381,6 +384,7 @@ global gpu_model_init
 global gpu_forward
 global gpu_prefill_batch
 global gpu_read_logits
+global gpu_read_embedding
 
 ; ----------------------------------------------------------------------------
 ; Internal helper: dma_upload_cpu_to_vram(rdi = dst_vram_va, rsi = src_cpu_ptr, rdx = bytes)
@@ -2104,7 +2108,10 @@ gpu_model_init:
     add     rdi,[rbx+CTX_KV_DIM]
     add     rdi,[rbx+CTX_HIDDEN_DIM]
     shl     rdi,1
+    cmp     dword [rel cfg_embed], 0
+    jne     .acts_no_logits
     add     rdi,[rbx+CTX_VOCAB_SIZE]
+.acts_no_logits:
     lea     rdi,[rdi*4+4096]
     xor     esi, esi
     call    gpu_alloc
@@ -2151,12 +2158,21 @@ gpu_model_init:
     add     r12, rax
     ALIGN256 r12
 
+    cmp     dword [rel cfg_embed], 0
+    jne     .skip_logits_va
     mov     [rbp + GMOD_VA_LOGITS], r12
     mov     rax,[rbx+CTX_VOCAB_SIZE]
     lea     rax,[r12+rax*4+255]
     and     rax,-256
     mov     [argmax_scratch],rax
+    jmp     .logits_va_done
+.skip_logits_va:
+    mov     qword [rbp + GMOD_VA_LOGITS], 0
+    mov     qword [argmax_scratch], 0
+.logits_va_done:
 
+    cmp     dword [rel cfg_embed], 0
+    jne     .sample_buffer_ready
     cmp     dword [sample_temp], 0
     je      .sample_buffer_ready
     mov     rcx, [rbx + CTX_VOCAB_SIZE]
@@ -3249,10 +3265,15 @@ gpu_model_init:
     mov     eax, [rsp + 168]
     mov     [rbp + GMOD_NUM_QMDS_PREF], eax
 
-    ; --- Final RMSNorm (fused Q8_1 when LM head is Q4_K / Q6_K) ---
+    ; --- Final RMSNorm (ALWAYS FP32 in embed mode; fused Q8_1 when LM head is Q4_K / Q6_K) ---
+    cmp     dword [rel cfg_embed], 0
+    jne     .dec_fnorm_f32
     cmp     dword [rel out_qc], 0
     jne     .dec_fnorm_q8_1
+.dec_fnorm_f32:
     BAKE_LAYER_NORM [rbp + GMOD_VRAM_FNORM]
+    cmp     dword [rel cfg_embed], 0
+    jne     .dec_tail_done
     jmp     .dec_lm_head
 .dec_fnorm_q8_1:
     BAKE_LAYER_NORM_Q8_1 [rbp + GMOD_VRAM_FNORM]
@@ -3294,6 +3315,7 @@ gpu_model_init:
     call    bake_selection_tail
     inc     qword [rsp + 168]
 
+.dec_tail_done:
     mov     eax, [rsp + 168]
     mov     [rbp + GMOD_NUM_QMDS_DEC], eax
     ; The decode graphs must end at the batched slots (which the bake below
@@ -3932,9 +3954,14 @@ gpu_model_init:
     mov     [rdx + 0x178], eax
     inc     qword [rsp + 168]
 
+    cmp     dword [rel cfg_embed], 0
+    jne     .bp_fnorm_f32
     cmp     dword [rel out_qc], 0
     jne     .bp_fnorm_q8_1
+.bp_fnorm_f32:
     BAKE_LAYER_NORM [rbp + GMOD_VRAM_FNORM]
+    cmp     dword [rel cfg_embed], 0
+    jne     .bp_tail_done
     jmp     .bp_lm_head
 .bp_fnorm_q8_1:
     BAKE_LAYER_NORM_Q8_1 [rbp + GMOD_VRAM_FNORM]
@@ -3974,6 +4001,7 @@ gpu_model_init:
     call    bake_selection_tail
     inc     qword [rsp + 168]
 
+.bp_tail_done:
     mov     eax, [rsp + 168]
     sub     eax,[bp_slot_base]
     mov     [rbp + GMOD_NUM_QMDS_BPL], eax
@@ -4315,8 +4343,14 @@ gpu_forward:
     cmovz   edx, [rbx + GMOD_NUM_QMDS_PREF]
     call    write_profile
 %endif
+    cmp     dword [rel cfg_embed], 0
+    jne     .fwd_embed_ret
     mov     r8, [rbx + GMOD_STATE_VA]
     mov     eax, [r8 + 8]
+    pop     rbx
+    ret
+.fwd_embed_ret:
+    xor     eax, eax
     pop     rbx
     ret
 .invalid:
@@ -4869,8 +4903,12 @@ gpu_prefill_batch:
     jmp     .chunk_lp
 
 .done:
+    xor     eax, eax
+    cmp     dword [rel cfg_embed], 0
+    jne     .done_ret
     mov     rax, [rbx + GMOD_STATE_VA]
     mov     eax, [rax + 8]
+.done_ret:
     add     rsp, 192
     pop     r15
     pop     r14
@@ -4917,6 +4955,74 @@ gpu_read_logits:
     mov     rcx, r13
     shr     rcx, 3
     rep     movsq
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; ============================================================================
+; void gpu_read_embedding(float *dst_cpu, uint32 l2_normalize)
+; rdi = dst_cpu, esi = l2_normalize (0 = raw FP32, nonzero = unit L2 norm)
+; DMA-copies CTX_DIM f32 values from GMOD_VA_XB -> GMOD_STAGE_VA -> dst_cpu.
+; When l2_normalize != 0, accumulates sum_sq in FP64 using SSE2 scalar ops,
+; clamps sum_sq = max(sum_sq, 1e-12), computes inv = 1.0 / sqrt(sum_sq),
+; and scales dst_cpu[0..dim-1].
+; ============================================================================
+gpu_read_embedding:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    sub     rsp, 8                      ; 16-byte stack alignment before call
+    mov     r12, rdi                    ; dst_cpu
+    mov     r14d, esi                   ; l2_normalize
+    lea     rbx, [rel g_gmod]
+    lea     rax, [rel g_ctx]
+    mov     r13, [rax + CTX_DIM]        ; dim (multiple of 128)
+    mov     rdx, r13
+    shl     rdx, 2                      ; bytes = dim * 4
+
+    mov     rdi, [rbx + GMOD_STAGE_VA]
+    mov     rsi, [rbx + GMOD_VA_XB]
+    call    gpu_dma_copy
+
+    mov     rdi, r12
+    mov     rsi, [rbx + GMOD_STAGE_VA]
+    mov     rcx, r13
+    rep     movsd
+
+    test    r14d, r14d
+    jz      .done
+
+    xorpd   xmm0, xmm0                  ; sum_sq = 0.0
+    xor     rcx, rcx
+.sum_lp:
+    cmp     rcx, r13
+    jae     .sum_done
+    cvtss2sd xmm1, [r12 + rcx*4]
+    mulsd   xmm1, xmm1
+    addsd   xmm0, xmm1
+    inc     rcx
+    jmp     .sum_lp
+.sum_done:
+    maxsd   xmm0, [rel d_eps_const]     ; clamp sum_sq >= 1e-12
+    sqrtsd  xmm0, xmm0
+    movsd   xmm1, [rel d_one_const]
+    divsd   xmm1, xmm0                  ; inv = 1.0 / sqrt(sum_sq)
+
+    xor     rcx, rcx
+.scale_lp:
+    cmp     rcx, r13
+    jae     .done
+    cvtss2sd xmm0, [r12 + rcx*4]
+    mulsd   xmm0, xmm1
+    cvtsd2ss xmm0, xmm0
+    movss   [r12 + rcx*4], xmm0
+    inc     rcx
+    jmp     .scale_lp
+.done:
+    add     rsp, 8
+    pop     r14
     pop     r13
     pop     r12
     pop     rbx

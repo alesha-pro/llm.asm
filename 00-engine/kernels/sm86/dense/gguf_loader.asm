@@ -14,6 +14,7 @@ default rel
 %endif
 extern g_ctx, gg_tokenizer_init, gpu_dma_copy
 global gg_emb, gg_fn, gg_out, gg_tied_embeddings, gg_add_bos
+global gg_pooling_type, gg_add_eos, cfg_embed
 global gg_parse, gg_upload, gg_tokens, gg_merges, gg_types, gg_bos
 global gg_weights_size, gg_layers_offset, gg_norm_offset, gg_output_offset
 global gg_layer_tensors, gg_has_norm, gg_has_bias, gg_arch, gg_rope_scale
@@ -37,6 +38,9 @@ gg_has_norm: resd 1
 gg_has_bias: resd 1
 gg_tied_embeddings: resd 1
 gg_add_bos: resd 1
+gg_add_eos: resd 1
+gg_pooling_type: resd 1
+cfg_embed: resd 1
 gg_rope_freqs: resq 1
 alignb 8
 gg_emb: resb gt_size
@@ -44,7 +48,7 @@ gg_fn: resb gt_size
 gg_out: resb gt_size
 gg_rope: resb gt_size
 gg_layer_tensors: resb GG_MAX_LAYERS * GG_LAYER_SLOTS * gt_size
-metadata: resq 18
+metadata: resq 20
 %ifdef QWEN4
 section .bss
 global gg_is_qwen4
@@ -75,6 +79,8 @@ meta_names:
     named "rope.freq_base"
     named "context_length"
     named "tokenizer.ggml.add_bos_token"
+    named "pooling_type"
+    named "tokenizer.ggml.add_eos_token"
     db 0
 tensor_names:
     named "token_embd.weight"
@@ -400,7 +406,10 @@ gg_parse:
     cmp rdx, 256
     jb malformed
     test edx, 3
-    jnz malformed
+    jz .vocab_aligned
+    cmp dword [cfg_embed], 0
+    je malformed
+.vocab_aligned:
     mov [rbx+CTX_VOCAB_SIZE], rdx
     mov rax, [gg_types]
     cmp [rax], rdx
@@ -436,6 +445,35 @@ gg_parse:
     jae malformed
     mov [rbx+CTX_EOS_1], rax
     mov [rbx+CTX_EOS_2], rax
+    mov dword [gg_add_eos], 0
+    mov rax, [rbp+18*8]
+    test rax, rax
+    jz .no_add_eos
+    cmp dword [rax], 7
+    jne malformed
+    movzx eax, byte [rax+4]
+    cmp eax, 1
+    ja malformed
+    mov [gg_add_eos], eax
+.no_add_eos:
+    mov dword [gg_pooling_type], 0
+    mov rax, [rbp+17*8]
+    test rax, rax
+    jz .no_pool
+    mov ecx, [rax]
+    cmp ecx, 4
+    je .pool_u32
+    cmp ecx, 5
+    jne malformed
+    mov eax, [rax+4]
+    test eax, eax
+    js malformed
+    jmp .pool_set
+.pool_u32:
+    mov eax, [rax+4]
+.pool_set:
+    mov [gg_pooling_type], eax
+.no_pool:
 %ifdef QWEN4
     cmp byte [gg_is_qwen4], 0
     je .dims

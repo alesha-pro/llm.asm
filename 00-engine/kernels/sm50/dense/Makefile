@@ -39,7 +39,7 @@ $(BUILD)/gpu_model_sm50.o: gpu_model_sm50.asm $(SM86_DENSE)/gguf_consts.inc nvrm
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
 $(BUILD)/main.o: $(SM86_DENSE)/main.asm $(SM86_DENSE)/prompt_file.inc $(SM86_DENSE)/chat_io.inc $(SHARED)/constants.inc | $(BUILD)
-	$(NASM) $(NASMFLAGS) -o $@ $<
+	$(NASM) $(NASMFLAGS) -DNO_EMBED -o $@ $<
 
 $(BUILD)/syscalls.o: $(SHARED)/syscalls.asm $(SHARED)/constants.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<

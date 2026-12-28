@@ -236,7 +236,68 @@ def sparse_family(path, dim, hidden, layers, heads, kv_heads, untied, kquant=Fal
     return packed
 
 
-def main(exe, q4k_compact=False):
+def sparse_embed_family(path, vocab_size=151669, dim=1024, hidden=3072, layers=28,
+                        heads=16, kv_heads=8, pooling_type=3, add_eos=True):
+    """Sparse Qwen3 embedding GGUF with non-multiple-of-4 vocab, pooling_type, add_eos_token, tied weights."""
+    vocab = byte_tokens()
+    eos_id = 151643 if vocab_size > 151643 else vocab_size - 1
+    types = [1] * vocab_size
+    for i in range(256, vocab_size):
+        if i == eos_id:
+            vocab.append("<|endoftext|>")
+            types[i] = 3
+        else:
+            vocab.append(f"t{i}")
+    md = {}
+    md["general.architecture"] = u32(8) + string("qwen3")
+    md["general.alignment"] = u32(4) + u32(64)
+    for name, value in {"embedding_length": dim, "feed_forward_length": hidden,
+                        "block_count": layers, "attention.head_count": heads,
+                        "attention.head_count_kv": kv_heads, "attention.key_length": 128,
+                        "context_length": 32768, "pooling_type": pooling_type}.items():
+        md[f"qwen3.{name}"] = u32(4) + u32(value)
+    for name, value in {"attention.layer_norm_rms_epsilon": 1e-6, "rope.freq_base": 1e6}.items():
+        md[f"qwen3.{name}"] = u32(6) + struct.pack("<f", value)
+    md["tokenizer.ggml.tokens"] = u32(9) + u32(8) + u64(vocab_size) + b"".join(map(string, vocab))
+    md["tokenizer.ggml.merges"] = u32(9) + u32(8) + u64(0)
+    md["tokenizer.ggml.token_type"] = u32(9) + u32(5) + u64(vocab_size) + struct.pack(f"<{vocab_size}i", *types)
+    md["tokenizer.ggml.bos_token_id"] = u32(4) + u32(eos_id)
+    md["tokenizer.ggml.eos_token_id"] = u32(4) + u32(eos_id)
+    md["tokenizer.ggml.add_bos_token"] = u32(7) + bytes([0])
+    md["tokenizer.ggml.add_eos_token"] = u32(7) + bytes([1 if add_eos else 0])
+
+    qdim, kdim = heads * 128, kv_heads * 128
+    tensors = [("token_embd.weight", (dim, vocab_size)), ("output_norm.weight", (dim,))]
+    formats = [("attn_norm", (dim,)), ("attn_q_norm", (128,)), ("attn_k_norm", (128,)),
+               ("ffn_norm", (dim,)), ("attn_q", (dim, qdim)), ("attn_k", (dim, kdim)),
+               ("attn_v", (dim, kdim)), ("attn_output", (qdim, dim)),
+               ("ffn_gate", (dim, hidden)), ("ffn_up", (dim, hidden)),
+               ("ffn_down", (hidden, dim))]
+    for layer in range(layers):
+        tensors.extend((f"blk.{layer}.{name}.weight", dims) for name, dims in formats)
+
+    header = bytearray(b"GGUF" + u32(3) + u64(len(tensors)) + u64(len(md)))
+    header.extend(b"".join(string(k) + v for k, v in md.items()))
+    data_bytes = packed = 0
+    for name, shape in reversed(tensors):
+        data_bytes += -data_bytes % 64
+        if len(shape) == 1:
+            typ = 0
+            size = shape[0] * 4
+        else:
+            typ = 8
+            size = shape[0] // 32 * 34 * shape[1]
+        header += (string(name) + u32(len(shape)) + b"".join(map(u64, shape))
+                   + u32(typ) + u64(data_bytes))
+        data_bytes += size
+        packed += size
+    with path.open("wb") as f:
+        f.write(header)
+        f.truncate(len(header) + (-len(header) % 64) + data_bytes)
+    return packed
+
+
+def main(exe, q4k_compact=False, check_embed=False):
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp)/"fixture.gguf"
         for version in (2,3):
@@ -294,7 +355,19 @@ def main(exe, q4k_compact=False):
         for config in configs:
             packed = sparse_family(path, *config, q4k_compact=q4k_compact)
             assert subprocess.check_output([exe, path, "s"]) == u64(packed), config
+        if check_embed:
+            embed_packed = sparse_embed_family(path, vocab_size=151669, pooling_type=3, add_eos=True)
+            # LM mode (cfg_embed=0) MUST reject vocab_size % 4 != 0 (required by k_argmax_p1)
+            assert subprocess.run([exe, path, "s"], capture_output=True).returncode == 1
+            # Embed mode (cfg_embed=1) MUST load cleanly and expose pooling_type=3, add_eos=1, tied=1
+            embed_out = subprocess.check_output([exe, path, "e"])
+            e_size, e_pool, e_eos, e_tied, e_vocab = struct.unpack("<QIIII", embed_out)
+            assert (e_size, e_pool, e_eos, e_tied, e_vocab) == (embed_packed, 3, 1, 1, 151669), (
+                e_size, embed_packed, e_pool, e_eos, e_tied, e_vocab
+            )
     print("Eight sparse family layouts matched (Q8_0 + mixed Q4_K/Q6_K, 40 and 64 layers)")
+    if check_embed:
+        print("Embedding GGUF layout matched (vocab=151669 % 4 == 1 rejected in LM mode, accepted in embed mode; pooling_type=3, add_eos=1, tied=1)")
     print(f"RoPE through position 32767: maximum error {worst:.3g}, {worst_f:.3g} with rope_freqs.weight")
     print("14 byte-exact native staging comparisons (Q8_0/Q4_K/Q6_K) and 10 malformed-input checks passed"
           + (" (Q4_K rows with the 16-byte header plane)" if q4k_compact else ""))
@@ -303,6 +376,7 @@ def main(exe, q4k_compact=False):
 if __name__ == "__main__":
     # --q4k-compact: the loader under test was assembled with -DQ4K_COMPACT
     # (the SM86 dense Makefile's default); the SM70 build stages 160-byte rows.
-    if sys.argv[2:] not in ([], ["--q4k-compact"]):
-        sys.exit(f"usage: {sys.argv[0]} TEST_GGUF_LOADER [--q4k-compact]")
-    main(sys.argv[1], sys.argv[2:] == ["--q4k-compact"])
+    flags = set(sys.argv[2:])
+    if not flags <= {"--q4k-compact", "--check-embed"}:
+        sys.exit(f"usage: {sys.argv[0]} TEST_GGUF_LOADER [--q4k-compact] [--check-embed]")
+    main(sys.argv[1], "--q4k-compact" in flags, "--check-embed" in flags)

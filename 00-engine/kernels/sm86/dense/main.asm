@@ -24,12 +24,18 @@ extern kv_fp16
 %ifdef SASS_SM120
 extern pp_serial
 %endif
-extern gg_arch, gg_encode_prompt
+extern gg_arch, gg_encode_prompt, gg_pooling_type, gg_add_eos, cfg_embed
 extern g_ctx
 extern g_gpu
 extern gpu_model_init
 extern gpu_forward
 extern gpu_prefill_batch
+%ifdef RDNA2
+%define NO_EMBED
+%endif
+%ifndef NO_EMBED
+extern gpu_read_embedding
+%endif
 extern g_gmod
 extern tok_build_chat_prompt
 extern tok_write_stdout
@@ -45,6 +51,7 @@ extern write_f64_2dp
 section .rodata
 opt_chat: db "--chat",0
 opt_serve_abi: db "--serve-abi",0
+opt_embed: db "--embed",0
 opt_model_long: db "--model",0
 opt_tg: db "--bench-tg",0
 cmd_clear: db "/clear",0
@@ -93,7 +100,11 @@ msg_usage: db "Usage: asm-llm-gpu -m MODEL.gguf|MODEL.asmbin [-p TEXT | -f FILE]
            db "       [--chat] [--raw] [--think] [--tokens] [--bench-pp N] [--bench-tg N]",10,0
 %else
            db "       [--chat] [--raw] [--think] [--tokens] [--kv-fp16|--kv-fp32] [--pp-serial] [--bench-pp N] [--bench-tg N]",10
+%ifndef NO_EMBED
+           db "       [--serve-abi] [--embed] [--temp T] [--top-k K] [--top-p P] [--seed S] [--repeat-penalty R]",10,0
+%else
            db "       [--temp T] [--top-k K] [--top-p P] [--seed S] [--repeat-penalty R]",10,0
+%endif
 %endif
 %ifdef GFX1201
 msg_banner:     db "=== llm.asm: Pure x86-64 NASM + Hand-Assembled AMD RDNA4 (gfx1201) ===", 10
@@ -213,9 +224,21 @@ _start:
     lea     rsi,[opt_serve_abi]
     call    str_eq
     test    eax,eax
-    jz      .try_bench
+    jz      .try_embed
     mov     qword [cfg_serve_abi],1
     jmp     .advance
+.try_embed:
+    mov     rdi,r14
+    lea     rsi,[opt_embed]
+    call    str_eq
+    test    eax,eax
+    jz      .try_bench
+%ifdef NO_EMBED
+    jmp     .show_usage
+%else
+    mov     dword [cfg_embed],1
+    jmp     .advance
+%endif
 .try_bench:
     mov     rdi,r14
     lea     rsi,[opt_tg]
@@ -471,6 +494,13 @@ _start:
     cmp     qword [rel cfg_model], 0
     je      .show_usage
 
+%ifndef NO_EMBED
+    cmp     dword [rel cfg_embed], 0
+    je      .embed_mode_ok
+    cmp     qword [rel cfg_serve_abi], 0
+    je      .show_usage
+.embed_mode_ok:
+%endif
     cmp     qword [rel cfg_serve_abi], 0
     je      .serve_defaults_done
     cmp     qword [rel cfg_maxseq_set], 0

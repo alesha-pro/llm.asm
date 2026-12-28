@@ -10,6 +10,7 @@ default rel
 %include "constants.inc"
 extern init_rope_freqs, compute_rope_cs
 extern gg_parse, gg_upload, gg_weights_size, gg_rope_scale
+extern cfg_embed, gg_pooling_type, gg_add_eos, gg_tied_embeddings
 extern sys_openat_ro, sys_fstat, sys_mmap_file, sys_mmap_anon, sys_write_all
 global _start, g_ctx, gpu_dma_copy
 section .bss align=4096
@@ -18,6 +19,7 @@ stat_buf: resb STAT_SIZE
 freqs: resq 64
 cosines: resd 64
 sines: resd 64
+embed_info: resq 3
 section .text
 _start:
     cmp     qword [rsp],3
@@ -41,9 +43,15 @@ _start:
     js      .fail
     mov     rdi,rax
     mov     rsi,rbp
+    cmp     byte [r15],'e'
+    jne     .do_parse
+    mov     dword [cfg_embed],1
+.do_parse:
     call    gg_parse
     test    eax,eax
     jnz     .fail
+    cmp     byte [r15],'e'
+    je      .embed
     cmp     byte [r15],'s'
     je      .size
     cmp     byte [r15],'r'
@@ -70,6 +78,22 @@ _start:
     mov     edi,1
     lea     rsi,[gg_weights_size]
     mov     edx,8
+    call    sys_write_all
+    jmp     .success
+.embed:
+    mov     rax,[gg_weights_size]
+    mov     [embed_info+0],rax
+    mov     eax,[gg_pooling_type]
+    mov     [embed_info+8],eax
+    mov     eax,[gg_add_eos]
+    mov     [embed_info+12],eax
+    mov     eax,[gg_tied_embeddings]
+    mov     [embed_info+16],eax
+    mov     eax,[g_ctx+CTX_VOCAB_SIZE]
+    mov     [embed_info+20],eax
+    mov     edi,1
+    lea     rsi,[embed_info]
+    mov     edx,24
     call    sys_write_all
     jmp     .success
 .rope:
