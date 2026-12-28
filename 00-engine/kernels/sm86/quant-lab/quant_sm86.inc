@@ -1,5 +1,3 @@
-%include "q2k_sm86.inc"
-
 ; R4 = block for row (lane/4), R6 = same + byte index within group.
 ; g is the compile-time index of a contiguous group of 16 weights.
 ; A second row, if present, starts at the constant byte offset rowoff.
@@ -13,8 +11,11 @@
 %assign h (g/2)
 %assign rowoff %3
 %ifidni %1,Q2_K
-    Q2K_HEADER R20,R21,R4,rowoff
-    Q2K_SCALE R22,R23,R4,rowoff+g
+    load S_LDG_E_U16,R20,R4,rowoff+80
+    load S_LDG_E_U16,R21,R4,rowoff+82
+    load S_LDG_E_U8,R22,R4,rowoff+g
+    get_bits R23,R22,4,15
+    S_LOP3_I R22,R22,15,LOP3_AND,A
 %elifidni %1,Q3_K
     load S_LDG_E_U16,R20,R4,rowoff+108
     load S_LDG_E_U8,R22,R4,rowoff+96+(g&7)
@@ -84,7 +85,8 @@
 %assign h (g/2)
 %assign off %3
 %ifidni %1,Q2_K
-    Q2K_CODES R28,R6,g,off
+    load S_LDG_E_U16,R28,R6,off+16+32*(g/8)+16*(g&1)
+    get_bits R28,R28,2*(h&3),0x0303
 %elifidni %1,Q3_K
     load S_LDG_E_U16,R28,R6,off+32+32*(g/8)+16*(g&1)
     get_bits R28,R28,2*(h&3),0x0303

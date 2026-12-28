@@ -114,13 +114,7 @@ emb_name: db 'token_embd.weight',0
 lm_name: db 'output.weight',0
 final_norm_name: db 'output_norm.weight',0
 %macro TABLE 1-2 0
-    dq %1 %+ _f32,%1 %+ _f16,0,0,0,0,0,0,%1 %+ _q8,0
-%ifdef Q35_Q2_K
-    extern %1 %+ _q2k
-    dq %1 %+ _q2k,0
-%else
-    dq 0,0
-%endif
+    dq %1 %+ _f32,%1 %+ _f16,0,0,0,0,0,0,%1 %+ _q8,0,0,0
     dq %1 %+ _q4k,%1 %+ _q5k,%1 %+ _q6k
 %if %2
     dq 0,%1 %+ _iq2xxs,%1 %+ _iq2xs,%1 %+ _iq3xxs,0,0,%1 %+ _iq3s,%1 %+ _iq2s

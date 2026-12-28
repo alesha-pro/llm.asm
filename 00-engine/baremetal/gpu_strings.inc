@@ -10,18 +10,12 @@
 %define GPU_STRINGS_INC
 
 %ifdef GPU_TARGET_AD10X
+%define GPU_CARD     'RTX 4090'
+%define GPU_CHIP     'AD102'
 %define GPU_ARCH     'Ada'
 %define GPU_SM       'SM89'
 %define GPU_COMPUTE  '0xC9C0'
-%ifdef GPU_TARGET_AD106
-%define GPU_CARD     'RTX 4060 Ti'
-%define GPU_CHIP     'AD106'
-%define GPU_PCI_ID   '10de:2803/2805'
-%else
-%define GPU_CARD     'RTX 4090'
-%define GPU_CHIP     'AD102'
 %define GPU_PCI_ID   '10de:2684'
-%endif
 %else
 %define GPU_CARD     'RTX 3090'
 %define GPU_CHIP     'GA102'

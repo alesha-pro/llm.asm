@@ -19,15 +19,6 @@
 
 align 8, db 0
 gpu_pci_id_table:
-%ifdef GPU_TARGET_AD106
-    ; PCI IDs identify the SKU, not the installed VRAM.
-    GPU_SKU 0x10de, 0x2803, 1, k_sku_4060ti, k_board_power
-    GPU_SKU 0x10de, 0x2805, 1, k_sku_4060ti, k_board_power
-    dd 0, 0, 0, 0, 0, 0
-
-k_sku_4060ti:  db ` GPU 0 :: RTX 4060 Ti AD106 `,0
-k_board_power: db `(board specific)`,0
-%else
     ; --- AD102 Desktop (24 GB) - verified bare-metal on RTX 4090 10de:2684 ---
     GPU_SKU 0x10de, 0x2684, 1, k_sku_4090,   k_tdp_450w
     ; --- AD102 data center (48 GB): board with an ERoT, granted in ga10x_probe ---
@@ -39,7 +30,6 @@ k_board_power: db `(board specific)`,0
 k_sku_4090:    db ` GPU 0 :: RTX 4090 AD102 `,0
 k_sku_l40s:    db ` GPU 0 :: L40S AD102 `,0
 k_sku_l4:      db ` GPU 0 :: L4 AD104 `,0
-%endif
 k_sku_generic: db ` GPU 0 :: NVIDIA AD10x `,0
 
 k_arch_sm89:   db `ARCH : Ada SM89 | GSP R610`,0

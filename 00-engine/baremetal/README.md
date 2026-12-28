@@ -8,41 +8,6 @@ Connect to the IPv4 address and port printed by `/net`. Use the boot token in th
 
 Only the local keyboard or serial console can enable remote tools with `/httptools on`. The local `/tools` permission must also be on. `/httptools off` or `/reset` disables remote tools again. The listener uses plaintext HTTP. [Security and disclosure policy](../../SECURITY.md)
 
-### RTX 4060 Ti 16 GB and Qwen3.5 MoE (experimental SM89)
-
-`TARGET=nvidia-ad10x RTX4060TI=1` limits the bare-metal PCI table to
-[the two NVIDIA 4060 Ti IDs](https://download.nvidia.com/XFree86/Linux-x86_64/595.84/README/supportedchips.html),
-`10de:2803` and `10de:2805`. Confirm that the board has 16 GB before using
-the 35B model. PCI ID alone cannot establish capacity. The normal Ada table
-is unchanged. The Linux binary selects Ada at runtime without this switch.
-
-Run the Linux [expert and logit checks](../kernels/sm86/qwen35-moe/README.md)
-first. From `00-engine/baremetal`, the following checks require no GPU,
-firmware, model weights or boot media. Use an absolute `LLAMA` checkout path.
-
-```sh
-make TARGET=nvidia-ad10x RTX4060TI=1 \
-  GGML_COMMON="$LLAMA/ggml/src/ggml-common.h" SASS_DEFINES=-DQ35_Q2_K \
-  qwen35/build/qwen35_bm.bin
-for mode in default ad106; do
-  flags=()
-  if [ "$mode" = ad106 ]; then flags=(-DGPU_TARGET_AD106); fi
-  nasm -Werror -f elf64 "${flags[@]}" tests/test_ad106.asm -o "build/$mode.o" &&
-  ld -z noexecstack -o "build/test-$mode" "build/$mode.o" &&
-  "build/test-$mode" || exit 1
-done
-```
-
-For ISO packaging use the same flags with target `iso`. Set `MODEL` to
-the pinned Qwen3-0.6B ASML manifest fixture, `NVIDIA` to the 610.43.02
-open module sources, `FIRMWARE` to the matching `gsp_ga10x.bin`, and
-`GGUF` to the single Qwen3.5-35B-A3B-UD-IQ2_XXS file. Leave `PLE_GGUF`
-unset. UEFI needs a contiguous free system RAM span for the GGUF plus
-space for the loader and buffers. The firmware and model manifest checks
-still apply. This profile shares the existing Ada boot path. PCI matching
-and a successful link do not verify GSP initialization, DMA or generation.
-Record the boot log through M2 and sample output on the target board.
-
 ### SM86 Qwen4 GSQ-RCO
 
 For the full IQ3_S first split (including block 40) and its BF16 PLE companion,

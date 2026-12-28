@@ -45,17 +45,6 @@ def quant_row(dtype, phase):
         group = [((g + phase) % 9 - 4) / 64 for g in range(16)]
         typ = "f" if dtype == 0 else "e"
         return struct.pack("<256" + typ, *(x for x in group for _ in range(16))), group
-    if dtype == 10:
-        sc = [(7*i + phase) % 16 for i in range(16)]
-        mn = [(3*i + 2*phase) % 16 for i in range(16)]
-        qs = [(5*i + phase + i//2) % 4 for i in range(16)]
-        data = bytearray(s | m << 4 for s, m in zip(sc, mn)) + bytearray(64)
-        for i, q in enumerate(qs):
-            start = 16 + 32*(i//8) + 16*(i%2)
-            for j in range(16):
-                data[start+j] |= q << (2*((i//2)%4))
-        data += struct.pack("<ee", 1/512, 1/256)
-        return data, [s*q/512 - m/256 for s,m,q in zip(sc,mn,qs)]
     if dtype == 8:
         q = [(i + phase) % 13 - 6 for i in range(16)]
         data = b"".join(struct.pack("<e32b", 1/128, *([q[2*g]]*16 + [q[2*g+1]]*16)) for g in range(8))

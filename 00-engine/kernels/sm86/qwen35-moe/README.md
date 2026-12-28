@@ -16,34 +16,6 @@ On one RTX 3090 the 35B model averaged 5,609.52 tok/s at pp512 and 224.55 tok/s 
 
 The GPU ordinal follows PCI bus order. On the test rig, GPU 1 is the RTX 3090 at `0000:41:00.0`. NASM, GNU ld and awk build the executable. The verification target also uses binutils, Python 3 and `nvdisasm`. The same-device throughput, per-stage timings and numerical results are in [REPORT.md](REPORT.md).
 
-## Q2_K on SM86 and SM89
-
-Build with `SASS_DEFINES=-DQ35_Q2_K` to enable GGML type 10 for
-embeddings, ordinary or indexed GEMV, fused routed Gate/Up with SwiGLU
-and weighted Down. Q2_K packs 256 weights in 84 bytes (2-bit codes,
-2.625 bits per weight including the scale and minimum fields). Each
-matrix row must contain a whole number of blocks.
-
-The engine and [quant-lab](../quant-lab/) share the SASS macros that
-read the header, split the scale/minimum nibbles and extract the codes.
-The lab measures isolated 256-column tiles with signed-byte GEMV or
-FP16 GEMM inputs. The engine walks the original GGUF row, uses FP32
-activations and accumulates all blocks in a warp. A single implementation
-handles prefill and decode. This path has no dependency on IQ codebooks.
-A mixed file containing IQ expert tensors also needs `GGML_COMMON`.
-
-Run from this directory. The first test uses NumPy, the in-tree SM89
-decoder and CPU emulator, and a driver-free launch trace. It covers two
-blocks per row, a 4 GiB address crossing, two tokens, expert order and
-mixed Gate/Up types. The second command with `--gpu` additionally checks
-the synthetic logits on a physical device (maximum absolute error 2e-4).
-
-```sh
-make -j4 BUILD=build/q2 SASS_DEFINES=-DQ35_Q2_K all build/q2/qwen35-trace
-python3 -B tests/test_q2_k.py build/q2
-python3 -B tests/test_q2_k.py build/q2 --gpu 0
-```
-
 ## Inference
 
 The loader uploads the native GGUF blocks and builds an aligned signed-byte view of supported Q8 layer weights once. Prefill processes up to 512 tokens per chunk. Dense Q8 projections use `IMMA.16832.S8.S8` with per-block activation scales. The dispatcher chooses 64x128, 64x64 or 16x16 split-K tiles according to the available work. The scaled shared-expert residual and small batches can use FP16 HMMA or GEMV.
@@ -93,9 +65,8 @@ At Unsloth revision `bc014a17be43adabd7066b7a86075ff935c6a4e2`,
 [UD-IQ2_XXS](https://huggingface.co/unsloth/Qwen3.5-35B-A3B-GGUF/blob/bc014a17be43adabd7066b7a86075ff935c6a4e2/Qwen3.5-35B-A3B-UD-IQ2_XXS.gguf)
 is one 10,656,955,008-byte GGUF. All 40 layers use IQ2_XXS for routed
 Gate and Up (66 bytes per 256 weights) and IQ2_S for Down (82 bytes).
-The row strides are 528 and 164 bytes respectively. The corresponding
-`UD-Q2_K_XL` file contains no GGML type 10 tensors. Use the tensor index
-to identify a format. Model size alone does not establish peak VRAM.
+The row strides are 528 and 164 bytes respectively. Model size alone
+does not establish peak VRAM.
 
 From this directory, set `LLAMA` to the llama.cpp checkout and `MODEL`
 to the IQ2_XXS GGUF. These checks run on a CPU.

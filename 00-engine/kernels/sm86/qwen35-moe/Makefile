@@ -18,7 +18,7 @@ $(BUILD)/iq.bin: tests/iq_tables.py $(GGML_COMMON) $(BUILD)/sass.flags | $(BUILD
 	python3 -B $< "$(GGML_COMMON)" $@ $(if $(findstring -DGSQ_MMQ,$(SASS_DEFINES)),--xs)
 endif
 .DEFAULT_GOAL := all
-$(BUILD)/kernels.o: ../quant-lab/q2k_sm86.inc kernels_iq.inc kernels_gsq_k.inc kernels_gsq_stream.inc kernels_gsq_wy.inc kernels_gsq_mmq.inc kernels_gsq_verify.inc
+$(BUILD)/kernels.o: kernels_iq.inc kernels_gsq_k.inc kernels_gsq_stream.inc kernels_gsq_wy.inc kernels_gsq_mmq.inc kernels_gsq_verify.inc
 DISASM ?= nvdisasm
 OBJS := $(addprefix $(BUILD)/,main.o kernels.o nvrm.o math.o syscalls.o tokenizer.o pretok.o)
 $(BUILD)/gsq_probe.o $(BUILD)/gsq_panel.o: $(BUILD)/%.o: tests/%.asm $(BUILD)/main.o
