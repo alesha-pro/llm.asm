@@ -310,15 +310,84 @@ def test_hcache(bin_path):
         r = subprocess.run([bin_path, "hcache", out_p], capture_output=True, timeout=15)
         assert r.returncode == 0, (bin_path, r.returncode, r.stderr)
         raw = open(out_p, "rb").read()
-        assert len(raw) == 332
+        assert len(raw) == 276812, f"unexpected hcache dump size {len(raw)}"
         mask, qn, slot0 = struct.unpack_from("<III", raw, 0)
         cl = struct.unpack_from("<40Q", raw, 12)
+        hc_va = np.frombuffer(raw, dtype=np.uint64, count=40 * 256, offset=332).reshape(40, 256)
+        hc_exp = np.frombuffer(raw, dtype=np.uint16, count=40 * 256, offset=82252).reshape(40, 256)
+        hc_slot = np.frombuffer(raw, dtype=np.uint8, count=40 * 256, offset=102732).reshape(40, 256)
+        ltab = np.frombuffer(raw, dtype=np.uint64, count=40 * 512, offset=112972).reshape(40, 512)
+
         assert mask == 0xAA, f"expected hit mask 0xAA, got {mask:#x}"
         assert qn == 1, f"expected 1 queued upload, got {qn}"
         assert slot0 == 254, f"expected HC_PEND (254) for expert 0, got {slot0}"
         assert sum(cl) == 400, f"expected sum(hc_Cl) == 400, got {sum(cl)}"
-        assert cl[0] > cl[20], f"expected hot layer cl[0]={cl[0]} > cold cl[20]={cl[20]}"
-    print(f"[PASS] hcache ({os.path.basename(bin_path)}): hc_pick (0xAA), hc_learn (1 queued), hc_repart (sum=400, {cl[0]} > {cl[20]})")
+        assert cl[0] > 10 and cl[20] < 10, f"expected grow+shrink, got cl[0]={cl[0]} cl[20]={cl[20]}"
+
+        # Verify pool conservation: all 400 initial VAs appear exactly once across [0..cl[l]-1]
+        expected_vas = {0x10000000 + (l * 10 + s) * 0x10000 for l in range(40) for s in range(10)}
+        seen_vas = []
+        n_shrunk = 0
+        n_grown = 0
+        for l in range(40):
+            new_c = int(cl[l])
+            if new_c < 10:
+                n_shrunk += 1
+            elif new_c > 10:
+                n_grown += 1
+            init_exp_va = {}
+            for s in range(10):
+                if (l % 4 == 0) and (s == 3):
+                    continue
+                init_exp_va[s] = 0x10000000 + (l * 10 + s) * 0x10000
+
+            kept_exps = set()
+            for s in range(new_c):
+                va = int(hc_va[l, s])
+                assert va != 0, f"layer {l} slot {s} has zero hc_va"
+                seen_vas.append(va)
+                e = int(hc_exp[l, s]) & 0x7FFF
+                if e < 256:
+                    assert e in init_exp_va, f"layer {l} slot {s} unexpected expert {e}"
+                    assert e not in kept_exps, f"layer {l} duplicate expert {e}"
+                    kept_exps.add(e)
+                    orig_va = init_exp_va[e]
+                    assert va == orig_va, f"layer {l} expert {e} VA changed: {va:#x} != {orig_va:#x}"
+                    assert int(hc_slot[l, e]) == s, f"layer {l} hc_slot[{e}]={hc_slot[l,e]} != {s}"
+                    assert int(ltab[l, e]) == orig_va, f"layer {l} L_TAB gu[{e}] mismatch"
+                    assert int(ltab[l, 256 + e]) == orig_va + 0x1000, f"layer {l} L_TAB dn[{e}] mismatch"
+                else:
+                    assert e == 0x7FFF, f"layer {l} slot {s} bad empty marker {e:#x}"
+
+            # Slots beyond new_c must be cleared
+            for s in range(new_c, 16):
+                assert int(hc_va[l, s]) == 0, f"layer {l} stale VA at slot {s}"
+                assert (int(hc_exp[l, s]) & 0x7FFF) == 0x7FFF, f"layer {l} stale exp at slot {s}"
+
+            # Evicted experts must be HC_NONE (255) with zeroed L_TAB entries
+            for e in range(256):
+                if e not in kept_exps:
+                    assert int(hc_slot[l, e]) == 255, f"layer {l} evicted expert {e} slot={hc_slot[l,e]}"
+                    assert int(ltab[l, e]) == 0 and int(ltab[l, 256 + e]) == 0, f"layer {l} evicted expert {e} L_TAB non-zero"
+
+            if new_c > 10:
+                # Growing layers keep every initial populated expert intact; new slots [10..new_c-1] are empty
+                assert kept_exps == set(init_exp_va.keys()), f"growing layer {l} lost experts"
+                for s in range(10, new_c):
+                    assert (int(hc_exp[l, s]) & 0x7FFF) == 0x7FFF, f"growing layer {l} new slot {s} not empty"
+            elif new_c < 10:
+                # Shrinking layers evict empty slot first (if l%4==0), then strictly coldest experts (lowest e)
+                evictions = 10 - new_c
+                cold_evicts = evictions - (1 if (l % 4 == 0) else 0)
+                ordered_init = sorted(init_exp_va.keys())
+                expected_kept = set(ordered_init[cold_evicts:])
+                assert kept_exps == expected_kept, (
+                    f"shrinking layer {l} (new_c={new_c}, empty={l%4==0}): kept={sorted(kept_exps)} != {sorted(expected_kept)}"
+                )
+
+        assert len(seen_vas) == 400 and set(seen_vas) == expected_vas, "VA pool conservation violated"
+        assert n_shrunk == 20 and n_grown == 20, f"expected 20 shrunk & 20 grown, got {n_shrunk}/{n_grown}"
+    print(f"[PASS] hcache ({os.path.basename(bin_path)}): hc_pick (0xAA), hc_learn (1 queued), hc_repart (sum=400, 20 grew {cl[0]}, 20 shrunk {cl[20]}, 400 VAs/L_TAB/eviction-order intact)")
 
 
 def main():

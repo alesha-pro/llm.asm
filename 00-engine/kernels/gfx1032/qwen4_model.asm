@@ -38,7 +38,7 @@ extern cb_gp_tab, cb_gp_xq, cb_gp_xd, cb_gp_y, cb_gp_launch_fn, cb_gp_join_fn, c
 
 global g_ctx, g_gmod, g_gpu, kv_fp16, pp_serial
 global gpu_model_init, gpu_forward, gpu_prefill_batch, gpu_dma_copy, gpu_reset_state, gpu_save_state, gpu_restore_state, q4_index
-global hc_pick, hc_learn, hc_repart, hc_slot, hc_exp, hc_score, hc_Cl, hc_Ntot, hc_qn, hc_q, m_expv, m_hx, m_lw
+global hc_pick, hc_learn, hc_repart, hc_slot, hc_exp, hc_score, hc_Cl, hc_va, hc_Ntot, hc_qn, hc_q, m_expv, m_hx, m_lw
 
 %define GGML_Q5_K       13
 %define GGML_IQ4_XS     23
