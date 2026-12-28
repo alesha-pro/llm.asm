@@ -262,7 +262,46 @@ def test_cpu_moe(bin_path, weights):
                     f"cm_batch mismatch ({os.path.basename(bin_path)}, n={n_tok}, t={t}): cos={cos:.6f} rel={rel:.3e}"
                 )
 
-    print(f"[PASS] cpu_moe ({os.path.basename(bin_path)}): cm_layer (masks 0x00/0xAA/0xFE/0xFF) + cm_batch (n=1,3,4,5,9,16,17) match qwen4_ref")
+        # 3. cm_batch with cb_gp_* GPU offload hooks (even experts via mock GPU, odd via CPU)
+        n_tok = 9
+        xs = rng.normal(0.0, 0.5, size=(n_tok, D_IN)).astype(np.float32)
+        all_ids = [rng.permutation(E_TEST).astype(np.uint32) for _ in range(n_tok)]
+        all_wts = []
+        for _ in range(n_tok):
+            w = rng.uniform(0.05, 0.25, size=8).astype(np.float32)
+            w /= w.sum()
+            all_wts.append(w)
+        with open(in_p, "wb") as f:
+            f.write(gate_b)
+            f.write(up_b)
+            f.write(down_b)
+            for t in range(n_tok):
+                f.write(pack_slot(xs[t], all_ids[t], all_wts[t]))
+        r = subprocess.run([bin_path, "moe-gp", in_p, str(n_tok), out_p],
+                           capture_output=True, timeout=30)
+        assert r.returncode == 0, (bin_path, "moe-gp", r.returncode, r.stderr)
+        raw = open(out_p, "rb").read()
+        assert len(raw) == n_tok * 8192
+        for t in range(n_tok):
+            got = np.frombuffer(raw[t * 8192:(t + 1) * 8192], dtype=np.float32).astype(np.float64)
+            # Even experts return constant float(e + 1) from mock_gp_launch; odd experts run CPU ref
+            ref = np.zeros(D_IN, dtype=np.float64)
+            x64 = xs[t].astype(np.float64)
+            for k in range(8):
+                e = int(all_ids[t][k])
+                if (e & 1) == 0:
+                    ref += float(all_wts[t][k]) * float(e + 1)
+                else:
+                    g = gate_f[e] @ x64
+                    u = up_f[e] @ x64
+                    ref += float(all_wts[t][k]) * (down_f[e] @ (q4.silu(g) * u))
+            cos = np.dot(got, ref) / (np.linalg.norm(got) * np.linalg.norm(ref) + 1e-12)
+            rel = np.linalg.norm(got - ref) / (np.linalg.norm(ref) + 1e-12)
+            assert cos > 0.999 and rel < 0.03, (
+                f"cm_batch moe-gp mismatch ({os.path.basename(bin_path)}, t={t}): cos={cos:.6f} rel={rel:.3e}"
+            )
+
+    print(f"[PASS] cpu_moe ({os.path.basename(bin_path)}): cm_layer (masks 0x00/0xAA/0xFE/0xFF) + cm_batch (n=1,3,4,5,9,16,17 + cb_gp_* offload) match qwen4_ref")
 
 
 def test_hcache(bin_path):

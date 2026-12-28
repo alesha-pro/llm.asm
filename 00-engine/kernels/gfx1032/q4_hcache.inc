@@ -46,6 +46,7 @@ alignb 32
 hc_prob:    resd Q_NL * 256                 ; normalized per-layer expert probabilities
 hc_Ntot:    resq 1                          ; total pooled VRAM slots
 hc_part_dn: resq 1                          ; 1 once global partition applied
+hc_warmed:  resq 1                          ; 1 once hc_pf_warm has populated VRAM slots
 hc_q:       resq HC_QMAX                    ; uploads: l | e << 8 | slot << 16 | chunk << 32
 hc_qn:      resd 1
 hc_budget:  resd 1                      ; uploads this layer may still start
@@ -334,6 +335,7 @@ hc_pool_init:
     jmp     .dl
 .ok:
     mov     qword [hc_part_dn], 0
+    mov     qword [hc_warmed], 0
     xor     eax, eax
 .out:
     pop     r13
@@ -634,7 +636,7 @@ hc_pf_learn:
     xor     ecx, ecx
 .add:
     cmp     ecx, r8d
-    jae     .done
+    jae     .add_gp
     mov     eax, [r9 + rcx * 4]
     and     eax, 255
     vcvtsi2ss xmm0, xmm0, dword [r10 + rcx * 4]
@@ -642,6 +644,21 @@ hc_pf_learn:
     vmovss  [rdx + rax * 4], xmm0
     inc     ecx
     jmp     .add
+.add_gp:
+    mov     r8d, [cb_gp_nue]
+    lea     r9, [cb_gp_ue]
+    lea     r10, [cb_gp_ucnt]
+    xor     ecx, ecx
+.addg:
+    cmp     ecx, r8d
+    jae     .done
+    mov     eax, [r9 + rcx * 4]
+    and     eax, 255
+    vcvtsi2ss xmm0, xmm0, dword [r10 + rcx * 4]
+    vaddss  xmm0, xmm0, [rdx + rax * 4]
+    vmovss  [rdx + rax * 4], xmm0
+    inc     ecx
+    jmp     .addg
 .done:
     ret
 
@@ -677,6 +694,7 @@ hc_pf_warm:
 .warm_go:
     lea     rdi, [hc_warm_worker]
     call    cm_run_parallel
+    mov     qword [hc_warmed], 1
 .ret:
     ret
 

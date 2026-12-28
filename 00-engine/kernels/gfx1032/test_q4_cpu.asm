@@ -23,6 +23,8 @@ default rel
 %include "constants.inc"
 
 extern q4_index, cm_init, cm_layer, cm_batch
+extern cb_gp_tab, cb_gp_xq, cb_gp_xd, cb_gp_y, cb_gp_launch_fn, cb_gp_join_fn
+extern cb_gp_nue, cb_gp_ue, cb_gp_uoff, cb_gp_ucnt, cb_gp_ng
 extern hc_pick, hc_learn, hc_repart, hc_slot, hc_exp, hc_score, hc_Cl, hc_Ntot, hc_qn, m_expv, m_hx, m_lw
 extern sys_openat_ro, sys_fstat, sys_mmap_file, sys_mmap_anon, sys_close, sys_exit_group
 
@@ -39,8 +41,59 @@ alignb 64
 t_desc:     resq 3
 t_hdr:      resq 1
 t_stat:     resb 160
+t_gp_tab:   resq 256
+t_gp_lcnt:  resd 1
+t_gp_jcnt:  resd 1
+t_gp_xdok:  resd 1
 
 section .text
+
+; Mock GPU MoE launch/join for moe-gp: checks Phase 0.5 gathered non-zero xd
+; and fills each GPU pair g's cb_gp_y[g][0..2047] with f32(expert_id + 1).
+mock_gp_launch:
+    inc     dword [t_gp_lcnt]
+    mov     dword [t_gp_xdok], 1
+    xor     r8d, r8d                        ; expert index i = 0..cb_gp_nue-1
+.el:
+    cmp     r8d, [cb_gp_nue]
+    jae     .done
+    lea     rax, [cb_gp_ue]
+    mov     r9d, [rax + r8 * 4]             ; expert id e
+    lea     eax, [r9d + 1]
+    cvtsi2ss xmm0, eax                      ; f32(e + 1)
+    lea     rax, [cb_gp_uoff]
+    mov     r10d, [rax + r8 * 4]            ; first pair g
+    lea     rax, [cb_gp_ucnt]
+    mov     r11d, [rax + r8 * 4]            ; count
+.pl:
+    test    r11d, r11d
+    jz      .enxt
+    ; check cb_gp_xd[g][0] != 0.0 (proves Phase 0.5 gathered xd)
+    mov     rax, r10
+    shl     rax, 5
+    add     rax, [cb_gp_xd]
+    cmp     dword [rax], 0
+    jne     .xd_ok
+    mov     dword [t_gp_xdok], 0
+.xd_ok:
+    mov     rdi, r10
+    shl     rdi, 13
+    add     rdi, [cb_gp_y]
+    movd    eax, xmm0
+    mov     ecx, 2048
+    rep     stosd
+    inc     r10d
+    dec     r11d
+    jmp     .pl
+.enxt:
+    inc     r8d
+    jmp     .el
+.done:
+    ret
+
+mock_gp_join:
+    inc     dword [t_gp_jcnt]
+    ret
 
 ; parse_u(rdi = cstr) -> rax
 parse_u:
@@ -163,11 +216,13 @@ _start:
     je      .do_hcache
     cmp     cl, 'm'
     jne     .usage
-    movzx   ecx, byte [rax + 4]             ; 'l' in moe-layer, 'b' in moe-batch
+    movzx   ecx, byte [rax + 4]             ; 'l' in moe-layer, 'b' in moe-batch, 'g' in moe-gp
     cmp     cl, 'l'
     je      .do_moe_layer
     cmp     cl, 'b'
     je      .do_moe_batch
+    cmp     cl, 'g'
+    je      .do_moe_gp
 .usage:
     mov     edi, 1
     call    sys_exit_group
@@ -295,6 +350,87 @@ _start:
     lea     rdx, [t_desc]
     mov     ecx, ebx
     call    cm_batch
+    mov     rdi, [r13 + 32]                 ; out_bin
+    mov     rsi, r15
+    mov     rdx, rbx
+    shl     rdx, 13
+    call    write_file
+    test    rax, rax
+    js      .fail3
+    xor     edi, edi
+    call    sys_exit_group
+
+.do_moe_gp:
+    mov     rdi, [r13 + 16]                 ; in_bin
+    call    map_ro
+    test    rax, rax
+    js      .fail3
+    mov     r14, rax
+    mov     [t_desc], r14
+    lea     rax, [r14 + GATE_BYTES]
+    mov     [t_desc + 8], rax
+    lea     rax, [r14 + GATE_BYTES + UP_BYTES]
+    mov     [t_desc + 16], rax
+    mov     rdi, [r13 + 24]                 ; n_tokens
+    call    parse_u
+    mov     rbx, rax
+    call    cm_init
+    test    rax, rax
+    js      .fail3
+    ; Mark even experts (0, 2, 4, 6) as VRAM-cached in t_gp_tab
+    lea     rdi, [t_gp_tab]
+    mov     qword [rdi + 0 * 8], 1
+    mov     qword [rdi + 2 * 8], 1
+    mov     qword [rdi + 4 * 8], 1
+    mov     qword [rdi + 6 * 8], 1
+    mov     [cb_gp_tab], rdi
+    ; Allocate mock GPU offload buffers (xq, xd, y)
+    mov     rdi, rbx
+    shl     rdi, 14                         ; n * 8 * 2048
+    add     rdi, 4096
+    call    sys_mmap_anon
+    test    rax, rax
+    js      .fail3
+    mov     [cb_gp_xq], rax
+    mov     rdi, rbx
+    shl     rdi, 8                          ; n * 8 * 32
+    add     rdi, 4096
+    call    sys_mmap_anon
+    test    rax, rax
+    js      .fail3
+    mov     [cb_gp_xd], rax
+    mov     rdi, rbx
+    shl     rdi, 16                         ; n * 8 * 8192
+    add     rdi, 4096
+    call    sys_mmap_anon
+    test    rax, rax
+    js      .fail3
+    mov     [cb_gp_y], rax
+    lea     rax, [mock_gp_launch]
+    mov     [cb_gp_launch_fn], rax
+    lea     rax, [mock_gp_join]
+    mov     [cb_gp_join_fn], rax
+    mov     dword [t_gp_lcnt], 0
+    mov     dword [t_gp_jcnt], 0
+    mov     rdi, rbx
+    shl     rdi, 13
+    add     rdi, 4096
+    call    sys_mmap_anon
+    test    rax, rax
+    js      .fail3
+    mov     r15, rax
+    lea     rdi, [r14 + IN_OFF]
+    mov     rsi, r15
+    lea     rdx, [t_desc]
+    mov     ecx, ebx
+    call    cm_batch
+    mov     qword [cb_gp_tab], 0
+    cmp     dword [t_gp_lcnt], 1
+    jne     .fail3
+    cmp     dword [t_gp_jcnt], 1
+    jne     .fail3
+    cmp     dword [t_gp_xdok], 1
+    jne     .fail3
     mov     rdi, [r13 + 32]                 ; out_bin
     mov     rsi, r15
     mov     rdx, rbx
