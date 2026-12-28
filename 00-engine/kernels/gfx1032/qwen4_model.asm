@@ -174,8 +174,10 @@ endstruc
 section .rodata progbits alloc noexec nowrite align=256
 rk_start:
 %include "copy_kernel.inc"
+%include "copy_mt_kernel.inc"
 %include "argmax_kernel.inc"
 %include "swiglu_kernel.inc"
+%include "swiglu_mt_kernel.inc"
 %include "gemv_q8_kernel.inc"
 %include "gemv_q5k_kernel.inc"
 %include "gemv_q5k_gdn_kernel.inc"
@@ -186,6 +188,7 @@ rk_start:
 %include "gemv_iq4xs_moe_kernel.inc"
 %include "gemv_q4k_moe512_kernel.inc"
 %include "q4ew_kernel.inc"
+%include "q4ew_mt_kernel.inc"
 %include "tstamp_kernel.inc"
 %include "hcup_kernel.inc"
 %include "gemv_q8_mt_kernel.inc"
@@ -195,6 +198,7 @@ rk_start:
 %include "gemv_bf16_mt_kernel.inc"
 %include "hcup_mt_kernel.inc"
 %include "rmsrows_kernel.inc"
+%include "rmsrows_mt_kernel.inc"
 %include "gdn_rec_kernel.inc"
 %include "qsaprep_kernel.inc"
 %include "qsaidx_kernel.inc"
@@ -205,6 +209,7 @@ rk_start:
 %include "attncomb_kernel.inc"
 %include "prefetch_kernel.inc"
 %include "moe_topk_kernel.inc"
+%include "moe_topk_mt_kernel.inc"
 %include "moe_router_topk_kernel.inc"
 %include "plegate_kernel.inc"
 rk_end:
@@ -5849,6 +5854,262 @@ pf_emit:
     cmp     r13, rbx
     jae     .tkd
     call    pf_room
+    ; Try to coalesce all [pf_nb] tokens' record r13 into one 2D multi-token dispatch.
+    ; Stride invariant: pf_stage builds every token t in [0..pf_nb-1] with identical
+    ; packet sequences and linear per-token buffer slots (pf_tokb + t*PT_BYTES,
+    ; pf_P + t*4096, pf_hx/pf_hy + t*..., KV at pos0 + t), so ptr(t) = ptr(0) + t*(ptr(1)-ptr(0)).
+    cmp     qword [pf_nb], 2
+    jb      .col_serial
+    lea     rcx, [pf_seg]
+    mov     r14, [rcx + r12 * 8]
+    add     r14, r13                        ; token 0 staged record idx
+    mov     r15, [rcx + (PF_MAXSEG + 1) * 8 + r12 * 8]
+    add     r15, r13                        ; token 1 staged record idx
+    imul    rsi, r14, PK_SIZE
+    lea     rcx, [m_pkts]
+    add     rsi, rcx                        ; token 0 pkt
+    test    dword [rsi + 32], KQ_SERIAL
+    jnz     .col_serial
+    mov     r8, r14
+    shl     r8, 6
+    add     r8, [m_karg]                    ; token 0 karg
+    mov     r9, r15
+    shl     r9, 6
+    add     r9, [m_karg]                    ; token 1 karg
+    mov     rax, [rsi + 0]                  ; KD
+    KD      rdx, q4ew
+    cmp     rax, rdx
+    je      .mt_q4ew
+    KD      rdx, rmsrows
+    cmp     rax, rdx
+    je      .mt_rms
+    KD      rdx, copy
+    cmp     rax, rdx
+    je      .mt_copy
+    KD      rdx, swiglu
+    cmp     rax, rdx
+    je      .mt_swiglu
+    KD      rdx, moe_topk
+    cmp     rax, rdx
+    je      .mt_topk
+    jmp     .col_serial
+.mt_copy:
+    mov     rcx, [r9 + 0]
+    sub     rcx, [r8 + 0]
+    mov     rdx, [r9 + 8]
+    sub     rdx, [r8 + 8]
+    mov     r10, rcx
+    or      r10, rdx
+    shr     r10, 32
+    jnz     .col_serial
+    KD      rdi, copy_mt
+    call    .mt_emit_pkt
+    mov     rcx, [r8 + 0]
+    mov     [rax + 0], rcx
+    mov     rcx, [r8 + 8]
+    mov     [rax + 8], rcx
+    mov     rcx, [r9 + 0]
+    sub     rcx, [r8 + 0]
+    mov     [rax + 16], ecx
+    mov     rcx, [r9 + 8]
+    sub     rcx, [r8 + 8]
+    mov     [rax + 20], ecx
+    jmp     .ctd
+.mt_swiglu:
+    mov     rcx, [r9 + 0]
+    sub     rcx, [r8 + 0]
+    mov     rdx, [r9 + 8]
+    sub     rdx, [r8 + 8]
+    mov     r10, rcx
+    or      r10, rdx
+    shr     r10, 32
+    jnz     .col_serial
+    KD      rdi, swiglu_mt
+    call    .mt_emit_pkt
+    mov     rcx, [r8 + 0]
+    mov     [rax + 0], rcx
+    mov     rcx, [r8 + 8]
+    mov     [rax + 8], rcx
+    mov     ecx, [r8 + 16]
+    mov     [rax + 16], ecx
+    mov     rcx, [r9 + 0]
+    sub     rcx, [r8 + 0]
+    mov     [rax + 20], ecx
+    mov     rcx, [r9 + 8]
+    sub     rcx, [r8 + 8]
+    mov     [rax + 24], ecx
+    jmp     .ctd
+.mt_q4ew:
+    mov     edx, [r8 + 36]                  ; mode
+    cmp     edx, EW_MOECOMB
+    je      .col_serial
+    cmp     edx, EW_GDNCONV
+    je      .col_serial
+    cmp     edx, EW_PLECONV
+    je      .col_serial
+    mov     rcx, [r9 + 0]
+    sub     rcx, [r8 + 0]
+    mov     r10, rcx
+    mov     rcx, [r9 + 8]
+    sub     rcx, [r8 + 8]
+    or      r10, rcx
+    mov     rcx, [r9 + 16]
+    sub     rcx, [r8 + 16]
+    or      r10, rcx
+    mov     rcx, [r9 + 24]
+    sub     rcx, [r8 + 24]
+    or      r10, rcx
+    shr     r10, 32
+    jnz     .col_serial
+    KD      rdi, q4ew_mt
+    call    .mt_emit_pkt
+    vmovdqu ymm0, [r8 + 0]
+    vmovdqu [rax + 0], ymm0
+    mov     rcx, [r8 + 32]
+    mov     [rax + 32], rcx                 ; n, mode
+    mov     ecx, [r8 + 40]
+    mov     [rax + 40], ecx                 ; s
+    mov     rcx, [r9 + 0]
+    sub     rcx, [r8 + 0]
+    mov     [rax + 44], ecx                 ; a_tstr
+    mov     rcx, [r9 + 8]
+    sub     rcx, [r8 + 8]
+    mov     [rax + 48], ecx                 ; b_tstr
+    mov     rcx, [r9 + 16]
+    sub     rcx, [r8 + 16]
+    mov     [rax + 52], ecx                 ; c_tstr
+    mov     rcx, [r9 + 24]
+    sub     rcx, [r8 + 24]
+    mov     [rax + 56], ecx                 ; out_tstr
+    jmp     .ctd
+.mt_rms:
+    mov     rcx, [r9 + 8]
+    cmp     rcx, [r8 + 8]                   ; w must be shared
+    jne     .col_serial
+    mov     edx, [r8 + 56]                  ; flags
+    test    edx, 2
+    jnz     .col_serial
+    ; Range-check u16 packed fields (n, flags, x/w/out/z strides < 65536) and u32 token strides
+    mov     eax, [r8 + 32]
+    or      eax, edx
+    or      eax, [r8 + 40]
+    or      eax, [r8 + 44]
+    or      eax, [r8 + 48]
+    or      eax, [r8 + 52]
+    test    eax, 0xffff0000
+    jnz     .col_serial
+    mov     rcx, [r9 + 0]
+    sub     rcx, [r8 + 0]
+    mov     r10, rcx
+    mov     rcx, [r9 + 16]
+    sub     rcx, [r8 + 16]
+    or      r10, rcx
+    mov     rcx, [r9 + 24]
+    sub     rcx, [r8 + 24]
+    or      r10, rcx
+    shr     r10, 32
+    jnz     .col_serial
+    KD      rdi, rmsrows_mt
+    call    .mt_emit_pkt
+    vmovdqu ymm0, [r8 + 0]
+    vmovdqu [rax + 0], ymm0                 ; x, w, out, z
+    mov     ecx, [r8 + 56]                  ; flags
+    shl     ecx, 16
+    or      ecx, [r8 + 32]                  ; n | (flags << 16)
+    mov     [rax + 32], ecx
+    mov     ecx, [r8 + 36]                  ; eps
+    mov     [rax + 36], ecx
+    mov     ecx, [r8 + 44]                  ; w_stride
+    shl     ecx, 16
+    or      ecx, [r8 + 40]                  ; x_stride | (w_stride << 16)
+    mov     [rax + 40], ecx
+    mov     rcx, [r9 + 0]
+    sub     rcx, [r8 + 0]
+    mov     [rax + 44], ecx                 ; x_tstr
+    mov     rcx, [r9 + 16]
+    sub     rcx, [r8 + 16]
+    mov     [rax + 48], ecx                 ; out_tstr
+    mov     rcx, [r9 + 24]
+    sub     rcx, [r8 + 24]
+    mov     [rax + 52], ecx                 ; z_tstr
+    mov     ecx, [r8 + 52]                  ; z_stride
+    shl     ecx, 16
+    or      ecx, [r8 + 48]                  ; out_stride | (z_stride << 16)
+    mov     [rax + 56], ecx
+    jmp     .ctd
+.mt_topk:
+    mov     rcx, [r9 + 0]
+    sub     rcx, [r8 + 0]
+    mov     r10, rcx
+    mov     rcx, [r9 + 8]
+    sub     rcx, [r8 + 8]
+    or      r10, rcx
+    mov     rcx, [r9 + 16]
+    sub     rcx, [r8 + 16]
+    or      r10, rcx
+    mov     rcx, [r9 + 24]
+    sub     rcx, [r8 + 24]
+    or      r10, rcx
+    mov     rcx, [r9 + 32]
+    sub     rcx, [r8 + 32]
+    or      r10, rcx
+    shr     r10, 32
+    jnz     .col_serial
+    KD      rdi, moe_topk_mt
+    call    .mt_emit_pkt
+    vmovdqu ymm0, [r8 + 0]
+    vmovdqu [rax + 0], ymm0                 ; logits, ids, wts, ids2
+    mov     rcx, [r8 + 32]
+    mov     [rax + 32], rcx                 ; wts2
+    mov     rcx, [r9 + 0]
+    sub     rcx, [r8 + 0]
+    mov     [rax + 40], ecx                 ; logits_tstr
+    mov     rcx, [r9 + 8]
+    sub     rcx, [r8 + 8]
+    mov     [rax + 44], ecx                 ; ids_tstr
+    mov     rcx, [r9 + 16]
+    sub     rcx, [r8 + 16]
+    mov     [rax + 48], ecx                 ; wts_tstr
+    mov     rcx, [r9 + 24]
+    sub     rcx, [r8 + 24]
+    mov     [rax + 52], ecx                 ; ids2_tstr
+    mov     rcx, [r9 + 32]
+    sub     rcx, [r8 + 32]
+    mov     [rax + 56], ecx                 ; wts2_tstr
+    jmp     .ctd
+; helper: emit 1 2D packet with KD=rdi, grid_x/wg_x/lds/flags from token-0 pkt [rsi],
+; grid_y=[pf_nb] in upper 32 bits of lds. Preserves r8, r9, rsi. Returns rax = karg.
+.mt_emit_pkt:
+    push    rsi
+    push    r8
+    push    r9
+    mov     eax, [rsi + 16]                 ; grid_x
+    mov     edx, [rsi + 20]                 ; wg_x
+    mov     ecx, [rsi + 24]                 ; lds (low 32)
+    mov     r10, [pf_nb]
+    shl     r10, 32
+    or      rcx, r10                        ; lds | (grid_y << 32)
+    mov     r10d, [rsi + 32]                ; token 0 flags
+    test    r13, r13
+    jnz     .mt_flok
+    and     r10d, ~KQ_NOBAR                 ; segment's first record waits
+.mt_flok:
+    mov     esi, eax
+    push    r10
+    sub     rsp, 8                          ; 16-byte align rsp before call pk_add
+    call    pk_add
+    add     rsp, 8
+    pop     r10
+    mov     rcx, [m_npk]
+    dec     rcx
+    imul    rcx, rcx, PK_SIZE
+    lea     rdx, [m_pkts]
+    mov     [rdx + rcx + 32], r10d
+    pop     r9
+    pop     r8
+    pop     rsi
+    ret
+.col_serial:
     xor     ebp, ebp                        ; token
 .ct:
     cmp     rbp, [pf_nb]
