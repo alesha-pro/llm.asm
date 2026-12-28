@@ -173,7 +173,11 @@ serve_abi_loop:
 .q4_try_ckpt:
     mov     rax, [rel abi_ckpt_len]
     test    rax, rax
-    jz      .q4_reset
+    jnz     .q4_have_ckpt
+    cmp     qword [rel abi_kv_pos], 0
+    je      .q4_pfx_zero                ; first request on clean state: skip redundant reset
+    jmp     .q4_reset
+.q4_have_ckpt:
     cmp     rax, r14
     jae     .q4_reset                   ; need at least 1 uncached token after checkpoint
     lea     rsi, [rel abi_ckpt_ids]
@@ -209,6 +213,7 @@ serve_abi_loop:
     add     rsp, 8
     test    rax, rax
     js      .send_err
+.q4_pfx_zero:
     xor     ecx, ecx
     jmp     .pfx_ok
 %endif
