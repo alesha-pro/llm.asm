@@ -231,8 +231,8 @@ def test_cpu_moe(bin_path, weights):
                 rel = np.linalg.norm(got - ref) / (np.linalg.norm(ref) + 1e-12)
                 assert rel < 1e-3, f"cm_layer mismatch ({os.path.basename(bin_path)}, mask={mask:#x}): rel={rel:.3e}"
 
-        # 2. cm_batch (prefill + cpu_q8_kernels.inc): exercise M=1, 3, 4, 5, 9 tokens
-        for n_tok in (1, 3, 4, 5, 9):
+        # 2. cm_batch (prefill + cpu_q8_kernels.inc): exercise M=1, 3, 4, 5, 9, 16, 17 tokens
+        for n_tok in (1, 3, 4, 5, 9, 16, 17):
             xs = rng.normal(0.0, 0.5, size=(n_tok, D_IN)).astype(np.float32)
             all_ids = [rng.permutation(E_TEST).astype(np.uint32) for _ in range(n_tok)]
             all_wts = []
@@ -262,7 +262,7 @@ def test_cpu_moe(bin_path, weights):
                     f"cm_batch mismatch ({os.path.basename(bin_path)}, n={n_tok}, t={t}): cos={cos:.6f} rel={rel:.3e}"
                 )
 
-    print(f"[PASS] cpu_moe ({os.path.basename(bin_path)}): cm_layer (masks 0x00/0xAA/0xFE/0xFF) + cm_batch (n=1,3,4,5,9) match qwen4_ref")
+    print(f"[PASS] cpu_moe ({os.path.basename(bin_path)}): cm_layer (masks 0x00/0xAA/0xFE/0xFF) + cm_batch (n=1,3,4,5,9,16,17) match qwen4_ref")
 
 
 def test_hcache(bin_path):
