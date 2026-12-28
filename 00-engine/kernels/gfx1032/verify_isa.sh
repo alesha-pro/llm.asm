@@ -2,18 +2,20 @@
 # Check every hand-assembled RDNA kernel against llvm-mc: the code bytes that
 # follow each kernel descriptor must equal llvm-mc's encoding of the .s source.
 #
-# One field is exempt: src2 (bits 18-26 of the second dword) of two-source VOP3
-# opcodes (v_cmp*_e64 / v_cmpx*_e64, v_mul_f32_e64, v_readlane_b32). They have no
-# third operand, so the hardware ignores it, and llvm-mc has changed what it writes
-# there: LLVM 23 writes 0x80 (inline 0, what rdna2.inc emits), LLVM 18/21 write 0.
-# Every other bit must match exactly, whatever the llvm-mc version.
+# One field is exempt: unused VOP3 source operands that hardware ignores, where
+# llvm-mc has changed what it writes across versions (LLVM 23 writes 0x80 inline
+# 0; LLVM 18/21 write 0): src2 (bits 18-26) of two-source VOP3 opcodes
+# (v_cmp*_e64 / v_cmpx*_e64, v_mul_f32_e64, v_readlane_b32), and src1+src2
+# (bits 9-26) of one-source v_cvt_f32_f16_e64. Every other bit must match
+# exactly, whatever the llvm-mc version.
 set -euo pipefail
 # Also used for gfx1100 and gfx1201 (see ../gfx1100/Makefile): KDIR = the directory with the .s references and the
 # target's own .inc files, INC_DIR = where the .inc of kernels it shares with gfx1032 live, MACROS = the
 # ISA macro file. The defaults check gfx1032 exactly as before. Tool names can be overridden (e.g. llvm-mc-18).
 # SHARED_REFS = more kernels to check. One without a .s of its own in KDIR uses INC_DIR's .s: llvm-mc accepts the
 # RDNA2 mnemonics for gfx1100.
-cd "${KDIR:-$(dirname "$0")}"
+SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
+cd "${KDIR:-$SCRIPT_DIR}"
 MCPU=${MCPU:-gfx1032}
 MACROS=${MACROS:-rdna2.inc}
 INC_DIR=${INC_DIR:-}
@@ -24,38 +26,50 @@ LLVM_OBJDUMP=${LLVM_OBJDUMP:-llvm-objdump}
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 fail=0
 # stdin: llvm-objdump -d of the reference; argv: nasm hex, llvm-mc hex.
-# Exit 0 if they are equal once the src2 field of each VOPC e64 is cleared.
+# Exit 0 if they are equal once unused VOP3 src1/src2 fields are cleared.
 vopc_src2_masked_equal='
 import re, sys
 got, ref = bytearray.fromhex(sys.argv[1]), bytearray.fromhex(sys.argv[2])
 if len(got) != len(ref):
     sys.exit(1)
 for line in sys.stdin:
-    m = re.match(r"\s*(v_cmpx?_\w+_e64|v_mul_f32_e64|v_readlane_b32)\b.*//\s*([0-9A-Fa-f]+):", line)
+    m = re.match(r"\s*(v_cmpx?_\w+_e64|v_mul_f32_e64|v_readlane_b32|v_cvt_f32_f16_e64)\b.*//\s*([0-9A-Fa-f]+):", line)
     if m:
         o = int(m.group(2), 16) + 4
+        mask = (0x3FFFF << 9) if m.group(1) == "v_cvt_f32_f16_e64" else (0x1FF << 18)
         for b in (got, ref):
-            w = int.from_bytes(b[o:o + 4], "little") & ~(0x1FF << 18)
+            w = int.from_bytes(b[o:o + 4], "little") & ~mask
             b[o:o + 4] = w.to_bytes(4, "little")
 sys.exit(got != ref)
 '
+MATTR="+wavefrontsize32"
+if printf '\n' | "$LLVM_MC" -triple amdgcn-amd-amdhsa -mcpu="$MCPU" -mattr=+wavefrontsize32,-real-true16 -o /dev/null 2>/dev/null; then
+    MATTR="+wavefrontsize32,-real-true16"
+fi
+shopt -s nullglob
 incs=(*_kernel.inc)
 if [ -n "$INC_DIR" ]; then
     for s in *_kernel.s; do [ -f "${s%.s}.inc" ] || incs+=("$INC_DIR/${s%.s}.inc"); done
     for k in ${SHARED_REFS:-}; do [ -f "$k.s" ] || incs+=("$INC_DIR/$k.inc"); done
 fi
+if [ "${#incs[@]}" -eq 0 ]; then
+    echo "[FAIL] no *_kernel.inc files found in $PWD" >&2
+    exit 1
+fi
+checked=0
 for inc in "${incs[@]}"; do
     base=$(basename "${inc%.inc}")
     ref="$base.s"
     [ -f "$ref" ] || ref="$INC_DIR/$base.s"
     [ -f "$ref" ] || { echo "[SKIP] $inc (no $base.s)"; continue; }
+    checked=$((checked + 1))
     printf 'bits 64\n%%include "%s"\n%%include "%s"\n' "$MACROS" "$inc" > "$tmp/w.asm"
     "$NASM" -f bin -I. -o "$tmp/w.bin" "$tmp/w.asm"
     if [ "$MCPU" = gfx1201 ]; then
-        awk -f ../gfx1201/reference.awk "$ref" > "$tmp/gfx1201.s"
+        awk -f "$SCRIPT_DIR/../gfx1201/reference.awk" "$ref" > "$tmp/gfx1201.s"
         ref="$tmp/gfx1201.s"
     fi
-    "$LLVM_MC" -triple amdgcn-amd-amdhsa -mcpu="$MCPU" -mattr=+wavefrontsize32 \
+    "$LLVM_MC" -triple amdgcn-amd-amdhsa -mcpu="$MCPU" -mattr="$MATTR" \
         -filetype=obj -o "$tmp/ref.o" "$ref"
     "$LLVM_OBJCOPY" -O binary --only-section=.text "$tmp/ref.o" "$tmp/ref.bin"
     od -An -v -tx1 "$tmp/ref.bin" | tr -d ' \n' > "$tmp/ref.hex"
@@ -79,4 +93,8 @@ for inc in "${incs[@]}"; do
         echo "[FAIL] $inc"; echo " nasm: $got"; echo " llvm: $(cat "$tmp/ref.hex")"; fail=1
     fi
 done
+if [ "$checked" -eq 0 ]; then
+    echo "[FAIL] 0 kernels checked in $PWD" >&2
+    exit 1
+fi
 exit $fail
