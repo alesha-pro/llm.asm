@@ -5965,8 +5965,8 @@ pf_emit:
     syscall
 
 ; pf_gemm(rdi = token 0's marker, rsi = token 1's marker): the marker's GEMV
-; (or hcup) for all [pf_nb] tokens, 4 per launch; strides from the two tokens'
-; pointers
+; (4 tokens per launch) or hcup (8 tokens per launch) for all [pf_nb] tokens;
+; strides from the two tokens' pointers
 pf_gemm:
     push    rbx
     push    r12
