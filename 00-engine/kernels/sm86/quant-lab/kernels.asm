@@ -40,11 +40,11 @@ section .sass progbits alloc noexec nowrite align=256
 %include "quant_sm86.inc"
 %include "attention_sm86.inc"
 
-gemv Q2_K,84
+gemv Q2_K,Q2K_BYTES
 gemv Q3_K,110
 gemv Q5_K,176
 gemv IQ4_XS,136
-gemm Q2_K,84
+gemm Q2_K,Q2K_BYTES
 gemm Q3_K,110
 gemm Q5_K,176
 gemm IQ4_XS,136

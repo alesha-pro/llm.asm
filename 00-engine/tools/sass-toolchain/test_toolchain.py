@@ -50,6 +50,13 @@ class CodecTests(unittest.TestCase):
                 self.assertEqual(assemble(op), binary)
                 self.assertEqual(assemble(next(instructions(binary)).text()), binary)
 
+    def test_imad_iadd_alias(self):
+        # nvdisasm 12.8.90 prints this multiply-by-one in the IQ1_M kernel.
+        op = "IMAD.IADD.U32 R24, R29, 0x1, R24 | stall=6"
+        word = struct.pack("<QQ", 0x000000011d187824, 0x000fec00078e0018)
+        for arch in ("SM86", "SM89"):
+            self.assertEqual(assemble(op, arch=arch), word)
+
     def test_labels_forward_and_backward(self):
         code = assemble("head: @!P2 BRA tail\nBRA head\ntail: EXIT")
         forward, back, _ = instructions(code)

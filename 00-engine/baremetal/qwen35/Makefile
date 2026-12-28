@@ -19,12 +19,19 @@ endif
 ifneq ($(TARGET_DEFINES),-DGPU_TARGET_GA10X)
 $(error GSQ_MMQ requires TARGET=nvidia-ga10x)
 endif
-ASM += -DQWEN4_GSQ -DGSQ_MMQ $(filter -DMTP_K=%,$(SASS_DEFINES))
-$(BUILD)/bm_qwen35_main.o: $(BUILD)/iq.bin
-$(BUILD)/iq.bin: $(QWEN35)/tests/iq_tables.py $(GGML_COMMON) $(BUILD)/target.flags | $(BUILD)
-	python3 -B $< "$(GGML_COMMON)" $@ --xs
+ASM += -DGSQ_MMQ $(filter -DMTP_K=%,$(SASS_DEFINES))
 else ifneq ($(filter -DMTP_K=%,$(SASS_DEFINES)),)
 $(error MTP_K requires -DGSQ_MMQ in the EFI profile)
+endif
+ifneq ($(strip $(GGML_COMMON)),)
+ASM += -DQWEN4_GSQ
+$(BUILD)/bm_qwen35_main.o: $(BUILD)/iq.bin
+$(BUILD)/iq.bin: $(QWEN35)/tests/iq_tables.py $(GGML_COMMON) $(BUILD)/target.flags | $(BUILD)
+	python3 -B $< "$(GGML_COMMON)" $@ $(if $(filter -DGSQ_MMQ,$(SASS_DEFINES)),--xs)
+endif
+ifneq ($(filter -DQ35_Q2_K,$(SASS_DEFINES)),)
+ASM += -DQ35_Q2_K
+$(BUILD)/kernels.o: $(QWEN35)/../quant-lab/q2k_sm86.inc
 endif
 
 .PHONY: all clean

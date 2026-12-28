@@ -35,12 +35,14 @@ DECLARE_TYPES k_moe_expert_gate_up_swiglu
 DECLARE_TYPES k_moe_expert_down_accum
 extern k_idx_store_and_pool_b1,k_idx_store_raw_f16,k_idx_pool_norm_rope,k_idx_q_norm_rope
 extern k_idx_score_vec,k_idx_score_tile,k_idx_topk_512,k_idx_topk_512_bitonic,k_idx_group_union
-%ifdef GSQ_MMQ
+%ifdef QWEN4_GSQ
 %macro DECLARE_IQ 1
 extern %1 %+ _iq2xxs,%1 %+ _iq2xs,%1 %+ _iq3xxs,%1 %+ _iq3s,%1 %+ _iq2s,%1 %+ _iq1m
 %endmacro
 DECLARE_IQ k_moe_expert_gate_up_swiglu
 DECLARE_IQ k_moe_expert_down_accum
+%endif
+%ifdef GSQ_MMQ
 extern k_gsq_dense
 %endif
 extern k_argmax_tiles,k_argmax_token,k_l2_128,k_norm,k_add,k_swiglu,k_attn_gate,k_shared_gate,k_conv4,k_delta128
@@ -219,6 +221,11 @@ bm_qwen35_entry:
     mov byte [gsq_mtp],1
     mov dword [temperature],0           ; graph_init validates greedy MTP
 %endif
+%elifdef QWEN4_GSQ
+    ; The non-MMQ profile only enables indexed Qwen3.5 IQ experts.
+    ; Keep the Qwen4 IQ profile behind the existing GSQ_MMQ checks.
+    cmp byte [gsq_iq],0
+    jne bad_shape
 %endif
 
     lea rdi,[k_bm_init]
@@ -1091,7 +1098,11 @@ k_tok_tr_close: db '</tool_response>'
 newline:        db 10,0
 k_bm_open:      db 'M3-Engine: Parsing GGUF v3 header in RAM...',10,0
 k_bm_init:      db 'M3-Engine: Building graph geometry & BPE tokenizer...',10,0
+%ifdef GPU_TARGET_AD106
+k_bm_upload:    db 'M3-Engine: Uploading weights -> ', GPU_CARD, ' GDDR6 via 0xC7B5 DMA...',10,0
+%else
 k_bm_upload:    db 'M3-Engine: Uploading weights -> ', GPU_CARD, ' GDDR6X via 0xC7B5 DMA...',10,0
+%endif
 k_bm_alloc:     db 'M3-Engine: Packing IMMA Q8 views, DeltaNet/KV states & decode graph...',10,0
 k_bm_ready:     db '*** BARE-METAL LLM ENGINE READY ON REAL ', GPU_CARD, ' (ZERO LINUX!) ***',10,0
 

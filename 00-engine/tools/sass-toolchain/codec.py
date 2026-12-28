@@ -113,10 +113,10 @@ def encode(op, pc, labels, control, arch="SM86"):
     guard = 7 if not m[2] or m[2].upper() == "PT" else int(m[2][1])
     if m[1]:
         guard |= 8
-    # nvdisasm selects SHL and MOV aliases for some IMAD operand values.
+    # nvdisasm selects SHL, IADD and MOV aliases for some IMAD operand values.
     if name == "F2FP.F16.F32.PACK_AB":
         name = "F2FP.PACK_AB"
-    if name == "IMAD.SHL.U32":
+    if name in ("IMAD.SHL.U32", "IMAD.IADD.U32"):
         name = "IMAD.U32"
     if name == "MOV":
         dst, sep, src = operands.partition(", ")

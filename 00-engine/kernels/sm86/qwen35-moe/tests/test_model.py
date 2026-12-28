@@ -45,10 +45,37 @@ def quant_row(dtype, phase):
         group = [((g + phase) % 9 - 4) / 64 for g in range(16)]
         typ = "f" if dtype == 0 else "e"
         return struct.pack("<256" + typ, *(x for x in group for _ in range(16))), group
+    if dtype == 10:
+        sc = [(7*i + phase) % 16 for i in range(16)]
+        mn = [(3*i + 2*phase) % 16 for i in range(16)]
+        qs = [(5*i + phase + i//2) % 4 for i in range(16)]
+        data = bytearray(s | m << 4 for s, m in zip(sc, mn)) + bytearray(64)
+        for i, q in enumerate(qs):
+            start = 16 + 32*(i//8) + 16*(i%2)
+            for j in range(16):
+                data[start+j] |= q << (2*((i//2)%4))
+        data += struct.pack("<ee", 1/512, 1/256)
+        return data, [s*q/512 - m/256 for s,m,q in zip(sc,mn,qs)]
     if dtype == 8:
         q = [(i + phase) % 13 - 6 for i in range(16)]
         data = b"".join(struct.pack("<e32b", 1/128, *([q[2*g]]*16 + [q[2*g+1]]*16)) for g in range(8))
         return data, [x/128 for x in q]
+    if dtype in (16, 22):
+        # Both grids start with eight 8s. Use signs 0/255 (codes 0/127
+        # in ksigns_iq2xs) so each 16-element group stays constant.
+        d = 1/1024
+        sc = [(phase + 7*i) % 16 for i in range(16)]
+        neg = [(phase + i//2 + i%2) % 3 == 0 for i in range(16)]
+        data = bytearray(struct.pack("<e", d))
+        if dtype == 16:
+            for i in range(0,16,2):
+                sc[i+1] = sc[i]
+                signs = (0x3fff if neg[i] else 0) | (0xfffc000 if neg[i+1] else 0)
+                data += struct.pack("<II", 0, signs | (sc[i] << 28))
+        else:
+            data += bytes(32) + bytes(v*255 for v in neg for _ in range(2)) + bytes(8)
+            data += bytes(sc[i] | sc[i+1] << 4 for i in range(0,16,2))
+        return data, [(-d if n else d)*(2*s+1) for n,s in zip(neg,sc)]
     if dtype == 14:
         sc = [(i + phase) % 15 - 7 for i in range(16)]
         q = [(i*11 + phase) % 64 for i in range(16)]
@@ -145,10 +172,14 @@ def main():
     parser=argparse.ArgumentParser()
     parser.add_argument("executable")
     parser.add_argument("--gpu", type=int)
+    parser.add_argument("--iq2", action="store_true", help="exercise a GGML_COMMON build")
     cfg=parser.parse_args()
     with tempfile.TemporaryDirectory() as d:
         model=Path(d)/"fixture.gguf"
-        for kinds in [(12,12,13),(14,8,14),(0,0,1),(1,1,8)]:
+        cases = [(12,12,13),(14,8,14),(0,0,1),(1,1,8)]
+        if cfg.iq2:
+            cases.append((16,16,22))
+        for kinds in cases:
             count,expected=fixture(model,kinds)
             cmd=[cfg.executable,"-m",str(model)]
             assert subprocess.check_output(cmd+["--inspect"]).decode().strip()==f"tensor count = {count}"
@@ -160,6 +191,11 @@ def main():
                 error=max(abs(a-b) for a,b in zip(got,expected))
                 assert all(math.isfinite(v) for v in got) and error<2e-4,(kinds,error)
                 print(f"Expert formats {kinds}, max logit error {error:.3g}")
+        if cfg.iq2:
+            # A mixed gate/up would dispatch two plain GEMVs without IQ tables.
+            fixture(model,(16,22,22))
+            assert subprocess.run(cmd+["--inspect"],capture_output=True).returncode != 0
+            fixture(model,(16,16,22))
         for end in (0,10,32,len(model.read_bytes())-1024):
             model.write_bytes(model.read_bytes()[:end] if end else b"")
             assert subprocess.run(cmd+["--inspect"],stdout=subprocess.DEVNULL).returncode != 0

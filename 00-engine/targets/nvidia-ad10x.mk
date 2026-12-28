@@ -20,3 +20,8 @@ GPU_DRIVER_SRC    := nvidia_ga10x
 GSP_CHIP          := AD102
 GSP_FIRMWARE      ?= /lib/firmware/nvidia/610.43.02/gsp_ga10x.bin
 BAREMETAL_DEFINES := -DQWEN35_ENGINE -DGPU_TARGET_AD10X
+# Opt-in while the 4060 Ti awaits a physical boot test. Limit the PCI
+# table to this card so a different Ada board cannot satisfy the test.
+ifeq ($(RTX4060TI),1)
+BAREMETAL_DEFINES += -DGPU_TARGET_AD106
+endif

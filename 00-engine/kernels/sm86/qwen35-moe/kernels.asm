@@ -2,6 +2,12 @@ bits 64
 %include "p20_flags.inc"
 %include "sass_sm86.inc"
 %include "sass_qwen35_ext.inc"
+%ifdef Q35_Q2_K
+%ifdef SASS_SM120
+%error Q35_Q2_K requires SM86 or SM89
+%endif
+%include "../quant-lab/q2k_sm86.inc"
+%endif
 section .rodata align=256
 global sass_begin,sass_end
 sass_begin:
@@ -396,7 +402,16 @@ KERNEL %1
     %else
         %define GROUPS 8
         ADDR R22,R4,R0,1
-        %if %2 = 14
+        %if %2 = 10
+            ; R22 = block + lane. R30 selects the scale for the low
+            ; or high 16 lanes of each 32-column slice.
+            Q2K_HEADER R24,R26,R4,0
+            HALF R24,R24
+            HALF R26,R26
+            S_SHF_R_U32_I R30,R0,4,ALU
+            ADDR R30,R4,R30,1
+            %define PACK_SIZE Q2K_BYTES
+        %elif %2 = 14
             LOAD R24,R4,208,S_LDG_E_U16
             HALF R24,R24
             S_SHF_R_U32_I R30,R0,4,ALU
@@ -418,7 +433,19 @@ KERNEL %1
     %endif
     %assign grp 0
     %rep GROUPS * (1-IQ_NATIVE) * (1-GSQ_IQ4)
-        %if %2 = 12 || %2 = 13
+        %if %2 = 10
+            ; Reuse the lab unpacker. Keep the engine's FP32 input
+            ; and accumulate in the same order as other K formats.
+            Q2K_SCALE R27,R28,R30,2*grp
+            Q2K_CODES R25,R22,2*grp,0,1
+            TOFLOAT R27,R27
+            TOFLOAT R28,R28
+            TOFLOAT R25,R25
+            S_FMUL_R R27,R27,R24,ALU
+            S_FMUL_R R28,R28,R26,ALU
+            S_FMUL_R R25,R25,R27,ALU
+            S_FSUB_R R25,R25,R28,ALU
+        %elif %2 = 12 || %2 = 13
             %if grp < 4
                 LOAD R27,R4,4+grp,S_LDG_E_S8
                 LOAD R28,R4,8+grp,S_LDG_E_S8
@@ -635,6 +662,9 @@ KERNEL %1
     MATVEC %1 %+ _f32,0,%2,%3
     MATVEC %1 %+ _f16,1,%2,%3
     MATVEC %1 %+ _q8,8,%2,%3
+%ifdef Q35_Q2_K
+    MATVEC %1 %+ _q2k,10,%2,%3
+%endif
     MATVEC %1 %+ _q4k,12,%2,%3
     MATVEC %1 %+ _q5k,13,%2,%3
     MATVEC %1 %+ _q6k,14,%2,%3

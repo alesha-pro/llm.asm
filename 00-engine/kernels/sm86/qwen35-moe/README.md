@@ -16,6 +16,34 @@ On one RTX 3090 the 35B model averaged 5,609.52 tok/s at pp512 and 224.55 tok/s 
 
 The GPU ordinal follows PCI bus order. On the test rig, GPU 1 is the RTX 3090 at `0000:41:00.0`. NASM, GNU ld and awk build the executable. The verification target also uses binutils, Python 3 and `nvdisasm`. The same-device throughput, per-stage timings and numerical results are in [REPORT.md](REPORT.md).
 
+## Q2_K on SM86 and SM89
+
+Build with `SASS_DEFINES=-DQ35_Q2_K` to enable GGML type 10 for
+embeddings, ordinary or indexed GEMV, fused routed Gate/Up with SwiGLU
+and weighted Down. Q2_K packs 256 weights in 84 bytes (2-bit codes,
+2.625 bits per weight including the scale and minimum fields). Each
+matrix row must contain a whole number of blocks.
+
+The engine and [quant-lab](../quant-lab/) share the SASS macros that
+read the header, split the scale/minimum nibbles and extract the codes.
+The lab measures isolated 256-column tiles with signed-byte GEMV or
+FP16 GEMM inputs. The engine walks the original GGUF row, uses FP32
+activations and accumulates all blocks in a warp. A single implementation
+handles prefill and decode. This path has no dependency on IQ codebooks.
+A mixed file containing IQ expert tensors also needs `GGML_COMMON`.
+
+Run from this directory. The first test uses NumPy, the in-tree SM89
+decoder and CPU emulator, and a driver-free launch trace. It covers two
+blocks per row, a 4 GiB address crossing, two tokens, expert order and
+mixed Gate/Up types. The second command with `--gpu` additionally checks
+the synthetic logits on a physical device (maximum absolute error 2e-4).
+
+```sh
+make -j4 BUILD=build/q2 SASS_DEFINES=-DQ35_Q2_K all build/q2/qwen35-trace
+python3 -B tests/test_q2_k.py build/q2
+python3 -B tests/test_q2_k.py build/q2 --gpu 0
+```
+
 ## Inference
 
 The loader uploads the native GGUF blocks and builds an aligned signed-byte view of supported Q8 layer weights once. Prefill processes up to 512 tokens per chunk. Dense Q8 projections use `IMMA.16832.S8.S8` with per-block activation scales. The dispatcher chooses 64x128, 64x64 or 16x16 split-K tiles according to the available work. The scaled shared-expert residual and small batches can use FP16 HMMA or GEMV.
@@ -52,6 +80,48 @@ against the scalar path.
 Gated DeltaNet prefill keeps eight state columns per warp in registers. Convolution and recurrent state remain FP32. Full attention stores FP16 K and V by default. The 256-channel FP16 attention kernel evaluates complete aligned 16-query tiles with causal HMMA and online softmax. The vector path handles offsets and tails outside that geometry. Both apply the model's partial RoPE and sigmoid gate. For a single query at position 1,024 or later, eight CTAs split the FP16 cache across 32 warps per head, then merge their online softmax results.
 
 Decode reuses a persistent on-device graph with a single submission per token. Compatible Q8 projections, routed Q4_K Gate and Up, and the Q6_K output head consume per-block Q8 activations with signed DP4A. The router preserves lower expert IDs on ties.
+
+## Qwen3.5-35B-A3B with IQ2 routed experts (SM86 / SM89)
+
+Set `GGML_COMMON` to an absolute path to llama.cpp's `ggml/src/ggml-common.h`.
+The existing extractor embeds the fixed IQ codebooks at build time.
+For `qwen35moe`, both prefill and decode use the indexed FP32 activation
+path. The Qwen4 PLE and speculative paths remain separate. Leave
+`SASS_DEFINES` empty for this configuration.
+
+At Unsloth revision `bc014a17be43adabd7066b7a86075ff935c6a4e2`,
+[UD-IQ2_XXS](https://huggingface.co/unsloth/Qwen3.5-35B-A3B-GGUF/blob/bc014a17be43adabd7066b7a86075ff935c6a4e2/Qwen3.5-35B-A3B-UD-IQ2_XXS.gguf)
+is one 10,656,955,008-byte GGUF. All 40 layers use IQ2_XXS for routed
+Gate and Up (66 bytes per 256 weights) and IQ2_S for Down (82 bytes).
+The row strides are 528 and 164 bytes respectively. The corresponding
+`UD-Q2_K_XL` file contains no GGML type 10 tensors. Use the tensor index
+to identify a format. Model size alone does not establish peak VRAM.
+
+From this directory, set `LLAMA` to the llama.cpp checkout and `MODEL`
+to the IQ2_XXS GGUF. These checks run on a CPU.
+
+```sh
+export GGML_COMMON="$LLAMA/ggml/src/ggml-common.h"
+make -j4 all build/qwen35-trace build/gsq_probe test-gguf-ple
+python3 -B tests/test_model.py build/qwen35 --iq2
+python3 -B tests/test_iq2_trace.py build/qwen35-trace
+build/qwen35 -m "$MODEL" --inspect
+```
+
+For a hardware run, use the PCI-ordered GPU index. The optional reference
+test needs NumPy and a CPU build of libggml-base with exported dequantizers.
+It checks eight selected experts in every layer against GGML, with relative
+L2 limited to 1e-5 for both Gate/Up and Down. The synthetic logit test
+also exercises routing and the residual. Start at 8,192 tokens of FP16 KV.
+
+```sh
+GPU=0
+python3 -B tests/test_model.py build/qwen35 --iq2 --gpu "$GPU"
+OPENBLAS_NUM_THREADS=1 python3 -B tests/test_gsq.py build/gsq_probe \
+  "$MODEL" "$LLAMA/build/bin/libggml-base.so" --gpu "$GPU"
+build/qwen35 -m "$MODEL" --gpu "$GPU" --kv-fp16 --max-seq 8192 \
+  --no-think -p "Name the capital of Brazil." -n 24
+```
 
 ## Experimental Qwen4-35B-A3B GSQ-RCO (SM86)
 
