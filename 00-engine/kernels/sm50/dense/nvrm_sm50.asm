@@ -1263,13 +1263,25 @@ gpu_init:
     jnz     .err26
 
 
-    ; Schedule channel group (non-fatal if NV_ERR_NOT_SUPPORTED on pre-Volta)
+    ; Schedule channel group (R580+ uses 3-byte params; R550 uses 2-byte params)
     lea     rdx, [rel g_tmp_params]
     mov     dword [rdx], 1
     mov     edi, [rbx + GPU_HCHGRP]
     mov     esi, NVA06C_CTRL_CMD_GPFIFO_SCHEDULE
     mov     ecx, CTRL_SCHED_ACTUAL_SIZE
     call    rm_control
+    cmp     eax, NV_ERR_INVALID_ARGUMENT
+    je      .sched_2b
+    cmp     eax, NV_ERR_INVALID_PARAM_STRUCT
+    jne     .sched_done
+.sched_2b:
+    lea     rdx, [rel g_tmp_params]
+    mov     dword [rdx], 1
+    mov     edi, [rbx + GPU_HCHGRP]
+    mov     esi, NVA06C_CTRL_CMD_GPFIFO_SCHEDULE
+    mov     ecx, 2
+    call    rm_control
+.sched_done:
 
     ; Local memory + init pushbuf
     mov     rdi, (16 << 20)
