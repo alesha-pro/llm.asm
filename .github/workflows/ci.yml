@@ -213,6 +213,23 @@ jobs:
         working-directory: 00-engine/baremetal
         run: make ehsim-test
 
+  nv23-sim:
+    name: AMD Navi 23 bare-metal M1 audit and QEMU/OVMF sim suite
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends nasm binutils qemu-system-x86 ovmf xorriso mtools dosfstools gdisk
+      - name: Build, audit, and QEMU/OVMF-test AMD Navi 23 bare-metal M1
+        working-directory: 00-engine/baremetal
+        run: |
+          make nv23-m1-audit
+          make nv23-m1-native-test
+          make nv23-m1-sim NV23_SIM_JOBS=4
+
   bmb-sim:
     name: GB202 BM-B M1 QEMU/OVMF sim suite
     runs-on: ubuntu-latest

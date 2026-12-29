@@ -24,7 +24,7 @@ USB_OUT ?= build/llm-asm-$(TARGET)-usb.img
 NVIDIA ?= build/open-gpu-kernel-modules-610.43.02
 NVPROBE := build/nvprobe
 
-.PHONY: all qwen35-efi iso usb-img media boot verify test-net clean fuzz fuzz-replay nvprobe nvprobe-audit bmnet bmnet-test netprobe netprobe-test bmload test-bmload bmload-test bmb-media bmb-blobs-test bmb bmb-audit bmb-audit-all bmb-sim-m1 bmb-sim-m2 ehsim ehsim-test m3blob m3sim m3hw m3hw-audit m5blob m5sim m5sim-test m5hw m5hw-audit
+.PHONY: all qwen35-efi iso usb-img media boot verify test-net clean fuzz fuzz-replay nvprobe nvprobe-audit bmnet bmnet-test netprobe netprobe-test bmload test-bmload bmload-test bmb-media bmb-blobs-test bmb bmb-audit bmb-audit-all bmb-sim-m1 bmb-sim-m2 ehsim ehsim-test m3blob m3sim m3hw m3hw-audit m5blob m5sim m5sim-test m5hw m5hw-audit nv23-m1 nv23-m1-audit nv23-m1-native-test nv23-m1-sim
 
 NET_DEPS := $(wildcard hal/*.inc drivers/net_*/*.inc drivers/usb_xhci/*.inc net/*.inc)
 
@@ -81,7 +81,7 @@ build/nasm.flags: build/nasm.flags.force | build
 	@cmp -s $@ $@.tmp 2>/dev/null && rm -f $@.tmp || mv -f $@.tmp $@
 
 # The flat EFI loader uses intentional absolute relocations, including in its PE fixups.
-EFI_RELOC_FLAGS := $(shell nasm -h | awk '$$1 ~ /^reloc-abs-(dword|qword)$$/ { print "-w-" $$1 }')
+EFI_RELOC_FLAGS := $(shell { nasm -hw 2>/dev/null || nasm -h; } | awk '$$1 ~ /^reloc-abs-(dword|qword)$$/ { print "-w-" $$1 }')
 
 ifneq ($(GPU_DRIVER),amd_polaris10)
 build/BOOTX64.EFI: loader.asm $(wildcard *.inc ui/*.inc $(DRV_DIR)/* drivers/$(GPU_DRIVER)/* tests/*.inc) $(NET_DEPS) build/manifest.inc build/ga102_blobs.inc build/nasm.flags
@@ -718,3 +718,37 @@ m5hw-audit: m5blob $(M5SIM_SYNTH)
 	$(MAKE) $(M5HW_AUDIT_EFI) $(call M5HW_BMB_ARGS,$(M5HW_AUDIT_TAG))
 	python3 tests/bmb_audit.py 9 $(M5HW_AUDIT_EFI) --engine $(M5HW_AUDIT_LOAD) --serve-s $(M5HW_SERVE_S) \
 		--blob $(M5B)/m5_blob.bin $(M5B)/m5_blob.elf bm_qwen35_entry
+
+# AMD Navi 23 (RDNA2 / gfx1032) bare-metal M1 UEFI probe, native parser test, audit, and QEMU/OVMF sim
+NV23_DEFS ?=
+NV23_TAG ?=
+NV23_OUT := build/nv23-m1$(NV23_TAG)
+NV23_SRC := drivers/amd_navi23/navi23_m1.asm $(wildcard drivers/amd_navi23/*.inc) efi_header.inc hal/gpu_ops.inc
+
+nv23-m1: $(NV23_OUT)/boot.iso $(NV23_OUT)/boot.img
+
+.PHONY: $(NV23_OUT)/nasm.flags.force
+$(NV23_OUT)/nasm.flags: $(NV23_OUT)/nasm.flags.force
+	mkdir -p $(NV23_OUT)
+	@printf '%s\n' '$(NV23_DEFS)' > $@.tmp
+	@cmp -s $@ $@.tmp 2>/dev/null && rm -f $@.tmp || mv -f $@.tmp $@
+
+$(NV23_OUT)/BOOTX64.EFI: $(NV23_SRC) $(NV23_OUT)/nasm.flags
+	mkdir -p $(@D)
+	nasm -Wall -Werror -w-unknown-warning $(EFI_RELOC_FLAGS) $(NV23_DEFS) -f bin $< -o $@
+
+nv23-m1-audit: build/nv23-m1/BOOTX64.EFI
+	python3 tests/nv23_audit.py build/nv23-m1/BOOTX64.EFI
+	$(MAKE) build/nv23-m1-mmidx/BOOTX64.EFI NV23_TAG=-mmidx NV23_DEFS="-DNV23_ALLOW_MM_INDEX=1"
+	python3 tests/nv23_audit.py build/nv23-m1-mmidx/BOOTX64.EFI --allow-mm-index
+
+build/libnv23_disc_test.so: tests/native_nv23_discovery.asm drivers/amd_navi23/navi23_regs.inc drivers/amd_navi23/navi23_discovery.inc drivers/amd_navi23/pci_ids.inc hal/gpu_ops.inc | build
+	nasm -Wall -Werror -w-reloc-rel-dword -f elf64 -I. $< -o build/native_nv23_discovery.o
+	ld -shared -Bsymbolic -z noexecstack -o $@ build/native_nv23_discovery.o
+
+nv23-m1-native-test: build/libnv23_disc_test.so tests/test_nv23_discovery.py
+	python3 tests/test_nv23_discovery.py build/libnv23_disc_test.so
+
+NV23_SIM_JOBS ?= 4
+nv23-m1-sim:
+	python3 tests/nv23_sim_suite.py --jobs $(NV23_SIM_JOBS)
