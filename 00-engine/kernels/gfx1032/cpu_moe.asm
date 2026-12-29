@@ -1405,6 +1405,7 @@ cb_work:
     jb      .sl
     jmp     .p4
 .p4d:
+    sfence
 %ifdef CBPROF
     cmp     dword [rsp + 208], 0
     jne     .np3
