@@ -24,7 +24,7 @@ USB_OUT ?= build/llm-asm-$(TARGET)-usb.img
 NVIDIA ?= build/open-gpu-kernel-modules-610.43.02
 NVPROBE := build/nvprobe
 
-.PHONY: all qwen35-efi iso usb-img media boot verify test-net clean fuzz fuzz-replay nvprobe nvprobe-audit bmnet bmnet-test netprobe netprobe-test bmload test-bmload bmload-test bmb-media bmb-blobs-test bmb bmb-audit bmb-audit-all bmb-sim-m1 bmb-sim-m2 ehsim ehsim-test m3blob m3sim m3hw m3hw-audit m5blob m5sim m5sim-test m5hw m5hw-audit nv23-m1 nv23-m1-audit nv23-m1-native-test nv23-m1-sim
+.PHONY: all qwen35-efi iso usb-img media boot verify test-net clean fuzz fuzz-replay nvprobe nvprobe-audit bmnet bmnet-test netprobe netprobe-test bmload test-bmload bmload-test bmb-media bmb-blobs-test bmb bmb-audit bmb-audit-all bmb-sim-m1 bmb-sim-m2 ehsim ehsim-test m3blob m3sim m3hw m3hw-audit m5blob m5sim m5sim-test m5hw m5hw-audit nv23-m1 nv23-m1-audit nv23-m1-native-test nv23-m1-sim nv23-m2 nv23-m2-audit nv23-m2-native-test nv23-m2-sim
 
 NET_DEPS := $(wildcard hal/*.inc drivers/net_*/*.inc drivers/usb_xhci/*.inc net/*.inc)
 
@@ -752,3 +752,75 @@ nv23-m1-native-test: build/libnv23_disc_test.so tests/test_nv23_discovery.py
 NV23_SIM_JOBS ?= 4
 nv23-m1-sim:
 	python3 tests/nv23_sim_suite.py --jobs $(NV23_SIM_JOBS)
+
+# AMD Navi 23 bare-metal M2: PSP v11.0.12 + signed FW load + GFXHUB/MMHUB GPUVM
+NV23_M2_DEFS ?=
+NV23_M2_TAG ?=
+NV23_M2_FW ?= 1
+NV23_M2_OUT := build/nv23-m2$(NV23_M2_TAG)
+NV23_M2_SRC := drivers/amd_navi23/navi23_m2.asm $(wildcard drivers/amd_navi23/*.inc) efi_header.inc hal/gpu_ops.inc
+
+NV23_FW_DIR ?= $(AMD_FW_DIR)
+ifeq ($(NV23_FW_DIR),)
+NV23_FW_DIR := /lib/firmware/amdgpu
+endif
+NV23_FW_NAMES := sos ta smc rlc mec sdma
+NV23_FW_FILES := $(addprefix build/nv23_fw_,$(addsuffix .bin,$(NV23_FW_NAMES)))
+
+build/nv23_fw_%.bin: | build
+	@src="$(NV23_FW_DIR)/dimgrey_cavefish_$*.bin"; \
+	if [ -f "$$src" ]; then cp -f "$$src" $@; \
+	elif [ -f "$$src.zst" ]; then zstd -q -d -f "$$src.zst" -o $@; \
+	elif [ -f "$$src.xz" ]; then xz -d -c "$$src.xz" > $@; \
+	else echo "missing $$src[.zst|.xz]: install linux-firmware or set AMD_FW_DIR"; exit 1; fi
+
+.PHONY: build/nv23-m2/optical/nv23_fw.flag.force
+build/nv23-m2/optical/nv23_fw.flag: build/nv23-m2/optical/nv23_fw.flag.force
+	mkdir -p $(@D)
+	@printf '%s\n' '$(NV23_M2_FW)' > $@.tmp
+	@cmp -s $@ $@.tmp 2>/dev/null && rm -f $@.tmp || mv -f $@.tmp $@
+
+# Stage \NV23\{SOS,TA,SMC,RLC,MEC,SDMA}.BIN on the hardware ESP (make nv23-m2).
+# CI passes NV23_M2_FW=0 for nogpu-iso so tests run without proprietary blobs.
+NV23_M2_ESP_FW := $(if $(filter 1,$(NV23_M2_FW)),$(NV23_FW_FILES),)
+build/nv23-m2/optical/esp.img: build/nv23-m2/BOOTX64.EFI build/nv23-m2/optical/nv23_fw.flag $(NV23_M2_ESP_FW)
+	mkdir -p $(@D)
+	rm -f $@
+	truncate -s 4M $@
+	mkfs.fat -F 12 -n LLMASM $@ >/dev/null
+	mmd -i $@ ::/EFI ::/EFI/BOOT
+	mcopy -i $@ $< ::/EFI/BOOT/
+	@if [ "$(NV23_M2_FW)" = "1" ]; then \
+	  mmd -i $@ ::/NV23 && \
+	  mcopy -i $@ build/nv23_fw_sos.bin ::/NV23/SOS.BIN && \
+	  mcopy -i $@ build/nv23_fw_ta.bin ::/NV23/TA.BIN && \
+	  mcopy -i $@ build/nv23_fw_smc.bin ::/NV23/SMC.BIN && \
+	  mcopy -i $@ build/nv23_fw_rlc.bin ::/NV23/RLC.BIN && \
+	  mcopy -i $@ build/nv23_fw_mec.bin ::/NV23/MEC.BIN && \
+	  mcopy -i $@ build/nv23_fw_sdma.bin ::/NV23/SDMA.BIN; \
+	fi
+
+nv23-m2: $(NV23_M2_OUT)/boot.iso $(NV23_M2_OUT)/boot.img
+
+.PHONY: $(NV23_M2_OUT)/nasm.flags.force
+$(NV23_M2_OUT)/nasm.flags: $(NV23_M2_OUT)/nasm.flags.force
+	mkdir -p $(NV23_M2_OUT)
+	@printf '%s\n' '$(NV23_M2_DEFS)' > $@.tmp
+	@cmp -s $@ $@.tmp 2>/dev/null && rm -f $@.tmp || mv -f $@.tmp $@
+
+$(NV23_M2_OUT)/BOOTX64.EFI: $(NV23_M2_SRC) $(NV23_M2_OUT)/nasm.flags
+	mkdir -p $(@D)
+	nasm -Wall -Werror -w-unknown-warning $(EFI_RELOC_FLAGS) $(NV23_M2_DEFS) -f bin $< -o $@
+
+nv23-m2-audit: build/nv23-m2/BOOTX64.EFI
+	python3 tests/nv23_m2_audit.py build/nv23-m2/BOOTX64.EFI
+
+build/libnv23_m2_test.so: tests/native_nv23_m2.asm drivers/amd_navi23/navi23_regs.inc drivers/amd_navi23/navi23_m2_regs.inc drivers/amd_navi23/navi23_ucode.inc drivers/amd_navi23/navi23_psp.inc drivers/amd_navi23/navi23_gpuvm.inc | build
+	nasm -Wall -Werror -f elf64 -I. $< -o build/native_nv23_m2.o
+	ld -shared -Bsymbolic -z noexecstack -o $@ build/native_nv23_m2.o
+
+nv23-m2-native-test: build/libnv23_m2_test.so tests/test_nv23_m2.py
+	python3 tests/test_nv23_m2.py build/libnv23_m2_test.so
+
+nv23-m2-sim:
+	python3 tests/nv23_m2_sim_suite.py --jobs $(NV23_SIM_JOBS)
