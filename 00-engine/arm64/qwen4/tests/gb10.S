@@ -1,26 +1,8 @@
-/* Static AArch64 parity harness for 00-engine/arm64/qwen4 GB10 gb_gemv.
- * Input cases in gb10_cases.inc: .word layer, slot, type, K, rows (99 ends).
- * Runs q4_gemv and two gb_gemv calls on each 64-row slice, writes
- * 3*N f32 values per case to stdout, then checks invalid arguments fail.
- * Compares gb_experts for all 40 layers slots 7,8,9 against eight individual
- * q4_mm/gb_gemv runs. Also checks gb_gate_up combined gate+up bytes against
- * ordinary grouped 7/8 output on all 40 layers and rejects ID 256. Checks
- * gb_hc_mm exact bytes for batches 2..8 on down K=8192->260 and up
- * K=256->8192 shapes against individual q4_mm calls, rejecting batch 0,
- * batch 9, and invalid slots. Under DP_TYPES only, also checks fused
- * gb_routed gate/up/down output against silu_mul and gb_experts slot 9 for
- * all 40 layers, checking 65536 exact bytes per layer and rejecting
- * selected ID 256 with first and last destination sentinels intact, checks
- * gb_hc_pair layers 0/39 slots 1/4 byte-exact against q4_mm + silu_mul +
- * sigmoid/4-stream mean, and rejects slot 3 with sentinels intact. It also
- * checks gb_hc_tile batches 1..8 on the same layers/slots match gb_hc_pair
- * per row (2048 mean + 4 injection floats) and rejects batches 0 and 9 with
- * sentinels intact. It also
- * checks gb_project all 40 layers (1850880 exact bytes) against q4_mm and
- * rejects wrong slot/layer pairs with sentinels intact. Default
- * builds keep the original object interface unchanged. Writes the original
- * 32-byte summary followed by two extension summaries and a resident-only
- * hc_pair summary.
+/* The static AArch64 harness reads (layer, slot, type, K, rows) records
+ * from gb10_cases.inc. Layer 99 ends the list. Each case writes N floats
+ * for q4_gemv and each of two GB10 runs. The last three 32-byte records
+ * cover experts, gate/up and HC. DP_TYPES adds HC pair and tile records.
+ * Any failed comparison or unexpected return code exits with status 1.
  */
 .equ N, 64
 
@@ -106,6 +88,12 @@ extra_ht:
     .word 2                     /* batch rejection checks */
     .word 0                     /* failures */
     .word 0
+.balign 8
+ffn_cmp:
+    .quad g_x, hc_ref, 8192
+    .quad g_inj, neg, 16
+    .quad g_moe_log, gdst, 1024
+    .quad g_shared, refdst, 8192
 .endif
 
 .text
@@ -813,6 +801,83 @@ project_check:
     ldp     x19, x20, [sp, #16]
     ldp     x29, x30, [sp], #80
     ret
+/* Resident-only slot-4 graph_hc_mix five-node HC/FFN parity:
+ * g_x/g_inj/g_moe_log/g_shared byte-exact vs gb_hc_pair + gb_shared_router
+ * on all 40 layers, poisoning g_moe_log before the second writer. */
+hc_ffn_check:
+    stp x29, x30, [sp, #-48]!
+    mov x29, sp
+    stp x19, x20, [sp, #16]
+    str x21, [sp, #32]
+    adrp x0, xvec
+    add x0, x0, :lo12:xvec
+    adrp x1, g_res
+    add x1, x1, :lo12:g_res
+    mov x2, #32768
+    bl gb_copy16
+    mov w19, #0
+.Lffn_layer:
+    mov w0, w19
+    mov w1, #3
+    mov w2, #4
+    mov w3, #5
+    mov w4, #1
+    bl graph_hc_mix
+    adrp x0, g_moe_log
+    add x0, x0, :lo12:g_moe_log
+    adrp x1, gdst
+    add x1, x1, :lo12:gdst
+    mov x2, #1024
+    bl gb_copy16
+    movz w10, #0x7fc0, lsl #16     /* NaN sentinel for g_moe_log */
+    adrp x9, g_moe_log
+    add x9, x9, :lo12:g_moe_log
+    mov w11, #128
+.Lffn_poison:
+    stp w10, w10, [x9], #8
+    subs w11, w11, #1
+    b.ne .Lffn_poison
+    mov w0, w19
+    mov w1, #4
+    adrp x2, g_xn
+    add x2, x2, :lo12:g_xn
+    adrp x3, hc_ref
+    add x3, x3, :lo12:hc_ref
+    adrp x4, neg
+    add x4, x4, :lo12:neg
+    bl gb_hc_pair
+    cbnz w0, .Lffn_fail
+    mov w0, w19
+    adrp x1, hc_ref
+    add x1, x1, :lo12:hc_ref
+    adrp x2, refdst
+    add x2, x2, :lo12:refdst
+    bl gb_shared_router
+    cbnz w0, .Lffn_fail
+    adrp x20, ffn_cmp
+    add x20, x20, :lo12:ffn_cmp
+    mov w21, #4
+.Lffn_cmp:
+    ldp x0, x1, [x20]
+    ldr x2, [x20, #16]
+    bl cmp_mem
+    cbnz w0, .Lffn_fail
+    cbz x3, .Lffn_fail
+    add x20, x20, #24
+    subs w21, w21, #1
+    b.ne .Lffn_cmp
+    add w19, w19, #1
+    cmp w19, #40
+    b.ne .Lffn_layer
+    mov w0, #0
+    b .Lffn_done
+.Lffn_fail:
+    mov w0, #1
+.Lffn_done:
+    ldr x21, [sp, #32]
+    ldp x19, x20, [sp, #16]
+    ldp x29, x30, [sp], #48
+    ret
 .endif
 
 _start:
@@ -846,6 +911,8 @@ _start:
     bl batch_check
     cbnz w0, .Lfail
     bl hc_pair_check
+    cbnz w0, .Lfail
+    bl hc_ffn_check
     cbnz w0, .Lfail
 .endif
 

@@ -1,39 +1,20 @@
 #!/usr/bin/env python3
-"""Hardware parity test for 00-engine/arm64/qwen4 GB10 gb_gemv/gb_experts.
+"""Check Qwen4 on a GB10 with real 64-row slices of every supported format.
 
-Run from 00-engine/arm64/qwen4 after building with GB10=1:
+Run in 00-engine/arm64/qwen4 with both GGUF paths set.
 
-  make GB10=1 MAIN=... PLE=...
-  python3 -B tests/test_gb10.py MAIN PLE --build build
+  make GB10=1 MAIN="$MAIN" PLE="$PLE"
+  python3 -B tests/test_gb10.py "$MAIN" "$PLE" --build build
 
-Builds a static AArch64 harness in a temporary directory from tests/gb10.S
-and the built gb10 objects, including experts.o. For every supported ggml
-format and actual K dimension it compares q4_gemv with two gb_gemv calls on
-real 64-row slices from q4_tensor (including an expert stripe), and checks
-invalid type and unaligned K are rejected without writing dst. The harness
-then compares gb_experts for all 40 layers slots 7, 8 and 9 against eight
-individual q4_mm/gb_gemv calls on fixed distinct experts (including 0 and
-255), checks invalid expert index 256 is rejected, and emits a 32-byte
-summary record. It also compares gb_gate_up contiguous gate+up output with
-ordinary grouped slots 7 and 8 on all 40 layers and rejects ID 256, then
-checks gb_hc_mm exact bytes for batches 2..8 on both down and up shapes
-against individual q4_mm calls and rejects batch 0, batch 9, and invalid
-slots. Two 32-byte extension summaries cover those checks. No model paths
-or weight bytes are stored in this source.
+The harness compares the GPU with q4_gemv and repeats each matrix call.
+It compares eight selected experts against individual calls on all 40
+layers. It also checks the gate/up projections, hyper-connection (HC)
+batches and rejection of invalid inputs.
 
-With --resident the harness links build/gb10-resident (including math.o)
-and build/gb10-resident-head, keeps the same cases and formats, and feeds
-the CPU q4_gemv a deterministic dequantized Q8 activation for DP4A formats.
-The resident build also checks batch counts 1..5 with rejected batches,
-compares fused gb_routed output with silu_mul + gb_experts on all 40 layers
-(65536 exact bytes per layer, rejecting selected ID 256), and checks
-gb_hc_pair layers 0/39 slots 1/4 byte-exact against q4_mm + silu_mul +
-sigmoid/4-stream mean (8192+16 bytes per pair), rejecting slot 3. It also
-checks gb_hc_tile batches 1..8 on layers 0/39 slots 1/4 byte-exact against
-gb_hc_pair per row (2048 mean + 4 injection f32), rejecting batches 0 and 9
-with output sentinels intact. It also
-checks gb_project all 40 layers (1850880 exact bytes) against q4_mm and
-rejects wrong slot/layer pairs with the output sentinel intact.
+For RESIDENT=1, pass --resident. The reference rounds DP4A activations
+independently. Separate calls check the fused paths, including the
+five-kernel HC and shared expert submission. The test exposes private
+graph symbols only in a temporary copy of graph.o.
 """
 
 import argparse
@@ -125,7 +106,8 @@ def run_harness(cases, main_path, ple_path, build_dir, resident=False):
     subdir = "gb10-resident" if resident else "gb10"
     objs = [build_dir / subdir / n for n in BUILD_OBJS]
     if resident:
-        objs.append(build_dir / subdir / "math.o")
+        objs += [build_dir / subdir / n for n in
+                 ("math.o", "graph.o", "attention.o", "ple.o", "mixer.o")]
     objs.append(build_dir / (subdir + "-head") / "head.o")
     missing = [str(p) for p in objs if not p.is_file()]
     if missing:
@@ -152,6 +134,15 @@ def run_harness(cases, main_path, ple_path, build_dir, resident=False):
         harness = tmp / "harness.o"
         run_tool(["as", "-march=armv8-a", "--fatal-warnings", "-I", str(tmp),
                   "-o", str(harness), str(SOURCE_ROOT / "tests" / "gb10.S")])
+        if resident:
+            src = build_dir / subdir / "graph.o"
+            graph_obj = tmp / "graph.o"
+            symbols = ("graph_hc_mix", "gb_shared_router", "g_res", "g_xn",
+                       "g_x", "g_inj", "g_shared", "g_moe_log")
+            run_tool(["objcopy"] +
+                     ["--globalize-symbol=" + s for s in symbols] +
+                     [str(src), str(graph_obj)])
+            objs = [graph_obj if p == src else p for p in objs]
         exe = tmp / "gb10_parity"
         run_tool(["ld", "-static", "-nostdlib", "-z", "noexecstack",
                   "-o", str(exe), str(harness)] + [str(p) for p in objs])
@@ -280,6 +271,8 @@ def main():
               (tile[1], tile[2], tile[3], tile[3], tile[4], tile[5]))
         print("gb10 project: 40 layers, 1850880 bytes exact, "
               "3 negative checks PASS")
+        print("gb10 hc_ffn: 40 layers, 696960 bytes exact, "
+              "combined five-node vs 3+2 PASS")
     print("gb10 parity: PASS")
 
 
