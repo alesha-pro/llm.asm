@@ -23,6 +23,16 @@
  * calls gb_finish before any error return or output copy, then copies 8192
  * floats (gate then up).
  *
+ * gb_routed(w0 = layer, w1 = 7, x2 = input, x3 = out f32[8*2048],
+ *           x4 = selected[8]) is resident mode 2.  It stages gate/up and
+ * down into one weight table and launches three ordered batch nodes:
+ * GU (E_TYPE), packed tmp (kernel 3), then down (E_DTYPE).
+ * Scratch for the three nodes: input X at +0x00000; GU halves at
+ * +0x10000 (gate) and +0x14000 (up); packed tmp at +0x20000; down output
+ * at +0x30000; GPU table at +0x120000 (gate +0x00, up +0x40, down
+ * +0x80); down stride E_DSTRIDE >> 11 goes in node 2 slot 5; IQ codebook
+ * at +0x180000.  E_MODE is 0 single, 1 gate/up, 2 routed.
+ *
  * Scratch layout: x at +0x00000, y at +0x10000, GPU weight pointer table
  * at +0x120000 (8 entries for gb_experts, 16 for gb_gate_up), interleaved
  * IQ codebook at +0x180000 (initialized by gb_iq_scratch).
@@ -54,6 +64,11 @@
     .equ E_TYPE,    288
     .equ E_STATUS,  296
 
+.ifdef GB_RESIDENT
+    .equ E_DTYPE,   300
+    .include "batch.inc"
+.endif
+
     .text
     .balign 4
     .global gb_experts
@@ -70,6 +85,16 @@ gb_gate_up:
     mov     w5, #1
     b       .Lex_common
 .size gb_gate_up, .-gb_gate_up
+
+.ifdef GB_RESIDENT
+    .balign 4
+    .global gb_routed
+    .type gb_routed, %function
+gb_routed:
+    mov     w5, #2
+    b       .Lex_common
+.size gb_routed, .-gb_routed
+.endif
 
     .balign 4
 .Lex_common:
@@ -199,6 +224,9 @@ gb_gate_up:
     cbnz    w0, .Lex_err_args
     str     x1, [sp, #E_DOWNB]
     str     x3, [sp, #E_DSTRIDE]
+.ifdef GB_RESIDENT
+    str     w2, [sp, #E_DTYPE]
+.endif
 
     mov     w9, #2048
     str     w9, [sp, #E_K]
@@ -285,7 +313,21 @@ gb_gate_up:
     mov     x3, x19
     bl      .Lex_stage8
     cbnz    w0, .Lex_err_weights
+.ifdef GB_RESIDENT
+    ldr     w9, [sp, #E_MODE]
+    cmp     w9, #2
+    b.ne    .Lex_gu_launch
+    ldr     x0, [sp, #E_DOWNB]
+    ldr     x1, [sp, #E_DSTRIDE]
+    ldr     x2, [sp, #24]
+    add     x2, x2, #0x80
+    mov     x3, x19
+    bl      .Lex_stage8
+    cbnz    w0, .Lex_err_weights
+    b       .Lex_routed_launch
+.else
     b       .Lex_gu_launch
+.endif
 
 .Lex_single_launch:
     ldr     w0, [sp, #E_TYPE]
@@ -333,6 +375,70 @@ gb_gate_up:
     bl      gb_copy16
     mov     w0, wzr
     b       .Lex_done
+
+.ifdef GB_RESIDENT
+.Lex_routed_launch:
+    mov     x26, sp
+    sub     sp, sp, #432
+    GB_ZERO_NODES 3
+    mov     x0, x26
+    mov     x1, sp
+    mov     x2, #128
+    bl      gb_copy16
+    ldr     w11, [x26, #E_TYPE]
+    ldr     w12, [x26, #E_M]
+    lsl     w12, w12, #2
+    GB_NODE 0, w11, w12
+
+    /* Node 1: packed tmp at +0x20000 from GU gate/up halves. */
+    add     x12, sp, #144
+    add     x9, x22, #0x10000
+    str     x9, [x12, #0]
+    add     x9, x22, #0x14000
+    str     x9, [x12, #8]
+    add     x9, x22, #0x20000
+    str     x9, [x12, #16]
+    ldr     w9, [x26, #E_DTYPE]
+    str     w9, [x12, #24]
+    GB_NODE 1, #3, #32
+
+    /* Node 2: down from packed tmp, table+0x80 and E_DSTRIDE>>11. */
+    add     x12, sp, #288
+    add     x9, x22, #0x20000
+    str     x9, [x12, #8]
+    add     x9, x22, #0x30000
+    str     x9, [x12, #16]
+    add     x9, x22, #0x120000
+    add     x9, x9, #0x80
+    str     x9, [x12, #24]
+    mov     w9, #512
+    str     w9, [x12, #32]
+    ldr     x9, [x26, #E_DSTRIDE]
+    lsr     x9, x9, #11
+    str     x9, [x12, #40]
+    mov     w9, #2048
+    str     w9, [x12, #48]
+    mov     w9, #11
+    str     w9, [x12, #56]
+    mov     w9, #512
+    str     w9, [x12, #64]
+    add     x9, x22, #0x180000
+    str     x9, [x12, #88]
+    ldr     w11, [x26, #E_DTYPE]
+    GB_NODE 2, w11, #4096
+
+    mov     x0, sp
+    mov     w1, #3
+    bl      gb_launch_batch
+    add     sp, sp, #432
+    cbnz    w0, .Lex_done
+    add     x0, x22, #0x30000
+    mov     x1, x21
+    mov     x2, #65536
+    bl      gb_copy16
+    mov     w0, wzr
+    b       .Lex_done
+.endif
 
 .Lex_err_args:
     mov     w0, #1

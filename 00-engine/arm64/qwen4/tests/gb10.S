@@ -7,8 +7,15 @@
  * ordinary grouped 7/8 output on all 40 layers and rejects ID 256. Checks
  * gb_hc_mm exact bytes for batches 2..8 on down K=8192->260 and up
  * K=256->8192 shapes against individual q4_mm calls, rejecting batch 0,
- * batch 9, and invalid slots. Writes the original 32-byte summary followed
- * by two 32-byte extension summaries.
+ * batch 9, and invalid slots. Under DP_TYPES only, also checks fused
+ * gb_routed gate/up/down output against silu_mul and gb_experts slot 9 for
+ * all 40 layers, checking 65536 exact bytes per layer and rejecting
+ * selected ID 256 with first and last destination sentinels intact, checks
+ * gb_hc_pair layers 0/39 slots 1/4 byte-exact against q4_mm + silu_mul +
+ * sigmoid/4-stream mean, and rejects slot 3 with sentinels intact. Default
+ * builds keep the original object interface unchanged. Writes the original
+ * 32-byte summary followed by two extension summaries and a resident-only
+ * hc_pair summary.
  */
 .equ N, 64
 
@@ -38,6 +45,13 @@ selected:
     .word 0, 7, 31, 73, 128, 163, 211, 255
 bad_ids:
     .word 0, 1, 2, 3, 4, 5, 6, 256
+.ifdef DP_TYPES
+.pushsection .bss
+.balign 16
+batch_nodes: .skip 576
+.popsection
+batch_reject: .word 0, 5, 4, 4
+.endif
 summary:
     .word 0x47425831            /* magic */
     .word 40                    /* layers */
@@ -66,9 +80,48 @@ extra_hc:
     .word 1183280               /* exact bytes */
     .word 6                     /* negative checks */
     .word 0                     /* failures */
+.ifdef DP_TYPES
+extra_hp:
+    .word 0x47425834            /* magic */
+    .word 2                     /* layers 0,39 */
+    .word 2                     /* slots 1,4 */
+    .word 4                     /* pair calls */
+    .word 32832                 /* exact bytes */
+    .word 1                     /* invalid slot checks */
+    .word 0                     /* failures */
+    .word 0
+.endif
 
 .text
 .global _start, q4_gpu_error
+
+/* w0=0 iff the 16 bytes at x0 all equal w1. */
+sentinel16:
+    ldp w9, w10, [x0]
+    ldp w11, w12, [x0, #8]
+    cmp w9, w1
+    ccmp w10, w1, #0, eq
+    ccmp w11, w1, #0, eq
+    ccmp w12, w1, #0, eq
+    cset w0, ne
+    ret
+
+/* w0=0 iff x2 bytes at x0 and x1 match; x3 ORs the words from x0. */
+cmp_mem:
+    mov x3, #0
+.Lcm_loop:
+    ldr x9, [x0], #8
+    ldr x10, [x1], #8
+    cmp x9, x10
+    b.ne .Lcm_diff
+    orr x3, x3, x9
+    subs x2, x2, #8
+    b.ne .Lcm_loop
+    mov w0, #0
+    ret
+.Lcm_diff:
+    mov w0, #1
+    ret
 
 /* w0=layer, w1=slot, x2=packed input, x3=packed output, w4=batch,
  * w5=K, w6=M. Compare gb_hc_mm bytes against per-token q4_mm calls.
@@ -106,20 +159,13 @@ hc_check_shape:
     mov w4, #0
     bl q4_mm
     mul w10, w26, w25
-    add x10, x22, x10, lsl #2
-    adrp x11, hc_ref
-    add x11, x11, :lo12:hc_ref
-    lsr w12, w25, #1
-    mov x15, #0
-.Lhcs_cmp:
-    ldr x13, [x11], #8
-    ldr x14, [x10], #8
-    cmp x13, x14
-    b.ne .Lhcs_fail
-    orr x15, x15, x13
-    subs x12, x12, #1
-    b.ne .Lhcs_cmp
-    cbz x15, .Lhcs_fail
+    add x1, x22, x10, lsl #2
+    adrp x0, hc_ref
+    add x0, x0, :lo12:hc_ref
+    lsl x2, x25, #2
+    bl cmp_mem
+    cbnz w0, .Lhcs_fail
+    cbz x3, .Lhcs_fail
     add w26, w26, #1
     cmp w26, w23
     b.ne .Lhcs_tok
@@ -159,20 +205,10 @@ hc_neg_check:
     mov w4, w21
     bl gb_hc_mm
     cbz w0, .Lhcn_fail
-    adrp x9, hc_out
-    add x9, x9, :lo12:hc_out
-    movz w11, #0x4180, lsl #16
-    ldp w10, w12, [x9]
-    cmp w10, w11
-    b.ne .Lhcn_fail
-    cmp w12, w11
-    b.ne .Lhcn_fail
-    ldp w10, w12, [x9, #8]
-    cmp w10, w11
-    b.ne .Lhcn_fail
-    cmp w12, w11
-    b.ne .Lhcn_fail
-    mov w0, #0
+    adrp x0, hc_out
+    add x0, x0, :lo12:hc_out
+    movz w1, #0x4180, lsl #16
+    bl sentinel16
     b .Lhcn_done
 .Lhcn_fail:
     mov w0, #1
@@ -181,6 +217,363 @@ hc_neg_check:
     ldp x19, x20, [sp, #16]
     ldp x29, x30, [sp], #48
     ret
+
+.ifdef DP_TYPES
+/* Rejecting batch call must fail and leave the 64-byte output sentinel zero;
+ * x0=nodes, w1=count, x2=scratch. Returns w0=0 on rejection. */
+batch_reject_check:
+    stp x29, x30, [sp, #-48]!
+    mov x29, sp
+    stp x19, x20, [sp, #16]
+    str x21, [sp, #32]
+    mov x19, x0
+    mov w20, w1
+    mov x21, x2
+    add x9, x21, #0x10000
+    movi v0.16b, #0
+    stp q0, q0, [x9]
+    stp q0, q0, [x9, #32]
+    mov x0, x19
+    mov w1, w20
+    bl gb_launch_batch
+    cbz w0, .Lbrc_fail
+    add x9, x21, #0x10000
+    mov w10, #4
+.Lbrc_chk:
+    ldp x11, x12, [x9], #16
+    orr x11, x11, x12
+    cbnz x11, .Lbrc_fail
+    subs w10, w10, #1
+    b.ne .Lbrc_chk
+    mov w0, #0
+    b .Lbrc_done
+.Lbrc_fail:
+    mov w0, #1
+.Lbrc_done:
+    ldr x21, [sp, #32]
+    ldp x19, x20, [sp, #16]
+    ldp x29, x30, [sp], #48
+    ret
+
+/* Resident-only batch regression: four real F32 rows (layer 0 slot 6) with
+ * distinct X/Y nodes; counts 4,3,2,1 and post-reject 1 match fresh serial
+ * gb_launch bytes and keep unselected slots zero; reject 0/5, null, tail 33,
+ * bad tail gridY=2 and absent ID 4. */
+batch_check:
+    stp x30, xzr, [sp, #-80]!
+    stp x19, x20, [sp, #16]
+    stp x21, x22, [sp, #32]
+    stp x23, x24, [sp, #48]
+    bl gb_scratch
+    cbz x0, .Lbc_fail
+    mov x19, x0
+    mov w0, #0
+    mov w1, #6
+    bl q4_tensor
+    cbz x0, .Lbc_fail
+    mov w9, #2048
+    cmp w1, #0
+    ccmp w2, w9, #0, eq
+    ccmp x4, #0, #0, eq
+    b.ne .Lbc_fail
+    cmp w3, #4
+    b.lo .Lbc_fail
+    mov x1, #32768
+    bl gb_weights
+    cbz x0, .Lbc_fail
+    mov x20, x0
+    adrp x0, xvec
+    add x0, x0, :lo12:xvec
+    mov x1, x19
+    mov x2, #32768
+    bl gb_copy16
+    adrp x21, batch_nodes
+    add x21, x21, :lo12:batch_nodes
+    mov x9, x21
+    mov x11, x19
+    add x12, x19, #0x10000
+    mov w10, #4
+    mov w14, #4
+    mov w15, #2048
+    mov w16, #8192
+    mov w17, #128
+    mov w13, #1
+.Lbc_node:
+    str x20, [x9, #0]
+    stp x11, x12, [x9, #8]
+    stp w14, w15, [x9, #24]
+    str w16, [x9, #32]
+    stp w14, w17, [x9, #132]
+    str w13, [x9, #140]
+    add x11, x11, x16
+    add x12, x12, #16
+    add x9, x9, #144
+    subs w10, w10, #1
+    b.ne .Lbc_node
+    mov w20, #4
+.Lbc_pos:
+    add x9, x19, #0x10000
+    movi v0.16b, #0
+    stp q0, q0, [x9]
+    stp q0, q0, [x9, #32]
+    mov x0, x21
+    mov w1, w20
+    bl gb_launch_batch
+    cbnz w0, .Lbc_fail
+    mov w24, #0
+    mov x22, x21
+    add x23, x19, #0x10000
+.Lbc_loop:
+    cmp w24, w20
+    b.hs .Lbc_unsel
+    ldp x11, x12, [x23]
+    stp xzr, xzr, [x23]
+    stp x11, x12, [sp, #64]
+    mov w0, #0
+    mov x1, x22
+    mov w2, #4
+    mov w3, #128
+    bl gb_launch
+    cbnz w0, .Lbc_fail
+    ldp x11, x12, [sp, #64]
+    ldp x13, x14, [x23]
+    cmp x11, x13
+    ccmp x12, x14, #0, eq
+    b.ne .Lbc_fail
+    orr x13, x11, x12
+    cbz x13, .Lbc_fail
+    b .Lbc_next
+.Lbc_unsel:
+    ldp x11, x12, [x23]
+    orr x13, x11, x12
+    cbnz x13, .Lbc_fail
+.Lbc_next:
+    add x22, x22, #144
+    add x23, x23, #16
+    add w24, w24, #1
+    cmp w24, #4
+    b.ne .Lbc_loop
+    subs w20, w20, #1
+    b.ne .Lbc_pos
+    ldr w9, [sp, #8]
+    cbnz w9, .Lbc_ret             /* w0=0 from last gb_launch */
+    mov w9, #1
+    str w9, [sp, #8]
+    mov w9, #33
+    str w9, [x21, #560]
+    adrp x22, batch_reject
+    add x22, x22, :lo12:batch_reject
+    mov w20, #0
+.Lbc_bad:
+    ldr w1, [x22, x20, lsl #2]
+    cmp w20, #2
+    csel x0, xzr, x21, eq
+    mov x2, x19
+    bl batch_reject_check
+    cbnz w0, .Lbc_fail
+    add w20, w20, #1
+    cmp w20, #4
+    b.ne .Lbc_bad
+    /* Clear trailing ID=33, then reject gridY=2 and absent ID=4. */
+    str wzr, [x21, #560]
+    mov w9, #2
+    str w9, [x21, #572]
+    mov x0, x21
+    mov w1, #4
+    mov x2, x19
+    bl batch_reject_check
+    cbnz w0, .Lbc_fail
+    mov w9, #1
+    str w9, [x21, #572]
+    mov w9, #4
+    str w9, [x21, #560]
+    mov x0, x21
+    mov w1, #4
+    mov x2, x19
+    bl batch_reject_check
+    cbnz w0, .Lbc_fail
+    str wzr, [x21, #560]
+    mov w20, #1
+    b .Lbc_pos
+.Lbc_fail:
+    mov w0, #1
+.Lbc_ret:
+    ldp x23, x24, [sp, #48]
+    ldp x21, x22, [sp, #32]
+    ldp x19, x20, [sp, #16]
+    ldr x30, [sp], #80
+    ret
+
+/* Resident-only gb_hc_pair parity: layers 0/39 slots 1/4 byte-exact against
+ * q4_mm + silu_mul + sigmoid and 4-stream mean; reject slot 3 with output
+ * sentinels intact, then verify valid calls still pass. */
+hc_pair_check:
+    stp x29, x30, [sp, #-96]!
+    mov x29, sp
+    stp x19, x20, [sp, #16]
+    stp x21, x22, [sp, #32]
+    stp x23, x24, [sp, #48]
+    stp x25, x26, [sp, #64]
+    stp x27, x28, [sp, #80]
+    adrp x21, xvec
+    add x21, x21, :lo12:xvec
+    adrp x22, gdst
+    add x22, x22, :lo12:gdst
+    adrp x23, refdst
+    add x23, x23, :lo12:refdst
+    adrp x24, comb
+    add x24, x24, :lo12:comb
+    adrp x25, gatebuf
+    add x25, x25, :lo12:gatebuf
+    add x26, x25, #8192
+    add x27, x25, #4096
+    movz w28, #0x4180, lsl #16
+    stp w28, w28, [x23]
+    stp w28, w28, [x23, #8]
+    add x9, x23, #8192
+    sub x10, x9, #16
+    stp w28, w28, [x10]
+    stp w28, w28, [x10, #8]
+    stp w28, w28, [x9]
+    stp w28, w28, [x9, #8]
+    mov w0, #0
+    mov w1, #3
+    mov x2, x21
+    mov x3, x23
+    add x4, x23, #8192
+    bl gb_hc_pair
+    cbz w0, .Lhp_fail
+    mov x0, x23
+    mov w1, w28
+    bl sentinel16
+    cbnz w0, .Lhp_fail
+    add x0, x23, #8192
+    sub x0, x0, #16
+    mov w1, w28
+    bl sentinel16
+    cbnz w0, .Lhp_fail
+    add x0, x23, #8192
+    mov w1, w28
+    bl sentinel16
+    cbnz w0, .Lhp_fail
+    add x9, x25, #2048
+    movz w10, #0x3f80, lsl #16
+    mov w11, #256
+.Lhp_ones:
+    str w10, [x9], #4
+    subs w11, w11, #1
+    b.ne .Lhp_ones
+    mov w19, #0
+.Lhp_layer:
+    mov w20, #1
+.Lhp_slot:
+    mov w0, w19
+    mov w1, w20
+    mov x2, x21
+    mov x3, x25
+    mov w4, #0
+    bl q4_mm
+    mov x9, x25
+    mov w10, #65
+    fmov v1.4s, #0.25
+.Lhp_scale:
+    ldr q0, [x9]
+    fmul v0.4s, v0.4s, v1.4s
+    str q0, [x9], #16
+    subs w10, w10, #1
+    b.ne .Lhp_scale
+    ldr q0, [x25, #1024]
+    str q0, [x27]
+    mov x0, x25
+    add x1, x25, #2048
+    mov w2, #256
+    bl silu_mul
+    mov w0, w19
+    add w1, w20, #1
+    mov x2, x25
+    mov x3, x24
+    mov w4, #0
+    bl q4_mm
+    mov x28, x24
+    mov w23, #2048
+.Lhp_sig:
+    ldr q16, [x28]
+    fabs v0.4s, v16.4s
+    fneg v0.4s, v0.4s
+    bl fast_expf
+    fmov v17.4s, #1.0
+    fcmlt v1.4s, v16.4s, #0.0
+    bsl v1.16b, v0.16b, v17.16b
+    fadd v0.4s, v0.4s, v17.4s
+    fdiv v1.4s, v1.4s, v0.4s
+    str q1, [x28], #16
+    subs w23, w23, #1
+    b.ne .Lhp_sig
+    mov x0, x21
+    mov x1, x24
+    mov x2, x26
+    mov w3, #512
+    fmov v17.4s, #0.25
+.Lhp_mean:
+    ldr q0, [x0]
+    ldr q1, [x1]
+    fmul v16.4s, v0.4s, v1.4s
+    ldr q0, [x0, #8192]
+    ldr q1, [x1, #8192]
+    fmla v16.4s, v0.4s, v1.4s
+    ldr q0, [x0, #16384]
+    ldr q1, [x1, #16384]
+    fmla v16.4s, v0.4s, v1.4s
+    ldr q0, [x0, #24576]
+    ldr q1, [x1, #24576]
+    fmla v16.4s, v0.4s, v1.4s
+    fmul v16.4s, v16.4s, v17.4s
+    str q16, [x2], #16
+    add x0, x0, #16
+    add x1, x1, #16
+    subs w3, w3, #1
+    b.ne .Lhp_mean
+    mov w0, w19
+    mov w1, w20
+    mov x2, x21
+    mov x3, x22
+    add x4, x22, #8192
+    bl gb_hc_pair
+    cbnz w0, .Lhp_fail
+    mov x0, x22
+    mov x1, x26
+    mov x2, #8192
+    bl cmp_mem
+    cbnz w0, .Lhp_fail
+    cbz x3, .Lhp_fail
+    add x0, x22, #8192
+    mov x1, x27
+    mov x2, #16
+    bl cmp_mem
+    cbnz w0, .Lhp_fail
+    cbz x3, .Lhp_fail
+    cmp w20, #1
+    b.ne .Lhp_layer_next
+    mov w20, #4
+    b .Lhp_slot
+.Lhp_layer_next:
+    cbnz w19, .Lhp_done
+    mov w19, #39
+    b .Lhp_layer
+.Lhp_done:
+    mov w0, #0
+    b .Lhp_end
+.Lhp_fail:
+    mov w0, #1
+.Lhp_end:
+    ldp x19, x20, [sp, #16]
+    ldp x21, x22, [sp, #32]
+    ldp x23, x24, [sp, #48]
+    ldp x25, x26, [sp, #64]
+    ldp x27, x28, [sp, #80]
+    ldp x29, x30, [sp], #96
+    ret
+.endif
 
 _start:
     ldp x0, x1, [sp, #16]          /* argv[1], argv[2] */
@@ -206,6 +599,13 @@ _start:
     add w9, w9, #1
     cmp w9, #8192
     b.lo .Lfill
+
+.ifdef DP_TYPES
+    bl batch_check
+    cbnz w0, .Lfail
+    bl hc_pair_check
+    cbnz w0, .Lfail
+.endif
 
     adrp x19, cases
     add x19, x19, :lo12:cases
@@ -292,16 +692,10 @@ _start:
     mov w5, #4
     bl gb_gemv
     cbz w0, .Lfail
-    ldp w9, w10, [x22]
-    ldp w11, w12, [x22, #8]
-    cmp w9, w27
-    b.ne .Lfail
-    cmp w10, w27
-    b.ne .Lfail
-    cmp w11, w27
-    b.ne .Lfail
-    cmp w12, w27
-    b.ne .Lfail
+    mov x0, x22
+    mov w1, w27
+    bl sentinel16
+    cbnz w0, .Lfail
 
     mov x0, x20
     mov x1, x21
@@ -311,16 +705,10 @@ _start:
     mov w5, #4
     bl gb_gemv
     cbz w0, .Lfail
-    ldp w9, w10, [x22]
-    ldp w11, w12, [x22, #8]
-    cmp w9, w27
-    b.ne .Lfail
-    cmp w10, w27
-    b.ne .Lfail
-    cmp w11, w27
-    b.ne .Lfail
-    cmp w12, w27
-    b.ne .Lfail
+    mov x0, x22
+    mov w1, w27
+    bl sentinel16
+    cbnz w0, .Lfail
 
     /* Grouped expert parity over all 40 layers: gate 7, up 8, down 9. */
     adrp x21, xvec
@@ -357,16 +745,40 @@ _start:
     mov x4, x9
     bl gb_gate_up
     cbz w0, .Lfail
-    ldp w9, w10, [x19]
-    ldp w11, w12, [x19, #8]
-    cmp w9, w27
-    b.ne .Lfail
-    cmp w10, w27
-    b.ne .Lfail
-    cmp w11, w27
-    b.ne .Lfail
-    cmp w12, w27
-    b.ne .Lfail
+    mov x0, x19
+    mov w1, w27
+    bl sentinel16
+    cbnz w0, .Lfail
+
+.ifdef DP_TYPES
+    /* Resident gb_routed must reject selected ID 256 before writing gdst;
+     * guard the first and last 16 bytes of the full 65536-byte output. */
+    movz w27, #0x4180, lsl #16
+    stp w27, w27, [x22]
+    stp w27, w27, [x22, #8]
+    add x13, x22, #65536
+    sub x13, x13, #16
+    stp w27, w27, [x13]
+    stp w27, w27, [x13, #8]
+    adrp x9, bad_ids
+    add x9, x9, :lo12:bad_ids
+    mov w0, #0
+    mov w1, #7
+    mov x2, x21
+    mov x3, x22
+    mov x4, x9
+    bl gb_routed
+    cbz w0, .Lfail
+    mov x0, x22
+    mov w1, w27
+    bl sentinel16
+    cbnz w0, .Lfail
+    add x0, x22, #65536
+    sub x0, x0, #16
+    mov w1, w27
+    bl sentinel16
+    cbnz w0, .Lfail
+.endif
 
     mov w25, #0                    /* layer */
 .Llayer:
@@ -419,16 +831,11 @@ _start:
     cmp w19, #8
     b.ne .Lrank
 
-    mov x9, x22
-    mov x10, x23
-    lsl x11, x28, #2               /* M*8*4 bytes as 8-byte words */
-.Lcmp:
-    ldr x12, [x9], #8
-    ldr x13, [x10], #8
-    cmp x12, x13
-    b.ne .Lfail
-    subs x11, x11, #1
-    b.ne .Lcmp
+    mov x0, x22
+    mov x1, x23
+    lsl x2, x28, #5                /* M*8*4 bytes */
+    bl cmp_mem
+    cbnz w0, .Lfail
 
     cmp w26, #7
     b.ne .Lnot_l7
@@ -453,30 +860,49 @@ _start:
     mov x4, x24
     bl gb_gate_up
     cbnz w0, .Lfail
-    adrp x9, comb
-    add x9, x9, :lo12:comb
-    adrp x10, gatebuf
-    add x10, x10, :lo12:gatebuf
-    mov x11, #2048
-.Lcmp_gu_gate:
-    ldr x12, [x9], #8
-    ldr x13, [x10], #8
-    cmp x12, x13
-    b.ne .Lfail
-    subs x11, x11, #1
-    b.ne .Lcmp_gu_gate
-    adrp x9, comb
-    add x9, x9, :lo12:comb
-    add x9, x9, #16384
-    mov x10, x22
-    mov x11, #2048
-.Lcmp_gu_up:
-    ldr x12, [x9], #8
-    ldr x13, [x10], #8
-    cmp x12, x13
-    b.ne .Lfail
-    subs x11, x11, #1
-    b.ne .Lcmp_gu_up
+    adrp x0, comb
+    add x0, x0, :lo12:comb
+    adrp x1, gatebuf
+    add x1, x1, :lo12:gatebuf
+    mov x2, #16384
+    bl cmp_mem
+    cbnz w0, .Lfail
+    adrp x0, comb
+    add x0, x0, :lo12:comb
+    add x0, x0, #16384
+    mov x1, x22
+    mov x2, #16384
+    bl cmp_mem
+    cbnz w0, .Lfail
+.ifdef DP_TYPES
+    /* comb already holds contiguous gate then up; fuse silu_mul and compare
+     * gb_routed 65536-byte down output with gb_experts slot 9 reference. */
+    adrp x0, comb
+    add x0, x0, :lo12:comb
+    add x1, x0, #16384
+    mov x2, #4096
+    bl silu_mul
+    mov w0, w25
+    mov w1, #9
+    adrp x2, comb
+    add x2, x2, :lo12:comb
+    mov x3, x23
+    mov x4, x24
+    bl gb_experts
+    cbnz w0, .Lfail
+    mov w0, w25
+    mov w1, #7
+    mov x2, x21
+    mov x3, x22
+    mov x4, x24
+    bl gb_routed
+    cbnz w0, .Lfail
+    mov x0, x22
+    mov x1, x23
+    mov x2, #65536
+    bl cmp_mem
+    cbnz w0, .Lfail
+.endif
 .Lslot_next:
     add w26, w26, #1
     cmp w26, #10
@@ -614,6 +1040,14 @@ _start:
     mov x2, #32
     bl sys_write_all
     cbnz x0, .Lfail
+.ifdef DP_TYPES
+    mov x0, #1
+    adrp x1, extra_hp
+    add x1, x1, :lo12:extra_hp
+    mov x2, #32
+    bl sys_write_all
+    cbnz x0, .Lfail
+.endif
     mov x0, #0
     b .Lexit
 .Lfail:

@@ -21,9 +21,14 @@ against individual q4_mm calls and rejects batch 0, batch 9, and invalid
 slots. Two 32-byte extension summaries cover those checks. No model paths
 or weight bytes are stored in this source.
 
-With --resident the harness links build/gb10-resident and
-build/gb10-resident-head, keeps the same cases and formats, and feeds the
-CPU q4_gemv a deterministic dequantized Q8 activation for DP4A formats.
+With --resident the harness links build/gb10-resident (including math.o)
+and build/gb10-resident-head, keeps the same cases and formats, and feeds
+the CPU q4_gemv a deterministic dequantized Q8 activation for DP4A formats.
+The resident build also checks batch counts 1..4 with rejected batches,
+compares fused gb_routed output with silu_mul + gb_experts on all 40 layers
+(65536 exact bytes per layer, rejecting selected ID 256), and checks
+gb_hc_pair layers 0/39 slots 1/4 byte-exact against q4_mm + silu_mul +
+sigmoid/4-stream mean (8192+16 bytes per pair), rejecting slot 3.
 """
 
 import argparse
@@ -50,6 +55,7 @@ SUMMARY_BYTES = 32
 SUMMARY_EXPECT = (SUMMARY_MAGIC, 40, 3, 120, 960, 3932160, 1, 0)
 GATE_UP_EXPECT = (0x47425832, 40, 80, 1310720, 1, 0, 0, 0)
 HC_MM_EXPECT = (0x47425833, 7, 2, 14, 70, 1183280, 6, 0)
+HC_PAIR_EXPECT = (0x47425834, 2, 2, 4, 32832, 1, 0, 0)
 EXTRA_BYTES = 2 * SUMMARY_BYTES
 
 
@@ -112,6 +118,8 @@ def quantize_x(x):
 def run_harness(cases, main_path, ple_path, build_dir, resident=False):
     subdir = "gb10-resident" if resident else "gb10"
     objs = [build_dir / subdir / n for n in BUILD_OBJS]
+    if resident:
+        objs.append(build_dir / subdir / "math.o")
     objs.append(build_dir / (subdir + "-head") / "head.o")
     missing = [str(p) for p in objs if not p.is_file()]
     if missing:
@@ -184,19 +192,26 @@ def main():
 
     raw = run_harness(cases, main_path, ple_path, build_dir, args.resident)
     payload = len(cases) * 3 * ROWS * 4
-    tail = SUMMARY_BYTES + EXTRA_BYTES
+    pair_bytes = SUMMARY_BYTES if args.resident else 0
+    tail = SUMMARY_BYTES + EXTRA_BYTES + pair_bytes
     if len(raw) != payload + tail:
         raise SystemExit("test_gb10: harness returned %d bytes, expected %d" %
                          (len(raw), payload + tail))
-    summary = struct.unpack("<8I", raw[-tail:-EXTRA_BYTES])
+    start = len(raw) - tail
+    summary = struct.unpack_from("<8I", raw, start)
     if summary != SUMMARY_EXPECT:
         raise SystemExit("test_gb10: bad grouped summary: %r" % (summary,))
-    gate_up = struct.unpack("<8I", raw[-EXTRA_BYTES:-SUMMARY_BYTES])
-    hc_mm = struct.unpack("<8I", raw[-SUMMARY_BYTES:])
+    gate_up = struct.unpack_from("<8I", raw, start + SUMMARY_BYTES)
+    hc_mm = struct.unpack_from("<8I", raw, start + 2 * SUMMARY_BYTES)
     if gate_up != GATE_UP_EXPECT:
         raise SystemExit("test_gb10: bad gate_up summary: %r" % (gate_up,))
     if hc_mm != HC_MM_EXPECT:
         raise SystemExit("test_gb10: bad hc_mm summary: %r" % (hc_mm,))
+    pair = None
+    if args.resident:
+        pair = struct.unpack("<8I", raw[-SUMMARY_BYTES:])
+        if pair != HC_PAIR_EXPECT:
+            raise SystemExit("test_gb10: bad hc_pair summary: %r" % (pair,))
     data = np.frombuffer(raw[:-tail], dtype="<f4").reshape(
         len(cases), 3, ROWS)
 
@@ -243,6 +258,14 @@ def main():
            len(layout.TYPE_INFO), failures, worst))
     if failures:
         raise SystemExit(1)
+    if args.resident:
+        routes = summary[1]
+        print("gb10 resident routecheck: batches 1..4 packets and rejected "
+              "batches PASS, %d GB10 routed calls, %d rank vectors, "
+              "%d bytes exact" % (routes, routes * 8, routes * 65536))
+        print("gb10 hc_pair: %d layers x %d slots = %d pairs, %d bytes exact, "
+              "%d invalid slot checks PASS" %
+              (pair[1], pair[2], pair[3], pair[4], pair[5]))
     print("gb10 parity: PASS")
 
 

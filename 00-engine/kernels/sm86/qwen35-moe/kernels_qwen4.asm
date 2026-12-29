@@ -1494,8 +1494,8 @@ KERNEL k_gemv_q5k_1w
     S_LDG_E_128         R12, R6,  0,   CTRL_WR_RD_WAIT(1, 0, 0, 1)
     S_LDG_E             R30, R10, 0,   CTRL_WR_RD_WAIT(1, 0, 0, 1)
     S_LDG_E             R31, R42, 0,   CTRL_WR_RD_WAIT(1, 0, 0, 1)
-    S_LDG_E_128         R16, R8,  0,   CTRL_WR_RD_WAIT(3, 0, 0, 1)
-    S_LDG_E_128         R20, R8,  128, CTRL_WR_RD_WAIT(4, 0, 0, 2)
+    K_GEMV_X128         R16, R8,  0,   CTRL_WR_RD_WAIT(3, 0, 0, 1)
+    K_GEMV_X128         R20, R8,  128, CTRL_WR_RD_WAIT(4, 0, 0, 2)
     S_IMAD_WIDE_U32_I   R6,  R28, Q5K_BLOCK_BYTES, R6,  CTRL_WAIT(1, 1)
     S_IMAD_WIDE_U32_I   R10, R28, Q5K_BLOCK_BYTES, R10, CTRL_ALU(1)
     S_IMAD_WIDE_U32_I   R42, R28, Q5K_BLOCK_BYTES, R42, CTRL_ALU(1)
@@ -1510,8 +1510,8 @@ KERNEL k_gemv_q5k_1w
     EMIT_Q5K_COMPUTE_STAGE 12, 30, 31, 2, 0
     S_BRA               .q5_1w_done, PRED_NP1, CTRL_ALU(5)
 
-    S_LDG_E_128         R16, R8,  0,   CTRL_WR_RD_WAIT(3, 0, 0, 1)
-    S_LDG_E_128         R20, R8,  128, CTRL_WR_RD_WAIT(4, 0, 0, 2)
+    K_GEMV_X128         R16, R8,  0,   CTRL_WR_RD_WAIT(3, 0, 0, 1)
+    K_GEMV_X128         R20, R8,  128, CTRL_WR_RD_WAIT(4, 0, 0, 2)
     S_IMAD_WIDE_U32_I   R6,  R28, Q5K_BLOCK_BYTES, R6,  CTRL_WAIT(1, 1)
     S_IMAD_WIDE_U32_I   R10, R28, Q5K_BLOCK_BYTES, R10, CTRL_ALU(1)
     S_IMAD_WIDE_U32_I   R42, R28, Q5K_BLOCK_BYTES, R42, CTRL_ALU(1)
@@ -1525,8 +1525,8 @@ KERNEL k_gemv_q5k_1w
     EMIT_Q5K_COMPUTE_STAGE 48, 52, 53, 4, 0
     S_BRA               .q5_1w_done, PRED_NP1, CTRL_ALU(5)
 
-    S_LDG_E_128         R16, R8,  0,   CTRL_WR_RD_WAIT(3, 0, 0, 1)
-    S_LDG_E_128         R20, R8,  128, CTRL_WR_RD_WAIT(4, 0, 0, 2)
+    K_GEMV_X128         R16, R8,  0,   CTRL_WR_RD_WAIT(3, 0, 0, 1)
+    K_GEMV_X128         R20, R8,  128, CTRL_WR_RD_WAIT(4, 0, 0, 2)
     S_IMAD_WIDE_U32_I   R6,  R28, Q5K_BLOCK_BYTES, R6,  CTRL_WAIT(1, 1)
     S_IMAD_WIDE_U32_I   R10, R28, Q5K_BLOCK_BYTES, R10, CTRL_ALU(1)
     S_IMAD_WIDE_U32_I   R42, R28, Q5K_BLOCK_BYTES, R42, CTRL_ALU(1)
@@ -1543,6 +1543,9 @@ KERNEL k_gemv_q5k_1w
         %assign _d (_d >> 1)
     %endrep
 
+%ifmacro GB_GATHER4 3
+    GB_PACK4_STG
+%else
     S_ISETP_U32_I       CMP_NE, P0, R0, 0, CTRL_YLD(13)
     S_EXIT              PRED_P0, CTRL_ALU(4)
 
@@ -1559,6 +1562,7 @@ KERNEL k_gemv_q5k_1w
 .q5_1w_st:
     S_STG_E             R6, 0, R29, CTRL_ALU(6)
     FINISH
+%endif
 
 ; ============================================================================
 ; 12. k_mtp_pack_eh

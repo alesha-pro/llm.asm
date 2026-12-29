@@ -17,11 +17,18 @@
  * (33792 B).
  */
 
+.ifdef GB_RESIDENT
+    .include "batch.inc"
+.endif
+
 /* Kernel c0 args +24/+28/+32: u32 M, u32 K, u32 row stride. */
     .macro GB_C0_ARGS m, k, row
     str     \m, [sp, #24]
     str     \k, [sp, #28]
     str     \row, [sp, #32]
+.ifdef GB_RESIDENT
+    str     xzr, [sp, #40]              /* clear fusion Xn pointer for plain ID8 */
+.endif
     .endm
 
     .text
@@ -229,7 +236,7 @@ gb_gemv:
     str     w25, [sp, #48]
     mov     w0, w23
     mov     x1, sp
-    mov     w2, w24
+    lsr     w2, w24, #2
     mov     w3, #128
     bl      gb_launch
     cbnz    w0, .Lmv_done
@@ -421,6 +428,146 @@ gb_hc_mm:
     ret
 .size gb_hc_mm, .-gb_hc_mm
 
+/*
+ * gb_hc_pair: fused resident hyper-connection pair for one token.
+ *   uint32_t gb_hc_pair(uint32_t layer, uint32_t slot,
+ *                       const float *xn, float *x, float *inj)
+ * layer 0..39; slot 1 or 4 selects down (slot, K=8192, M=260) and up
+ * (slot+1, K=256, M=8192) Q8_0 tensors.  xn is raw f32[HC*D=8192],
+ * packed to scratch+0 and kept at +0x50000 for the fused weighted mean.
+ * x receives 2048 f32 from scratch+0x10000; inj receives the four
+ * trailing down rows at scratch+0x40000+1024 scaled by 0.25.
+ * Mode: GB_RESIDENT injection path; launches three ordered batch nodes
+ * (down, fused mean, up).  Returns 0 on success, nonzero on error.
+ */
+.ifdef GB_RESIDENT
+    .text
+    .balign 4
+    .global gb_hc_pair
+    .type gb_hc_pair, %function
+    .macro HP_NODE index, wreg, xreg, yreg, m, k, st, id, gx
+    add     x11, sp, #(\index * 144)
+    str     \wreg, [x11]
+    str     \xreg, [x11, #8]
+    str     \yreg, [x11, #16]
+    mov     w9, #\m
+    str     w9, [x11, #24]
+    mov     w9, #\k
+    str     w9, [x11, #28]
+    mov     w9, #\st
+    str     w9, [x11, #32]
+    GB_NODE \index, #\id, #\gx
+    .endm
+    .macro HP_CHK k, m
+    cbz     x0, .Lhp_err_args
+    cmp     w1, #8
+    ccmp    x4, #0, #0, eq
+    b.ne    .Lhp_err_args
+    mov     w9, #\k
+    cmp     w2, w9
+    b.ne    .Lhp_err_args
+    mov     w9, #\m
+    cmp     w3, w9
+    b.ne    .Lhp_err_args
+    .endm
+gb_hc_pair:
+    stp     x29, x30, [sp, #-80]!
+    mov     x29, sp
+    stp     x19, x20, [sp, #16]
+    stp     x21, x22, [sp, #32]
+    stp     x23, x24, [sp, #48]
+    stp     x25, x26, [sp, #64]
+    sub     sp, sp, #432
+    cbz     x2, .Lhp_err_args
+    cbz     x3, .Lhp_err_args
+    cbz     x4, .Lhp_err_args
+    cmp     w0, #40
+    b.hs    .Lhp_err_args
+    cmp     w1, #4
+    ccmp    w1, #1, #4, ne
+    b.ne    .Lhp_err_args
+    mov     w19, w0
+    mov     w20, w1
+    mov     x21, x2
+    mov     x22, x3
+    mov     x23, x4
+    mov     w0, w19
+    mov     w1, w20
+    bl      q4_tensor
+    HP_CHK  8192, 260
+    mov     x24, x0
+    mov     w0, w19
+    add     w1, w20, #1
+    bl      q4_tensor
+    HP_CHK  256, 8192
+    mov     x26, x0
+    bl      gb_iq_scratch
+    cbz     x0, .Lhp_err_scratch
+    mov     x25, x0
+    mov     x0, x21
+    add     x1, x25, #0x50000
+    mov     w2, #(4 * 2048 * 4)         /* raw Xn bytes: HC*D f32 */
+    bl      gb_copy16
+    mov     x0, x21
+    mov     x1, x25
+    mov     w2, #(4 * 2048)             /* HC*D floats packed for DP4A */
+    bl      gb_pack8
+    mov     x0, x24
+    movz    x1, #((260 * 8704) & 0xffff) /* down rows * block bytes */
+    movk    x1, #(((260 * 8704) >> 16) & 0xffff), lsl #16
+    bl      gb_weights
+    cbz     x0, .Lhp_err_weights
+    mov     x24, x0
+    mov     x0, x26
+    movz    x1, #((8192 * 272) & 0xffff) /* up rows * block bytes */
+    movk    x1, #(((8192 * 272) >> 16) & 0xffff), lsl #16
+    bl      gb_weights
+    cbz     x0, .Lhp_err_weights
+    mov     x26, x0
+    GB_ZERO_NODES 3
+    add     x9, x25, #0x40000
+    HP_NODE 0, x24, x25, x9, 260, 8192, 8704, 8, 65
+    add     x9, x25, #0x40000
+    add     x10, x25, #0x8000
+    HP_NODE 1, x9, x9, x10, 8, 0, 0, 3, 2
+    add     x9, x25, #0x8000
+    add     x10, x25, #0x10000
+    HP_NODE 2, x26, x9, x10, 8192, 256, 272, 8, 512
+    add     x9, x25, #0x50000
+    str     x9, [sp, #(2 * 144 + 40)]   /* raw Xn for fused weighted mean */
+    mov     x0, sp
+    mov     w1, #3
+    bl      gb_launch_batch
+    cbnz    w0, .Lhp_done
+    add     x0, x25, #0x10000
+    mov     x1, x22
+    mov     w2, #(2048 * 4)
+    bl      gb_copy16
+    add     x9, x25, #0x40000
+    ldr     q0, [x9, #1024]
+    fmov    v1.4s, #0.25
+    fmul    v0.4s, v0.4s, v1.4s
+    str     q0, [x23]
+    mov     w0, wzr
+    b       .Lhp_done
+.Lhp_err_args:
+    mov     w0, #1
+    b       .Lhp_done
+.Lhp_err_scratch:
+    mov     w0, #2
+    b       .Lhp_done
+.Lhp_err_weights:
+    mov     w0, #3
+.Lhp_done:
+    add     sp, sp, #432
+    ldp     x19, x20, [sp, #16]
+    ldp     x21, x22, [sp, #32]
+    ldp     x23, x24, [sp, #48]
+    ldp     x25, x26, [sp, #64]
+    ldp     x29, x30, [sp], #80
+    ret
+.size gb_hc_pair, .-gb_hc_pair
+.endif
 /* gb_iq_scratch: return scratch x0 with the IQ codebook initialized. */
     .global gb_iq_scratch
     .hidden gb_iq_scratch

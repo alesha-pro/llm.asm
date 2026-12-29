@@ -92,6 +92,9 @@ ifeq ($(GB10),1)
 $(OBJDIR)/channel.o $(OBJDIR)/cache.o $(OBJDIR)/matvec.o $(OBJDIR)/experts.o: $(OBJDIR)/%.o: gb10/%.S | $(BUILD_DIRS)
 	$(AS) $(ASFLAGS) -o $@ $<
 $(OBJDIR)/mixer.o: $(wildcard gb10/mix.inc)
+ifeq ($(RESIDENT),1)
+$(OBJDIR)/matvec.o $(OBJDIR)/graph.o $(OBJDIR)/experts.o: gb10/batch.inc
+endif
 endif
 
 $(TARGET): $(OBJS) $(GB10_EXTRA_OBJS)

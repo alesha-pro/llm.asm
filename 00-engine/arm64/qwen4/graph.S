@@ -4,6 +4,9 @@
  * All scratch state is static .bss (zero at program start).
  */
     .text
+.ifdef GB_RESIDENT
+    .include "batch.inc"
+.endif
     .globl q4_step, q4_moe
 
 /* Tensor slot numbers (layer 0..39; layer 40 global). */
@@ -270,6 +273,21 @@ graph_hc_mix:
     add     w25, w25, #1
     b       .Lhcm_rms
 .Lhcm_rms_done:
+.ifdef GB_RESIDENT
+    cbz     w23, .Lhcm_no_fused
+    mov     w0, w19
+    mov     w1, w21
+    adrp    x2, g_xn
+    add     x2, x2, :lo12:g_xn
+    adrp    x3, g_x
+    add     x3, x3, :lo12:g_x
+    adrp    x4, g_inj
+    add     x4, x4, :lo12:g_inj
+    bl      gb_hc_pair
+    cbnz    w0, q4_gpu_error
+    b       .Lhcm_return
+.Lhcm_no_fused:
+.endif
 
     mov     w0, w19
     mov     w1, w21
@@ -318,6 +336,7 @@ graph_hc_mix:
     mov     w4, #0
     bl      q4_mm
 
+.Lhcm_after_up:
     adrp    x0, g_gate
     add     x0, x0, :lo12:g_gate
     mov     x1, #HC_N
@@ -352,6 +371,7 @@ graph_hc_mix:
     subs    w3, w3, #1
     b.ne    .Lhcm_mean
 
+.Lhcm_return:
     ldr     x30, [sp, #64]
     ldp     x25, x26, [sp, #48]
     ldp     x23, x24, [sp, #32]
@@ -466,6 +486,17 @@ q4_moe:
     b.ne    .Lmoe_zero
 
     .ifdef GB10
+.ifdef GB_RESIDENT
+    mov     w0, w19
+    mov     w1, #SLOT_FFN_GATE_EXPS
+    mov     x2, x20
+    adrp    x3, g_tout
+    add     x3, x3, :lo12:g_tout
+    adrp    x4, g_sel
+    add     x4, x4, :lo12:g_sel
+    bl      gb_routed
+    cbnz    w0, q4_gpu_error
+.else
     mov     w0, w19
     mov     w1, #SLOT_FFN_GATE_EXPS
     mov     x2, x20
@@ -488,6 +519,7 @@ q4_moe:
     adrp    x2, g_tgate
     add     x2, x2, :lo12:g_tgate
     GB_EXPERTS SLOT_FFN_DOWN_EXPS, g_tout
+.endif
 
     mov     w22, #0
 .Lmoe_acc:
@@ -1179,7 +1211,7 @@ gb_shared_ffn:
     stp     x23, x24, [sp, #48]
     stp     x25, x26, [sp, #64]
     stp     x27, x28, [sp, #80]
-    sub     sp, sp, #128
+    sub     sp, sp, #288
 
     cbz     x1, .Lsh_err_args
     cbz     x2, .Lsh_err_args
@@ -1204,14 +1236,10 @@ gb_shared_ffn:
     mov     x2, #8192
     bl      gb_copy16
 
-    /* Zero all 128 bytes of kernel arguments; unused slots stay zero. */
-    movi    v0.16b, #0
-    stp     q0, q0, [sp]
-    stp     q0, q0, [sp, #32]
-    stp     q0, q0, [sp, #64]
-    stp     q0, q0, [sp, #96]
+    /* Zero both 144-byte batch nodes; unused c0 slots stay zero. */
+    GB_ZERO_NODES 2
 
-    /* Kernel 1: Q8_0 fused gate+up+SiLU, grid 128, CTA 128. */
+    /* Node 0: Q8_0 fused gate+up+SiLU, grid 128, CTA 128. */
     str     x23, [sp, #0]
     str     x22, [sp, #8]
     add     x9, x22, #0x10000
@@ -1223,30 +1251,25 @@ gb_shared_ffn:
     mov     w9, #2176
     str     w9, [sp, #32]
     str     x24, [sp, #40]
-    mov     w0, #1
-    mov     x1, sp
-    mov     w2, #128
-    mov     w3, #128
-    bl      gb_launch
-    cbnz    w0, .Lsh_done
+    GB_NODE 0, #1, #128
 
-    /* Kernel 2: original FP32 Q8 GEMV, Y -> X, grid 512, CTA 128. */
-    str     x25, [sp, #0]
+    /* Node 1: original FP32 Q8 GEMV, Y -> X, grid 512, CTA 128. */
+    add     x12, sp, #144
+    str     x25, [x12, #0]
     add     x9, x22, #0x10000
-    str     x9, [sp, #8]
-    str     x22, [sp, #16]
+    str     x9, [x12, #8]
+    str     x22, [x12, #16]
     mov     w9, #2048
-    str     w9, [sp, #24]
+    str     w9, [x12, #24]
     mov     w9, #512
-    str     w9, [sp, #28]
+    str     w9, [x12, #28]
     mov     w9, #544
-    str     w9, [sp, #32]
-    str     xzr, [sp, #40]              /* clear kernel 1 up pointer */
-    mov     w0, #2
-    mov     x1, sp
-    mov     w2, #512
-    mov     w3, #128
-    bl      gb_launch
+    str     w9, [x12, #32]
+    GB_NODE 1, #2, #512
+
+    mov     x0, sp
+    mov     w1, #2
+    bl      gb_launch_batch
     cbnz    w0, .Lsh_done
 
     /* Copy final 2048 floats from scratch X to destination. */
@@ -1266,7 +1289,7 @@ gb_shared_ffn:
 .Lsh_err_weights:
     mov     w0, #3
 .Lsh_done:
-    add     sp, sp, #128
+    add     sp, sp, #288
     ldp     x27, x28, [sp, #80]
     ldp     x25, x26, [sp, #64]
     ldp     x23, x24, [sp, #48]

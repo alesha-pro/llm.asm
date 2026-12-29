@@ -7,6 +7,18 @@
 ; with yield=1; independent write/read barriers per concurrent pipe).
 ; ============================================================================
 
+; K-quant X activation loads. GB10 resident builds (GB_GATHER4 defined) use
+; L2 evict-last for X to keep activations resident; other builds use plain.
+%ifmacro GB_GATHER4 3
+    %define K_GEMV_X64  S_LDG_E_64_L2EL
+    %define K_GEMV_X128 S_LDG_E_128_L2EL
+%else
+    %define K_GEMV_X64  S_LDG_E_64
+    %define K_GEMV_X128 S_LDG_E_128
+%endif
+
+; ============================================================================
+
 ; ============================================================================
 ; 1. k_embed_q8_fast
 ;    Vectorized Q8_0 token embedding lookup & dequant -> FP32 [T, dim].
@@ -242,6 +254,11 @@ KERNEL k_embed_q8_fast
 ; ============================================================================
 %macro Q8_GEMV_1W 2
 %assign Q8_PLANAR %2
+%ifmacro GB_GATHER4 3
+    %assign %%quad (%2 = 0)
+%else
+    %assign %%quad 0
+%endif
 KERNEL %1
     S_S2R               R0, SR_TID_X, CTRL_WR(0, 1)
     S_S2R               R1, SR_CTAID_X, CTRL_WR(1, 1)
@@ -418,6 +435,11 @@ KERNEL %1
         %assign _d (_d >> 1)
     %endrep
 
+%if %%quad
+    ; GB10 ID2 (flags=0): keep all lanes alive for the CTA store relay.
+    GB_GATHER4          R1, R0, R29
+    S_STG_E_128         R38, 0, R16, CTRL_ALU(6)
+%else
     S_ISETP_U32_I       CMP_NE, P0, R0, 0, CTRL_YLD(13)
     S_EXIT              PRED_P0, CTRL_ALU(4)
 
@@ -448,6 +470,7 @@ KERNEL %1
 
 .q8_1w_store:
     S_STG_E             R38, 0, R29, CTRL_ALU(6)
+%endif
     FINISH
 %endmacro
 Q8_GEMV_1W k_gemv_q8_1w, 0
@@ -578,6 +601,11 @@ KERNEL k_gemv_q8_4w
 ;    c0[0x188] u64 w_up_va
 ; ============================================================================
 %macro Q8_SWIGLU_KERNEL 2
+%ifmacro GB_GATHER4 3
+    %assign %%quad (%2 = 1)
+%else
+    %assign %%quad 0
+%endif
 KERNEL %1
     S_S2R               R0, SR_TID_X, CTRL_WR(0, 1)
     S_S2R               R1, SR_CTAID_X, CTRL_WR(1, 1)
@@ -739,8 +767,10 @@ KERNEL %1
     S_FADD_R            R29, R29, R22, CTRL_ALU(1)
     S_FADD_R            R39, R39, R26, CTRL_ALU(6)
 %else
+%if %%quad == 0
     S_ISETP_U32_I       CMP_NE, P0, R0, 0, CTRL_YLD(13)
     S_EXIT              PRED_P0, CTRL_ALU(4)
+%endif
 %endif
 
     ; SiLU(gate) * up -> Y[ctaid_y * M + row]
@@ -759,7 +789,12 @@ KERNEL %1
     S_MUFU              MUFU_RCP, R26, R26, CTRL_WR(0, 4)
     S_FMUL_R            R29, R29, R26, CTRL_WAIT(1, 6)
     S_FMUL_R            R29, R29, R39, CTRL_ALU(6)
+%if %%quad
+    GB_GATHER4          R1, R0, R29
+    S_STG_E_128         R6, 0, R16, CTRL_ALU(6)
+%else
     S_STG_E             R6, 0, R29, CTRL_ALU(6)
+%endif
     FINISH
 %endmacro
 
@@ -883,8 +918,8 @@ KERNEL k_gemv_q4k_1w
     ; 2-stage ping-pong loop
     S_LDG_E_128         R12, R6,  0,   CTRL_WR_RD_WAIT(1, 0, 0, 1)
     S_LDG_E             R30, R10, 0,   CTRL_WR_RD_WAIT(1, 0, 0, 1)
-    S_LDG_E_128         R16, R8,  0,   CTRL_WR_RD_WAIT(3, 0, 0, 1)
-    S_LDG_E_128         R20, R8,  128, CTRL_WR_RD_WAIT(4, 0, 0, 2)
+    K_GEMV_X128         R16, R8,  0,   CTRL_WR_RD_WAIT(3, 0, 0, 1)
+    K_GEMV_X128         R20, R8,  128, CTRL_WR_RD_WAIT(4, 0, 0, 2)
     S_IMAD_WIDE_U32_I   R6,  R28, Q4K_BLOCK_BYTES, R6,  CTRL_WAIT(1, 1)
     S_IMAD_WIDE_U32_I   R10, R28, Q4K_BLOCK_BYTES, R10, CTRL_ALU(1)
     S_IMAD_WIDE_U32_I   R8,  R28, 1024,            R8,  CTRL_ALU(1)
@@ -897,8 +932,8 @@ KERNEL k_gemv_q4k_1w
     EMIT_Q4K_COMPUTE_BLK 12, 30, 2
     S_BRA               .q4_1w_done, PRED_NP1, CTRL_ALU(5)
 
-    S_LDG_E_128         R16, R8,  0,   CTRL_WR_RD_WAIT(3, 0, 0, 1)
-    S_LDG_E_128         R20, R8,  128, CTRL_WR_RD_WAIT(4, 0, 0, 2)
+    K_GEMV_X128         R16, R8,  0,   CTRL_WR_RD_WAIT(3, 0, 0, 1)
+    K_GEMV_X128         R20, R8,  128, CTRL_WR_RD_WAIT(4, 0, 0, 2)
     S_IMAD_WIDE_U32_I   R6,  R28, Q4K_BLOCK_BYTES, R6,  CTRL_WAIT(1, 1)
     S_IMAD_WIDE_U32_I   R10, R28, Q4K_BLOCK_BYTES, R10, CTRL_ALU(1)
     S_IMAD_WIDE_U32_I   R8,  R28, 1024,            R8,  CTRL_ALU(1)
@@ -910,8 +945,8 @@ KERNEL k_gemv_q4k_1w
     EMIT_Q4K_COMPUTE_BLK 40, 44, 4
     S_BRA               .q4_1w_done, PRED_NP1, CTRL_ALU(5)
 
-    S_LDG_E_128         R16, R8,  0,   CTRL_WR_RD_WAIT(3, 0, 0, 1)
-    S_LDG_E_128         R20, R8,  128, CTRL_WR_RD_WAIT(4, 0, 0, 2)
+    K_GEMV_X128         R16, R8,  0,   CTRL_WR_RD_WAIT(3, 0, 0, 1)
+    K_GEMV_X128         R20, R8,  128, CTRL_WR_RD_WAIT(4, 0, 0, 2)
     S_IMAD_WIDE_U32_I   R6,  R28, Q4K_BLOCK_BYTES, R6,  CTRL_WAIT(1, 1)
     S_IMAD_WIDE_U32_I   R10, R28, Q4K_BLOCK_BYTES, R10, CTRL_ALU(1)
     S_IMAD_WIDE_U32_I   R8,  R28, 1024,            R8,  CTRL_ALU(1)
@@ -927,6 +962,9 @@ KERNEL k_gemv_q4k_1w
         %assign _d (_d >> 1)
     %endrep
 
+%ifmacro GB_GATHER4 3
+    GB_PACK4_STG
+%else
     S_ISETP_U32_I       CMP_NE, P0, R0, 0, CTRL_YLD(13)
     S_EXIT              PRED_P0, CTRL_ALU(4)
 
@@ -943,6 +981,7 @@ KERNEL k_gemv_q4k_1w
 .q4_1w_st:
     S_STG_E             R6, 0, R29, CTRL_ALU(6)
     FINISH
+%endif
 
 ; ============================================================================
 ; 6. k_moe_gate_up_swiglu_q4k
@@ -1791,10 +1830,10 @@ KERNEL k_gemv_q6k_1w
     S_LDG_E_S8          R33, R14, 6,   CTRL_WR_RD_WAIT(2, 0, 0, 1)
     S_LDG_E_U16         R34, R6,  208, CTRL_WR_RD_WAIT(2, 0, 0, 1)
 
-    S_LDG_E_64          R20, R8,  0,   CTRL_WR_RD_WAIT(3, 0, 0, 1)
-    S_LDG_E_64          R22, R8,  128, CTRL_WR_RD_WAIT(3, 0, 0, 1)
-    S_LDG_E_64          R24, R8,  256, CTRL_WR_RD_WAIT(4, 0, 0, 1)
-    S_LDG_E_64          R26, R8,  384, CTRL_WR_RD_WAIT(4, 0, 0, 4)
+    K_GEMV_X64          R20, R8,  0,   CTRL_WR_RD_WAIT(3, 0, 0, 1)
+    K_GEMV_X64          R22, R8,  128, CTRL_WR_RD_WAIT(3, 0, 0, 1)
+    K_GEMV_X64          R24, R8,  256, CTRL_WR_RD_WAIT(4, 0, 0, 1)
+    K_GEMV_X64          R26, R8,  384, CTRL_WR_RD_WAIT(4, 0, 0, 4)
 
     S_IMAD_WIDE_U32_I   R6,  R28, Q6K_BLOCK_BYTES, R6,  CTRL_WAIT(1, 1)
     S_IMAD_WIDE_U32_I   R10, R28, Q6K_BLOCK_BYTES, R10, CTRL_ALU(1)
@@ -1873,6 +1912,9 @@ KERNEL k_gemv_q6k_1w
         %assign _d (_d >> 1)
     %endrep
 
+%ifmacro GB_GATHER4 3
+    GB_PACK4_STG
+%else
     S_ISETP_U32_I       CMP_NE, P0, R0, 0, CTRL_YLD(13)
     S_EXIT              PRED_P0, CTRL_ALU(4)
 
@@ -1889,6 +1931,7 @@ KERNEL k_gemv_q6k_1w
 .q6_1w_st:
     S_STG_E             R6, 0, R29, CTRL_ALU(6)
     FINISH
+%endif
 
 ; ============================================================================
 ; 10. k_gemv_f32_4w (4-Warp/Row Vectorized LDG.E.128 F32 GEMV + Optional 2nd Matrix!)

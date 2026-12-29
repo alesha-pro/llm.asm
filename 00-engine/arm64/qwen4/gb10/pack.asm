@@ -1,8 +1,41 @@
-; SM120 Qwen4 backbone kernel pack: 15 kernels in the shared GB10 ABI.
+; SM120 Qwen4 backbone kernel pack: 15 default / 18 resident kernels in the
+; shared GB10 ABI.
 ; Wrapper is assembled from the qwen35-moe directory so the upstream
 ; kernels.asm and its includes resolve unchanged.
 %ifdef GB_RESIDENT
 %define k_gemv_q8_1w k_gb_original_q8
+; Four-row coalesced store relay shared by GB10 kernels. After a warp
+; reduction/butterfly, lane 0 of each warp stages its row result in
+; SMEM[4*(row&3)]; only warp 0 lane 0 survives to issue one aligned
+; STG.E.128 from an already-calculated row address. Assumes no residual or
+; add-residual flags are active, rows are a multiple of 4, 128 threads per
+; CTA (4 warps), and Y is 16-byte aligned. Destroys R12, R16-R19, P0.
+%macro GB_GATHER4 3
+    S_ISETP_U32_I       CMP_EQ, P0, %2, 0, CTRL_YLD(13)
+    S_LOP3_I            R12, %1, 3, LOP3_AND, CTRL_ALU(6)
+    S_SHL_I             R12, R12, 2, CTRL_ALU(6)
+    S_STS               R12, 0, %3, CTRL_RD(3, 4), PRED_P0
+    S_BAR_SYNC          CTRL_WAIT(8, 6)
+    S_LOP3_R            R12, R12, %2, LOP3_OR, CTRL_ALU(6)
+    S_ISETP_U32_I       CMP_NE, P0, R12, 0, CTRL_YLD(13)
+    S_EXIT              PRED_P0, ALU
+    S_LDS_128           R16, RZ, 0, CTRL_WR(0, 1)
+    S_NOP               CTRL_WAIT(1, 6)
+%endmacro
+
+; Q4_K/Q5_K/Q6_K one-warp-per-row epilogue: gather four row results and
+; write Y[batch*M + row] as one 128-bit store. R1=row, R29=result,
+; R37=batch, C0[0x170]=Y base, C0[0x178]=M.
+%macro GB_PACK4_STG 0
+    GB_GATHER4          R1, R0, R29
+    S_MOV_C0            R6, 0x170, CTRL_WAIT(WB120(1), 1)
+    S_MOV_C0            R7, 0x174, CTRL_ALU(1)
+    S_MOV_C0            R2, 0x178, CTRL_ALU(1)
+    S_IMAD_R            R12, R37, R2, R1, CTRL_ALU(6)
+    S_IMAD_WIDE_U32_I   R6, R12, 4, R6, CTRL_WAIT(1, 6)
+    S_STG_E_128         R6, 0, R16, CTRL_ALU(6)
+    FINISH
+%endmacro
 %endif
 %include "kernels.asm"
 %ifdef GB_RESIDENT
@@ -75,6 +108,67 @@ section .rodata align=256
 %endmacro
 %endif
 
+%ifdef GB_RESIDENT
+; Refined FP32 division for normal nonzero denominators: MUFU_RCP initial
+; estimate then Newton/remainder correction with fused operations.
+; num, den, out, tmp_r, tmp_res, one_reg, mufu_bar (out must differ from num/den)
+%macro GB_DIV_REFINED 7
+    S_MUFU              MUFU_RCP, %4, %2, CTRL_WR(%7, 6)
+    S_NOP               CTRL_WAIT((1 << %7), 6)
+    S_FFMA_NEGA_R       %5, %2, %4, %6, CTRL_ALU(6)  ; e = -d*r + 1
+    S_FFMA_R            %4, %5, %4, %4, CTRL_ALU(6)  ; r = e*r + r
+    S_FMUL_R            %3, %1, %4, CTRL_ALU(6)      ; q = n*r
+    S_FFMA_NEGA_R       %5, %2, %3, %1, CTRL_ALU(6)  ; res = -d*q + n
+    S_FFMA_R            %3, %4, %5, %3, CTRL_ALU(6)  ; q = r*res + q
+    S_FFMA_NEGA_R       %5, %2, %3, %1, CTRL_ALU(6)  ; res = -d*q + n
+    S_FFMA_R            %3, %4, %5, %3, CTRL_ALU(6)  ; q = r*res + q
+%endmacro
+%endif
+
+%ifdef GB_RESIDENT
+; fast_expf constants (math.S FP32 bits) loaded into R40..R49.
+%macro GB_EXP_CONSTANTS 0
+    S_MOV_I             R40, 0xc2aeac50, CTRL_ALU(6)  ; F_EXP_LO = -87.3365447504
+    S_MOV_I             R41, 0x3fb8aa3b, CTRL_ALU(6)  ; F_LOG2E
+    S_MOV_I             R42, 0x3f318000, CTRL_ALU(6)  ; F_LN2_HI
+    S_MOV_I             R43, 0xb95e8083, CTRL_ALU(6)  ; F_LN2_LO
+    S_MOV_I             R44, 0x3ab60b61, CTRL_ALU(6)  ; F_C6
+    S_MOV_I             R45, 0x3c088889, CTRL_ALU(6)  ; F_C5
+    S_MOV_I             R46, 0x3d2aaaab, CTRL_ALU(6)  ; F_C4
+    S_MOV_I             R47, 0x3e2aaaab, CTRL_ALU(6)  ; F_C3
+    S_MOV_I             R48, 0x3f000000, CTRL_ALU(6)  ; F_C2 = 0.5
+    S_MOV_I             R49, 0x3f800000, CTRL_ALU(6)  ; 1.0
+%endmacro
+
+; exp(-abs(gate)) and sigmoid numerator/denominator shared by k_gb_silu_pack
+; and the fused k_gemv_q8_1w path. R18 is the input; R40..R49 hold constants.
+%macro GB_SIGMOID_EXP 0
+    S_LOP3_I            R20, R18, 0x80000000, LOP3_OR, CTRL_ALU(6)
+    S_FSETP_R           CMP_GE, P0, R20, R40, CTRL_ALU(6)
+    S_FMAX_R            R20, R20, R40, CTRL_ALU(6)
+    S_FMUL_R            R21, R20, R41, CTRL_ALU(6)
+    S_F2I_S32_RN        R23, R21, CTRL_WR(0, 6)
+    S_NOP               CTRL_WAIT(1, 6)
+    S_I2F_S32           R22, R23, CTRL_WR(1, 6)
+    S_NOP               CTRL_WAIT(2, 6)
+    S_FFMA_NEGA_R       R24, R22, R42, R20, CTRL_ALU(6)
+    S_FFMA_NEGA_R       R24, R22, R43, R24, CTRL_ALU(6)
+    S_FFMA_R            R25, R44, R24, R45, CTRL_ALU(6)
+    S_FFMA_R            R25, R25, R24, R46, CTRL_ALU(6)
+    S_FFMA_R            R25, R25, R24, R47, CTRL_ALU(6)
+    S_FFMA_R            R25, R25, R24, R48, CTRL_ALU(6)
+    S_FFMA_R            R25, R25, R24, R49, CTRL_ALU(6)
+    S_FFMA_R            R25, R25, R24, R49, CTRL_ALU(6)
+    S_IADD3_I           R26, R23, 127, RZ, CTRL_ALU(6)
+    S_SHL_I             R26, R26, 23, CTRL_ALU(6)
+    S_FMUL_R            R27, R25, R26, CTRL_ALU(6)
+    S_SEL_R             R27, R27, RZ, P0, CTRL_ALU(6)
+    S_FSETP_R           CMP_LT, P1, R18, RZ, CTRL_ALU(6)
+    S_SEL_R             R28, R27, R49, P1, CTRL_ALU(6)
+    S_FADD_I            R29, R27, 0x3f800000, CTRL_ALU(6)
+%endmacro
+%endif
+
 %macro GB_PACK_IQ 2
     %ifdef GB_RESIDENT
         %assign GB_IQ_DP21 (%2 = 21)
@@ -138,10 +232,16 @@ section .rodata align=256
     S_ISETP_U32_R CMP_LT,P0,R19,R12,CTRL_YLD(13)
     S_BRA %%block,PRED_P0
     REDUCE R20,R21,S_FADD_R
+%ifmacro GB_GATHER4 3
+    GB_GATHER4 R58,R0,R20
+    S_STG_E_128 R8,0,R16,CTRL_ALU(6)
+    FINISH
+%else
     S_ISETP_U32_I CMP_NE,P0,R0,0,CTRL_YLD(13)
     S_EXIT PRED_P0,ALU
     PUT R8,0,R20
     FINISH
+%endif
 %endmacro
 
 GB_PACK_IQ k_gemv_iq2xxs,16
@@ -177,7 +277,12 @@ KERNEL k_gemv_q8_1w
 
     ; K=256 fast path: one warp computes four consecutive rows 4*r+{0..3},
     ; reusing X once and prefetching all four raw Q8 rows in parallel.
-    S_SHL_I             R1, R1, 2, CTRL_ALU(6)         ; r0 = 4 * warp_linear
+    ; args+40 (Xn) nonzero selects the fused 4-stream HC reduction.
+    PTR                 R56, 5
+    S_LOP3_R            R16, R56, R57, LOP3_OR, CTRL_ALU(6)
+    S_ISETP_U32_I       CMP_NE, P5, R16, 0, CTRL_YLD(13)
+    S_SHL_I             R1, R1, 2, CTRL_ALU(6), PRED_NP5
+    S_IMAD_I            R1, R14, 2047, R1, CTRL_ALU(6), PRED_P5
     S_ISETP_U32_R       CMP_GE, P0, R1, R2, CTRL_YLD(13)
     S_EXIT              PRED_P0, CTRL_ALU(4)
 
@@ -256,10 +361,53 @@ KERNEL k_gemv_q8_1w
     S_FFMA_R            R35, R51, R47, R35, CTRL_WAIT(16, 2)
     REDUCE_FP32_PAIR    R32, R33, R52, R53
     REDUCE_FP32_PAIR    R34, R35, R54, R55
+    S_BRA               .q8_fused, PRED_P5, CTRL_ALU(6)
     S_ISETP_U32_I       CMP_NE, P0, R0, 0, CTRL_YLD(13)
     S_EXIT              PRED_P0, CTRL_ALU(4)
     S_STG_E_128         R38, 0, R32, CTRL_ALU(6)
     S_BRA               .q8_done, PRED_PT, CTRL_ALU(5)
+
+.q8_fused:
+    ; Four warps hold the gate outputs for the four 2048-row streams.
+    S_SHF_R_U32_I       R12, R1, 11, CTRL_ALU(6)
+    S_SHL_I             R12, R12, 4, CTRL_ALU(6)
+    S_ISETP_U32_I       CMP_EQ, P0, R0, 0, CTRL_YLD(13)
+    S_STS_128           R12, 0, R32, CTRL_RD(3, 4), PRED_P0
+    S_BAR_SYNC          CTRL_WAIT(8, 6)
+    S_ISETP_U32_I       CMP_NE, P0, R12, 0, CTRL_YLD(13)
+    S_EXIT              PRED_P0, CTRL_ALU(6)
+
+    ; Math constants compatible with k_gb_silu_pack.
+    GB_EXP_CONSTANTS
+
+    ; lane l: gate at smem (l&15)*4, Xn at f32[R1 + (l&3) + (((l>>2)&3)<<11)].
+    S_LOP3_I            R20, R0, 15, LOP3_AND, CTRL_ALU(6)
+    S_SHL_I             R20, R20, 2, CTRL_ALU(6)
+    S_LDS               R18, R20, 0, CTRL_WR(1, 6)
+    S_LOP3_I            R21, R0, 3, LOP3_AND, CTRL_ALU(6)
+    S_SHF_R_U32_I       R22, R0, 2, CTRL_ALU(6)
+    S_LOP3_I            R22, R22, 3, LOP3_AND, CTRL_ALU(6)
+    S_SHL_I             R22, R22, 11, CTRL_ALU(6)
+    S_IADD3_R           R22, R1, R21, R22, CTRL_ALU(6)
+    S_IMAD_WIDE_U32_I   R22, R22, 4, R56, CTRL_ALU(6)
+    S_LDG_E             R19, R22, 0, CTRL_WR(2, 6)
+    S_NOP               CTRL_WAIT(6, 6)
+
+    GB_SIGMOID_EXP
+    GB_DIV_REFINED      R28, R29, R32, R30, R31, R49, 2
+    S_FMUL_R            R33, R32, R19, CTRL_ALU(6)
+    %assign fp_dist 4
+    %rep 3
+        S_SHFL_BFLY     R34, R32, fp_dist, CTRL_WR(1, 6)
+        S_SHFL_BFLY     R35, R19, fp_dist, CTRL_WR(2, 6)
+        S_FFMA_R        R33, R34, R35, R33, CTRL_WAIT(6, 6)
+        %assign fp_dist (fp_dist + 4)
+    %endrep
+    S_FMUL_I            R33, R33, 0x3e800000, CTRL_ALU(6)
+    S_ISETP_U32_I       CMP_LT, P0, R0, 4, CTRL_YLD(13)
+    S_IMAD_WIDE_U32_I   R38, R0, 4, R38, CTRL_ALU(6), PRED_P0
+    S_STG_E             R38, 0, R33, CTRL_ALU(6), PRED_P0
+    FINISH
 
 .q8_generic:
     S_ISETP_U32_R       CMP_GE, P0, R1, R2, CTRL_YLD(13)
@@ -319,6 +467,104 @@ KERNEL k_gemv_q8_1w
     S_EXIT              PRED_P0, CTRL_ALU(4)
     S_STG_E             R38, 0, R29, CTRL_ALU(6)
 .q8_done:
+    FINISH
+%endif
+
+%ifdef GB_RESIDENT
+; ID3 fused activation. c0 args: +0x160 gate f32*, +0x168 up f32*,
+; +0x170 out*, c0+24 (+0x178, ARG(3)) down type.
+;   type 8: HC fused path, 2 CTA*128 = 256 elements; gate *= 0.25, up = 1.0
+;           (no up multiply), packs 256 silu_mul results as gb_pack8 records.
+;   type 21: 4096 elements (32 CTA*128), packs 4096 silu_mul results as
+;           gb_pack8 records [8 s8 q, f32 d, 4 zero bytes]
+;           (d = maxabs(32)/127, ties away, clamped -127..127).
+;   other: 4096 elements, writes f32[4096].
+KERNEL k_gb_silu_pack
+    SPECIAL             R0, SR_TID_X
+    SPECIAL             R1, SR_CTAID_X
+    PTR                 R4, 0
+    PTR                 R6, 1
+    PTR                 R8, 2
+    S_MOV_C0            R10, ARG(3), CTRL_ALU(1)
+    S_IMAD_I            R2, R1, 128, R0, CTRL_ALU(6)
+    S_SHL_I             R11, R2, 2, CTRL_ALU(6)
+    S_IMAD_WIDE_U32_I   R14, R11, 1, R4, CTRL_ALU(6)
+    S_IMAD_WIDE_U32_I   R16, R11, 1, R6, CTRL_ALU(6)
+    S_LDG_E             R18, R14, 0, CTRL_WR(4, 6)
+    S_LDG_E             R19, R16, 0, CTRL_WR(5, 6)
+    ; math.S fast_expf constants (FP32 bits)
+    GB_EXP_CONSTANTS
+    S_MOV_I             R50, 0x42fe0000, CTRL_ALU(6)  ; 127.0
+    S_NOP               CTRL_WAIT(48, 6)              ; wait gate/up loads
+    ; type 8 (HC fused): gate = 0.25*down, up = 1.0, then pack path
+    S_ISETP_U32_I       CMP_EQ, P0, R10, 8, CTRL_YLD(13)
+    S_FMUL_I            R18, R18, 0x3e800000, CTRL_ALU(6), PRED_P0
+    S_MOV_I             R19, 0x3f800000, CTRL_ALU(6), PRED_P0
+    S_MOV_I             R10, 21, CTRL_ALU(6), PRED_P0
+    ; sigmoid approximation shared with the fused k_gemv_q8_1w path
+    GB_SIGMOID_EXP
+    ; silu(gate) * up = (gate * (gate < 0 ? exp : 1)) / (exp + 1) * up
+    S_FMUL_R            R28, R28, R18, CTRL_ALU(6)
+    GB_DIV_REFINED      R28, R29, R32, R30, R31, R49, 2
+    S_LOP3_I            R32, R32, 0x7fffffff, LOP3_AND, CTRL_ALU(6) ; restore -0.0 numerator sign; den > 0
+    S_LOP3_3I           R32, R28, 0x80000000, R32, LOP3_AB_OR_C, CTRL_ALU(6)
+    S_FMUL_R            R32, R32, R19, CTRL_ALU(6)
+    S_ISETP_U32_I       CMP_EQ, P2, R10, 21, CTRL_YLD(13)
+    S_BRA               .Lpk_pack, PRED_P2, CTRL_ALU(5)
+    ; non-pack: f32 output
+    S_IMAD_WIDE_U32_I   R14, R2, 4, R8, CTRL_ALU(6)
+    S_STG_E             R14, 0, R32, CTRL_ALU(6)
+    S_BRA               .Lpk_done, PRED_PT, CTRL_ALU(5)
+.Lpk_pack:
+    S_LOP3_I            R33, R32, 0x7fffffff, LOP3_AND, CTRL_ALU(6)
+    %assign pk_dist 16
+    %rep 5
+        S_SHFL_BFLY     R34, R33, pk_dist, CTRL_WR(3, 6)
+        S_NOP           CTRL_WAIT(8, 6)
+        S_FMAX_R        R33, R33, R34, CTRL_ALU(6)
+        %assign pk_dist (pk_dist >> 1)
+    %endrep
+    S_ISETP_U32_I       CMP_EQ, P3, R33, 0, CTRL_YLD(13)
+    S_BRA               .Lpk_zero, PRED_P3, CTRL_ALU(5)
+    GB_DIV_REFINED      R33, R50, R35, R36, R37, R49, 2
+    GB_DIV_REFINED      R49, R35, R36, R37, R38, R49, 2
+    S_FMUL_R            R39, R32, R36, CTRL_ALU(6)
+    ; nearest ties away: RN-even then adjust only half ties toward zero
+    S_F2I_S32_RN        R40, R39, CTRL_WR(0, 6)
+    S_NOP               CTRL_WAIT(1, 6)
+    S_I2F_S32           R41, R40, CTRL_WR(1, 6)
+    S_NOP               CTRL_WAIT(2, 6)
+    S_FSUB_R            R42, R39, R41, CTRL_ALU(6)
+    S_ISETP_U32_I       CMP_EQ, P4, R42, 0x3f000000, CTRL_ALU(6)
+    S_FSETP_R           CMP_GE, P5, R32, RZ, CTRL_ALU(6)
+    S_ISETP_U32_I       CMP_EQ, P6, R42, 0xbf000000, CTRL_ALU(6)
+    S_FSETP_R           CMP_LT, P0, R32, RZ, CTRL_ALU(6)
+    S_MOV_I             R45, 1, CTRL_ALU(6)
+    S_MOV_I             R46, 0xffffffff, CTRL_ALU(6)
+    S_MOV_I             R43, 0, CTRL_ALU(6)
+    S_SEL_R             R43, R45, RZ, P4, CTRL_ALU(6)
+    S_SEL_R             R43, R43, RZ, P5, CTRL_ALU(6)
+    S_SEL_R             R44, R46, RZ, P6, CTRL_ALU(6)
+    S_SEL_R             R44, R44, RZ, P0, CTRL_ALU(6)
+    S_IADD3_R           R43, R43, R44, RZ, CTRL_ALU(6)
+    S_IADD3_R           R40, R40, R43, RZ, CTRL_ALU(6)
+    S_IMIN_S32_I        R40, R40, 127, CTRL_ALU(6)
+    S_IMAX_S32_I        R40, R40, 0xffffff81, CTRL_ALU(6)
+    S_BRA               .Lpk_store, PRED_PT, CTRL_ALU(5)
+.Lpk_zero:
+    S_MOV_I             R40, 0, CTRL_ALU(6)
+    S_MOV_I             R35, 0, CTRL_ALU(6)
+.Lpk_store:
+    S_SHF_R_U32_I       R41, R2, 3, CTRL_ALU(6)
+    S_SHL_I             R41, R41, 4, CTRL_ALU(6)
+    S_LOP3_I            R42, R2, 7, LOP3_AND, CTRL_ALU(6)
+    S_IADD3_R           R41, R41, R42, RZ, CTRL_ALU(6)
+    S_IMAD_WIDE_U32_I   R14, R41, 1, R8, CTRL_ALU(6)
+    S_ISETP_U32_I       CMP_EQ, P3, R42, 0, CTRL_YLD(13)
+    S_STG_E_U8          R14, 0, R40, CTRL_ALU(6)
+    S_STG_E             R14, 8, R35, CTRL_ALU(6), PRED_P3
+    S_STG_E             R14, 12, RZ, CTRL_ALU(6), PRED_P3
+.Lpk_done:
     FINISH
 %endif
 

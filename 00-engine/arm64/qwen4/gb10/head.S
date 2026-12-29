@@ -7,6 +7,8 @@
 //       -> w0 = 0 ok, nonzero error. Synchronous, grid Y = 1.
 //   gb_launch_q8(w0 = 8, x1 = args[128], w2 = grid X, w3 = 128, w4 = batch 1..8)
 //       -> w0 = 0 ok, nonzero error. Synchronous, grid Y = batch.
+//   gb_launch_batch(x0 = nodes, w1 = count 1..4)       (GB_RESIDENT only)
+//       -> w0 = 0 ok, nonzero error. Synchronous, up to four 144-byte nodes.
 //   gb_start(w0 = kernel ID, x1 = args[128], w2 = grid X, w3 = threads X)
 //       -> w0 = 0 one outstanding work item, nonzero error.
 //   gb_finish() -> w0 wait status. Call after every successful gb_start.
@@ -28,14 +30,22 @@
 // Lower 2 MiB stage layout (upper 2 MiB is returned by gb_scratch).
 .equ GB_CBUF_OFF,       0x00100    // constant bank 0: 0x300 bytes
 .equ GB_QMD5_OFF,       0x00400    // QMD v05_00: 384 bytes
-.equ GB_PB_OFF,         0x00600    // compute pushbuffer (<= 64 bytes)
+.equ GB_PB_OFF,         0x00600    // compute pushbuffer (GB_RESIDENT: <= 128 bytes, 0x600..0x67f)
 .equ GB_SEM_OFF,        0x00700    // 64-bit completion semaphore
+.ifdef GB_RESIDENT
+.equ GB_CODE_OFF,       0x02000    // packed SASS image (resident: 4 slots below)
+.equ GB_CODE_AREA,      0x1FE000   // 0x2000 .. scratch start
+.else
 .equ GB_CODE_OFF,       0x01000    // packed SASS image (< 1 MiB)
 .equ GB_CODE_AREA,      0x1FF000   // 0x1000 .. scratch start
+.endif
 .equ GB_SCRATCH_OFF,    0x200000
 
 // QMD fixed fields: CTA(threads,1,1), REGISTER_COUNT=66 incl. reserve,
 // BARRIER_COUNT=1, SHARED_MEMORY_SIZE=0x1400.
+// GB_RESIDENT overrides REGISTER_COUNT to 64 (R0..R61 plus 2 reserved) or
+// 48 (R0..R45 plus 2 reserved) for IDs 0,2,12,14,23,31. SHARED_MEMORY is
+// 0x400 (1 KiB) for every ID except 32, which keeps 0x1400.
 .equ GB_QMD88_BASE,     0x0002420100010000
 .equ GB_QMD90_SHARED,   0x04b44828
 
@@ -49,9 +59,8 @@
 .equ GB_ERR_BUSY,       8
 
 .ifdef GB_RESIDENT
-.equ GB_KERNEL_ID_MASK, 0x1E0E77107 // IDs 0,1,2,8,12,13,14,16,17,18,21,22,23,29,30,31,32
-.else
-.equ GB_KERNEL_ID_MASK, 0x1E0E77101 // IDs 0,8,12,13,14,16,17,18,21,22,23,29,30,31,32
+.equ GB_INV_GLOBAL_DATA, 0x00000010 // NVC7C0_INV_GLOBAL_DATA_VAL
+.equ GB_HDR_WAIT_IDLE,      0x20012044  // NVM_HDR(1, 0x110, 1): wait for idle
 .endif
 
 .equ GB_CLASS_COMPUTE,      0x0000CEC0
@@ -153,9 +162,13 @@ gb_scratch:
     ldr     x10, [x9, :lo12:gb_doorbell]
     cbz     x10, .Lscratch_fatal_channel
 
-    // Zero QMD/cbuf/pushbuffer/semaphore area (0x000..0xFFF).
+    // Zero QMD/cbuf/pushbuffer/semaphore area (0x000..0xFFF, resident 0x1FFF).
     mov     x9, x19
+.ifdef GB_RESIDENT
+    mov     x10, #0x2000
+.else
     mov     x10, #0x1000
+.endif
 .Lscratch_zero:
     stp     xzr, xzr, [x9], #16
     subs    x10, x10, #16
@@ -205,6 +218,32 @@ gb_scratch:
     str     x10, [x19, #(GB_QMD5_OFF + 0xA8)]
     mov     w9, #0x09                  // CBUF0_VALID | CBUF0_INVALIDATE
     str     w9, [x19, #(GB_QMD5_OFF + 0xE8)]
+
+.ifdef GB_RESIDENT
+    // Clone the static CBUF/QMD template into slots 1..3 before publication.
+    // The completion semaphore always remains the root slot's +0x700.
+    add     x20, x19, #0x800           // slot 1 base
+.Lscratch_clone:
+    add     x0, x19, #GB_CBUF_OFF
+    add     x1, x20, #GB_CBUF_OFF
+    mov     w2, #0x300
+    bl      copy_bytes32
+    add     x0, x19, #GB_QMD5_OFF
+    add     x1, x20, #GB_QMD5_OFF
+    mov     w2, #0x180
+    bl      copy_bytes32
+    add     x10, x20, #GB_CBUF_OFF
+    lsr     x10, x10, #6
+    mov     x12, #0x30
+    lsl     x12, x12, #51
+    orr     x10, x10, x12
+    add     x9, x20, #GB_QMD5_OFF
+    str     x10, [x9, #0xA8]
+    add     x20, x20, #0x800
+    add     x9, x19, #0x2000           // slot 4 base (end)
+    cmp     x20, x9
+    b.ne    .Lscratch_clone
+.endif
 
     // Monotonic release sequence for the init semaphore.
     adrp    x9, gb_seq
@@ -273,6 +312,40 @@ gb_scratch:
     ldr     w9, =GB_PCAS_PREFETCH
     str     w9, [x11, #28]
 
+.ifdef GB_RESIDENT
+    // Fixed PCAS packets for all four slots (0x800 B per slot), built once.
+    // Slot 0's 8-dword packet invalidates shader instructions, constants,
+    // global data, and sked for all slots in this pushbuffer. Each later
+    // 8-dword packet waits for idle (channel-local WFI, parameter 0), then
+    // invalidates GLOBAL_DATA only (0x10), sends slot i's QMD VA>>8, and
+    // requests prefetch 9. CBUF0_INVALIDATE stays in each QMD. Max
+    // 8 + 3*8 = 32 dwords = 128 B, inside GB_PB_OFF 0x600..0x67f.
+    add     x10, x11, #32              // after slot 0's 8 dwords
+    add     x12, x19, #0x800           // slot 1 base
+    mov     w13, #3
+.Lscratch_pcas:
+    ldr     w9, =GB_HDR_WAIT_IDLE
+    str     w9, [x10, #0]
+    str     wzr, [x10, #4]
+    ldr     w9, =GB_HDR_INV_SHADER
+    str     w9, [x10, #8]
+    ldr     w9, =GB_INV_GLOBAL_DATA
+    str     w9, [x10, #12]
+    ldr     w9, =GB_HDR_SEND_PCAS
+    str     w9, [x10, #16]
+    add     x9, x12, #GB_QMD5_OFF
+    lsr     x9, x9, #8
+    str     w9, [x10, #20]             // SEND_PCAS pointer for slot i
+    ldr     w9, =GB_HDR_SEND_SIG_PCAS2
+    str     w9, [x10, #24]
+    ldr     w9, =GB_PCAS_PREFETCH
+    str     w9, [x10, #28]
+    add     x10, x10, #32              // 8 dwords per packet
+    add     x12, x12, #0x800
+    subs    w13, w13, #1
+    b.ne    .Lscratch_pcas
+.endif
+
     adrp    x9, gb_ready
     mov     w10, #1
     strb    w10, [x9, :lo12:gb_ready]
@@ -307,12 +380,22 @@ gb_scratch:
 // ============================================================================
 .type launch_issue, %function
 launch_issue:
+.ifdef GB_RESIDENT
+    mov     w5, #0                      // single launch: slot 0 of 1
+    mov     w6, #1
+.endif
+.Lissue_slot:
     stp     x29, x30, [sp, #-16]!
     mov     x29, sp
     stp     x19, x20, [sp, #-16]!
     stp     x21, x22, [sp, #-16]!
     stp     x23, x24, [sp, #-16]!
     stp     x25, x26, [sp, #-16]!
+.ifdef GB_RESIDENT
+    stp     x27, x28, [sp, #-16]!
+    mov     w26, w5                     // slot index
+    mov     w27, w6                     // batch count
+.endif
 
     mov     w19, w0                    // ID
     mov     x20, x1                    // args
@@ -332,13 +415,14 @@ launch_issue:
     cmp     w9, #7
     b.hi    .Lissue_err_args
 
-    // Expected CTA threads: 32 for IQ4_XS/BF16 (23,30), 128 otherwise.
+    // Expected CTA threads: 32 for ID 30. ID 23 requires 32 in the default
+    // build and 128 in GB_RESIDENT. All other IDs require 128.
     mov     w10, #128
     mov     w11, #32
-    cmp     w19, #23
 .ifdef GB_RESIDENT
     mov     w9, #128
 .else
+    cmp     w19, #23
     csel    w9, w11, w10, eq
 .endif
     cmp     w19, #30
@@ -346,6 +430,16 @@ launch_issue:
     cmp     w3, w9
     b.ne    .Lissue_err_args
     ldr     x22, =GB_QMD88_BASE
+.ifdef GB_RESIDENT
+    movz    w10, #0x5005
+    movk    w10, #0x8080, lsl #16       // IDs 0,2,12,14,23,31 use 48 regs
+    lsr     x10, x10, x19               // 64-bit shift: ID32 yields 0
+    tst     x10, #1
+    mov     w9, #64                     // REGISTER_COUNT=64: R0..R61 + 2 reserved
+    mov     w11, #48                    // REGISTER_COUNT=48: R0..R45 + 2 reserved
+    csel    w9, w11, w9, ne
+    bfi     x22, x9, #40, #9            // REGISTER_COUNT, 9 bits at bit 40
+.endif
     mov     w9, w3
     add     x22, x22, x9               // CTA(threads,1,1) + regs/barrier
 
@@ -383,10 +477,24 @@ launch_issue:
 .Lissue_init:
     bl      gb_scratch
     cbz     x0, .Lissue_initfail
+.ifdef GB_RESIDENT
+    cmp     w19, #32                    // ID survives gb_scratch
+    mov     w14, #0x08                  // 0x04b44808: 1 KiB shared
+    mov     w15, #0x28                  // 0x04b44828: ID32 needs 0x1400
+    csel    w14, w15, w14, eq
+    sub     x28, x0, #GB_SCRATCH_OFF    // root stage
+    lsl     x9, x26, #11                // index * 0x800
+    add     x19, x28, x9                // current slot base
+.else
     sub     x19, x0, #GB_SCRATCH_OFF    // stage base
+.endif
 
     // Program address + prefetch size at QMD +0x80, prefetch addr at +0xEC.
+.ifdef GB_RESIDENT
+    add     x9, x28, #GB_CODE_OFF
+.else
     add     x9, x19, #GB_CODE_OFF
+.endif
     add     x9, x9, x23                // code_va
     mov     x10, x9
     lsr     x10, x10, #8
@@ -405,7 +513,12 @@ launch_issue:
 
     // CTA threads/registers/barrier, shared memory, grid.
     str     x22, [x19, #(GB_QMD5_OFF + 0x88)]
+.ifdef GB_RESIDENT
+    ldr     x9, =0x04b44800
+    add     x9, x9, x14                 // x14 = 0x08 or 0x28
+.else
     ldr     x9, =GB_QMD90_SHARED
+.endif
     str     x9, [x19, #(GB_QMD5_OFF + 0x90)]
     str     w21, [x19, #(GB_QMD5_OFF + 0x9c)]
     mov     w9, w25
@@ -418,12 +531,40 @@ launch_issue:
     mov     x2, #128
     bl      copy_bytes32
 
-    // Monotonic release sequence; patch RELEASE0 addr high byte / payload.
+.ifdef GB_RESIDENT
+    // The pushbuffer's ordered PCAS packets sequence the slots. Each non-tail
+    // QMD is independent (DEP0 at +0x2a/+0x30 stays zero from init), keeps
+    // its release disabled with clean payload, and does not touch the user
+    // semaphore. Only the tail enables RELEASE0 and publishes the sequence.
+    sub     w9, w27, #1
+    cmp     w26, w9
+    b.eq    .Lissue_tail
+    mov     w9, #0x100c
+    strh    w9, [x19, #(GB_QMD5_OFF + 0x24)]   // RELEASE0 enable off
+    movz    x12, #1
+    lsl     x12, x12, #48
+    str     x12, [x19, #(GB_QMD5_OFF + 0x48)]  // CWD_MEMBAR_TYPE=L1_SYSMEMBAR, clean payload
+    add     x10, x28, #GB_SEM_OFF              // root semaphore
+    lsr     x11, x10, #32
+    and     x11, x11, #0xff
+    str     x11, [x19, #(GB_QMD5_OFF + 0x40)]  // clean release data
+    str     w10, [x19, #(GB_QMD5_OFF + 0x3C)]
+    mov     w0, #0
+    b       .Lissue_epi
+.Lissue_tail:
+    mov     w9, #0x100d
+    strh    w9, [x19, #(GB_QMD5_OFF + 0x24)]   // RELEASE0 enable on
+.endif
+    // Monotonic release sequence. Patch RELEASE0 addr high byte and payload.
     adrp    x9, gb_seq
     ldr     x24, [x9, :lo12:gb_seq]
     add     x24, x24, #1
     str     x24, [x9, :lo12:gb_seq]
+.ifdef GB_RESIDENT
+    add     x10, x28, #GB_SEM_OFF
+.else
     add     x10, x19, #GB_SEM_OFF
+.endif
     lsr     x11, x10, #32
     and     x11, x11, #0xff
     mov     w12, w24
@@ -436,8 +577,13 @@ launch_issue:
     orr     x12, x12, x11
     str     x12, [x19, #(GB_QMD5_OFF + 0x48)]
 
+.ifdef GB_RESIDENT
+    add     x0, x28, #GB_PB_OFF
+    lsl     w1, w27, #3                // 8 dwords per slot
+.else
     add     x0, x19, #GB_PB_OFF
     mov     w1, #8
+.endif
     bl      gb_submit
     cbnz    w0, .Lissue_fatal_submit
 
@@ -465,6 +611,9 @@ launch_issue:
     strb    w10, [x9, :lo12:gb_fatal]
     mov     w0, w10
 .Lissue_epi:
+.ifdef GB_RESIDENT
+    ldp     x27, x28, [sp], #16
+.endif
     ldp     x25, x26, [sp], #16
     ldp     x23, x24, [sp], #16
     ldp     x21, x22, [sp], #16
@@ -589,8 +738,59 @@ gb_finish:
     ret
 .size gb_finish, .-gb_finish
 
+.ifdef GB_RESIDENT
 // ============================================================================
-// Local helpers (AAPCS64; preserve x19-x28)
+// gb_launch_batch(x0 = nodes, w1 = count 1..4)
+// -> w0 = 0 ok, nonzero error. Each 144-byte node holds args[128], u32 ID at
+// 128, grid X at 132, threads X at 136, grid Y=1 at 140. Each node validates
+// before its slot is staged. The submit occurs only after every node has
+// validated.
+// ============================================================================
+.globl gb_launch_batch
+.type gb_launch_batch, %function
+gb_launch_batch:
+    stp     x29, x30, [sp, #-16]!
+    mov     x29, sp
+    stp     x19, x20, [sp, #-16]!
+    stp     x21, xzr, [sp, #-16]!
+
+    mov     x19, x0                    // current node
+    mov     w20, w1                    // count
+    sub     w9, w20, #1
+    cmp     w9, #3
+    b.hi    .Lbatch_err_args
+    cbz     x19, .Lbatch_err_args
+    mov     w21, #0                    // slot index
+.Lbatch_loop:
+    ldr     w4, [x19, #140]
+    cmp     w4, #1
+    b.ne    .Lbatch_err_args
+    ldr     w0, [x19, #128]            // ID
+    mov     x1, x19                    // args[128]
+    ldr     w2, [x19, #132]            // grid X
+    ldr     w3, [x19, #136]            // threads X
+    mov     w5, w21
+    mov     w6, w20
+    bl      .Lissue_slot
+    cbnz    w0, .Lbatch_epi
+    add     x19, x19, #144
+    add     w21, w21, #1
+    cmp     w21, w20
+    b.ne    .Lbatch_loop
+    bl      launch_wait
+    b       .Lbatch_epi
+.Lbatch_err_args:
+    mov     w0, #GB_ERR_ARGS
+.Lbatch_epi:
+    ldp     x21, xzr, [sp], #16
+    ldp     x19, x20, [sp], #16
+    ldp     x29, x30, [sp], #16
+    ret
+.size gb_launch_batch, .-gb_launch_batch
+.endif
+
+// ============================================================================
+// Local helpers (AAPCS64, preserve x19-x28)
 // ============================================================================
 
 // copy_bytes32(x0=src, x1=dst, x2=len multiple of 32)
