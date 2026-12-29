@@ -9,7 +9,6 @@
 //       -> w0 = 0 ok, nonzero error. Synchronous, grid Y = batch.
 //   gb_launch_batch(x0 = nodes, w1 = count 1..5)       (GB_RESIDENT only)
 //       -> w0 = 0 ok, nonzero error. Synchronous, up to five 144-byte nodes.
-//          Node grid Y is 1..8 only for ID8; all other IDs require grid Y=1.
 //   gb_start(w0 = kernel ID, x1 = args[128], w2 = grid X, w3 = threads X)
 //       -> w0 = 0 one outstanding work item, nonzero error.
 //   gb_finish() -> w0 wait status. Call after every successful gb_start.
@@ -330,7 +329,7 @@ gb_scratch:
     // requests prefetch 9. CBUF0_INVALIDATE stays in each QMD. Max
     // 8 + 4*8 = 40 dwords = 160 B, inside GB_PB_OFF 0x600..0x69f.
     add     x10, x11, #32              // after slot 0's 8 dwords
-    add     x12, x19, #0x800           // slot 1 base
+    add     x12, x19, #0x800
     mov     w13, #4
 .Lscratch_pcas:
     ldr     w9, =GB_HDR_WAIT_IDLE
@@ -784,16 +783,16 @@ gb_launch_batch:
     stp     x19, x20, [sp, #-16]!
     stp     x21, xzr, [sp, #-16]!
 
-    mov     x19, x0                    // current node
-    mov     w20, w1                    // count
+    mov     x19, x0
+    mov     w20, w1
     sub     w9, w20, #1
     cmp     w9, #4
     b.hi    .Lbatch_err_args
     cbz     x19, .Lbatch_err_args
     mov     w21, #0                    // slot index
 .Lbatch_loop:
-    ldr     w4, [x19, #140]            // grid Y
-    ldr     w0, [x19, #128]            // ID
+    ldr     w4, [x19, #140]
+    ldr     w0, [x19, #128]
     cmp     w4, #1
     b.eq    .Lbatch_gy_ok
     cmp     w0, #8
@@ -802,9 +801,9 @@ gb_launch_batch:
     cmp     w9, #6
     b.hi    .Lbatch_err_args
 .Lbatch_gy_ok:
-    mov     x1, x19                    // args[128]
-    ldr     w2, [x19, #132]            // grid X
-    ldr     w3, [x19, #136]            // threads X
+    mov     x1, x19
+    ldr     w2, [x19, #132]
+    ldr     w3, [x19, #136]
     mov     w5, w21
     mov     w6, w20
     bl      .Lissue_slot

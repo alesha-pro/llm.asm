@@ -46,9 +46,9 @@ Supply all template tokens explicitly. There is no automatic BOS.
 
 The first command emits 11751 (Paris). The chat command emits 19, 17 and
 248046 (42 and end of message). The two answers check short prompts only.
-Free continuations can diverge from llama.cpp. For example the raw prefix
-`27 + 15 =` (17 22 478 220 16 20 283) produced 907 here and 220 with
-llama.cpp b13171 on GB10.
+Free continuations can diverge from llama.cpp. The raw prefix
+`27 + 15 =` (17 22 478 220 16 20 283) produced 907 with FP32 inputs.
+The optional DP4A build and llama.cpp b13171 on GB10 both produced 220.
 
 ## Run the backbone on GB10
 
@@ -77,9 +77,9 @@ shared expert's scalar gate, pointwise operations and greedy selection.
 
 The build reuses the SM120 SASS macros and kernels from qwen35-moe. The
 default IQ kernels consume the original blocks and FP32 inputs. They use the
-same fixed lookup tables as the ARM64 decoder. One launch computes
-the gate and up projections for all eight selected experts. While the
-GPU works, the CPU stages the down weights for those experts. It waits
+same fixed lookup tables as the ARM64 decoder. In the default build,
+one launch computes the gate and up projections for all eight selected
+experts. While the GPU works, the CPU stages their down weights. It waits
 for completion before it reuses the input, output or address table.
 The down projection uses a second launch and preserves expert order.
 
@@ -94,9 +94,9 @@ The upstream SM86 host guard stays in place. The GB10 reported compute
 class 0xCEC0, usermode class 0xC661 and RM SM version 0x0A04. The launcher
 uses QMD v5 and SASS version 0xA4 on a single compute channel.
 
-The Linux process maps both input files read-only. On first use it
-copies each matrix or selected expert into coherent shared memory,
-preserving every quantized byte. Later steps reuse the copy. The cache
+The Linux process maps both input files read-only. By default it copies
+each matrix or selected expert into coherent shared memory on first
+use, preserving every quantized byte. Later steps reuse the copy. The cache
 grows with expert coverage and has a 16 GiB allocation limit. Allow
 additional space for the file mappings, state, the 9 MiB channel
 buffers and driver allocations. The cache belongs to one sequence
@@ -113,25 +113,46 @@ python3 -B tests/test_gb10.py "$MAIN" "$PLE" --build build --resident
 ./build/qwen4-gb10-resident "$MAIN" "$PLE" 4 760
 ./build/qwen4-gb10-resident "$MAIN" "$PLE" 24 760
 
-# Only with sufficient free unified memory for the full cache and mappings
+# Allow enough free unified memory to pin the entire main file.
 ./build/qwen4-gb10-resident --preload "$MAIN" "$PLE" 24 760
 ```
 
-The default cache grows as the router selects experts. With `--preload`,
-the process stages all 40 × 256 × 3 routed expert matrices before the
-first step. Other weights still enter the cache on first use. Both modes
-keep the original weight bytes and use the same 16 GiB cache limit.
-Preloading trades a later first token and higher memory use for fewer
-allocations and copies during decode. A new process starts with an empty
-cache. The 64-token limit applies to both modes.
+Without `--preload` the cache grows as the router selects experts.
+With `--preload` the driver registers the read-only pages of the main
+GGUF in chunks of at most 64 MiB. It maps them into a contiguous GPU
+address range before the first step. This pins about 14.47 GiB for this
+file and avoids a second copy of the weights. The CPU still reads the
+separate PLE table on demand. Both modes preserve the original weight
+bytes, limit the weight cache to 16 GiB and accept at most 64 tokens
+including the prompt.
 
-The ARM64 thread packs intermediate inputs for the Q8_0, IQ3_S
-and IQ4_XS matrix-vector kernels. Each group of 32
-values shares an FP32 scale equal to its largest absolute value divided
-by 127. The kernels use signed 8-bit dot products and accumulate scaled
-results in FP32. The short Q8_0 projection computes four rows per warp.
-The shared expert uses FP32 inputs and keeps its gated activation in
-GPU scratch between the fused gate/up/SiLU and down projections.
+The mapping uses the NVIDIA R580 Linux OS descriptor and UVM interfaces
+on a 4 KiB page system. Check available memory before running it. Keep
+both files unchanged until the process exits. A failed registration stops
+inference. Start a new process to retry or load another model after the
+first weights have been cached.
+
+For DP4A, each group of 32 activation values shares an FP32 scale equal
+to its largest absolute value divided by 127. The kernels use signed
+8-bit dot products and accumulate scaled results in FP32. The ARM64
+thread packs inputs for Q8_0, IQ3_S and IQ4_XS. The GPU also packs the
+results of the fused activation kernels consumed by Q8_0 and IQ3_S.
+
+The resident launcher submits up to five kernels in order. Each kernel
+has its own QMD and argument buffer. Only the last signals completion
+to the CPU. The GPU reuses a 48 KiB buffer for intermediate results.
+
+* One submission runs the routed experts' gate and up projections,
+  SwiGLU with activation packing, and the down projection.
+* Three kernels run the hyper-connection projections, SiLU, and weighted
+  stream reduction for up to eight prompt positions. During decode the
+  feed-forward block adds two kernels to the same submission. The first
+  computes the shared gate and up projections and the router scores in
+  one grid. The second computes the shared down projection.
+* The mixer combines projections with common inputs, including attention
+  Q, K, and V. During prefill, the GPU processes up to four independent
+  input projections per submission. The mixer then updates the state in
+  token order.
 
 Rounding activations can change the selected experts, scores and output
 IDs. Use the default build for FP32 inputs. The resident hardware test
@@ -177,11 +198,17 @@ python3 -B tests/test_quant.py --gguf "$MAIN" --oracle "$GGML_BASE"
 ```
 
 On GB10, first run the matrix checks. The test compares 64 real rows
-per shape with ARM64 and repeats every GPU call. It checks all 13 weight
+per shape with ARM64 and repeats each matrix call. It checks all 13 weight
 types and the eight-expert dispatch against individual expert calls for
 all 40 layers. It compares the combined gate and up projections with
 separate launches and checks batches of 2 to 8 positions against
 single-position calls byte for byte. It also checks invalid parameters.
+With `--resident`, the test compares mixer batches of one to four positions
+against individual projections in all 40 layers. It compares the five-kernel
+submission with separate groups of three and two kernels. It also checks
+that invalid batches leave the output buffers untouched. This test uses GNU
+`objcopy` to expose private symbols in a temporary copy of `graph.o`.
+
 Next compare all first-step scores for the same prefix on both builds.
 The tolerance below is specific to this short prompt and these two
 assembly builds.

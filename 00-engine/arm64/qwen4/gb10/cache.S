@@ -16,15 +16,6 @@
 // writing. Total allocated bytes are bounded at 16 GiB. No environment, no
 // runtime, one lifetime.
 //
-// Resident lifetime: gb_preload_gpu is 0 before a preload, the GPU VA after a
-// successful preload, or -1 once invalidated or left incomplete. gb_resident
-// stores -1 before gb_map_readonly and publishes the GPU VA last; a failure
-// keeps -1 so gb_weights() and gb_resident() fail closed without aliasing
-// stale CPU pages. q4_load calls gb_cache_begin_load() after it unmaps and
-// resets its mapping; if any weight addresses were already cached, the sticky
-// -1 makes reloading fail closed and require a fresh process, with no stale
-// reuse or retry.
-//
 // Exports:
 //   gb_weights(x0=raw immutable ptr, x1=byte size multiple 32) -> x0 GPU ptr or 0
 //   gb_cache_bytes (u64 allocated bytes including slab/page slack; resident
@@ -302,7 +293,7 @@ gb_resident:
     tst x19, #4095
     b.ne .Lgr_fail
     cbz x20, .Lgr_fail
-    ldr x12, =GB_LIMIT_SIZE        // 16 GiB
+    ldr x12, =GB_LIMIT_SIZE
     cmp x20, x12
     b.hi .Lgr_fail
 
