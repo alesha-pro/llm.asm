@@ -23,6 +23,84 @@
     S_NOP               CTRL_WAIT(1, 6)
 %endmacro
 
+; GB10 co-launch prefix: c0[0x1a0] counts extra CTAs that compute BF16
+; projection rows r = 4*CTAID_X + warp (W0 for r<512, else W1 row r-512) over
+; x[0:2048] and store FP32 out[r]. Normal CTAs subtract the count from CTAID_X
+; and continue the original kernel with R0/R1 preserved. Prefix CTAs use no
+; SMEM until GB_GATHER4 and exit without FINISH.
+%macro GB_BF16_PREFIX 0
+    S_MOV_C0            R2, 0x1a0, CTRL_WAIT(3, 6)
+    S_ISETP_U32_R       CMP_GE, P0, R1, R2, CTRL_YLD(13)
+    S_BRA               %%bf_normal, PRED_P0, CTRL_ALU(5)
+
+    S_SHF_R_U32_I       R3, R0, 5, CTRL_ALU(6)
+    S_LOP3_I            R0, R0, 31, LOP3_AND, CTRL_ALU(6)
+    S_IMAD_I            R1, R1, 4, R3, CTRL_ALU(6)
+
+    S_ISETP_U32_I       CMP_GE, P1, R1, 512, CTRL_YLD(13)
+    S_MOV_C0            R4, 0x1a8, CTRL_ALU(6)
+    S_MOV_C0            R5, 0x1ac, CTRL_ALU(6)
+    S_MOV_C0            R6, 0x1b0, CTRL_ALU(1)
+    S_MOV_C0            R7, 0x1b4, CTRL_ALU(1)
+    S_MOV_R             R4, R6, CTRL_ALU(6), PRED_P1
+    S_MOV_R             R5, R7, CTRL_ALU(6), PRED_P1
+    S_MOV_R             R3, R1, CTRL_ALU(6)
+    S_IADD3_I           R3, R1, -512, RZ, CTRL_ALU(6), PRED_P1
+    S_IMAD_WIDE_U32_I   R4, R3, 4096, R4, CTRL_ALU(6)
+    S_IMAD_WIDE_U32_I   R8, R0, 2, R4, CTRL_ALU(6)
+    S_MOV_C0            R6, 0x1b8, CTRL_ALU(6)
+    S_MOV_C0            R7, 0x1bc, CTRL_ALU(6)
+    S_IMAD_WIDE_U32_I   R6, R0, 4, R6, CTRL_ALU(6)
+
+    S_MOV_I             R29, F32_ZERO, CTRL_ALU(6)
+    S_MOV_I             R3, 8, CTRL_ALU(6)
+    S_MOV_I             R10, 1, CTRL_ALU(6)
+%%bf16_lp:
+    %assign %%b 0
+    %rep 8
+        S_LDG_E_U16     (R20+%%b), R8, %%b*64, CTRL_WR(%%b/4, 1)
+        %assign %%b %%b+1
+    %endrep
+    %assign %%b 0
+    %rep 8
+%ifmacro S_LDG_E_L2EL 4
+        S_LDG_E_L2EL    (R36+%%b), R6, %%b*128, CTRL_WR(%%b/4, 2)
+%else
+        S_LDG_E         (R36+%%b), R6, %%b*128, CTRL_WR(%%b/4, 2)
+%endif
+        %assign %%b %%b+1
+    %endrep
+    %assign %%b 0
+    %rep 8
+        %if %%b % 4 = 0
+            S_SHL_I     (R20+%%b), (R20+%%b), 16, CTRL_WAIT(1 << (%%b/4), 1)
+        %else
+            S_SHL_I     (R20+%%b), (R20+%%b), 16, CTRL_ALU(1)
+        %endif
+        %assign %%b %%b+1
+    %endrep
+    S_IADD3_I           R3, R3, -1, RZ, CTRL_ALU(6)
+    S_IMAD_WIDE_U32_I   R8, R10, 512, R8, CTRL_ALU(6)
+    S_IMAD_WIDE_U32_I   R6, R10, 1024, R6, CTRL_ALU(6)
+    %assign %%b 0
+    %rep 8
+        S_FFMA_R        R29, (R20+%%b), (R36+%%b), R29, CTRL_ALU(4)
+        %assign %%b %%b+1
+    %endrep
+    S_ISETP_U32_I       CMP_NE, P0, R3, 0, CTRL_YLD(13)
+    S_BRA               %%bf16_lp, PRED_P0, CTRL_ALU(5)
+
+    REDUCE              R29, R2, S_FADD_R
+    GB_GATHER4          R1, R0, R29
+    S_MOV_C0            R2, 0x1c0, CTRL_ALU(6)
+    S_MOV_C0            R3, 0x1c4, CTRL_ALU(1)
+    S_IMAD_WIDE_U32_I   R2, R1, 4, R2, CTRL_ALU(6)
+    S_STG_E_128         R2, 0, R16, CTRL_ALU(6)
+    S_EXIT              PRED_PT, CTRL_ALU(6)
+%%bf_normal:
+    S_IMAD_I            R1, R2, -1, R1, CTRL_ALU(6)
+%endmacro
+
 ; Q4_K/Q5_K/Q6_K one-warp-per-row epilogue: gather four row results and
 ; write Y[batch*M + row] as one 128-bit store. R1=row, R29=result,
 ; R37=batch, C0[0x170]=Y base, C0[0x178]=M.

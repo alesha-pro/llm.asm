@@ -833,6 +833,9 @@ KERNEL k_gemv_q8_mmvq_small
     %endif
     S_S2R R0, SR_TID_X, CTRL_WR(0, 1)
     S_S2R R1, SR_CTAID_X, CTRL_WR(1, 1)
+%ifmacro GB_BF16_PREFIX 0
+    GB_BF16_PREFIX
+%endif
     S_MOV_C0 R2, 0x188, CTRL_ALU(1)                    ; N
     S_MOV_C0 R3, 0x18c, CTRL_ALU(1)                    ; K
     S_MOV_C0 R4, 0x160, CTRL_ALU(1)                    ; w_va lo

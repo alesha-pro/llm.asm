@@ -36,6 +36,11 @@
     .global gb_gemv
     .type gb_gemv, %function
 gb_gemv:
+.ifdef GB_RESIDENT
+    mov     x6, xzr
+    mov     x7, xzr
+.endif
+.Lmv_begin:
     stp     x29, x30, [sp, #-96]!
     mov     x29, sp
     stp     x19, x20, [sp, #16]
@@ -43,7 +48,12 @@ gb_gemv:
     stp     x23, x24, [sp, #48]
     stp     x25, x26, [sp, #64]
     stp     x27, x28, [sp, #80]
+.ifdef GB_RESIDENT
+    sub     sp, sp, #144
+    stp     x6, x7, [sp, #128]          /* extra BF16 W0 / W1 pointers */
+.else
     sub     sp, sp, #128
+.endif
 
     mov     w2, w2
     mov     w3, w3
@@ -183,6 +193,28 @@ gb_gemv:
 .Lmv_thr32:
     mov     w3, #32
 .Lmv_launch_call:
+.ifdef GB_RESIDENT
+    ldr     x9, [sp, #128]
+    cbz     x9, .Lmv_launch_go
+    ldr     x10, [sp, #136]
+    str     x9, [sp, #72]
+    str     x10, [sp, #80]
+    mov     w11, #16
+    mov     w12, #256
+    cmp     x10, #0
+    csel    w11, w12, w11, ne
+    str     w11, [sp, #64]
+    add     w2, w2, w11
+    cmp     w23, #23
+    add     x9, x27, #0x4000
+    csel    x9, x9, x27, eq
+    str     x9, [sp, #88]
+    add     x9, x27, #0x10000
+    add     x9, x9, x24, lsl #2
+    str     x9, [sp, #96]
+    add     x24, x24, x11, lsl #2
+.Lmv_launch_go:
+.endif
     bl      gb_launch
     cbnz    w0, .Lmv_done
     add     x0, x27, #0x10000
@@ -194,6 +226,13 @@ gb_gemv:
 
 .ifdef GB_RESIDENT
 .Lmv_mmvq:
+    ldr     x9, [sp, #128]
+    cbz     x9, .Lmv_mmvq_pack
+    mov     x0, x20
+    add     x1, x27, #0x4000
+    mov     w2, #8192
+    bl      gb_copy16
+.Lmv_mmvq_pack:
     mov     x0, x20
     add     x1, x27, #0x40000
     mov     w2, w22
@@ -238,14 +277,7 @@ gb_gemv:
     mov     x1, sp
     lsr     w2, w24, #2
     mov     w3, #128
-    bl      gb_launch
-    cbnz    w0, .Lmv_done
-    add     x0, x27, #0x10000
-    mov     x1, x21
-    lsl     x2, x24, #2
-    bl      gb_copy16
-    mov     w0, wzr
-    b       .Lmv_done
+    b       .Lmv_launch_call
 .endif
 
 .Lmv_err_args:
@@ -257,7 +289,11 @@ gb_gemv:
 .Lmv_err_weights:
     mov     w0, #3
 .Lmv_done:
+    .ifdef GB_RESIDENT
+    add     sp, sp, #144
+    .else
     add     sp, sp, #128
+    .endif
     ldp     x19, x20, [sp, #16]
     ldp     x21, x22, [sp, #32]
     ldp     x23, x24, [sp, #48]
@@ -266,6 +302,122 @@ gb_gemv:
     ldp     x29, x30, [sp], #96
     ret
 .size gb_gemv, .-gb_gemv
+
+.ifdef GB_RESIDENT
+/*
+ * gb_project: resident co-launch for slot14 (GDN qkvz+ba, 12288+64 rows)
+ * or slot21 (attention qg+k+v, 8192+512+512 rows).  Validates the main
+ * quantized tensor and trailing BF16 slot(s), maps the immutable BF16 rows
+ * with gb_weights, and calls the common gb_gemv body with x6/x7 holding
+ * the extra mapped pointers.  Returns gb_gemv status, 0 on success.
+ */
+    .text
+    .balign 4
+    .global gb_project
+    .hidden gb_project
+    .type gb_project, %function
+    .macro PR_BF16 slot, rows, bytes, dst
+    mov     w0, w19
+    mov     w1, #\slot
+    bl      q4_tensor
+    cbz     x0, .Lpr_bad
+    cmp     w1, #30
+    b.ne    .Lpr_bad
+    cmp     w2, #2048
+    b.ne    .Lpr_bad
+    cmp     w3, #\rows
+    b.ne    .Lpr_bad
+    cbnz    x4, .Lpr_bad
+    mov     x1, #\bytes
+    bl      gb_weights
+    cbz     x0, .Lpr_weights
+    mov     \dst, x0
+    .endm
+gb_project:
+    stp     x29, x30, [sp, #-96]!
+    mov     x29, sp
+    stp     x19, x20, [sp, #16]
+    stp     x21, x22, [sp, #32]
+    stp     x23, x24, [sp, #48]
+    stp     x25, x26, [sp, #64]
+    stp     x27, x28, [sp, #80]
+
+    cmp     w0, #40
+    b.hs    .Lpr_bad
+    cbz     x2, .Lpr_bad
+    cbz     x3, .Lpr_bad
+    cmp     w1, #14
+    b.eq    .Lpr_main
+    cmp     w1, #21
+    b.ne    .Lpr_bad
+.Lpr_main:
+    mov     w19, w0
+    mov     w20, w1
+    mov     x21, x2
+    mov     x22, x3
+    mov     w0, w19
+    mov     w1, w20
+    bl      q4_tensor
+    cbz     x0, .Lpr_bad
+    mov     x23, x0
+    mov     w24, w1
+    cmp     w24, #12
+    b.eq    .Lpr_type_ok
+    cmp     w24, #13
+    b.eq    .Lpr_type_ok
+    cmp     w24, #23
+    b.ne    .Lpr_bad
+.Lpr_type_ok:
+    cmp     w2, #2048
+    b.ne    .Lpr_bad
+    cbnz    x4, .Lpr_bad
+    cmp     w20, #14
+    b.eq    .Lpr_slot14
+    cmp     w3, #8192
+    b.ne    .Lpr_bad
+    mov     x25, #8192
+    bl      gb_scratch
+    cbz     x0, .Lpr_scratch
+    PR_BF16 22, 512, 0x200000, x26
+    PR_BF16 23, 512, 0x200000, x27
+    b       .Lpr_ready
+.Lpr_slot14:
+    cmp     w3, #12288
+    b.ne    .Lpr_bad
+    mov     x25, #12288
+    bl      gb_scratch
+    cbz     x0, .Lpr_scratch
+    PR_BF16 15, 64, 0x40000, x26
+    mov     x27, xzr
+.Lpr_ready:
+    mov     x0, x23
+    mov     x1, x21
+    mov     w2, #2048
+    mov     w3, w24
+    mov     x4, x22
+    mov     w5, w25
+    mov     x6, x26
+    mov     x7, x27
+    bl      .Lmv_begin
+    b       .Lpr_done
+.Lpr_bad:
+    mov     w0, #1
+    b       .Lpr_done
+.Lpr_scratch:
+    mov     w0, #2
+    b       .Lpr_done
+.Lpr_weights:
+    mov     w0, #3
+.Lpr_done:
+    ldp     x19, x20, [sp, #16]
+    ldp     x21, x22, [sp, #32]
+    ldp     x23, x24, [sp, #48]
+    ldp     x25, x26, [sp, #64]
+    ldp     x27, x28, [sp, #80]
+    ldp     x29, x30, [sp], #96
+    ret
+.size gb_project, .-gb_project
+.endif
 
 /*
  * GB10 Qwen4 hyper-connection Q8_0 projection (AArch64 GAS, AAPCS64).
@@ -438,7 +590,8 @@ gb_hc_mm:
  * x receives 2048 f32 from scratch+0x10000; inj receives the four
  * trailing down rows at scratch+0x40000+1024 scaled by 0.25.
  * Mode: GB_RESIDENT injection path; launches three ordered batch nodes
- * (down, fused mean, up).  Returns 0 on success, nonzero on error.
+ * (down, scale/SiLU/pack, up with weighted mean).  Returns 0 on success,
+ * nonzero on error.
  */
 .ifdef GB_RESIDENT
     .text

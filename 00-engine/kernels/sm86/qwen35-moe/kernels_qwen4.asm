@@ -1446,6 +1446,9 @@ KERNEL k_rmsnorm_sigmoid_heads
 KERNEL k_gemv_q5k_1w
     S_S2R               R0, SR_TID_X, CTRL_WR(0, 1)
     S_S2R               R1, SR_CTAID_X, CTRL_WR(1, 1)
+%ifmacro GB_BF16_PREFIX 0
+    GB_BF16_PREFIX
+%endif
     S_S2R               R37, SR_CTAID_Y, CTRL_WR(2, 1)
     S_MOV_C0            R2, 0x178, CTRL_ALU(1)          ; M
     S_MOV_C0            R3, 0x17c, CTRL_ALU(1)          ; K

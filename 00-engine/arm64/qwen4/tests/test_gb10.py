@@ -28,7 +28,9 @@ The resident build also checks batch counts 1..4 with rejected batches,
 compares fused gb_routed output with silu_mul + gb_experts on all 40 layers
 (65536 exact bytes per layer, rejecting selected ID 256), and checks
 gb_hc_pair layers 0/39 slots 1/4 byte-exact against q4_mm + silu_mul +
-sigmoid/4-stream mean (8192+16 bytes per pair), rejecting slot 3.
+sigmoid/4-stream mean (8192+16 bytes per pair), rejecting slot 3. It also
+checks gb_project all 40 layers (1850880 exact bytes) against q4_mm and
+rejects wrong slot/layer pairs with the output sentinel intact.
 """
 
 import argparse
@@ -266,6 +268,8 @@ def main():
         print("gb10 hc_pair: %d layers x %d slots = %d pairs, %d bytes exact, "
               "%d invalid slot checks PASS" %
               (pair[1], pair[2], pair[3], pair[4], pair[5]))
+        print("gb10 project: 40 layers, 1850880 bytes exact, "
+              "3 negative checks PASS")
     print("gb10 parity: PASS")
 
 

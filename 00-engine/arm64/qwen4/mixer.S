@@ -202,6 +202,16 @@ q4_gdn:
     mov     w19, w0
     mov     x20, x1
 
+.ifdef GB_RESIDENT
+    /* qkvz [12288] + ba [64] co-launch, contiguous output */
+    mov     w0, w19
+    mov     w1, #14
+    mov     x2, x20
+    adrp    x3, mixer_qkvz
+    add     x3, x3, :lo12:mixer_qkvz
+    bl      gb_project
+    cbnz    w0, q4_gpu_error
+.else
     /* qkvz = x @ attn_qkv_gate.weight  [12288] */
     mov     w0, w19
     mov     w1, #14
@@ -219,6 +229,7 @@ q4_gdn:
     add     x3, x3, :lo12:mixer_ba
     mov     w4, #0
     bl      q4_mm
+.endif
 
     /* raw f32 tensors: ssm_a, ssm_dt.bias, ssm_conv1d, ssm_norm */
     mov     w0, w19
@@ -645,6 +656,16 @@ q4_attn:
     mov     x21, x2                         /* dst */
     mov     w22, w3                         /* pos (zero-extended) */
 
+.ifdef GB_RESIDENT
+    /* qg [8192] + k [512] + v [512] co-launch, contiguous outputs */
+    mov     w0, w19
+    mov     w1, #21
+    mov     x2, x20
+    adrp    x3, mixer_qg
+    add     x3, x3, :lo12:mixer_qg
+    bl      gb_project
+    cbnz    w0, q4_gpu_error
+.else
     /* qg [8192], k [512], v [512] projections */
     mov     w0, w19
     mov     w1, #21
@@ -667,6 +688,7 @@ q4_attn:
     add     x3, x3, :lo12:mixer_v
     mov     w4, #0
     bl      q4_mm
+.endif
 
     /* q/k RMSNorm weights */
     mov     w0, w19
@@ -1090,6 +1112,17 @@ mixer_delta:      .space 512
 mixer_qg:         .space 32768
 mixer_k:          .space 2048
 mixer_v:          .space 2048
+.ifdef GB_RESIDENT
+.if (mixer_ba - mixer_qkvz) != 49152
+.error "mixer_ba must directly follow mixer_qkvz"
+.endif
+.if (mixer_k - mixer_qg) != 32768
+.error "mixer_k must directly follow mixer_qg"
+.endif
+.if (mixer_v - mixer_k) != 2048
+.error "mixer_v must directly follow mixer_k"
+.endif
+.endif
 mixer_att_o:      .space 16384
 mixer_scores:     .space 256
 mixer_cos:        .space 128

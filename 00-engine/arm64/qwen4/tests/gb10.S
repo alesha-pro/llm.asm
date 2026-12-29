@@ -12,7 +12,9 @@
  * all 40 layers, checking 65536 exact bytes per layer and rejecting
  * selected ID 256 with first and last destination sentinels intact, checks
  * gb_hc_pair layers 0/39 slots 1/4 byte-exact against q4_mm + silu_mul +
- * sigmoid/4-stream mean, and rejects slot 3 with sentinels intact. Default
+ * sigmoid/4-stream mean, and rejects slot 3 with sentinels intact. It also
+ * checks gb_project all 40 layers (1850880 exact bytes) against q4_mm and
+ * rejects wrong slot/layer pairs with sentinels intact. Default
  * builds keep the original object interface unchanged. Writes the original
  * 32-byte summary followed by two extension summaries and a resident-only
  * hc_pair summary.
@@ -46,6 +48,8 @@ selected:
 bad_ids:
     .word 0, 1, 2, 3, 4, 5, 6, 256
 .ifdef DP_TYPES
+proj_bad:
+    .word 0, 15, 0, 21, 40, 14
 .pushsection .bss
 .balign 16
 batch_nodes: .skip 576
@@ -575,6 +579,116 @@ hc_pair_check:
     ret
 .endif
 
+.ifdef DP_TYPES
+/* Resident-only gb_project parity: all 40 layers, GDN qkvz+BA slots
+ * 14/15 or attention q/K/V slots 21/22/23 exact against q4_mm, guarding
+ * 16 bytes after output; reject wrong slot/layer with gdst sentinel intact. */
+project_check:
+    stp     x29, x30, [sp, #-80]!
+    mov     x29, sp
+    stp     x19, x20, [sp, #16]
+    stp     x21, x22, [sp, #32]
+    stp     x23, x24, [sp, #48]
+    str     x25, [sp, #64]
+    adrp    x21, xvec
+    add     x21, x21, :lo12:xvec
+    adrp    x22, refdst
+    add     x22, x22, :lo12:refdst
+    adrp    x24, gdst
+    add     x24, x24, :lo12:gdst
+    movz    w25, #0x4180, lsl #16
+    mov     w19, #0
+.Lpj_layer:
+    mov     w0, w19
+    mov     x2, x21
+    mov     x3, x22
+    mov     w4, #0
+    and     w9, w19, #3
+    cmp     w9, #3
+    b.ne    .Lpj_gdn
+    mov     x20, #36864
+    mov     w23, #21
+    mov     w1, #21
+    bl      q4_mm
+    mov     w0, w19
+    mov     w1, #22
+    mov     x2, x21
+    add     x3, x22, #32768
+    mov     w4, #0
+    bl      q4_mm
+    mov     w0, w19
+    mov     w1, #23
+    mov     x2, x21
+    add     x3, x22, #32768
+    add     x3, x3, #2048
+    mov     w4, #0
+    bl      q4_mm
+    b       .Lpj_run
+.Lpj_gdn:
+    mov     x20, #49408
+    mov     w23, #14
+    mov     w1, #14
+    bl      q4_mm
+    mov     w0, w19
+    mov     w1, #15
+    mov     x2, x21
+    add     x3, x22, #49152
+    mov     w4, #0
+    bl      q4_mm
+.Lpj_run:
+    add     x9, x24, x20
+    stp     w25, w25, [x9]
+    stp     w25, w25, [x9, #8]
+    mov     w0, w19
+    mov     w1, w23
+    mov     x2, x21
+    mov     x3, x24
+    bl      gb_project
+    cbnz    w0, .Lpj_fail
+    mov     x0, x24
+    mov     x1, x22
+    mov     x2, x20
+    bl      cmp_mem
+    cbnz    w0, .Lpj_fail
+    cbz     x3, .Lpj_fail
+    add     x0, x24, x20
+    mov     w1, w25
+    bl      sentinel16
+    cbnz    w0, .Lpj_fail
+    add     w19, w19, #1
+    cmp     w19, #40
+    b.ne    .Lpj_layer
+    adrp    x22, proj_bad
+    add     x22, x22, :lo12:proj_bad
+    mov     w20, #3
+.Lpj_bad:
+    ldr     w0, [x22], #4
+    ldr     w1, [x22], #4
+    stp     w25, w25, [x24]
+    stp     w25, w25, [x24, #8]
+    mov     x2, x21
+    mov     x3, x24
+    bl      gb_project
+    cbz     w0, .Lpj_fail
+    mov     x0, x24
+    mov     w1, w25
+    bl      sentinel16
+    cbnz    w0, .Lpj_fail
+    subs    w20, w20, #1
+    b.ne    .Lpj_bad
+    mov     w0, #0
+    b       .Lpj_end
+.Lpj_fail:
+    mov     w0, #1
+.Lpj_end:
+    ldr     x25, [sp, #64]
+    ldp     x23, x24, [sp, #48]
+    ldp     x21, x22, [sp, #32]
+    ldp     x19, x20, [sp, #16]
+    ldp     x29, x30, [sp], #80
+    ret
+.endif
+
 _start:
     ldp x0, x1, [sp, #16]          /* argv[1], argv[2] */
     bl q4_load
@@ -601,6 +715,8 @@ _start:
     b.lo .Lfill
 
 .ifdef DP_TYPES
+    bl project_check
+    cbnz w0, .Lfail
     bl batch_check
     cbnz w0, .Lfail
     bl hc_pair_check
