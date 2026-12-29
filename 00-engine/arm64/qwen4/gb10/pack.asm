@@ -461,7 +461,9 @@ KERNEL k_gemv_q8_1w
     S_ISETP_U32_R       CMP_GE, P0, R1, R2, CTRL_YLD(13)
     S_EXIT              PRED_P0, CTRL_ALU(4)
 
-    S_IMAD_R            R14, R36, R2, R1, CTRL_ALU(6)
+    ; Fused tiles write contiguous B*2048 mixed rows; plain uses B*M.
+    S_IMAD_R            R14, R36, R2, R1, CTRL_ALU(6), PRED_NP5
+    S_IMAD_I            R14, R36, 2048, R1, CTRL_ALU(6), PRED_P5
     S_IMAD_WIDE_U32_I   R38, R14, 4, R38, CTRL_ALU(1)  ; Y row0
     S_IMAD_R            R15, R36, R3, RZ, CTRL_ALU(6)
     S_IMAD_WIDE_U32_I   R8, R15, 2, R8, CTRL_ALU(1)    ; X batch offset
@@ -564,6 +566,8 @@ KERNEL k_gemv_q8_1w
     S_LOP3_I            R22, R22, 3, LOP3_AND, CTRL_ALU(6)
     S_SHL_I             R22, R22, 11, CTRL_ALU(6)
     S_IADD3_R           R22, R1, R21, R22, CTRL_ALU(6)
+    ; Xn batches are contiguous B*8192 f32; add batch offset before byte scaling.
+    S_IMAD_I            R22, R36, 8192, R22, CTRL_ALU(6)
     S_IMAD_WIDE_U32_I   R22, R22, 4, R56, CTRL_ALU(6)
     S_LDG_E             R19, R22, 0, CTRL_WR(2, 6)
     S_NOP               CTRL_WAIT(6, 6)
@@ -699,6 +703,10 @@ KERNEL k_gb_silu_pack
     S_MOV_C0            R10, ARG(3), CTRL_ALU(1)
     S_IMAD_I            R2, R1, 128, R0, CTRL_ALU(6)
     S_SHL_I             R11, R2, 2, CTRL_ALU(6)
+    ; type 8 reads 260-row HC: add 4 pad floats per 256 values to byte offset only.
+    S_ISETP_U32_I       CMP_EQ, P1, R10, 8, CTRL_YLD(13)
+    S_SHF_R_U32_I       R12, R2, 8, CTRL_ALU(6)
+    S_IMAD_I            R11, R12, 16, R11, CTRL_ALU(6), PRED_P1
     S_IMAD_WIDE_U32_I   R14, R11, 1, R4, CTRL_ALU(6)
     S_IMAD_WIDE_U32_I   R16, R11, 1, R6, CTRL_ALU(6)
     S_LDG_E             R18, R14, 0, CTRL_WR(4, 6)

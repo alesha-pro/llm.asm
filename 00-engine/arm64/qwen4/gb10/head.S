@@ -9,6 +9,7 @@
 //       -> w0 = 0 ok, nonzero error. Synchronous, grid Y = batch.
 //   gb_launch_batch(x0 = nodes, w1 = count 1..4)       (GB_RESIDENT only)
 //       -> w0 = 0 ok, nonzero error. Synchronous, up to four 144-byte nodes.
+//          Node grid Y is 1..8 only for ID8; all other IDs require grid Y=1.
 //   gb_start(w0 = kernel ID, x1 = args[128], w2 = grid X, w3 = threads X)
 //       -> w0 = 0 one outstanding work item, nonzero error.
 //   gb_finish() -> w0 wait status. Call after every successful gb_start.
@@ -750,9 +751,9 @@ gb_finish:
 // ============================================================================
 // gb_launch_batch(x0 = nodes, w1 = count 1..4)
 // -> w0 = 0 ok, nonzero error. Each 144-byte node holds args[128], u32 ID at
-// 128, grid X at 132, threads X at 136, grid Y=1 at 140. Each node validates
-// before its slot is staged. The submit occurs only after every node has
-// validated.
+// 128, grid X at 132, threads X at 136, grid Y at 140. Grid Y may be 1..8
+// for ID8 and must be 1 for all other IDs. Nodes validate before staging.
+// One pushbuffer submit follows the last node.
 // ============================================================================
 .globl gb_launch_batch
 .type gb_launch_batch, %function
@@ -770,10 +771,16 @@ gb_launch_batch:
     cbz     x19, .Lbatch_err_args
     mov     w21, #0                    // slot index
 .Lbatch_loop:
-    ldr     w4, [x19, #140]
-    cmp     w4, #1
-    b.ne    .Lbatch_err_args
+    ldr     w4, [x19, #140]            // grid Y
     ldr     w0, [x19, #128]            // ID
+    cmp     w4, #1
+    b.eq    .Lbatch_gy_ok
+    cmp     w0, #8
+    b.ne    .Lbatch_err_args
+    sub     w9, w4, #2
+    cmp     w9, #6
+    b.hi    .Lbatch_err_args
+.Lbatch_gy_ok:
     mov     x1, x19                    // args[128]
     ldr     w2, [x19, #132]            // grid X
     ldr     w3, [x19, #136]            // threads X

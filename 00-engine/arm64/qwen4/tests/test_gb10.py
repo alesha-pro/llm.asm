@@ -29,6 +29,9 @@ compares fused gb_routed output with silu_mul + gb_experts on all 40 layers
 (65536 exact bytes per layer, rejecting selected ID 256), and checks
 gb_hc_pair layers 0/39 slots 1/4 byte-exact against q4_mm + silu_mul +
 sigmoid/4-stream mean (8192+16 bytes per pair), rejecting slot 3. It also
+checks gb_hc_tile batches 1..8 on layers 0/39 slots 1/4 byte-exact against
+gb_hc_pair per row (2048 mean + 4 injection f32), rejecting batches 0 and 9
+with output sentinels intact. It also
 checks gb_project all 40 layers (1850880 exact bytes) against q4_mm and
 rejects wrong slot/layer pairs with the output sentinel intact.
 """
@@ -58,6 +61,7 @@ SUMMARY_EXPECT = (SUMMARY_MAGIC, 40, 3, 120, 960, 3932160, 1, 0)
 GATE_UP_EXPECT = (0x47425832, 40, 80, 1310720, 1, 0, 0, 0)
 HC_MM_EXPECT = (0x47425833, 7, 2, 14, 70, 1183280, 6, 0)
 HC_PAIR_EXPECT = (0x47425834, 2, 2, 4, 32832, 1, 0, 0)
+HC_TILE_EXPECT = (0x47425835, 2, 2, 144, 1181952, 2, 0, 0)
 EXTRA_BYTES = 2 * SUMMARY_BYTES
 
 
@@ -194,8 +198,8 @@ def main():
 
     raw = run_harness(cases, main_path, ple_path, build_dir, args.resident)
     payload = len(cases) * 3 * ROWS * 4
-    pair_bytes = SUMMARY_BYTES if args.resident else 0
-    tail = SUMMARY_BYTES + EXTRA_BYTES + pair_bytes
+    resident_bytes = 2 * SUMMARY_BYTES if args.resident else 0
+    tail = SUMMARY_BYTES + EXTRA_BYTES + resident_bytes
     if len(raw) != payload + tail:
         raise SystemExit("test_gb10: harness returned %d bytes, expected %d" %
                          (len(raw), payload + tail))
@@ -209,11 +213,14 @@ def main():
         raise SystemExit("test_gb10: bad gate_up summary: %r" % (gate_up,))
     if hc_mm != HC_MM_EXPECT:
         raise SystemExit("test_gb10: bad hc_mm summary: %r" % (hc_mm,))
-    pair = None
+    pair = tile = None
     if args.resident:
-        pair = struct.unpack("<8I", raw[-SUMMARY_BYTES:])
+        pair = struct.unpack_from("<8I", raw, start + 3 * SUMMARY_BYTES)
+        tile = struct.unpack_from("<8I", raw, start + 4 * SUMMARY_BYTES)
         if pair != HC_PAIR_EXPECT:
             raise SystemExit("test_gb10: bad hc_pair summary: %r" % (pair,))
+        if tile != HC_TILE_EXPECT:
+            raise SystemExit("test_gb10: bad hc_tile summary: %r" % (tile,))
     data = np.frombuffer(raw[:-tail], dtype="<f4").reshape(
         len(cases), 3, ROWS)
 
@@ -268,6 +275,9 @@ def main():
         print("gb10 hc_pair: %d layers x %d slots = %d pairs, %d bytes exact, "
               "%d invalid slot checks PASS" %
               (pair[1], pair[2], pair[3], pair[4], pair[5]))
+        print("gb10 hc_tile: %d layers x %d slots, batches 1..8, %d/%d rows "
+              "exact, %d bytes exact, %d batch rejection checks PASS" %
+              (tile[1], tile[2], tile[3], tile[3], tile[4], tile[5]))
         print("gb10 project: 40 layers, 1850880 bytes exact, "
               "3 negative checks PASS")
     print("gb10 parity: PASS")

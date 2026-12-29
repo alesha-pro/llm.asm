@@ -65,10 +65,14 @@ g_tout:     .skip D * 4 * TOPK      /* expert down output, 8 ranks */
 .balign 64
 gbt_res:    .skip 8 * 32768          /* residual states, 4 streams/position */
 gbt_xn:     .skip 8 * 32768          /* RMS-normalized streams, packed */
+.ifndef GB_RESIDENT
 gbt_gate:   .skip 8 * 32768          /* HC up output, packed */
+.endif
 gbt_x:      .skip 8 * 8192           /* mixed mixer inputs */
+.ifndef GB_RESIDENT
 gbt_li:     .skip 8 * 260 * 4        /* HC down outputs, 260 f32/position */
 gbt_lip:    .skip 8 * 256 * 4        /* compacted silu inputs, 256 f32/position */
+.endif
 gbt_inj:    .skip 8 * HC * 4         /* HC injections, 4 f32/position */
     .else
 g_tgate:    .skip FF * 4            /* expert gate/silu-mul buffer */
@@ -881,6 +885,20 @@ q4_step:
     add     w25, w25, #1
     b       .Lhc_rms_j
 .Lhc_rms_done:
+.ifdef GB_RESIDENT
+    mov     w0, w19
+    mov     w1, w21
+    adrp    x2, gbt_xn
+    add     x2, x2, :lo12:gbt_xn
+    adrp    x3, gbt_x
+    add     x3, x3, :lo12:gbt_x
+    adrp    x4, gbt_inj
+    add     x4, x4, :lo12:gbt_inj
+    mov     w5, w23
+    bl      gb_hc_tile
+    cbz     w0, .Lhc_x_done
+    b       q4_gpu_error
+.else
 
     mov     w0, w19
     mov     w1, w21
@@ -991,6 +1009,7 @@ q4_step:
     b.ne    .Lhc_mean
     add     w25, w25, #1
     b       .Lhc_x_j
+.endif
 .Lhc_x_done:
     ldp     x27, x28, [sp, #80]
     ldp     x25, x26, [sp, #64]

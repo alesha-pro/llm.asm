@@ -13,6 +13,9 @@
  * selected ID 256 with first and last destination sentinels intact, checks
  * gb_hc_pair layers 0/39 slots 1/4 byte-exact against q4_mm + silu_mul +
  * sigmoid/4-stream mean, and rejects slot 3 with sentinels intact. It also
+ * checks gb_hc_tile batches 1..8 on the same layers/slots match gb_hc_pair
+ * per row (2048 mean + 4 injection bytes) and rejects batches 0 and 9 with
+ * sentinels intact. It also
  * checks gb_project all 40 layers (1850880 exact bytes) against q4_mm and
  * rejects wrong slot/layer pairs with sentinels intact. Default
  * builds keep the original object interface unchanged. Writes the original
@@ -92,6 +95,15 @@ extra_hp:
     .word 4                     /* pair calls */
     .word 32832                 /* exact bytes */
     .word 1                     /* invalid slot checks */
+    .word 0                     /* failures */
+    .word 0
+extra_ht:
+    .word 0x47425835            /* magic */
+    .word 2                     /* layers 0,39 */
+    .word 2                     /* slots 1,4 */
+    .word 144                   /* rows compared */
+    .word 1181952               /* exact bytes */
+    .word 2                     /* batch rejection checks */
     .word 0                     /* failures */
     .word 0
 .endif
@@ -577,6 +589,116 @@ hc_pair_check:
     ldp x27, x28, [sp, #80]
     ldp x29, x30, [sp], #96
     ret
+
+/* Resident-only gb_hc_tile parity: layers 0/39 slots 1/4, batches 1..8.
+ * Fused tile mean (2048 f32) and injection (4 f32) per row byte-match
+ * gb_hc_pair on distinct hc_in_down rows; reject batch 0 and 9 with output
+ * sentinels intact. */
+hc_tile_check:
+    stp     x29, x30, [sp, #-96]!
+    mov     x29, sp
+    stp     x19, x20, [sp, #16]
+    stp     x21, x22, [sp, #32]
+    stp     x23, x24, [sp, #48]
+    stp     x25, x26, [sp, #64]
+    stp     x27, x28, [sp, #80]
+    adrp    x21, hc_in_down
+    add     x21, x21, :lo12:hc_in_down
+    adrp    x22, hc_out
+    add     x22, x22, :lo12:hc_out
+    adrp    x23, hc_ref
+    add     x23, x23, :lo12:hc_ref
+    add     x24, x22, #65536        /* tile injection bytes */
+    add     x25, x23, #8192         /* pair injection bytes */
+    mov     w19, #0
+.Lht_layer:
+    mov     w20, #1
+.Lht_slot:
+    mov     w26, #1
+.Lht_batch:
+    mov     w0, w19
+    mov     w1, w20
+    mov     x2, x21
+    mov     x3, x22
+    mov     x4, x24
+    mov     w5, w26
+    bl      gb_hc_tile
+    cbnz    w0, .Lht_fail
+    mov     w27, #0
+.Lht_row:
+    mov     w0, w19
+    mov     w1, w20
+    add     x2, x21, x27, lsl #15   /* row * 8192 f32 */
+    mov     x3, x23
+    mov     x4, x25
+    bl      gb_hc_pair
+    cbnz    w0, .Lht_fail
+    add     x0, x22, x27, lsl #13   /* row * 2048 f32 */
+    mov     x1, x23
+    mov     x2, #8192
+    bl      cmp_mem
+    cbnz    w0, .Lht_fail
+    cbz     x3, .Lht_fail
+    add     x0, x24, x27, lsl #4    /* row * 16 injection bytes */
+    mov     x1, x25
+    mov     x2, #16
+    bl      cmp_mem
+    cbnz    w0, .Lht_fail
+    cbz     x3, .Lht_fail
+    add     w27, w27, #1
+    cmp     w27, w26
+    b.lo    .Lht_row
+    add     w26, w26, #1
+    cmp     w26, #8
+    b.ls    .Lht_batch
+    cmp     w20, #1
+    b.ne    .Lht_next
+    mov     w20, #4
+    b       .Lht_slot
+.Lht_next:
+    cbnz    w19, .Lht_neg
+    mov     w19, #39
+    b       .Lht_layer
+.Lht_neg:
+    movz    w28, #0x4180, lsl #16
+    mov     w26, #0
+.Lht_bad:
+    stp     w28, w28, [x22]
+    stp     w28, w28, [x22, #8]
+    stp     w28, w28, [x24]
+    stp     w28, w28, [x24, #8]
+    mov     w0, #0
+    mov     w1, #1
+    mov     x2, x21
+    mov     x3, x22
+    mov     x4, x24
+    mov     w5, w26
+    bl      gb_hc_tile
+    cbz     w0, .Lht_fail
+    mov     x0, x22
+    mov     w1, w28
+    bl      sentinel16
+    cbnz    w0, .Lht_fail
+    mov     x0, x24
+    mov     w1, w28
+    bl      sentinel16
+    cbnz    w0, .Lht_fail
+    cbnz    w26, .Lht_done
+    mov     w26, #9
+    b       .Lht_bad
+.Lht_done:
+    mov     w0, #0
+    b       .Lht_end
+.Lht_fail:
+    mov     w0, #1
+.Lht_end:
+    ldp     x19, x20, [sp, #16]
+    ldp     x21, x22, [sp, #32]
+    ldp     x23, x24, [sp, #48]
+    ldp     x25, x26, [sp, #64]
+    ldp     x27, x28, [sp, #80]
+    ldp     x29, x30, [sp], #96
+    ret
 .endif
 
 .ifdef DP_TYPES
@@ -1049,6 +1171,10 @@ _start:
     add w9, w9, #1
     cmp w9, #8
     b.ne .Lhc_fd_t
+.ifdef DP_TYPES
+    bl hc_tile_check
+    cbnz w0, .Lfail
+.endif
 
     adrp x20, hc_in_up
     add x20, x20, :lo12:hc_in_up
@@ -1160,6 +1286,12 @@ _start:
     mov x0, #1
     adrp x1, extra_hp
     add x1, x1, :lo12:extra_hp
+    mov x2, #32
+    bl sys_write_all
+    cbnz x0, .Lfail
+    mov x0, #1
+    adrp x1, extra_ht
+    add x1, x1, :lo12:extra_ht
     mov x2, #32
     bl sys_write_all
     cbnz x0, .Lfail
