@@ -283,6 +283,20 @@ graph_hc_mix:
 .Lhcm_rms_done:
 .ifdef GB_RESIDENT
     cbz     w23, .Lhcm_no_fused
+    cmp     w21, #SLOT_HC_FFN_DOWN
+    b.ne    .Lhcm_hc_pair
+    /* FFN HC mix (slot 4): fuse the HC trio with the shared router pair
+     * in one five-node batch.  .Lshared_hc returns g_x, g_inj, g_shared
+     * and g_moe_log populated for q4_step's precomputed MoE entry. */
+    mov     w0, w19
+    adrp    x1, g_x
+    add     x1, x1, :lo12:g_x
+    adrp    x2, g_shared
+    add     x2, x2, :lo12:g_shared
+    bl      .Lshared_hc
+    cbnz    w0, q4_gpu_error
+    b       .Lhcm_return
+.Lhcm_hc_pair:
     mov     w0, w19
     mov     w1, w21
     adrp    x2, g_xn
@@ -432,8 +446,22 @@ graph_hc_combine:
  * q4_moe(w0=layer, x1=input f32[2048], x2=dst f32[2048], w3=pos)
  * softmax over 256 router logits, stable top-8, weighted expert sum,
  * plus sigmoid-gated shared expert.
+ * Under GB_RESIDENT, exported q4_moe sets the internal precomputed flag
+ * w4=0 and runs gb_shared_router; .Lmoe_precomputed sets w4=1 for q4_step,
+ * whose fused slot-4 graph_hc_mix already filled g_moe_log and g_shared,
+ * so the shared_router launch is skipped with logits untouched.  The
+ * default build has no flag path.
  * =================================================================== */
+.ifdef GB_RESIDENT
 q4_moe:
+    mov     w4, #0
+    b       .Lmoe_entry
+.Lmoe_precomputed:
+    mov     w4, #1
+.Lmoe_entry:
+.else
+q4_moe:
+.endif
     stp     x19, x20, [sp, #-64]!
     stp     x21, x22, [sp, #16]
     stp     x23, x24, [sp, #32]
@@ -443,6 +471,7 @@ q4_moe:
     mov     x21, x2
 
 .ifdef GB_RESIDENT
+    cbnz    w4, .Lmoe_router_done
     mov     w0, w19
     mov     x1, x20
     adrp    x2, g_shared
@@ -787,7 +816,11 @@ q4_step:
     adrp    x2, g_o
     add     x2, x2, :lo12:g_o
     mov     w3, w20
+.ifdef GB_RESIDENT
+    bl      .Lmoe_precomputed
+.else
     bl      q4_moe
+.endif
 
     adrp    x0, g_res
     add     x0, x0, :lo12:g_res
@@ -1248,15 +1281,25 @@ q4_prefill:
 /* Fused router + shared expert FFN in one 2-node GB10 batch.
  * gb_shared_router(w0 = layer, x1 = input f32[2048], x2 = dst f32[2048])
  * -> w0 = 0 ok, nonzero error. Caller passes g_shared as dst.
- * Scratch X (+0) holds the input and final shared output; Y (+0x10000)
- * holds the SiLU-mul gate*up result between gate/up and down; Y2 (+0x20000)
- * holds the 256 router logits. Node 0 ID1 is the Q8_0 shared gate+up with
- * 256 appended F32 router CTAs (grid 384); node 1 ID2 is the Q8_0 down.
- * Router logits are copied to g_moe_log after the batch.
+ * .Lshared_hc is the fused entry used by slot-4 graph_hc_mix:
+ * (w0 = layer, x1 = &g_x mean output, x2 = &g_shared); it skips the
+ * input copy and launches gb_hc_ffn with these two validated nodes as
+ * trailing batch slots, so HC supplies ID1's X and copies g_x/g_inj.
+ * Scratch layout: input X at +0x20000; ID2 final shared output at +0;
+ * Y (+0x10000) holds the SiLU-mul gate*up result between gate/up and
+ * down; Y2 (+0x24000) holds the 256 router logits. Node 0 ID1 is the
+ * Q8_0 shared gate+up with 256 appended F32 router CTAs (grid 384);
+ * node 1 ID2 is the Q8_0 down. Router logits are copied to g_moe_log
+ * after the batch, then shared output from +0 is copied to dst.
  */
     .balign 4
     .type gb_shared_router, %function
 gb_shared_router:
+    mov     w3, #0                      /* standalone: copy CPU X */
+    b       .Lsh_entry
+.Lshared_hc:
+    mov     w3, #1                      /* fused FFN: HC supplies ID1 X */
+.Lsh_entry:
     stp     x29, x30, [sp, #-96]!
     mov     x29, sp
     stp     x19, x20, [sp, #16]
@@ -1265,6 +1308,7 @@ gb_shared_router:
     stp     x25, x26, [sp, #64]
     stp     x27, x28, [sp, #80]
     sub     sp, sp, #288
+    mov     w27, w3
 
     cbz     x1, .Lsh_err_args
     cbz     x2, .Lsh_err_args
@@ -1277,8 +1321,7 @@ gb_shared_router:
     bl      gb_scratch
     cbz     x0, .Lsh_err_scratch
     mov     x22, x0
-    add     x27, x22, #0x10000          /* shared Y / down input */
-    add     x28, x22, #0x20000          /* router logits Y2 */
+    add     x28, x22, #0x24000          /* router logits Y2 */
 
     /* router: F32 K=D M=EXPERTS; gate/up: Q8_0 K=D M=FF; down: Q8_0 K=FF M=D. */
     GB_ROUTER_WEIGHT x26
@@ -1286,11 +1329,14 @@ gb_shared_router:
     GB_SHEXP_WEIGHT x24, SLOT_FFN_UP_SHEXP, D, FF
     GB_SHEXP_WEIGHT x25, SLOT_FFN_DOWN_SHEXP, FF, D
 
-    /* Scratch X (+0) = input f32[2048]. */
+    /* Scratch X (+0x20000) = input f32[2048] unless the fused HC
+     * batch writes it from node 2's mixed-row output. */
+    cbnz    w27, .Lsh_no_copy
     mov     x0, x20
-    mov     x1, x22
+    add     x1, x22, #0x20000
     mov     x2, #8192
     bl      gb_copy16
+.Lsh_no_copy:
 
     /* Zero both 144-byte batch nodes; unused c0 slots stay zero. */
     GB_ZERO_NODES 2
@@ -1298,7 +1344,8 @@ gb_shared_router:
     /* Node 0 ID1: Q8_0 fused gate+up+SiLU plus 256 appended F32 router
      * CTAs (row = ctaid_x - 128), grid 384, CTA 128. */
     str     x23, [sp, #0]
-    str     x22, [sp, #8]
+    add     x9, x22, #0x20000
+    str     x9, [sp, #8]
     add     x9, x22, #0x10000
     str     x9, [sp, #16]
     mov     w9, #512
@@ -1309,7 +1356,7 @@ gb_shared_router:
     str     w9, [sp, #32]
     str     x24, [sp, #40]
     str     x26, [sp, #48]              /* c0 +0x190 Wrouter GPU ptr */
-    str     x28, [sp, #56]              /* c0 +0x198 Yrouter scratch+0x20000 */
+    str     x28, [sp, #56]              /* c0 +0x198 Yrouter scratch+0x24000 */
     GB_NODE 0, #1, #384
 
     /* Node 1: original FP32 Q8 GEMV, Y -> X, grid 512, CTA 128. */
@@ -1326,19 +1373,31 @@ gb_shared_router:
     str     w9, [x12, #32]
     GB_NODE 1, #2, #512
 
+    cbnz    w27, .Lsh_hc_launch
     mov     x0, sp
     mov     w1, #2
     bl      gb_launch_batch
+    b       .Lsh_launched
+.Lsh_hc_launch:
+    mov     w0, w19
+    adrp    x2, g_xn
+    add     x2, x2, :lo12:g_xn
+    mov     x3, x20
+    adrp    x4, g_inj
+    add     x4, x4, :lo12:g_inj
+    mov     x6, sp
+    bl      gb_hc_ffn
+.Lsh_launched:
     cbnz    w0, .Lsh_done
 
-    /* Copy 256 router floats from scratch Y2 to g_moe_log. */
-    add     x0, x22, #0x20000
+    /* Copy 256 router floats from Y2 (+0x24000) to g_moe_log. */
+    add     x0, x22, #0x24000
     adrp    x1, g_moe_log
     add     x1, x1, :lo12:g_moe_log
     mov     x2, #EXPERTS * 4
     bl      gb_copy16
 
-    /* Copy final 2048 shared floats from scratch X to destination. */
+    /* Copy final 2048 shared floats from scratch +0 to destination. */
     mov     x0, x22
     mov     x1, x21
     mov     x2, #8192

@@ -7,8 +7,8 @@
 //       -> w0 = 0 ok, nonzero error. Synchronous, grid Y = 1.
 //   gb_launch_q8(w0 = 8, x1 = args[128], w2 = grid X, w3 = 128, w4 = batch 1..8)
 //       -> w0 = 0 ok, nonzero error. Synchronous, grid Y = batch.
-//   gb_launch_batch(x0 = nodes, w1 = count 1..4)       (GB_RESIDENT only)
-//       -> w0 = 0 ok, nonzero error. Synchronous, up to four 144-byte nodes.
+//   gb_launch_batch(x0 = nodes, w1 = count 1..5)       (GB_RESIDENT only)
+//       -> w0 = 0 ok, nonzero error. Synchronous, up to five 144-byte nodes.
 //          Node grid Y is 1..8 only for ID8; all other IDs require grid Y=1.
 //   gb_start(w0 = kernel ID, x1 = args[128], w2 = grid X, w3 = threads X)
 //       -> w0 = 0 one outstanding work item, nonzero error.
@@ -31,11 +31,11 @@
 // Lower 2 MiB stage layout (upper 2 MiB is returned by gb_scratch).
 .equ GB_CBUF_OFF,       0x00100    // constant bank 0: 0x300 bytes
 .equ GB_QMD5_OFF,       0x00400    // QMD v05_00: 384 bytes
-.equ GB_PB_OFF,         0x00600    // compute pushbuffer (GB_RESIDENT: <= 128 bytes, 0x600..0x67f)
+.equ GB_PB_OFF,         0x00600    // compute pushbuffer (GB_RESIDENT: <= 160 bytes, 0x600..0x69f)
 .equ GB_SEM_OFF,        0x00700    // 64-bit completion semaphore
 .ifdef GB_RESIDENT
-.equ GB_CODE_OFF,       0x02000    // packed SASS image (resident: 4 slots below)
-.equ GB_CODE_AREA,      0x1FE000   // 0x2000 .. scratch start
+.equ GB_CODE_OFF,       0x03000    // packed SASS image (resident: 5 slots below)
+.equ GB_CODE_AREA,      0x1FD000   // 0x3000 .. scratch start
 .else
 .equ GB_CODE_OFF,       0x01000    // packed SASS image (< 1 MiB)
 .equ GB_CODE_AREA,      0x1FF000   // 0x1000 .. scratch start
@@ -46,7 +46,8 @@
 // BARRIER_COUNT=1, SHARED_MEMORY_SIZE=0x1400.
 // GB_RESIDENT overrides REGISTER_COUNT to 64 (R0..R61 plus 2 reserved) or
 // 48 (R0..R45 plus 2 reserved) for IDs 0,2,12,14,23,31. SHARED_MEMORY is
-// 0x400 (1 KiB) for every ID except 32, which keeps 0x1400.
+// 0x400 (1 KiB) for all IDs except ID 32 (0x1400) and ID 8 with K=8192
+// (0x2000).
 .equ GB_QMD88_BASE,     0x0002420100010000
 .equ GB_QMD90_SHARED,   0x04b44828
 
@@ -163,10 +164,10 @@ gb_scratch:
     ldr     x10, [x9, :lo12:gb_doorbell]
     cbz     x10, .Lscratch_fatal_channel
 
-    // Zero QMD/cbuf/pushbuffer/semaphore area (0x000..0xFFF, resident 0x1FFF).
+    // Zero QMD/cbuf/pushbuffer/semaphore area (0x000..0xFFF, resident 0x2FFF).
     mov     x9, x19
 .ifdef GB_RESIDENT
-    mov     x10, #0x2000
+    mov     x10, #0x3000
 .else
     mov     x10, #0x1000
 .endif
@@ -221,7 +222,7 @@ gb_scratch:
     str     w9, [x19, #(GB_QMD5_OFF + 0xE8)]
 
 .ifdef GB_RESIDENT
-    // Clone the static CBUF/QMD template into slots 1..3 before publication.
+    // Clone the static CBUF/QMD template into slots 1..4 before publication.
     // The completion semaphore always remains the root slot's +0x700.
     add     x20, x19, #0x800           // slot 1 base
 .Lscratch_clone:
@@ -241,7 +242,8 @@ gb_scratch:
     add     x9, x20, #GB_QMD5_OFF
     str     x10, [x9, #0xA8]
     add     x20, x20, #0x800
-    add     x9, x19, #0x2000           // slot 4 base (end)
+    add     x9, x19, #0x2000
+    add     x9, x9, #0x800             // slot 5 base (end)
     cmp     x20, x9
     b.ne    .Lscratch_clone
 .endif
@@ -314,16 +316,16 @@ gb_scratch:
     str     w9, [x11, #28]
 
 .ifdef GB_RESIDENT
-    // Fixed PCAS packets for all four slots (0x800 B per slot), built once.
+    // Fixed PCAS packets for all five slots (0x800 B per slot), built once.
     // Slot 0's 8-dword packet invalidates shader instructions, constants,
     // global data, and sked for all slots in this pushbuffer. Each later
     // 8-dword packet waits for idle (channel-local WFI, parameter 0), then
     // invalidates GLOBAL_DATA only (0x10), sends slot i's QMD VA>>8, and
     // requests prefetch 9. CBUF0_INVALIDATE stays in each QMD. Max
-    // 8 + 3*8 = 32 dwords = 128 B, inside GB_PB_OFF 0x600..0x67f.
+    // 8 + 4*8 = 40 dwords = 160 B, inside GB_PB_OFF 0x600..0x69f.
     add     x10, x11, #32              // after slot 0's 8 dwords
     add     x12, x19, #0x800           // slot 1 base
-    mov     w13, #3
+    mov     w13, #4
 .Lscratch_pcas:
     ldr     w9, =GB_HDR_WAIT_IDLE
     str     w9, [x10, #0]
@@ -421,7 +423,7 @@ launch_issue:
     mov     w10, #128
     mov     w11, #32
 .ifdef GB_RESIDENT
-    mov     w9, #128
+    mov     w9, w10
 .else
     cmp     w19, #23
     csel    w9, w11, w10, eq
@@ -489,6 +491,8 @@ launch_issue:
     cmp     w9, #8192
     b.ne    .Lissue_shared_ok
     mov     w14, #0x40                  // 8192 B shared for K8192 split
+    lsr     w9, w21, #30
+    cbnz    w9, .Lissue_err_args
     lsl     w21, w21, #2                // M/4 -> M CTAs
 .Lissue_shared_ok:
     sub     x28, x0, #GB_SCRATCH_OFF    // root stage
@@ -524,7 +528,7 @@ launch_issue:
     str     x22, [x19, #(GB_QMD5_OFF + 0x88)]
 .ifdef GB_RESIDENT
     ldr     x9, =0x04b44800
-    add     x9, x9, x14                 // x14 = 0x08 or 0x28
+    add     x9, x9, x14                 // x14 = 0x08, 0x28, or 0x40
 .else
     ldr     x9, =GB_QMD90_SHARED
 .endif
@@ -749,11 +753,11 @@ gb_finish:
 
 .ifdef GB_RESIDENT
 // ============================================================================
-// gb_launch_batch(x0 = nodes, w1 = count 1..4)
+// gb_launch_batch(x0 = nodes, w1 = count 1..5)
 // -> w0 = 0 ok, nonzero error. Each 144-byte node holds args[128], u32 ID at
 // 128, grid X at 132, threads X at 136, grid Y at 140. Grid Y may be 1..8
-// for ID8 and must be 1 for all other IDs. Nodes validate before staging.
-// One pushbuffer submit follows the last node.
+// for ID8 and must be 1 for all other IDs. Each node validates before
+// staging its own slot; submission occurs only after all nodes validate.
 // ============================================================================
 .globl gb_launch_batch
 .type gb_launch_batch, %function
@@ -766,7 +770,7 @@ gb_launch_batch:
     mov     x19, x0                    // current node
     mov     w20, w1                    // count
     sub     w9, w20, #1
-    cmp     w9, #3
+    cmp     w9, #4
     b.hi    .Lbatch_err_args
     cbz     x19, .Lbatch_err_args
     mov     w21, #0                    // slot index

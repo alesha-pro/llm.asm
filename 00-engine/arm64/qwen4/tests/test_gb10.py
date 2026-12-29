@@ -24,7 +24,7 @@ or weight bytes are stored in this source.
 With --resident the harness links build/gb10-resident (including math.o)
 and build/gb10-resident-head, keeps the same cases and formats, and feeds
 the CPU q4_gemv a deterministic dequantized Q8 activation for DP4A formats.
-The resident build also checks batch counts 1..4 with rejected batches,
+The resident build also checks batch counts 1..5 with rejected batches,
 compares fused gb_routed output with silu_mul + gb_experts on all 40 layers
 (65536 exact bytes per layer, rejecting selected ID 256), and checks
 gb_hc_pair layers 0/39 slots 1/4 byte-exact against q4_mm + silu_mul +
@@ -269,7 +269,7 @@ def main():
         raise SystemExit(1)
     if args.resident:
         routes = summary[1]
-        print("gb10 resident routecheck: batches 1..4 packets and rejected "
+        print("gb10 resident routecheck: batches 1..5 packets and rejected "
               "batches PASS, %d GB10 routed calls, %d rank vectors, "
               "%d bytes exact" % (routes, routes * 8, routes * 65536))
         print("gb10 hc_pair: %d layers x %d slots = %d pairs, %d bytes exact, "

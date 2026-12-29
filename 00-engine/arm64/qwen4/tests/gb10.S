@@ -14,7 +14,7 @@
  * gb_hc_pair layers 0/39 slots 1/4 byte-exact against q4_mm + silu_mul +
  * sigmoid/4-stream mean, and rejects slot 3 with sentinels intact. It also
  * checks gb_hc_tile batches 1..8 on the same layers/slots match gb_hc_pair
- * per row (2048 mean + 4 injection bytes) and rejects batches 0 and 9 with
+ * per row (2048 mean + 4 injection floats) and rejects batches 0 and 9 with
  * sentinels intact. It also
  * checks gb_project all 40 layers (1850880 exact bytes) against q4_mm and
  * rejects wrong slot/layer pairs with sentinels intact. Default
@@ -55,9 +55,9 @@ proj_bad:
     .word 0, 15, 0, 21, 40, 14
 .pushsection .bss
 .balign 16
-batch_nodes: .skip 576
+batch_nodes: .skip 720
 .popsection
-batch_reject: .word 0, 5, 4, 4
+batch_reject: .word 0, 6, 5, 5
 .endif
 summary:
     .word 0x47425831            /* magic */
@@ -235,7 +235,7 @@ hc_neg_check:
     ret
 
 .ifdef DP_TYPES
-/* Rejecting batch call must fail and leave the 64-byte output sentinel zero;
+/* Rejecting batch call must fail and leave the 80-byte output sentinel zero;
  * x0=nodes, w1=count, x2=scratch. Returns w0=0 on rejection. */
 batch_reject_check:
     stp x29, x30, [sp, #-48]!
@@ -249,12 +249,13 @@ batch_reject_check:
     movi v0.16b, #0
     stp q0, q0, [x9]
     stp q0, q0, [x9, #32]
+    str q0, [x9, #64]
     mov x0, x19
     mov w1, w20
     bl gb_launch_batch
     cbz w0, .Lbrc_fail
     add x9, x21, #0x10000
-    mov w10, #4
+    mov w10, #5
 .Lbrc_chk:
     ldp x11, x12, [x9], #16
     orr x11, x11, x12
@@ -271,10 +272,10 @@ batch_reject_check:
     ldp x29, x30, [sp], #48
     ret
 
-/* Resident-only batch regression: four real F32 rows (layer 0 slot 6) with
- * distinct X/Y nodes; counts 4,3,2,1 and post-reject 1 match fresh serial
- * gb_launch bytes and keep unselected slots zero; reject 0/5, null, tail 33,
- * bad tail gridY=2 and absent ID 4. */
+/* Resident-only batch regression: layer 0 slot 6 with distinct X/Y nodes;
+ * counts 5..1 and post-reject 1 match fresh serial gb_launch bytes over five
+ * 16-byte slots and keep unselected slots zero; reject 0/6, null, tail 33,
+ * bad tail gridY=2 and absent ID 4. Fifth X starts at scratch+4096. */
 batch_check:
     stp x30, xzr, [sp, #-80]!
     stp x19, x20, [sp, #16]
@@ -308,7 +309,7 @@ batch_check:
     mov x9, x21
     mov x11, x19
     add x12, x19, #0x10000
-    mov w10, #4
+    mov w10, #5
     mov w14, #4
     mov w15, #2048
     mov w16, #8192
@@ -326,12 +327,15 @@ batch_check:
     add x9, x9, #144
     subs w10, w10, #1
     b.ne .Lbc_node
-    mov w20, #4
+    add x9, x19, #1, lsl #12
+    str x9, [x21, #584]           /* node 4 X: scratch+4096 overlaps 0/1 */
+    mov w20, #5
 .Lbc_pos:
     add x9, x19, #0x10000
     movi v0.16b, #0
     stp q0, q0, [x9]
     stp q0, q0, [x9, #32]
+    str q0, [x9, #64]
     mov x0, x21
     mov w1, w20
     bl gb_launch_batch
@@ -367,7 +371,7 @@ batch_check:
     add x22, x22, #144
     add x23, x23, #16
     add w24, w24, #1
-    cmp w24, #4
+    cmp w24, #5
     b.ne .Lbc_loop
     subs w20, w20, #1
     b.ne .Lbc_pos
@@ -376,7 +380,7 @@ batch_check:
     mov w9, #1
     str w9, [sp, #8]
     mov w9, #33
-    str w9, [x21, #560]
+    str w9, [x21, #704]
     adrp x22, batch_reject
     add x22, x22, :lo12:batch_reject
     mov w20, #0
@@ -391,24 +395,24 @@ batch_check:
     cmp w20, #4
     b.ne .Lbc_bad
     /* Clear trailing ID=33, then reject gridY=2 and absent ID=4. */
-    str wzr, [x21, #560]
+    str wzr, [x21, #704]
     mov w9, #2
-    str w9, [x21, #572]
+    str w9, [x21, #716]
     mov x0, x21
-    mov w1, #4
+    mov w1, #5
     mov x2, x19
     bl batch_reject_check
     cbnz w0, .Lbc_fail
     mov w9, #1
-    str w9, [x21, #572]
+    str w9, [x21, #716]
     mov w9, #4
-    str w9, [x21, #560]
+    str w9, [x21, #704]
     mov x0, x21
-    mov w1, #4
+    mov w1, #5
     mov x2, x19
     bl batch_reject_check
     cbnz w0, .Lbc_fail
-    str wzr, [x21, #560]
+    str wzr, [x21, #704]
     mov w20, #1
     b .Lbc_pos
 .Lbc_fail:

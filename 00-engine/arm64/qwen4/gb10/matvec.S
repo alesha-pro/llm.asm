@@ -581,13 +581,20 @@ gb_hc_mm:
 .size gb_hc_mm, .-gb_hc_mm
 
 /*
- * gb_hc_pair / gb_hc_tile: fused resident hyper-connection pair for a
- * decode token (batch 1) or a prefill tile (batch 1..8).
+ * gb_hc_pair / gb_hc_tile / gb_hc_ffn: fused resident hyper-connection
+ * pair for a decode token (batch 1) or a prefill tile (batch 1..8).
  *   uint32_t gb_hc_pair(uint32_t layer, uint32_t slot,
  *                       const float *xn, float *x, float *inj)
  *   uint32_t gb_hc_tile(uint32_t layer, uint32_t slot,
  *                       const float *xn, float *x, float *inj,
  *                       uint32_t batch)
+ * gb_hc_ffn is the decode FFN entry: w0=layer, x2=xn, x3=x (mixed
+ * output), x4=inj, x6=two validated 144-byte shared+router batch nodes;
+ * w1=4 and w5=1 are fixed.  x6 is required nonzero (NULL fails with 1
+ * before the frame); the nodes are copied into the trailing batch slots
+ * and launched as five ordered nodes in one submit (three HC nodes, then
+ * shared gate/up+router and shared down).  gb_hc_pair and gb_hc_tile
+ * pass x6=0 and launch the normal three-node batch.
  * layer 0..39; slot 1 or 4 selects down (slot, K=8192, M=260) and up
  * (slot+1, K=256, M=8192) Q8_0 tensors.  xn is raw f32[batch*HC*D],
  * packed to scratch+0 and kept at +0x50000 for the fused weighted mean.
@@ -596,7 +603,7 @@ gb_hc_mm:
  * scaled by 0.25.  Scratch layout: packed X in [0,0x20000), mixed rows
  * in [0x20000,0x30000), packed SiLU-up input in [0x30000,0x31000),
  * raw down rows at +0x40000, raw Xn in [0x50000,0x90000).
- * Mode: GB_RESIDENT injection path; launches three ordered batch nodes
+ * Mode: GB_RESIDENT injection path; launches ordered batch nodes
  * (down, scale/SiLU/pack, up with weighted mean).  Returns 0 on success,
  * nonzero on error.
  */
@@ -608,6 +615,9 @@ gb_hc_mm:
     .global gb_hc_tile
     .hidden gb_hc_tile
     .type gb_hc_tile, %function
+    .global gb_hc_ffn
+    .hidden gb_hc_ffn
+    .type gb_hc_ffn, %function
     .macro HP_NODE index, wreg, xreg, yreg, m, k, st, id, gx, gy
     add     x11, sp, #(\index * 144)
     str     \wreg, [x11]
@@ -637,8 +647,21 @@ gb_hc_mm:
     .endm
 gb_hc_pair:
     mov     w5, #1
+    mov     x6, xzr
+    b       .Lhp_entry
     .size gb_hc_pair, .-gb_hc_pair
+gb_hc_ffn:
+    cbz     x6, .Lhp_ffn_err
+    mov     w1, #4
+    mov     w5, #1
+    b       .Lhp_entry
+.Lhp_ffn_err:
+    mov     w0, #1
+    ret
+    .size gb_hc_ffn, .-gb_hc_ffn
 gb_hc_tile:
+    mov     x6, xzr
+.Lhp_entry:
     stp     x29, x30, [sp, #-96]!
     mov     x29, sp
     stp     x19, x20, [sp, #16]
@@ -646,7 +669,8 @@ gb_hc_tile:
     stp     x23, x24, [sp, #48]
     stp     x25, x26, [sp, #64]
     stp     x27, x28, [sp, #80]
-    sub     sp, sp, #432
+    sub     sp, sp, #736
+    str     x6, [sp, #720]
     mov     w27, w5
     cbz     x2, .Lhp_err_args
     cbz     x3, .Lhp_err_args
@@ -710,8 +734,17 @@ gb_hc_tile:
     HP_NODE 2, x26, x9, x10, 8192, 256, 272, 8, #512, w27
     add     x9, x25, #0x50000
     str     x9, [sp, #(2 * 144 + 40)]   /* raw Xn for fused weighted mean */
-    mov     x0, sp
+    ldr     x0, [sp, #720]
+    cbz     x0, .Lhp_launch3
+    add     x1, sp, #432
+    mov     x2, #288
+    bl      gb_copy16
+    mov     w1, #5
+    b       .Lhp_launch
+.Lhp_launch3:
     mov     w1, #3
+.Lhp_launch:
+    mov     x0, sp
     bl      gb_launch_batch
     cbnz    w0, .Lhp_done
     add     x0, x25, #0x20000
@@ -741,7 +774,7 @@ gb_hc_tile:
 .Lhp_err_weights:
     mov     w0, #3
 .Lhp_done:
-    add     sp, sp, #432
+    add     sp, sp, #736
     ldp     x19, x20, [sp, #16]
     ldp     x21, x22, [sp, #32]
     ldp     x23, x24, [sp, #48]

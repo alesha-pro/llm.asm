@@ -6,8 +6,8 @@
 #   $(GB10_HEAD_BUILD)/kernels.o          qwen35-moe SM120 + QWEN4_GSQ pack
 #                                         (pack.asm wrapper, no GSQ_MMQ/
 #                                         GGML_COMMON)
-#   $(GB10_HEAD_BUILD)/gb_head_kernel.inc 15 packed kernel images + 33-slot
-#                                         ABI table via readelf
+#   $(GB10_HEAD_BUILD)/gb_head_kernel.inc 15 packed kernel images (18 with
+#                                         RESIDENT=1) + 33-slot ABI table via readelf
 #   $(GB10_HEAD_BUILD)/head.o             assembled gb_head()
 
 GB10_HEAD_MAKEFILE := $(abspath $(lastword $(MAKEFILE_LIST)))
