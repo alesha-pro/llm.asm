@@ -23,6 +23,81 @@
     S_NOP               CTRL_WAIT(1, 6)
 %endmacro
 
+; Appended F32 router CTAs for the shared expert gate/up launch (grid 384):
+; CTAs 0..127 run the original Q8_0 gate+up path; CTAs 128..383 compute one
+; row of the raw F32 256x2048 router matrix (row = ctaid_x - 128), 128
+; threads, K=2048 hard-coded, same arithmetic order as k_gemv_f32_4w.
+; W from c0+0x190 (args+48), X from c0+0x168 (args+8), Y from c0+0x198
+; (args+56). Uses only R0..R61; R2/R4/R6 are even pointer pairs and the
+; 128-bit load destinations are 4-aligned.
+%macro GB_ROUTER_TAIL 0
+    S_ISETP_U32_I       CMP_LT, P0, R1, 128, CTRL_WAIT_YLD(3, 13)
+    S_BRA               %%normal, PRED_P0, CTRL_ALU(5)
+
+    S_SHF_R_U32_I       R42, R0, 5, CTRL_ALU(6)         ; warp
+    S_SHL_I             R43, R0, 4, CTRL_ALU(6)         ; tid * 16
+    S_LOP3_I            R0, R0, 31, LOP3_AND, CTRL_ALU(6) ; lane
+    S_IADD3_I           R1, R1, -128, RZ, CTRL_ALU(6)   ; row
+
+    S_MOV_C0            R2, 0x190, CTRL_ALU(1)          ; Wrouter
+    S_MOV_C0            R3, 0x194, CTRL_ALU(1)
+    S_IMAD_WIDE_U32_I   R2, R1, 8192, R2, CTRL_ALU(6)   ; W + row*8192
+    S_IMAD_WIDE_U32_I   R2, R43, 1, R2, CTRL_ALU(6)     ; W + tid*16
+
+    S_MOV_C0            R4, 0x168, CTRL_ALU(1)          ; X
+    S_MOV_C0            R5, 0x16c, CTRL_ALU(1)
+    S_IMAD_WIDE_U32_I   R4, R43, 1, R4, CTRL_ALU(6)     ; X + tid*16
+
+    S_MOV_C0            R6, 0x198, CTRL_ALU(1)          ; Yrouter
+    S_MOV_C0            R7, 0x19c, CTRL_ALU(1)
+    S_IMAD_WIDE_U32_I   R6, R1, 4, R6, CTRL_ALU(6)      ; Y + row*4
+
+    S_MOV_I             R40, F32_ZERO, CTRL_ALU(1)      ; even accumulator
+    S_MOV_I             R41, F32_ZERO, CTRL_ALU(1)      ; odd accumulator
+
+    %assign ri 0
+    %rep 4
+        S_LDG_E_128      (8 + 8*ri), R2, (2048*ri), CTRL_WR(ri, 1)
+        S_LDG_E_128_L2EL (12 + 8*ri), R4, (2048*ri), CTRL_WR(ri, 1)
+        %assign ri ri+1
+    %endrep
+
+    %assign ri 0
+    %rep 4
+        %assign wb (8 + 8*ri)
+        %assign xb (12 + 8*ri)
+        S_FFMA_R         R40, (wb + 0), (xb + 0), R40, CTRL_WAIT((1 << ri), 1)
+        S_FFMA_R         R41, (wb + 1), (xb + 1), R41, CTRL_ALU(3)
+        S_FFMA_R         R40, (wb + 2), (xb + 2), R40, CTRL_ALU(1)
+        S_FFMA_R         R41, (wb + 3), (xb + 3), R41, CTRL_ALU(5)
+        %assign ri ri+1
+    %endrep
+
+    S_FADD_R            R29, R40, R41, CTRL_ALU(6)
+    %assign _d 16
+    %rep 5
+        S_SHFL_BFLY     R20, R29, _d, CTRL_WR(1, 4)
+        S_FADD_R        R29, R29, R20, CTRL_WAIT(2, 6)
+        %assign _d (_d >> 1)
+    %endrep
+
+    S_ISETP_U32_I       CMP_EQ, P0, R0, 0, CTRL_YLD(13)
+    S_SHL_I             R14, R42, 2, CTRL_ALU(6)
+    S_STS               R14, 0, R29, CTRL_RD(RB120(3), 4), PRED_P0
+    S_BAR_SYNC          CTRL_WAIT(WB120(8), 6)
+    S_ISETP_U32_I       CMP_NE, P0, R42, 0, CTRL_YLD(13)
+    S_EXIT              PRED_P0, CTRL_ALU(4)
+    S_ISETP_U32_I       CMP_NE, P0, R0, 0, CTRL_YLD(13)
+    S_EXIT              PRED_P0, CTRL_ALU(4)
+    S_LDS_128           R20, RZ, 0, CTRL_WR(0, 1)
+    S_FADD_R            R29, R20, R21, CTRL_WAIT(1, 1)
+    S_FADD_R            R22, R22, R23, CTRL_ALU(4)
+    S_FADD_R            R29, R29, R22, CTRL_ALU(6)
+    S_STG_E             R6, 0, R29, CTRL_ALU(6)
+    S_EXIT              PRED_PT, CTRL_ALU(5)
+%%normal:
+%endmacro
+
 ; GB10 co-launch prefix: c0[0x1a0] counts extra CTAs that compute BF16
 ; projection rows r = 4*CTAID_X + warp (W0 for r<512, else W1 row r-512) over
 ; x[0:2048] and store FP32 out[r]. Normal CTAs subtract the count from CTAID_X
@@ -331,6 +406,28 @@ GB_PACK_IQ k_gemv_iq1m,29
 
 %ifdef GB_RESIDENT
 %assign Q8_PLANAR 0
+
+; Shared body for the generic Q8 DP4A loop and the K8192 split-warp loop.
+%macro GB_Q8_DP4A_BODY 0
+    EMIT_Q8_LOAD_W_SAFE 12, 1, 0
+    S_LDG_E_128         R16, R8, 0, CTRL_WR_RD_WAIT(3, 0, 0, 1)
+
+    ; Wait W (bar 1) and X (bar 3); convert W half scale to f32
+    S_F16_TO_F32_H0     R20, R15, CTRL_WAIT(10, 1)
+    ; Even g shifts the 16-bit-offset window; odd g already aligned
+    S_SHF_R_U32_2R      R12, R12, 16, R13, CTRL_ALU(1), PRED_NP4
+    S_SHF_R_U32_2R      R13, R13, 16, R14, CTRL_ALU(4), PRED_NP4
+    S_IDP4A_S8          R24, R16, R12, RZ, CTRL_ALU(1)
+    S_FMUL_R            R21, R20, R18, CTRL_ALU(4)      ; d_w * d_x
+    S_IDP4A_S8          R24, R17, R13, R24, CTRL_ALU(5)
+    S_I2F_S32           R24, R24, CTRL_WR(4, 2)
+    S_IMAD_WIDE_U32_I   R6, R28, 272, R6, CTRL_ALU(1)
+    S_IMAD_WIDE_U32_I   R10, R28, 272, R10, CTRL_ALU(1)
+    S_IMAD_WIDE_U32_I   R8, R28, 512, R8, CTRL_ALU(1)
+    S_IADD3_I           R3, R3, -1, RZ, CTRL_ALU(PAD120(4, 1))
+    S_ISETP_U32_I       CMP_NE, P1, R3, 0, CTRL_YLD(13)
+%endmacro
+
 KERNEL k_gemv_q8_1w
     S_S2R               R0, SR_TID_X, CTRL_WR(0, 1)
     S_S2R               R1, SR_CTAID_X, CTRL_WR(1, 1)
@@ -488,6 +585,12 @@ KERNEL k_gemv_q8_1w
     FINISH
 
 .q8_generic:
+    S_ISETP_U32_I       CMP_EQ, P5, R3, 8192, CTRL_YLD(13)
+    S_BRA               .q8_generic_setup, PRED_NP5, CTRL_ALU(5)
+    ; K=8192: four warps share one row, each takes 8 consecutive chunks.
+    S_LOP3_I            R40, R1, 3, LOP3_AND, CTRL_ALU(6) ; warp in CTA
+    S_SHF_R_U32_I       R1, R1, 2, CTRL_ALU(6)            ; row = CTA
+.q8_generic_setup:
     S_ISETP_U32_R       CMP_GE, P0, R1, R2, CTRL_YLD(13)
     S_EXIT              PRED_P0, CTRL_ALU(4)
 
@@ -511,28 +614,58 @@ KERNEL k_gemv_q8_1w
     S_IMAD_WIDE_U32_I   R10, R17, 1, R6, CTRL_ALU(1)    ; scale ptr = row_base + 34g
     S_IMAD_WIDE_U32_I   R6, R18, 1, R6, CTRL_ALU(1)     ; qW ptr
     S_IMAD_WIDE_U32_I   R8, R0, 16, R8, CTRL_ALU(4)     ; X += 16*lane
+    S_BRA               .q8_dp4a_lp, PRED_NP5, CTRL_ALU(5)
+
+.q8_split_prep:
+    ; K8192: R3 = 32 chunks; each warp takes 8. Offset pointers to its range.
+    S_SHF_R_U32_I       R3, R3, 2, CTRL_ALU(6)          ; 8 chunks per warp
+    S_SHL_I             R41, R40, 3, CTRL_ALU(6)        ; chunk start = warp*8
+    S_SHL_I             R42, R41, 8, CTRL_ALU(6)        ; shared chunk base
+    S_IMAD_WIDE_U32_I   R6, R41, 272, R6, CTRL_ALU(6)   ; qW += warp*2176
+    S_IMAD_WIDE_U32_I   R10, R41, 272, R10, CTRL_ALU(6) ; scale += warp*2176
+    S_IMAD_WIDE_U32_I   R8, R41, 512, R8, CTRL_ALU(6)   ; X += warp*4096
+    S_IMAD_I            R42, R0, 4, R42, CTRL_ALU(6)    ; + lane*4
+
+.q8_split_lp:
+    GB_Q8_DP4A_BODY
+    S_NOP               CTRL_WAIT(16, 2)
+    S_STS               R42, 0, R24, CTRL_RD(5, 1)
+    S_STS               R42, 128, R21, CTRL_RD(5, 1)
+    S_IADD3_I           R42, R42, 256, RZ, CTRL_WAIT(32, 6)
+    S_BRA               .q8_split_lp, PRED_P1, CTRL_ALU(5)
+
+    S_BAR_SYNC          CTRL_WAIT(32, 6)
+    S_ISETP_U32_I       CMP_NE, P0, R40, 0, CTRL_YLD(13)
+    S_EXIT              PRED_P0, CTRL_ALU(4)
+
+    ; Warp 0 accumulates all 32 chunk pairs in the original order.
+    S_SHL_I             R42, R0, 2, CTRL_ALU(6)          ; lane*4
+    S_MOV_I             R3, 8, CTRL_ALU(6)
+.q8_split_red:
+    S_LDS               R12, R42, 0, CTRL_WR(0, 1)
+    S_LDS               R13, R42, 128, CTRL_WR(0, 1)
+    S_LDS               R14, R42, 256, CTRL_WR(0, 1)
+    S_LDS               R15, R42, 384, CTRL_WR(0, 1)
+    S_LDS               R16, R42, 512, CTRL_WR(0, 1)
+    S_LDS               R17, R42, 640, CTRL_WR(0, 1)
+    S_LDS               R18, R42, 768, CTRL_WR(0, 1)
+    S_LDS               R19, R42, 896, CTRL_WR(0, 1)
+    S_FFMA_R            R29, R12, R13, R29, CTRL_WAIT(1, 6)
+    S_FFMA_R            R29, R14, R15, R29, CTRL_ALU(6)
+    S_FFMA_R            R29, R16, R17, R29, CTRL_ALU(6)
+    S_FFMA_R            R29, R18, R19, R29, CTRL_ALU(6)
+    S_IADD3_I           R42, R42, 1024, RZ, CTRL_ALU(6)
+    S_IADD3_I           R3, R3, -1, RZ, CTRL_ALU(6)
+    S_ISETP_U32_I       CMP_NE, P1, R3, 0, CTRL_YLD(13)
+    S_BRA               .q8_split_red, PRED_P1, CTRL_ALU(5)
+    S_BRA               .q8_reduce, PRED_PT, CTRL_ALU(5)
 
 .q8_dp4a_lp:
-    EMIT_Q8_LOAD_W_SAFE 12, 1, 0
-    S_LDG_E_128         R16, R8, 0, CTRL_WR_RD_WAIT(3, 0, 0, 1)
-
-    ; Wait W (bar 1) and X (bar 3); convert W half scale to f32
-    S_F16_TO_F32_H0     R20, R15, CTRL_WAIT(10, 1)
-    ; Even g shifts the 16-bit-offset window; odd g already aligned
-    S_SHF_R_U32_2R      R12, R12, 16, R13, CTRL_ALU(1), PRED_NP4
-    S_SHF_R_U32_2R      R13, R13, 16, R14, CTRL_ALU(4), PRED_NP4
-    S_IDP4A_S8          R24, R16, R12, RZ, CTRL_ALU(1)
-    S_FMUL_R            R21, R20, R18, CTRL_ALU(4)      ; d_w * d_x
-    S_IDP4A_S8          R24, R17, R13, R24, CTRL_ALU(5)
-    S_I2F_S32           R24, R24, CTRL_WR(4, 2)
-    S_IMAD_WIDE_U32_I   R6, R28, 272, R6, CTRL_ALU(1)
-    S_IMAD_WIDE_U32_I   R10, R28, 272, R10, CTRL_ALU(1)
-    S_IMAD_WIDE_U32_I   R8, R28, 512, R8, CTRL_ALU(1)
-    S_IADD3_I           R3, R3, -1, RZ, CTRL_ALU(PAD120(4, 1))
-    S_ISETP_U32_I       CMP_NE, P1, R3, 0, CTRL_YLD(13)
+    GB_Q8_DP4A_BODY
     S_FFMA_R            R29, R24, R21, R29, CTRL_WAIT(16, 2)
     S_BRA               .q8_dp4a_lp, PRED_P1, CTRL_ALU(5)
 
+.q8_reduce:
     ; Warp reduction of R29
     %assign _d 16
     %rep 5

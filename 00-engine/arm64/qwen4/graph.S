@@ -75,6 +75,10 @@ g_tgate:    .skip FF * 4            /* expert gate/silu-mul buffer */
 g_tup:      .skip FF * 4            /* expert up buffer */
 g_tout:     .skip D * 4             /* expert down output */
     .endif
+.ifdef GB_RESIDENT
+    .balign 32
+g_shared:   .skip D * 4             /* shared FFN result, survives g_tout */
+.endif
 
     .text
 
@@ -434,6 +438,16 @@ q4_moe:
     mov     x20, x1
     mov     x21, x2
 
+.ifdef GB_RESIDENT
+    mov     w0, w19
+    mov     x1, x20
+    adrp    x2, g_shared
+    add     x2, x2, :lo12:g_shared
+    bl      gb_shared_router
+    cbz     w0, .Lmoe_router_done
+    b       q4_gpu_error
+.Lmoe_router_done:
+.else
     mov     w0, w19
     mov     w1, #SLOT_FFN_GATE_INP
     mov     x2, x20
@@ -441,6 +455,7 @@ q4_moe:
     add     x3, x3, :lo12:g_moe_log
     mov     w4, #0
     bl      q4_mm
+.endif
 
     adrp    x0, g_moe_log
     add     x0, x0, :lo12:g_moe_log
@@ -590,16 +605,7 @@ q4_moe:
     .endif
 
 .Lmoe_shared:
-.ifdef GB_RESIDENT
-    mov     w0, w19
-    mov     x1, x20
-    adrp    x2, g_tout
-    add     x2, x2, :lo12:g_tout
-    bl      gb_shared_ffn
-    cbz     w0, .Lmoe_shared_done
-    b       q4_gpu_error
-.Lmoe_shared_done:
-.else
+.ifndef GB_RESIDENT
     mov     w0, w19
     mov     w1, #SLOT_FFN_GATE_SHEXP
     mov     x2, x20
@@ -644,8 +650,13 @@ q4_moe:
     bl      graph_sigmoid_scalar
 
     mov     x0, x21
+.ifdef GB_RESIDENT
+    adrp    x1, g_shared
+    add     x1, x1, :lo12:g_shared
+.else
     adrp    x1, g_tout
     add     x1, x1, :lo12:g_tout
+.endif
     mov     x2, #D
     bl      saxpy_f32
 
@@ -1195,15 +1206,38 @@ q4_prefill:
     mov     \reg, x0
     .endm
 
-/* Shared expert FFN held in GB10 scratch:
- * gb_shared_ffn(w0 = layer, x1 = input f32[2048], x2 = dst f32[2048])
- * -> w0 = 0 ok, nonzero error.
- * Q8_0 gate/up/down weights stay in gb_weights; X (+0) and Y (+0x10000)
- * stay in GB10 scratch between the fused gate/up kernel and down kernel.
+/* Validate the raw F32 router matrix (K=D, M=EXPERTS, no expert stride)
+ * and map its 0x200000 bytes into GB10 weights. layer is in w19.
+ */
+    .macro GB_ROUTER_WEIGHT reg
+    mov     w0, w19
+    mov     w1, #SLOT_FFN_GATE_INP
+    bl      q4_tensor
+    cbz     x0, .Lsh_err_args
+    cbnz    w1, .Lsh_err_args           /* F32 type 0 */
+    cmp     w2, #D
+    b.ne    .Lsh_err_args
+    cmp     w3, #EXPERTS
+    b.ne    .Lsh_err_args
+    cbnz    x4, .Lsh_err_args           /* no expert stride */
+    mov     x1, #0x200000               /* D * EXPERTS * 4 bytes */
+    bl      gb_weights
+    cbz     x0, .Lsh_err_weights
+    mov     \reg, x0
+    .endm
+
+/* Fused router + shared expert FFN in one 2-node GB10 batch.
+ * gb_shared_router(w0 = layer, x1 = input f32[2048], x2 = dst f32[2048])
+ * -> w0 = 0 ok, nonzero error. Caller passes g_shared as dst.
+ * Scratch X (+0) holds the input and final shared output; Y (+0x10000)
+ * holds the SiLU-mul gate*up result between gate/up and down; Y2 (+0x20000)
+ * holds the 256 router logits. Node 0 ID1 is the Q8_0 shared gate+up with
+ * 256 appended F32 router CTAs (grid 384); node 1 ID2 is the Q8_0 down.
+ * Router logits are copied to g_moe_log after the batch.
  */
     .balign 4
-    .type gb_shared_ffn, %function
-gb_shared_ffn:
+    .type gb_shared_router, %function
+gb_shared_router:
     stp     x29, x30, [sp, #-96]!
     mov     x29, sp
     stp     x19, x20, [sp, #16]
@@ -1221,14 +1255,17 @@ gb_shared_ffn:
     mov     x20, x1
     mov     x21, x2
 
-    /* gate/up: Q8_0 K=D M=FF; down: Q8_0 K=FF M=D. */
-    GB_SHEXP_WEIGHT x23, SLOT_FFN_GATE_SHEXP, D, FF
-    GB_SHEXP_WEIGHT x24, SLOT_FFN_UP_SHEXP, D, FF
-    GB_SHEXP_WEIGHT x25, SLOT_FFN_DOWN_SHEXP, FF, D
-
     bl      gb_scratch
     cbz     x0, .Lsh_err_scratch
     mov     x22, x0
+    add     x27, x22, #0x10000          /* shared Y / down input */
+    add     x28, x22, #0x20000          /* router logits Y2 */
+
+    /* router: F32 K=D M=EXPERTS; gate/up: Q8_0 K=D M=FF; down: Q8_0 K=FF M=D. */
+    GB_ROUTER_WEIGHT x26
+    GB_SHEXP_WEIGHT x23, SLOT_FFN_GATE_SHEXP, D, FF
+    GB_SHEXP_WEIGHT x24, SLOT_FFN_UP_SHEXP, D, FF
+    GB_SHEXP_WEIGHT x25, SLOT_FFN_DOWN_SHEXP, FF, D
 
     /* Scratch X (+0) = input f32[2048]. */
     mov     x0, x20
@@ -1239,7 +1276,8 @@ gb_shared_ffn:
     /* Zero both 144-byte batch nodes; unused c0 slots stay zero. */
     GB_ZERO_NODES 2
 
-    /* Node 0: Q8_0 fused gate+up+SiLU, grid 128, CTA 128. */
+    /* Node 0 ID1: Q8_0 fused gate+up+SiLU plus 256 appended F32 router
+     * CTAs (row = ctaid_x - 128), grid 384, CTA 128. */
     str     x23, [sp, #0]
     str     x22, [sp, #8]
     add     x9, x22, #0x10000
@@ -1251,7 +1289,9 @@ gb_shared_ffn:
     mov     w9, #2176
     str     w9, [sp, #32]
     str     x24, [sp, #40]
-    GB_NODE 0, #1, #128
+    str     x26, [sp, #48]              /* c0 +0x190 Wrouter GPU ptr */
+    str     x28, [sp, #56]              /* c0 +0x198 Yrouter scratch+0x20000 */
+    GB_NODE 0, #1, #384
 
     /* Node 1: original FP32 Q8 GEMV, Y -> X, grid 512, CTA 128. */
     add     x12, sp, #144
@@ -1272,7 +1312,14 @@ gb_shared_ffn:
     bl      gb_launch_batch
     cbnz    w0, .Lsh_done
 
-    /* Copy final 2048 floats from scratch X to destination. */
+    /* Copy 256 router floats from scratch Y2 to g_moe_log. */
+    add     x0, x22, #0x20000
+    adrp    x1, g_moe_log
+    add     x1, x1, :lo12:g_moe_log
+    mov     x2, #EXPERTS * 4
+    bl      gb_copy16
+
+    /* Copy final 2048 shared floats from scratch X to destination. */
     mov     x0, x22
     mov     x1, x21
     mov     x2, #8192
@@ -1297,5 +1344,5 @@ gb_shared_ffn:
     ldp     x19, x20, [sp, #16]
     ldp     x29, x30, [sp], #96
     ret
-    .size gb_shared_ffn, .-gb_shared_ffn
+    .size gb_shared_router, .-gb_shared_router
 .endif

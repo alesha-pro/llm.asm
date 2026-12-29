@@ -609,6 +609,9 @@ KERNEL k_gemv_q8_4w
 KERNEL %1
     S_S2R               R0, SR_TID_X, CTRL_WR(0, 1)
     S_S2R               R1, SR_CTAID_X, CTRL_WR(1, 1)
+%if %%quad
+    GB_ROUTER_TAIL
+%endif
     S_S2R               R36, SR_CTAID_Y, CTRL_WR(2, 1)
     S_MOV_C0            R2, 0x178, CTRL_ALU(1)          ; M
     S_MOV_C0            R3, 0x17c, CTRL_ALU(1)          ; K
@@ -2743,6 +2746,12 @@ KERNEL k_delta128_fast
     %endrep
 
     S_FMUL_I            R40, R40, F32_INV_SQRT128, CTRL_ALU(6)
+%ifmacro GB_GATHER4 3
+%if !_gdn_packed
+    S_ISETP_U32_I       CMP_EQ, P0, R21, 1, CTRL_YLD(13)
+    S_BRA               .d128_last, PRED_P0, CTRL_ALU(5)
+%endif
+%endif
     S_STG_E             R16, 0, R40, CTRL_RD(0, 2), PRED_P5
     S_IADD3_I           R21, R21, -1, RZ, CTRL_ALU(PAD120(4, 1))
     S_ISETP_U32_I       CMP_NE, P1, R21, 0, CTRL_YLD(13)
@@ -2750,7 +2759,16 @@ KERNEL k_delta128_fast
     S_BRA               .d128_lp, PRED_P1, CTRL_ALU(5)
 
     ; Write updated state S[0..3] back to VRAM ONCE!
+.d128_last:
     S_STG_E_128         R14, 0, R32, CTRL_ALU(6)
+%ifmacro GB_GATHER4 3
+%if !_gdn_packed
+    S_MOV_R             R6, R16, CTRL_ALU(1)
+    S_MOV_R             R7, R17, CTRL_ALU(6)
+    GB_GATHER4          R1, R0, R40
+    S_STG_E_128         R6, 0, R16, CTRL_ALU(6)
+%endif
+%endif
     FINISH
 %assign _gdn_packed _gdn_packed+1
 %endrep

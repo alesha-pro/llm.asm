@@ -482,6 +482,14 @@ launch_issue:
     mov     w14, #0x08                  // 0x04b44808: 1 KiB shared
     mov     w15, #0x28                  // 0x04b44828: ID32 needs 0x1400
     csel    w14, w15, w14, eq
+    cmp     w19, #8                     // Q8 GEMV ID
+    b.ne    .Lissue_shared_ok
+    ldr     w9, [x20, #28]              // K
+    cmp     w9, #8192
+    b.ne    .Lissue_shared_ok
+    mov     w14, #0x40                  // 8192 B shared for K8192 split
+    lsl     w21, w21, #2                // M/4 -> M CTAs
+.Lissue_shared_ok:
     sub     x28, x0, #GB_SCRATCH_OFF    // root stage
     lsl     x9, x26, #11                // index * 0x800
     add     x19, x28, x9                // current slot base
