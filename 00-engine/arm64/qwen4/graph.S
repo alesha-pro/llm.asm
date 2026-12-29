@@ -1149,14 +1149,48 @@ q4_prefill:
     bl      .Lprefill_hc
 
     /* Sequence mixer per position, ascending. */
+.ifdef GB_RESIDENT
+    /* Reuse gbt_xn (dead after HC until next FFN HC) for 1..4 projections. */
+    and     w9, w20, #3
+    cmp     w9, #3
+    mov     w26, #14
+    mov     w9, #21
+    csel    w26, w9, w26, eq
+    mov     w27, #49408
+    mov     w9, #36864
+    csel    w27, w9, w27, eq
+    adrp    x28, gbt_xn
+    add     x28, x28, :lo12:gbt_xn
+.endif
     mov     w23, #0
 .Lpf_mix_j:
     cmp     w23, w22
     b.hs    .Lpf_mix_done
+.ifdef GB_RESIDENT
+    tst     w23, #3
+    b.ne    .Lpf_grp_proj
+    lsl     x9, x23, #13
+    adrp    x2, gbt_x
+    add     x2, x2, :lo12:gbt_x
+    add     x2, x2, x9
+    mov     w0, w20
+    mov     w1, w26
+    mov     x3, x28
+    sub     w4, w22, w23
+    cmp     w4, #4
+    mov     w9, #4
+    csel    w4, w9, w4, hi
+    bl      gb_project_many
+    cbnz    w0, q4_gpu_error
+.Lpf_grp_proj:
+    and     w9, w23, #3
+    madd    x1, x9, x27, x28
+.else
     lsl     x9, x23, #13
     adrp    x1, gbt_x
     add     x1, x1, :lo12:gbt_x
     add     x1, x1, x9
+.endif
     adrp    x2, g_o
     add     x2, x2, :lo12:g_o
     add     w3, w21, w23
@@ -1164,10 +1198,18 @@ q4_prefill:
     and     w5, w20, #3
     cmp     w5, #3
     b.eq    .Lpf_attn_call
+.ifdef GB_RESIDENT
+    bl      q4_gdn_projected
+.else
     bl      q4_gdn
+.endif
     b       .Lpf_mix_called
 .Lpf_attn_call:
+.ifdef GB_RESIDENT
+    bl      q4_attn_projected
+.else
     bl      q4_attn
+.endif
 .Lpf_mix_called:
     lsl     x9, x23, #15
     adrp    x0, gbt_res

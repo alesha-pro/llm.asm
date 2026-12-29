@@ -39,6 +39,7 @@ gb_gemv:
 .ifdef GB_RESIDENT
     mov     x6, xzr
     mov     x7, xzr
+    mov     x8, #1
 .endif
 .Lmv_begin:
     stp     x29, x30, [sp, #-96]!
@@ -49,8 +50,9 @@ gb_gemv:
     stp     x25, x26, [sp, #64]
     stp     x27, x28, [sp, #80]
 .ifdef GB_RESIDENT
-    sub     sp, sp, #144
+    sub     sp, sp, #160
     stp     x6, x7, [sp, #128]          /* extra BF16 W0 / W1 pointers */
+    str     x8, [sp, #144]              /* token batch B (1..4) */
 .else
     sub     sp, sp, #128
 .endif
@@ -129,6 +131,10 @@ gb_gemv:
     mov     x0, x20
     mov     x1, x27
     lsl     x2, x22, #2
+.ifdef GB_RESIDENT
+    ldr     x9, [sp, #144]
+    mul     x2, x2, x9
+.endif
     bl      gb_copy16
 .Lmv_x_done:
 
@@ -206,7 +212,7 @@ gb_gemv:
     str     w11, [sp, #64]
     add     w2, w2, w11
     cmp     w23, #23
-    add     x9, x27, #0x4000
+    add     x9, x27, #0x48000
     csel    x9, x9, x27, eq
     str     x9, [sp, #88]
     add     x9, x27, #0x10000
@@ -214,6 +220,9 @@ gb_gemv:
     str     x9, [sp, #96]
     add     x24, x24, x11, lsl #2
 .Lmv_launch_go:
+    ldr     x9, [sp, #144]
+    cmp     x9, #1
+    b.hi    .Lmv_batch
 .endif
     bl      gb_launch
     cbnz    w0, .Lmv_done
@@ -225,23 +234,89 @@ gb_gemv:
     b       .Lmv_done
 
 .ifdef GB_RESIDENT
+.Lmv_batch:
+    /* Q4_K/Q5_K use X and Y at offsets 8 and 16. IQ4_XS uses packed X,
+     * scales and Y at 8, 16 and 24. Both layouts use 88 and 96 for the
+     * BF16 projection's FP32 input and output. */
+    sub     sp, sp, #576
+    sub     x28, x29, #160              /* original args base */
+    mov     x25, x9                     /* B */
+    mov     w22, w2                     /* grid X */
+    mov     x19, sp                     /* current node */
+    mov     x20, #0                     /* token index */
+.Lmv_batch_node:
+    mov     x0, x28
+    mov     x1, x19
+    mov     x2, #128
+    bl      gb_copy16
+    cmp     w23, #23
+    lsl     x9, x20, #13                /* i * 8192 X/Xbf bytes */
+    lsl     x11, x24, #2                /* rows * 4 bytes */
+    mul     x12, x20, x11               /* i * rows * 4 */
+    lsl     x13, x20, #11               /* IQ4_XS i * 2048 Xq */
+    lsl     x14, x20, #9                /* IQ4_XS i * 512 Xsc */
+    ldr     x10, [x28, #8]
+    csel    x15, x13, x9, eq
+    add     x10, x10, x15
+    str     x10, [x19, #8]
+    ldr     x10, [x28, #88]
+    add     x10, x10, x9
+    str     x10, [x19, #88]
+    ldr     x10, [x28, #16]
+    csel    x15, x14, x12, eq
+    add     x10, x10, x15
+    str     x10, [x19, #16]
+    ldr     x10, [x28, #24]
+    add     x15, x10, x12
+    csel    x10, x15, x10, eq
+    str     x10, [x19, #24]
+    ldr     x10, [x28, #96]
+    add     x10, x10, x12
+    str     x10, [x19, #96]
+    stp     w23, w22, [x19, #128]       /* ID, grid X */
+    mov     w9, #128
+    mov     w10, #1
+    stp     w9, w10, [x19, #136]        /* threads, grid Y */
+    add     x19, x19, #144
+    add     x20, x20, #1
+    cmp     x20, x25
+    b.ne    .Lmv_batch_node
+    mov     x0, sp
+    mov     w1, w25
+    bl      gb_launch_batch
+    add     sp, sp, #576
+    cbnz    w0, .Lmv_done
+    add     x0, x27, #0x10000
+    mov     x1, x21
+    lsl     x2, x24, #2
+    mul     x2, x2, x25
+    bl      gb_copy16
+    mov     w0, wzr
+    b       .Lmv_done
+
 .Lmv_mmvq:
     ldr     x9, [sp, #128]
     cbz     x9, .Lmv_mmvq_pack
+    ldr     x10, [sp, #144]
+    lsl     x2, x10, #13                /* B * 8192 bytes */
     mov     x0, x20
-    add     x1, x27, #0x4000
-    mov     w2, #8192
+    add     x1, x27, #0x48000           /* disjoint from Xq/Xsc/Y */
     bl      gb_copy16
 .Lmv_mmvq_pack:
+    /* The packed temporary at +0x40000 expires before dispatch. A four-
+     * position GDN output at +0x10000 ends at +0x40400 (exclusive). */
+    ldr     x9, [sp, #144]
     mov     x0, x20
     add     x1, x27, #0x40000
-    mov     w2, w22
+    mul     w2, w22, w9                 /* B * K floats */
     bl      gb_pack8
 
+    ldr     x9, [sp, #144]
+    mul     w12, w22, w9
+    lsr     w12, w12, #5                /* (B * K) / 32 */
     add     x9, x27, #0x40000
     mov     x10, x27
     add     x11, x27, #0x8000
-    lsr     w12, w22, #5
 .Lmv_mmvq_cp:
     ldp     q0, q1, [x9], #32
     ldp     q2, q3, [x9], #32
@@ -290,7 +365,7 @@ gb_gemv:
     mov     w0, #3
 .Lmv_done:
     .ifdef GB_RESIDENT
-    add     sp, sp, #144
+    add     sp, sp, #160
     .else
     add     sp, sp, #128
     .endif
@@ -309,13 +384,19 @@ gb_gemv:
  * or slot21 (attention qg+k+v, 8192+512+512 rows).  Validates the main
  * quantized tensor and trailing BF16 slot(s), maps the immutable BF16 rows
  * with gb_weights, and calls the common gb_gemv body with x6/x7 holding
- * the extra mapped pointers.  Returns gb_gemv status, 0 on success.
+ * the extra mapped pointers. Returns gb_gemv status, 0 on success.
+ * gb_project_many takes the same layer, slot, input and output plus a
+ * position count in w4 (1..4). Inputs and outputs are position-major
+ * with 2048 input floats and 12352 or 9216 output floats per position.
  */
     .text
     .balign 4
     .global gb_project
     .hidden gb_project
     .type gb_project, %function
+    .global gb_project_many
+    .hidden gb_project_many
+    .type gb_project_many, %function
     .macro PR_BF16 slot, rows, bytes, dst
     mov     w0, w19
     mov     w1, #\slot
@@ -334,6 +415,8 @@ gb_gemv:
     mov     \dst, x0
     .endm
 gb_project:
+    mov     w4, #1
+gb_project_many:
     stp     x29, x30, [sp, #-96]!
     mov     x29, sp
     stp     x19, x20, [sp, #16]
@@ -341,6 +424,10 @@ gb_project:
     stp     x23, x24, [sp, #48]
     stp     x25, x26, [sp, #64]
     stp     x27, x28, [sp, #80]
+    mov     w28, w4
+    cbz     w28, .Lpr_bad
+    cmp     w28, #4
+    b.hi    .Lpr_bad
 
     cmp     w0, #40
     b.hs    .Lpr_bad
@@ -398,6 +485,7 @@ gb_project:
     mov     w5, w25
     mov     x6, x26
     mov     x7, x27
+    mov     x8, x28
     bl      .Lmv_begin
     b       .Lpr_done
 .Lpr_bad:

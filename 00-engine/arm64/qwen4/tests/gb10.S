@@ -694,36 +694,56 @@ hc_tile_check:
 .endif
 
 .ifdef DP_TYPES
-/* Resident-only gb_project parity: all 40 layers, GDN qkvz+BA slots
- * 14/15 or attention q/K/V slots 21/22/23 exact against q4_mm, guarding
- * 16 bytes after output; reject wrong slot/layer with gdst sentinel intact. */
+/* Resident-only gb_project/gb_project_many parity: all 40 layers, GDN
+ * qkvz+BA slots 14/15 or attention q/K/V slots 21/22/23, 4-row q4_mm
+ * oracle against batches 1..4 on hc_in_down/hc_out, guarding 16 bytes
+ * after each output; reject wrong slot/layer via gb_project and batch 0/5
+ * via gb_project_many with sentinel intact. */
 project_check:
-    stp     x29, x30, [sp, #-80]!
+    stp     x29, x30, [sp, #-96]!
     mov     x29, sp
     stp     x19, x20, [sp, #16]
     stp     x21, x22, [sp, #32]
     stp     x23, x24, [sp, #48]
-    str     x25, [sp, #64]
+    stp     x25, x26, [sp, #64]
+    str     x27, [sp, #80]
     adrp    x21, xvec
     add     x21, x21, :lo12:xvec
-    adrp    x22, refdst
-    add     x22, x22, :lo12:refdst
-    adrp    x24, gdst
-    add     x24, x24, :lo12:gdst
+    adrp    x22, hc_in_down
+    add     x22, x22, :lo12:hc_in_down
+    adrp    x24, hc_out
+    add     x24, x24, :lo12:hc_out
     movz    w25, #0x4180, lsl #16
     mov     w19, #0
 .Lpj_layer:
-    mov     w0, w19
-    mov     x2, x21
-    mov     x3, x22
-    mov     w4, #0
     and     w9, w19, #3
     cmp     w9, #3
     b.ne    .Lpj_gdn
     mov     x20, #36864
     mov     w23, #21
-    mov     w1, #21
+    b       .Lpj_rows
+.Lpj_gdn:
+    mov     x20, #49408
+    mov     w23, #14
+.Lpj_rows:
+    mov     w26, #0
+.Lpj_row:
+    mov     w0, w19
+    mov     w1, w23
+    mov     x2, x21
+    mov     x3, x22
+    mov     w4, #0
     bl      q4_mm
+    cmp     w23, #14
+    b.ne    .Lpj_row_attn
+    mov     w0, w19
+    mov     w1, #15
+    mov     x2, x21
+    add     x3, x22, #49152
+    mov     w4, #0
+    bl      q4_mm
+    b       .Lpj_row_next
+.Lpj_row_attn:
     mov     w0, w19
     mov     w1, #22
     mov     x2, x21
@@ -737,38 +757,42 @@ project_check:
     add     x3, x3, #2048
     mov     w4, #0
     bl      q4_mm
-    b       .Lpj_run
-.Lpj_gdn:
-    mov     x20, #49408
-    mov     w23, #14
-    mov     w1, #14
-    bl      q4_mm
-    mov     w0, w19
-    mov     w1, #15
-    mov     x2, x21
-    add     x3, x22, #49152
-    mov     w4, #0
-    bl      q4_mm
-.Lpj_run:
-    add     x9, x24, x20
+.Lpj_row_next:
+    add     x21, x21, #8192
+    add     x22, x22, x20
+    add     w26, w26, #1
+    cmp     w26, #4
+    b.ne    .Lpj_row
+    sub     x21, x21, #32768
+    lsl     x9, x20, #2
+    sub     x22, x22, x9
+    mov     w27, #1
+.Lpj_batch:
+    mul     x9, x20, x27
+    add     x9, x24, x9
     stp     w25, w25, [x9]
     stp     w25, w25, [x9, #8]
     mov     w0, w19
     mov     w1, w23
     mov     x2, x21
     mov     x3, x24
-    bl      gb_project
+    mov     w4, w27
+    bl      gb_project_many
     cbnz    w0, .Lpj_fail
     mov     x0, x24
     mov     x1, x22
-    mov     x2, x20
+    mul     x2, x20, x27
     bl      cmp_mem
     cbnz    w0, .Lpj_fail
     cbz     x3, .Lpj_fail
-    add     x0, x24, x20
+    mul     x9, x20, x27
+    add     x0, x24, x9
     mov     w1, w25
     bl      sentinel16
     cbnz    w0, .Lpj_fail
+    add     w27, w27, #1
+    cmp     w27, #4
+    b.ls    .Lpj_batch
     add     w19, w19, #1
     cmp     w19, #40
     b.ne    .Lpj_layer
@@ -790,16 +814,36 @@ project_check:
     cbnz    w0, .Lpj_fail
     subs    w20, w20, #1
     b.ne    .Lpj_bad
+    mov     w20, #0
+.Lpj_many_bad:
+    stp     w25, w25, [x24]
+    stp     w25, w25, [x24, #8]
+    mov     w0, #0
+    mov     w1, #14
+    mov     x2, x21
+    mov     x3, x24
+    mov     w4, w20
+    bl      gb_project_many
+    cbz     w0, .Lpj_fail
+    mov     x0, x24
+    mov     w1, w25
+    bl      sentinel16
+    cbnz    w0, .Lpj_fail
+    cbnz    w20, .Lpj_neg_done
+    mov     w20, #5
+    b       .Lpj_many_bad
+.Lpj_neg_done:
     mov     w0, #0
     b       .Lpj_end
 .Lpj_fail:
     mov     w0, #1
 .Lpj_end:
-    ldr     x25, [sp, #64]
+    ldr     x27, [sp, #80]
+    ldp     x25, x26, [sp, #64]
     ldp     x23, x24, [sp, #48]
     ldp     x21, x22, [sp, #32]
     ldp     x19, x20, [sp, #16]
-    ldp     x29, x30, [sp], #80
+    ldp     x29, x30, [sp], #96
     ret
 /* Resident-only slot-4 graph_hc_mix five-node HC/FFN parity:
  * g_x/g_inj/g_moe_log/g_shared byte-exact vs gb_hc_pair + gb_shared_router

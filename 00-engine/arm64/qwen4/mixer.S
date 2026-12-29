@@ -11,6 +11,10 @@
  */
     .text
     .globl q4_gdn, q4_attn
+.ifdef GB_RESIDENT
+    .globl q4_gdn_projected, q4_attn_projected
+    .hidden q4_gdn_projected, q4_attn_projected
+.endif
 
 /* ------------------------------------------------------------------ *
  * Local double-precision exp/log helpers (same algorithms as
@@ -189,8 +193,16 @@ mixer_l2norm128:
  * void q4_gdn(uint32 layer w0, const float *input x1, float *dst x2,
  *             uint32 pos w3)
  * input/dst are 2048 f32. pos is unused by the reference gdn().
+ * q4_gdn_projected takes the 12352 projected floats in x1 instead.
  * ================================================================== */
 q4_gdn:
+.ifdef GB_RESIDENT
+    mov     w4, #0
+    b       .Lgdn_common
+q4_gdn_projected:
+    mov     w4, #1
+.Lgdn_common:
+.endif
     stp     x29, x30, [sp, #-192]!
     stp     x19, x20, [sp, #16]
     stp     x21, x22, [sp, #32]
@@ -203,6 +215,7 @@ q4_gdn:
     mov     x20, x1
 
 .ifdef GB_RESIDENT
+    cbnz    w4, .Lgdn_copy_proj
     /* qkvz [12288] + ba [64] co-launch, contiguous output */
     mov     w0, w19
     mov     w1, #14
@@ -211,6 +224,14 @@ q4_gdn:
     add     x3, x3, :lo12:mixer_qkvz
     bl      gb_project
     cbnz    w0, q4_gpu_error
+    b       .Lgdn_proj_done
+.Lgdn_copy_proj:
+    mov     x0, x20
+    adrp    x1, mixer_qkvz
+    add     x1, x1, :lo12:mixer_qkvz
+    mov     x2, #49408
+    bl      gb_copy16
+.Lgdn_proj_done:
 .else
     /* qkvz = x @ attn_qkv_gate.weight  [12288] */
     mov     w0, w19
@@ -643,8 +664,16 @@ q4_gdn:
  * void q4_attn(uint32 layer w0, const float *input x1, float *dst x2,
  *              uint32 pos w3)
  * 64-token max -> QSA selects all cells 0..pos.
+ * q4_attn_projected takes the 9216 projected floats in x1.
  * ================================================================== */
 q4_attn:
+.ifdef GB_RESIDENT
+    mov     w4, #0
+    b       .Lattn_common
+q4_attn_projected:
+    mov     w4, #1
+.Lattn_common:
+.endif
     stp     x29, x30, [sp, #-160]!
     stp     x19, x20, [sp, #16]
     stp     x21, x22, [sp, #32]
@@ -657,6 +686,7 @@ q4_attn:
     mov     w22, w3                         /* pos (zero-extended) */
 
 .ifdef GB_RESIDENT
+    cbnz    w4, .Lattn_copy_proj
     /* qg [8192] + k [512] + v [512] co-launch, contiguous outputs */
     mov     w0, w19
     mov     w1, #21
@@ -665,6 +695,14 @@ q4_attn:
     add     x3, x3, :lo12:mixer_qg
     bl      gb_project
     cbnz    w0, q4_gpu_error
+    b       .Lattn_proj_done
+.Lattn_copy_proj:
+    mov     x0, x20
+    adrp    x1, mixer_qg
+    add     x1, x1, :lo12:mixer_qg
+    mov     x2, #36864
+    bl      gb_copy16
+.Lattn_proj_done:
 .else
     /* qg [8192], k [512], v [512] projections */
     mov     w0, w19

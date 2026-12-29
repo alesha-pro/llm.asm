@@ -269,8 +269,8 @@ def main():
         print("gb10 hc_tile: %d layers x %d slots, batches 1..8, %d/%d rows "
               "exact, %d bytes exact, %d batch rejection checks PASS" %
               (tile[1], tile[2], tile[3], tile[3], tile[4], tile[5]))
-        print("gb10 project: 40 layers, 1850880 bytes exact, "
-              "3 negative checks PASS")
+        print("gb10 project: 40 layers, batches 1..4, 18508800 bytes exact, "
+              "5 negative checks PASS")
         print("gb10 hc_ffn: 40 layers, 696960 bytes exact, "
               "combined five-node vs 3+2 PASS")
     print("gb10 parity: PASS")
