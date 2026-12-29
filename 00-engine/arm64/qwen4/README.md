@@ -76,7 +76,7 @@ lookups, convolution, normalization, RoPE, mixing, top-k selection, the
 shared expert's scalar gate, pointwise operations and greedy selection.
 
 The build reuses the SM120 SASS macros and kernels from qwen35-moe. The
-IQ kernels consume the original blocks and FP32 inputs. They use the
+default IQ kernels consume the original blocks and FP32 inputs. They use the
 same fixed lookup tables as the ARM64 decoder. One launch computes
 the gate and up projections for all eight selected experts. While the
 GPU works, the CPU stages the down weights for those experts. It waits
@@ -101,6 +101,45 @@ grows with expert coverage and has a 16 GiB allocation limit. Allow
 additional space for the file mappings, state, the 9 MiB channel
 buffers and driver allocations. The cache belongs to one sequence
 and is released on exit. No clock or driver settings change.
+
+## Optional DP4A build on GB10
+
+Build this variant alongside the FP32-input decoder. They use separate
+object directories and executables.
+
+```sh
+make GB10=1 RESIDENT=1 MAIN="$MAIN" PLE="$PLE"
+python3 -B tests/test_gb10.py "$MAIN" "$PLE" --build build --resident
+./build/qwen4-gb10-resident "$MAIN" "$PLE" 4 760
+./build/qwen4-gb10-resident "$MAIN" "$PLE" 24 760
+
+# Only with sufficient free unified memory for the full cache and mappings
+./build/qwen4-gb10-resident --preload "$MAIN" "$PLE" 24 760
+```
+
+The default cache grows as the router selects experts. With `--preload`,
+the process stages all 40 × 256 × 3 routed expert matrices before the
+first step. Other weights still enter the cache on first use. Both modes
+keep the original weight bytes and use the same 16 GiB cache limit.
+Preloading trades a later first token and higher memory use for fewer
+allocations and copies during decode. A new process starts with an empty
+cache. The 64-token limit applies to both modes.
+
+The ARM64 thread packs intermediate inputs for the Q8_0, IQ3_S
+and IQ4_XS matrix-vector kernels. Each group of 32
+values shares an FP32 scale equal to its largest absolute value divided
+by 127. The kernels use signed 8-bit dot products and accumulate scaled
+results in FP32. The short Q8_0 projection computes four rows per warp.
+The shared expert uses FP32 inputs and keeps its gated activation in
+GPU scratch between the fused gate/up/SiLU and down projections.
+
+Rounding activations can change the selected experts, scores and output
+IDs. Use the default build for FP32 inputs. The resident hardware test
+rounds the CPU reference inputs for these dot products independently.
+Its tolerance measures kernel arithmetic after rounding. For a whole
+model comparison build with `GB10=1 RESIDENT=1 DUMP_LOGITS=1` and compare
+the first-step scores from `build/qwen4-gb10-resident-logits` separately.
+The score tolerance in Tests applies only to the default GB10 build.
 
 ## Scope
 

@@ -28,6 +28,10 @@ GB10_NASM ?= nasm
 GB10_PACK_NASM := $(if $(findstring /,$(GB10_NASM)),$(abspath $(GB10_NASM)),$(GB10_NASM))
 GB10_PACK_ASM := $(GB10_HEAD_DIR)/pack.asm
 GB10_PACK_SASS_DEFINES := -DSASS_SM120 -DQWEN4_GSQ
+ifeq ($(RESIDENT),1)
+GB10_PACK_SASS_DEFINES += -DGB_RESIDENT -DGB_MMVQ
+override GB10_HEAD_ASFLAGS += --defsym GB_RESIDENT=1
+endif
 
 ifneq (,$(findstring /,$(GB10_NASM)))
 GB10_HEAD_NASM_DIR := $(dir $(abspath $(GB10_NASM)))
@@ -56,7 +60,7 @@ $(GB10_HEAD_KERNELS): $(GB10_PACK_ASM) gb10-head-force | $(GB10_HEAD_BUILD)
 		"$(abspath $(GB10_HEAD_BUILD))/swiglu_q8.inc"
 	cd "$(GB10_QWEN35_DIR)" && PATH="$(GB10_HEAD_PATH)" $(GB10_PACK_NASM) \
 		-Werror -f elf64 $(GB10_PACK_SASS_DEFINES) \
-		-I./ -I"$(abspath $(GB10_HEAD_BUILD))/" \
+		-I./ -I"$(GB10_HEAD_DIR)/" -I"$(abspath $(GB10_HEAD_BUILD))/" \
 		-I"$(GB10_ROOT)/00-engine/runtime/http-server/" \
 		-I"$(GB10_QWEN35_DIR)/../dense/" \
 		-I"$(GB10_ROOT)/shared/" \

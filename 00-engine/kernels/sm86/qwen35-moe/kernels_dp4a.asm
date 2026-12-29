@@ -799,6 +799,17 @@ KERNEL k_gemv_q8_mmvq_small
 .q8s_store:
     S_STG_E R24, 0, R29, CTRL_ALU(6)
     FINISH
+%endif
+
+%ifdef GSQ_MMQ
+    %define GB_EMIT_MMVQ 1
+%endif
+%ifdef GB_MMVQ
+    %ifndef GB_EMIT_MMVQ
+        %define GB_EMIT_MMVQ 1
+    %endif
+%endif
+%ifdef GB_EMIT_MMVQ
 
 ; =============================================================================
 ; k_gemv_iq4xs_mmvq — Bit-exact llama.cpp mmvq.cu IQ4_XS x Q8_1 DP4A GEMV

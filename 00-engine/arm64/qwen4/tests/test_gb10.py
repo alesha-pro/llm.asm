@@ -20,6 +20,10 @@ checks gb_hc_mm exact bytes for batches 2..8 on both down and up shapes
 against individual q4_mm calls and rejects batch 0, batch 9, and invalid
 slots. Two 32-byte extension summaries cover those checks. No model paths
 or weight bytes are stored in this source.
+
+With --resident the harness links build/gb10-resident and
+build/gb10-resident-head, keeps the same cases and formats, and feeds the
+CPU q4_gemv a deterministic dequantized Q8 activation for DP4A formats.
 """
 
 import argparse
@@ -77,9 +81,38 @@ def run_tool(cmd):
                          (" ".join(cmd), msg))
 
 
-def run_harness(cases, main_path, ple_path, build_dir):
-    objs = [build_dir / "gb10" / n for n in BUILD_OBJS]
-    objs.append(build_dir / "gb10-head" / "head.o")
+DP_TYPES = (8, 21, 23)
+
+
+def harness_x(k):
+    """Exact deterministic xvec f32 input generated in tests/gb10.S."""
+    idx = np.arange(8192, dtype=np.uint32)
+    val = (((idx * np.uint32(40503)) & np.uint32(0x7fff)).astype(np.int64)
+           * 2 - 32767)
+    x = (val.astype(np.float32) / np.float32(1048576.0)).astype(np.float32)
+    return x[:k]
+
+
+def quantize_x(x):
+    """gb_pack8 Q8 activation blocks: absmax/127 f32, ties away, [-127,127]."""
+    xb = x.astype(np.float32).reshape(-1, 32)
+    maxabs = np.max(np.abs(xb), axis=1).astype(np.float32)
+    d = (maxabs / np.float32(127.0)).astype(np.float32)
+    recip = np.zeros_like(d)
+    nz = d > 0.0
+    recip[nz] = (np.float32(1.0) / d[nz]).astype(np.float32)
+    v = (xb * recip[:, None]).astype(np.float32)
+    vd = v.astype(np.float64)
+    r = np.where(vd >= 0.0, np.floor(vd + 0.5), np.ceil(vd - 0.5))
+    q = np.clip(r.astype(np.int32), -127, 127)
+    q[~nz] = 0
+    return q, d
+
+
+def run_harness(cases, main_path, ple_path, build_dir, resident=False):
+    subdir = "gb10-resident" if resident else "gb10"
+    objs = [build_dir / subdir / n for n in BUILD_OBJS]
+    objs.append(build_dir / (subdir + "-head") / "head.o")
     missing = [str(p) for p in objs if not p.is_file()]
     if missing:
         raise SystemExit("test_gb10: missing built objects (run make GB10=1): %s"
@@ -88,10 +121,20 @@ def run_harness(cases, main_path, ple_path, build_dir):
     with tempfile.TemporaryDirectory(prefix="q4_gb10_test_") as td:
         tmp = Path(td)
         inc = tmp / "gb10_cases.inc"
-        inc.write_text("".join(
+        text = "".join(
             ".word %d, %d, %d, %d, %d\n" %
             (c["layer"], c["slot"], c["typ"], c["k"], c["rows"])
-            for c in cases) + ".word 99, 0, 0, 0, 0\n")
+            for c in cases) + ".word 99, 0, 0, 0, 0\n"
+        if resident:
+            present = {c["typ"] for c in cases}
+            mask = sum(1 << t for t in DP_TYPES if t in present)
+            q, d = quantize_x(harness_x(8192))
+            refx = (q.astype(np.float32) * d[:, None]).reshape(-1)
+            text += ".equ DP_TYPES, %d\n" % mask
+            text += ".balign 16\nrefx:\n"
+            text += "".join("    .word %d\n" % int(v)
+                            for v in np.ascontiguousarray(refx).view("<u4"))
+        inc.write_text(text)
         harness = tmp / "harness.o"
         run_tool(["as", "-march=armv8-a", "--fatal-warnings", "-I", str(tmp),
                   "-o", str(harness), str(SOURCE_ROOT / "tests" / "gb10.S")])
@@ -116,6 +159,8 @@ def main():
     parser.add_argument("main_gguf", type=Path)
     parser.add_argument("ple_gguf", type=Path)
     parser.add_argument("--build", type=Path, default=Path("build"))
+    parser.add_argument("--resident", action="store_true",
+                        help="link build/gb10-resident and its head objects")
     args = parser.parse_args()
 
     main_path = args.main_gguf.expanduser().resolve()
@@ -137,7 +182,7 @@ def main():
     if not any(len(c["dims"]) == 3 for c in cases):
         raise SystemExit("test_gb10: no expert-stripe case")
 
-    raw = run_harness(cases, main_path, ple_path, build_dir)
+    raw = run_harness(cases, main_path, ple_path, build_dir, args.resident)
     payload = len(cases) * 3 * ROWS * 4
     tail = SUMMARY_BYTES + EXTRA_BYTES
     if len(raw) != payload + tail:

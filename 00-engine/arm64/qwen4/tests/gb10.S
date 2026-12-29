@@ -229,7 +229,19 @@ _start:
     madd x20, x4, x9, x20          /* expert stripe 37 when stride x4 != 0 */
 
     mov x0, x20
+.ifdef DP_TYPES
+    movz w9, #(DP_TYPES & 0xffff)
+    movk w9, #(DP_TYPES >> 16), lsl #16
+    lsr w9, w9, w23
+    tst w9, #1
+    adrp x1, refx
+    add x1, x1, :lo12:refx
+    b.ne .Luse_refx
+.endif
     mov x1, x21
+.ifdef DP_TYPES
+.Luse_refx:
+.endif
     mov w2, w24
     mov w3, w23
     mov x4, x22

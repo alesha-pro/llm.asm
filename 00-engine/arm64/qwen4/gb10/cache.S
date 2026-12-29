@@ -212,4 +212,67 @@ gb_weights:
     ret
 .size gb_weights, .-gb_weights
 
+.ifdef GB_RESIDENT
+.equ GB_RESIDENT_LAYERS, 40
+.equ GB_RESIDENT_EXPERTS, 256
+.equ GB_RESIDENT_SLOT_FIRST, 7
+.equ GB_RESIDENT_SLOT_LAST, 9
+
+.globl gb_resident
+.type gb_resident, %function
+gb_resident:
+    stp x29, x30, [sp, #-64]!
+    mov x29, sp
+    stp x19, x20, [sp, #16]
+    stp x21, x22, [sp, #32]
+    str x23, [sp, #48]
+
+    bl gb_iq_scratch
+    cbz x0, .Lgr_fail
+
+    mov w19, wzr
+.Lgr_layer:
+    mov w20, #GB_RESIDENT_SLOT_FIRST
+.Lgr_slot:
+    mov w0, w19
+    mov w1, w20
+    bl q4_tensor
+    cbz x0, .Lgr_fail
+    mov x21, x0
+    mov x22, x4
+    cbz x22, .Lgr_fail
+
+    mov x23, xzr
+.Lgr_expert:
+    mul x1, x23, x22
+    add x0, x21, x1
+    mov x1, x22
+    bl gb_weights
+    cbz x0, .Lgr_fail
+    add x23, x23, #1
+    cmp x23, #GB_RESIDENT_EXPERTS
+    b.lo .Lgr_expert
+
+    add w20, w20, #1
+    cmp w20, #GB_RESIDENT_SLOT_LAST
+    b.le .Lgr_slot
+
+    add w19, w19, #1
+    cmp w19, #GB_RESIDENT_LAYERS
+    b.lo .Lgr_layer
+
+    mov w0, wzr
+    b .Lgr_ret
+
+.Lgr_fail:
+    mov w0, #1
+.Lgr_ret:
+    ldr x23, [sp, #48]
+    ldp x21, x22, [sp, #32]
+    ldp x19, x20, [sp, #16]
+    ldp x29, x30, [sp], #64
+    ret
+.size gb_resident, .-gb_resident
+.endif
+
 .section .note.GNU-stack,"",%progbits

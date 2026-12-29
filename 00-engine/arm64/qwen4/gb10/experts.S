@@ -237,14 +237,28 @@ gb_gate_up:
     ldr     w9, [sp, #E_K]
     ldr     w10, [sp, #64]
     cbnz    w10, .Lex_in_multi
-    lsl     x2, x9, #2
+    lsl     x2, x9, #2                  /* K floats in bytes */
     b       .Lex_in_copy
 .Lex_in_multi:
-    lsl     x2, x9, #5
+    lsl     x2, x9, #5                  /* 8*K floats in bytes */
 .Lex_in_copy:
+.ifdef GB_RESIDENT
+    ldr     w10, [sp, #E_TYPE]
+    cmp     w10, #21
+    b.ne    .Lex_in_generic
+    mov     x0, x20
+    mov     x1, x22
+    lsr     x2, x2, #2                  /* byte count / 4 = elements */
+    bl      gb_pack8
+    b       .Lex_in_done
+.Lex_in_generic:
+.endif
     mov     x0, x20
     mov     x1, x22
     bl      gb_copy16
+.ifdef GB_RESIDENT
+.Lex_in_done:
+.endif
 
     ldr     w9, [sp, #E_MODE]
     cbnz    w9, .Lex_gu_stage

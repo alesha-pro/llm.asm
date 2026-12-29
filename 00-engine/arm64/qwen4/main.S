@@ -93,6 +93,37 @@ _start:
     mov     x30, xzr
     mov     x19, sp
     ldr     x20, [x19]                  /* argc */
+.ifdef GB_RESIDENT
+    mov     x28, xzr                    /* 0 = no --preload flag */
+    cmp     x20, #2
+    b.lo    .Lflag_done                 /* no argv[1] */
+    ldr     x9, [x19, #16]              /* argv[1] */
+    cbz     x9, .Lflag_done
+    mov     x10, xzr
+    address x11, flag_preload
+.Lflag_cmp:
+    ldrb    w12, [x9, x10]
+    ldrb    w13, [x11, x10]
+    cmp     w12, w13
+    b.ne    .Lflag_malformed
+    cbz     w12, .Lflag_yes
+    add     x10, x10, #1
+    cmp     x10, #10
+    b.lo    .Lflag_cmp
+.Lflag_malformed:
+    ldrb    w12, [x9]
+    cmp     w12, #'-'
+    b.ne    .Lflag_done
+    ldrb    w12, [x9, #1]
+    cmp     w12, #'-'
+    b.ne    .Lflag_done
+    b       .Lusage_error               /* unknown -- flag */
+.Lflag_yes:
+    mov     x28, #1
+    add     x19, x19, #8
+    sub     x20, x20, #1
+.Lflag_done:
+.endif
     cmp     x20, #5                     /* MAIN PLE COUNT ID */
     b.lo    .Lusage_error
     cmp     x20, #67                    /* 63 IDs plus one minimum COUNT */
@@ -133,6 +164,12 @@ _start:
     mov     x1, x23
     bl      q4_load
     cbnz    w0, .Lload_error
+    .ifdef GB_RESIDENT
+    cbz     x28, .Lskip_preload
+    bl      gb_resident
+    cbnz    w0, q4_gpu_error
+.Lskip_preload:
+    .endif
 
     mov     x27, xzr                    /* position */
 .ifdef GB10
@@ -257,7 +294,11 @@ q4_gpu_error:
 
     .section .rodata
 msg_usage:
+    .ifdef GB_RESIDENT
+    .asciz  "usage: qwen4 [--preload] MAIN PLE COUNT ID [ID ...]\n"
+    .else
     .asciz  "usage: qwen4 MAIN PLE COUNT ID [ID ...]\n"
+    .endif
 msg_bounds:
     .asciz  "error: invalid count or token id\n"
 msg_load:
@@ -270,6 +311,10 @@ msg_write:
     .asciz  "error: output write failed\n"
 newline:
     .asciz  "\n"
+    .ifdef GB_RESIDENT
+flag_preload:
+    .asciz  "--preload"
+    .endif
 
     .bss
     .balign 4

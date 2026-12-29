@@ -93,10 +93,27 @@ gb_gemv:
     cbz     x0, .Lmv_err_weights
     mov     x28, x0
 
+    .ifdef GB_RESIDENT
+    /* Types 8 and 21 consume packed 16-byte DP4A Q8 records of X. */
+    cmp     w23, #8
+    ccmp    w23, #21, #4, ne
+    b.ne    .Lmv_copy_x
+    mov     x0, x20
+    mov     x1, x27
+    mov     w2, w22
+    bl      gb_pack8
+    b       .Lmv_x_done
+    .endif
+.Lmv_copy_x:
+    .ifdef GB_RESIDENT
+    cmp     w23, #23
+    b.eq    .Lmv_mmvq
+    .endif
     mov     x0, x20
     mov     x1, x27
     lsl     x2, x22, #2
     bl      gb_copy16
+.Lmv_x_done:
 
     mov     x9, sp
     movi    v0.16b, #0
@@ -131,15 +148,29 @@ gb_gemv:
     mov     w2, w24
     cmp     w23, #0
     b.eq    .Lmv_grid_done
+.ifndef GB_RESIDENT
     cmp     w23, #23
     b.eq    .Lmv_grid_done
+.endif
     cmp     w23, #30
     b.eq    .Lmv_grid_done
-    lsr     w2, w24, #2
+.ifdef GB_RESIDENT
+    cmp     w23, #8
+    b.ne    .Lmv_grid_4
+    cmp     w22, #256
+    b.ne    .Lmv_grid_4
+    add     w2, w24, #15
+    lsr     w2, w2, #4                  /* K=256 Q8: 16 rows per CTA */
+    b       .Lmv_grid_done
+.Lmv_grid_4:
+.endif
+    lsr     w2, w24, #2                 /* 4 rows per CTA */
 .Lmv_grid_done:
     mov     w3, #128
+.ifndef GB_RESIDENT
     cmp     w23, #23
     b.eq    .Lmv_thr32
+.endif
     cmp     w23, #30
     b.ne    .Lmv_launch_call
 .Lmv_thr32:
@@ -153,6 +184,62 @@ gb_gemv:
     bl      gb_copy16
     mov     w0, wzr
     b       .Lmv_done
+
+.ifdef GB_RESIDENT
+.Lmv_mmvq:
+    mov     x0, x20
+    add     x1, x27, #0x40000
+    mov     w2, w22
+    bl      gb_pack8
+
+    add     x9, x27, #0x40000
+    mov     x10, x27
+    add     x11, x27, #0x8000
+    lsr     w12, w22, #5
+.Lmv_mmvq_cp:
+    ldp     q0, q1, [x9], #32
+    ldp     q2, q3, [x9], #32
+    uzp1    v4.2d, v0.2d, v1.2d
+    uzp1    v5.2d, v2.2d, v3.2d
+    stp     q4, q5, [x10], #32
+    umov    w13, v0.s[2]
+    str     w13, [x11]
+    str     wzr, [x11, #4]
+    add     x11, x11, #8
+    subs    w12, w12, #1
+    b.ne    .Lmv_mmvq_cp
+
+    mov     x9, sp
+    movi    v0.16b, #0
+    stp     q0, q0, [x9]
+    stp     q0, q0, [x9, #32]
+    stp     q0, q0, [x9, #64]
+    stp     q0, q0, [x9, #96]
+
+    str     x28, [sp]
+    str     x27, [sp, #8]
+    add     x9, x27, #0x8000
+    str     x9, [sp, #16]
+    add     x9, x27, #0x10000
+    str     x9, [sp, #24]
+    add     x9, x27, #0x180000
+    str     x9, [sp, #32]
+    str     w24, [sp, #40]
+    str     w22, [sp, #44]
+    str     w25, [sp, #48]
+    mov     w0, w23
+    mov     x1, sp
+    mov     w2, w24
+    mov     w3, #128
+    bl      gb_launch
+    cbnz    w0, .Lmv_done
+    add     x0, x27, #0x10000
+    mov     x1, x21
+    lsl     x2, x24, #2
+    bl      gb_copy16
+    mov     w0, wzr
+    b       .Lmv_done
+.endif
 
 .Lmv_err_args:
     mov     w0, #1
@@ -267,12 +354,16 @@ gb_hc_mm:
     cbz     x0, .Lhc_err_scratch
     mov     x27, x0
 
-    /* Copy packed FP32 input (batch * K floats) to scratch X. */
+    /* Copy or pack FP32 input (batch * K floats) to scratch X. */
     mov     x0, x21
     mov     x1, x27
     mul     x2, x23, x24
+    .ifdef GB_RESIDENT
+    bl      gb_pack8
+    .else
     lsl     x2, x2, #2
     bl      gb_copy16
+    .endif
 
     mov     x0, x26
     mul     x1, x25, x28
@@ -288,7 +379,16 @@ gb_hc_mm:
 
     mov     w0, #8
     mov     x1, sp
+.ifdef GB_RESIDENT
+    cmp     w24, #256
+    b.ne    .Lhc_grid_down
+    add     w2, w25, #15
+    lsr     w2, w2, #4                  /* K=256 Q8: 16 rows per CTA */
+    b       .Lhc_grid_go
+.Lhc_grid_down:
+.endif
     lsr     w2, w25, #2                 /* 4 rows per CTA */
+.Lhc_grid_go:
     mov     w3, #128
     mov     w4, w23
     bl      gb_launch_q8
@@ -347,6 +447,49 @@ gb_iq_scratch:
     add     x1, x1, #128
     mov     x2, #33792
     bl      gb_copy16
+    .ifdef GB_RESIDENT
+    adrp    x2, .Lmv_iq4nl
+    add     x2, x2, :lo12:.Lmv_iq4nl
+    add     x1, x19, #0x180000
+    add     x1, x1, #0x8000
+    add     x1, x1, #0x480
+    mov     w4, #0
+.Lmv_iq4_lut_hi:
+    ldrb    w5, [x2, x4]
+    mov     w6, #0
+.Lmv_iq4_lut_lo:
+    ldrb    w7, [x2, x6]
+    strb    w7, [x1], #1
+    strb    w5, [x1], #1
+    add     w6, w6, #1
+    cmp     w6, #16
+    b.ne    .Lmv_iq4_lut_lo
+    add     w4, w4, #1
+    cmp     w4, #16
+    b.ne    .Lmv_iq4_lut_hi
+    .endif
+.ifdef GB_RESIDENT
+    /* 2048-byte IQ3_S sign-mask table at iq+34432: mask bit i -> FF/00. */
+    movz    x12, #0x18, lsl #16
+    add     x12, x12, x19
+    movz    x13, #34432
+    add     x12, x12, x13
+    mov     w14, #0
+.Lmask_m:
+    mov     w15, #0
+.Lmask_b:
+    lsr     w16, w14, w15
+    and     w16, w16, #1
+    neg     w16, w16
+    and     w16, w16, #0xff
+    strb    w16, [x12], #1
+    add     w15, w15, #1
+    cmp     w15, #8
+    b.ne    .Lmask_b
+    add     w14, w14, #1
+    cmp     w14, #256
+    b.ne    .Lmask_m
+.endif
     adrp    x9, .Lmv_iq_packed
     str     x19, [x9, :lo12:.Lmv_iq_packed]
 .Liq_ready:
@@ -383,6 +526,114 @@ gb_copy16:
     ret
 .size gb_copy16, .-gb_copy16
 
+/*
+ * Pack FP32 inputs into DP4A Q8 records (AArch64 NEON, AAPCS64).
+ *
+ *   void gb_pack8(const float *src, void *dst, uint64_t n)
+ *
+ * n is a positive multiple of 32; n == 0 or a nonmultiple of 32 returns
+ * without writing. Each 32 floats become four 16-byte records
+ * [8 signed q bytes, f32 d, 4 zero bytes] sharing d = maxabs(32) / 127 in
+ * FP32; q = round-nearest-ties-away(x / d), clamped to [-127,127]. A zero
+ * block stores d = 0 and all q = 0. Uses only caller-saved NEON registers
+ * (v0-v7, v16-v31); v8-v15 are untouched.
+ */
+.ifdef GB_RESIDENT
+    .text
+    .balign 4
+    .global gb_pack8
+    .type gb_pack8, %function
+gb_pack8:
+    tst     x2, #31
+    b.ne    .Lpk_done
+    cbz     x2, .Lpk_done
+    movi    v18.16b, #0x81              /* -127 clamp */
+    movz    w9, #0x42fe, lsl #16        /* 127.0f */
+    fmov    s25, w9
+    fmov    s24, #1.0
+.Lpk_loop:
+    ldp     q0, q1, [x0], #32
+    ldp     q2, q3, [x0], #32
+    ldp     q4, q5, [x0], #32
+    ldp     q6, q7, [x0], #32
+
+    fabs    v26.4s, v0.4s
+    fabs    v27.4s, v1.4s
+    fabs    v28.4s, v2.4s
+    fabs    v29.4s, v3.4s
+    fabs    v30.4s, v4.4s
+    fabs    v31.4s, v5.4s
+    fabs    v19.4s, v6.4s
+    fabs    v16.4s, v7.4s
+    fmaxnm  v26.4s, v26.4s, v27.4s
+    fmaxnm  v28.4s, v28.4s, v29.4s
+    fmaxnm  v30.4s, v30.4s, v31.4s
+    fmaxnm  v19.4s, v19.4s, v16.4s
+    fmaxnm  v26.4s, v26.4s, v28.4s
+    fmaxnm  v30.4s, v30.4s, v19.4s
+    fmaxnm  v26.4s, v26.4s, v30.4s
+    fmaxnmv s16, v26.4s
+    fcmp    s16, #0.0
+    b.eq    .Lpk_zero
+
+    fdiv    s16, s16, s25               /* d = maxabs / 127 */
+    fdiv    s17, s24, s16               /* precise reciprocal 1 / d */
+    dup     v17.4s, v17.s[0]
+
+    fmul    v0.4s, v0.4s, v17.4s
+    fmul    v1.4s, v1.4s, v17.4s
+    fmul    v2.4s, v2.4s, v17.4s
+    fmul    v3.4s, v3.4s, v17.4s
+    fmul    v4.4s, v4.4s, v17.4s
+    fmul    v5.4s, v5.4s, v17.4s
+    fmul    v6.4s, v6.4s, v17.4s
+    fmul    v7.4s, v7.4s, v17.4s
+    fcvtas  v0.4s, v0.4s
+    fcvtas  v1.4s, v1.4s
+    fcvtas  v2.4s, v2.4s
+    fcvtas  v3.4s, v3.4s
+    fcvtas  v4.4s, v4.4s
+    fcvtas  v5.4s, v5.4s
+    fcvtas  v6.4s, v6.4s
+    fcvtas  v7.4s, v7.4s
+
+    sqxtn   v20.4h, v0.4s
+    sqxtn   v21.4h, v2.4s
+    sqxtn   v22.4h, v4.4s
+    sqxtn   v23.4h, v6.4s
+    sqxtn2  v20.8h, v1.4s
+    sqxtn2  v21.8h, v3.4s
+    sqxtn2  v22.8h, v5.4s
+    sqxtn2  v23.8h, v7.4s
+    sqxtn   v20.8b, v20.8h
+    sqxtn   v21.8b, v21.8h
+    sqxtn   v22.8b, v22.8h
+    sqxtn   v23.8b, v23.8h
+    smax    v20.8b, v20.8b, v18.8b
+    smax    v21.8b, v21.8b, v18.8b
+    smax    v22.8b, v22.8b, v18.8b
+    smax    v23.8b, v23.8b, v18.8b
+    ins     v20.s[2], v16.s[0]
+    ins     v21.s[2], v16.s[0]
+    ins     v22.s[2], v16.s[0]
+    ins     v23.s[2], v16.s[0]
+    stp     q20, q21, [x1], #32
+    stp     q22, q23, [x1], #32
+    subs    x2, x2, #32
+    b.ne    .Lpk_loop
+.Lpk_done:
+    ret
+
+.Lpk_zero:
+    movi    v20.16b, #0
+    stp     q20, q20, [x1], #32
+    stp     q20, q20, [x1], #32
+    subs    x2, x2, #32
+    b.ne    .Lpk_loop
+    ret
+.size gb_pack8, .-gb_pack8
+.endif
+
 /* Bytes per 256 elements for each supported GGML type; 0 marks invalid. */
     .section .rodata
     .balign 2
@@ -395,6 +646,11 @@ gb_row_b:
     .hword  66, 74, 98, 0, 0
     .hword  110, 82, 136, 0, 0, 0, 0, 0
     .hword  56, 512
+    .ifdef GB_RESIDENT
+.Lmv_iq4nl:
+    .byte   -127, -104, -83, -65, -49, -35, -22, -10
+    .byte   1, 13, 25, 38, 53, 69, 89, 113
+    .endif
 
     .section .bss
     .balign 8

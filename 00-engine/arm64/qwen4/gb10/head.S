@@ -48,7 +48,11 @@
 .equ GB_ERR_TIMEOUT,    7
 .equ GB_ERR_BUSY,       8
 
+.ifdef GB_RESIDENT
+.equ GB_KERNEL_ID_MASK, 0x1E0E77107 // IDs 0,1,2,8,12,13,14,16,17,18,21,22,23,29,30,31,32
+.else
 .equ GB_KERNEL_ID_MASK, 0x1E0E77101 // IDs 0,8,12,13,14,16,17,18,21,22,23,29,30,31,32
+.endif
 
 .equ GB_CLASS_COMPUTE,      0x0000CEC0
 .equ GB_SEM_EXEC_REL64,     0x01100001
@@ -332,7 +336,11 @@ launch_issue:
     mov     w10, #128
     mov     w11, #32
     cmp     w19, #23
+.ifdef GB_RESIDENT
+    mov     w9, #128
+.else
     csel    w9, w11, w10, eq
+.endif
     cmp     w19, #30
     csel    w9, w11, w9, eq
     cmp     w3, w9

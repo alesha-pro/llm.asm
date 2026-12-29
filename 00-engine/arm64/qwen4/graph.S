@@ -558,6 +558,16 @@ q4_moe:
     .endif
 
 .Lmoe_shared:
+.ifdef GB_RESIDENT
+    mov     w0, w19
+    mov     x1, x20
+    adrp    x2, g_tout
+    add     x2, x2, :lo12:g_tout
+    bl      gb_shared_ffn
+    cbz     w0, .Lmoe_shared_done
+    b       q4_gpu_error
+.Lmoe_shared_done:
+.else
     mov     w0, w19
     mov     w1, #SLOT_FFN_GATE_SHEXP
     mov     x2, x20
@@ -589,6 +599,7 @@ q4_moe:
     add     x3, x3, :lo12:g_tout
     mov     w4, #0
     bl      q4_mm
+.endif
 
     mov     w0, w19
     mov     w1, #SLOT_FFN_GATE_INP_SHEXP
@@ -1127,4 +1138,141 @@ q4_prefill:
     ldp     x29, x30, [sp], #96
     ret
     .size   q4_prefill, .-q4_prefill
+.endif
+
+
+.ifdef GB_RESIDENT
+/* Validate one Q8_0 shared-expert tensor and map it into GB10 weights.
+ * layer is in w19. Shape is columns/rows, expert stride must be zero.
+ */
+    .macro GB_SHEXP_WEIGHT reg, slot, cols, rows
+    mov     w0, w19
+    mov     w1, #\slot
+    bl      q4_tensor
+    cbz     x0, .Lsh_err_args
+    cmp     w1, #8
+    b.ne    .Lsh_err_args
+    cmp     w2, #\cols
+    b.ne    .Lsh_err_args
+    cmp     w3, #\rows
+    b.ne    .Lsh_err_args
+    cbnz    x4, .Lsh_err_args
+    mov     x1, #0x110000
+    bl      gb_weights
+    cbz     x0, .Lsh_err_weights
+    mov     \reg, x0
+    .endm
+
+/* Shared expert FFN held in GB10 scratch:
+ * gb_shared_ffn(w0 = layer, x1 = input f32[2048], x2 = dst f32[2048])
+ * -> w0 = 0 ok, nonzero error.
+ * Q8_0 gate/up/down weights stay in gb_weights; X (+0) and Y (+0x10000)
+ * stay in GB10 scratch between the fused gate/up kernel and down kernel.
+ */
+    .balign 4
+    .type gb_shared_ffn, %function
+gb_shared_ffn:
+    stp     x29, x30, [sp, #-96]!
+    mov     x29, sp
+    stp     x19, x20, [sp, #16]
+    stp     x21, x22, [sp, #32]
+    stp     x23, x24, [sp, #48]
+    stp     x25, x26, [sp, #64]
+    stp     x27, x28, [sp, #80]
+    sub     sp, sp, #128
+
+    cbz     x1, .Lsh_err_args
+    cbz     x2, .Lsh_err_args
+    cmp     w0, #40
+    b.hs    .Lsh_err_args
+    mov     w19, w0
+    mov     x20, x1
+    mov     x21, x2
+
+    /* gate/up: Q8_0 K=D M=FF; down: Q8_0 K=FF M=D. */
+    GB_SHEXP_WEIGHT x23, SLOT_FFN_GATE_SHEXP, D, FF
+    GB_SHEXP_WEIGHT x24, SLOT_FFN_UP_SHEXP, D, FF
+    GB_SHEXP_WEIGHT x25, SLOT_FFN_DOWN_SHEXP, FF, D
+
+    bl      gb_scratch
+    cbz     x0, .Lsh_err_scratch
+    mov     x22, x0
+
+    /* Scratch X (+0) = input f32[2048]. */
+    mov     x0, x20
+    mov     x1, x22
+    mov     x2, #8192
+    bl      gb_copy16
+
+    /* Zero all 128 bytes of kernel arguments; unused slots stay zero. */
+    movi    v0.16b, #0
+    stp     q0, q0, [sp]
+    stp     q0, q0, [sp, #32]
+    stp     q0, q0, [sp, #64]
+    stp     q0, q0, [sp, #96]
+
+    /* Kernel 1: Q8_0 fused gate+up+SiLU, grid 128, CTA 128. */
+    str     x23, [sp, #0]
+    str     x22, [sp, #8]
+    add     x9, x22, #0x10000
+    str     x9, [sp, #16]
+    mov     w9, #512
+    str     w9, [sp, #24]
+    mov     w9, #2048
+    str     w9, [sp, #28]
+    mov     w9, #2176
+    str     w9, [sp, #32]
+    str     x24, [sp, #40]
+    mov     w0, #1
+    mov     x1, sp
+    mov     w2, #128
+    mov     w3, #128
+    bl      gb_launch
+    cbnz    w0, .Lsh_done
+
+    /* Kernel 2: original FP32 Q8 GEMV, Y -> X, grid 512, CTA 128. */
+    str     x25, [sp, #0]
+    add     x9, x22, #0x10000
+    str     x9, [sp, #8]
+    str     x22, [sp, #16]
+    mov     w9, #2048
+    str     w9, [sp, #24]
+    mov     w9, #512
+    str     w9, [sp, #28]
+    mov     w9, #544
+    str     w9, [sp, #32]
+    str     xzr, [sp, #40]              /* clear kernel 1 up pointer */
+    mov     w0, #2
+    mov     x1, sp
+    mov     w2, #512
+    mov     w3, #128
+    bl      gb_launch
+    cbnz    w0, .Lsh_done
+
+    /* Copy final 2048 floats from scratch X to destination. */
+    mov     x0, x22
+    mov     x1, x21
+    mov     x2, #8192
+    bl      gb_copy16
+    mov     w0, wzr
+    b       .Lsh_done
+
+.Lsh_err_args:
+    mov     w0, #1
+    b       .Lsh_done
+.Lsh_err_scratch:
+    mov     w0, #2
+    b       .Lsh_done
+.Lsh_err_weights:
+    mov     w0, #3
+.Lsh_done:
+    add     sp, sp, #128
+    ldp     x27, x28, [sp, #80]
+    ldp     x25, x26, [sp, #64]
+    ldp     x23, x24, [sp, #48]
+    ldp     x21, x22, [sp, #32]
+    ldp     x19, x20, [sp, #16]
+    ldp     x29, x30, [sp], #96
+    ret
+    .size gb_shared_ffn, .-gb_shared_ffn
 .endif

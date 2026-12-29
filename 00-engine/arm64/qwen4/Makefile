@@ -27,14 +27,11 @@ EXTRA_ASFLAGS :=
 endif
 
 ifeq ($(GB10),1)
-ifeq ($(DUMP_LOGITS),1)
-OBJDIR := $(BUILD)/gb10/logits
-else
-OBJDIR := $(BUILD)/gb10
-endif
-TARGET := $(BUILD)/qwen4-gb10$(DUMP_SUFFIX)
-EXTRA_ASFLAGS += --defsym GB10=1
-GB10_HEAD_BUILD := $(abspath $(BUILD))/gb10-head
+GB10_SUFFIX := $(if $(filter 1,$(RESIDENT)),-resident)
+OBJDIR := $(BUILD)/gb10$(GB10_SUFFIX)$(if $(filter 1,$(DUMP_LOGITS)),/logits)
+TARGET := $(BUILD)/qwen4-gb10$(GB10_SUFFIX)$(DUMP_SUFFIX)
+EXTRA_ASFLAGS += --defsym GB10=1 $(if $(filter 1,$(RESIDENT)),--defsym GB_RESIDENT=1)
+GB10_HEAD_BUILD := $(abspath $(BUILD))/gb10$(GB10_SUFFIX)-head
 include gb10/Makefile.inc
 GB10_EXTRA_OBJS := $(OBJDIR)/channel.o $(OBJDIR)/cache.o $(OBJDIR)/matvec.o $(OBJDIR)/experts.o $(GB10_HEAD_OBJ)
 GB10_EXTRA_ASFLAGS := -I gb10
