@@ -42,6 +42,19 @@
 
 .text
 .include "quant.inc"
+
+/* GB10 kernel IQ codebook: packed signs (128 B) then grids (33792 B). */
+.ifdef GB10
+.global gb_iq_signs
+.type gb_iq_signs, @object
+.set gb_iq_signs, .Lksigns_iq2xs
+.size gb_iq_signs, 128
+.global gb_iq_grids
+.type gb_iq_grids, @object
+.set gb_iq_grids, .Liq2xxs_grid
+.size gb_iq_grids, 33792
+.endif
+
 .text
 
 /* GET_SCALE_MIN base, idx, outc, outm: get_scale_min_k4() from ggml. */

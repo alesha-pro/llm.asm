@@ -122,25 +122,35 @@ q4_mm:
     mov     w0, w19
     mov     w1, w20
     bl      q4_tensor
-    cbz     x0, .Lqm_done
+.ifdef GB10
+    .set    .Lqm_invalid, q4_gpu_error
+.else
+    .set    .Lqm_invalid, .Lqm_done
+.endif
+    cbz     x0, .Lqm_invalid
     mov     x5, x4                      /* expert stride */
     mov     w9, w1                      /* type */
     mov     w10, w3                     /* rows */
     cbz     x5, .Lqm_nostride
     cmp     w23, #256
-    b.hs    .Lqm_done
+    b.hs    .Lqm_invalid
     mov     w11, w23
     mul     x11, x11, x5
     add     x0, x0, x11
     b       .Lqm_call
 .Lqm_nostride:
-    cbnz    w23, .Lqm_done
+    cbnz    w23, .Lqm_invalid
 .Lqm_call:
     mov     x1, x21
     mov     w3, w9
     mov     x4, x22
     mov     w5, w10
+.ifdef GB10
+    bl      gb_gemv
+    cbnz    w0, q4_gpu_error
+.else
     bl      q4_gemv
+.endif
 .Lqm_done:
     ldp     x23, x24, [sp, #48]
     ldp     x21, x22, [sp, #32]

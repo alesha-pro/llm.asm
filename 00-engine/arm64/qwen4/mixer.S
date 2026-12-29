@@ -238,6 +238,11 @@ q4_gdn:
     bl      q4_tensor
     mov     x25, x0
 
+.ifdef GB10
+    /* GPU delta kernel consumes raw ssm_a, dt_bias, alpha and beta. */
+    str     x22, [sp, #112]
+    str     x28, [sp, #120]
+.else
     /* beta[h] = sigmoid(ba[h]);
      * decay[h] = exp(softplus(ba[32+h] + dt_bias[h]) * ssm_a[h]) */
     adrp    x27, mixer_ba
@@ -269,6 +274,7 @@ q4_gdn:
     add     x26, x26, #1
     cmp     x26, #32
     b.lt    .Lbg_lp
+.endif
 
     /* conv state base for this layer: 3 rows * 8192 f32 */
     adrp    x22, mixer_conv_state
@@ -329,6 +335,102 @@ q4_gdn:
     subs    x23, x23, #1
     b.ne    .Lgdn_kn
 
+.ifdef GB10
+    /* GB10 recurrent state update: k_delta128_fast (ID 31), T=1. */
+    bl      mix_gb_ready
+    mov     x20, x0                         /* persistent state base */
+    mov     x21, x1                         /* 2 MiB scratch */
+    lsr     x9, x19, #2
+    add     x9, x9, x9, lsl #1              /* (layer >> 2) * 3 */
+    and     x10, x19, #3
+    add     x9, x9, x10                     /* compact GDN layer index */
+    lsl     x9, x9, #21                     /* 2 MiB per layer */
+    add     x26, x20, x9                    /* GPU state pointer */
+
+    /* Stage normalized QKV and raw alpha/beta/ssm_a/dt.bias in scratch. */
+    adrp    x0, mixer_co
+    add     x0, x0, :lo12:mixer_co
+    mov     x1, x21
+    mov     x2, #0x8000
+    bl      mix_copy32
+    add     x27, x21, #0x8000               /* alpha at +0x8000 */
+    adrp    x0, mixer_ba
+    add     x0, x0, :lo12:mixer_ba
+    add     x0, x0, #128
+    mov     x1, x27
+    mov     x2, #128
+    bl      mix_copy32
+    adrp    x0, mixer_ba
+    add     x0, x0, :lo12:mixer_ba
+    add     x1, x27, #0x80                  /* beta */
+    mov     x2, #128
+    bl      mix_copy32
+    ldr     x0, [sp, #112]                  /* raw ssm_a */
+    add     x1, x27, #0x100
+    mov     x2, #128
+    bl      mix_copy32
+    ldr     x0, [sp, #120]                  /* raw ssm_dt.bias */
+    add     x1, x27, #0x180
+    mov     x2, #128
+    bl      mix_copy32
+
+    /* 128-byte launch packet; unused fields stay zero. */
+    adrp    x9, mix_args
+    add     x9, x9, :lo12:mix_args
+    stp     xzr, xzr, [x9, #0]
+    stp     xzr, xzr, [x9, #16]
+    stp     xzr, xzr, [x9, #32]
+    stp     xzr, xzr, [x9, #48]
+    stp     xzr, xzr, [x9, #64]
+    stp     xzr, xzr, [x9, #80]
+    stp     xzr, xzr, [x9, #96]
+    stp     xzr, xzr, [x9, #112]
+    str     x21, [x9, #0x00]                /* q */
+    add     x10, x21, #0x2000
+    str     x10, [x9, #0x08]                /* k */
+    add     x10, x21, #0x4000
+    str     x10, [x9, #0x10]                /* v */
+    str     x27, [x9, #0x18]                /* alpha */
+    add     x10, x27, #0x80
+    str     x10, [x9, #0x20]                /* beta */
+    add     x10, x27, #0x100
+    str     x10, [x9, #0x28]                /* ssm_a */
+    add     x10, x27, #0x180
+    str     x10, [x9, #0x30]                /* ssm_dt.bias */
+    str     x26, [x9, #0x38]                /* state */
+    add     x10, x21, #0x10000
+    str     x10, [x9, #0x40]                /* out */
+    mov     w10, #16
+    str     w10, [x9, #0x48]                /* Hk */
+    mov     w10, #32
+    str     w10, [x9, #0x4c]                /* Hv */
+    mov     w10, #4096
+    str     w10, [x9, #0x50]                /* v_stride */
+    mov     w10, #1
+    str     w10, [x9, #0x54]                /* T */
+    mov     w0, #31
+    mov     x1, x9
+    mov     w2, #1024
+    mov     w3, #128
+    bl      gb_launch
+    cbnz    w0, q4_gpu_error
+
+    add     x0, x21, #0x10000
+    adrp    x1, mixer_o
+    add     x1, x1, :lo12:mixer_o
+    mov     x2, #16384
+    bl      mix_copy32
+
+    adrp    x22, mixer_o
+    add     x22, x22, :lo12:mixer_o
+    adrp    x23, mixer_qkvz
+    add     x23, x23, :lo12:mixer_qkvz
+    mov     x9, #0x8000
+    add     x23, x23, x9
+    mov     x24, x25                        /* ssm_norm weights */
+    mov     x19, #0
+    b       .Lgdn_post
+.else
     /* recurrence over 32 v heads (state head stride 0x10000) */
     mov     x21, x24                        /* co base */
     mov     x24, x25                        /* ssm_norm weights */
@@ -465,7 +567,9 @@ q4_gdn:
     add     x10, x10, #64
     cmp     x10, #512
     b.lt    .Lgdn_out_jb
+.endif
 
+.Lgdn_post:
     /* per-head RMSNorm, then multiply by sigmoid(z) */
     mov     x0, x22
     mov     x1, x22
@@ -491,6 +595,13 @@ q4_gdn:
     subs    x12, x12, #1
     b.ne    .Lgdn_sig_lp
 
+.ifdef GB10
+    add     x22, x22, #512
+    add     x23, x23, #512
+    add     x19, x19, #1
+    cmp     x19, #32
+    b.lt    .Lgdn_post
+.else
     mov     x9, #0x10000
     add     x20, x20, x9
     add     x22, x22, #512
@@ -498,6 +609,7 @@ q4_gdn:
     add     x19, x19, #1
     cmp     x19, #32
     b.lt    .Lgdn_head
+.endif
 
     /* dst = o @ ssm_out.weight */
     ldr     w0, [sp, #96]
@@ -643,6 +755,101 @@ q4_attn:
     subs    x26, x26, #1
     b.ne    .Latt_kn
 
+.ifdef GB10
+    /* GB10 GQA attention + gate: k_attn_gate_256 (ID 32). */
+    mov     x27, x22                        /* current pos */
+    bl      mix_gb_ready
+    mov     x20, x0                         /* persistent state base */
+    mov     x23, x1                         /* 2 MiB scratch */
+    lsr     x9, x19, #2                     /* compact attention layer index */
+    lsl     x10, x9, #18                    /* * 0x40000 */
+    add     x10, x10, x9, lsl #7            /* + * 0x80 -> * 0x40080 */
+    mov     x11, #30
+    lsl     x11, x11, #21                   /* 30 * 2 MiB */
+    add     x28, x20, x11
+    add     x28, x28, x10                   /* block: K, V, state */
+
+    /* Append current K and V rows in [pos, 2, 256] cache order. */
+    lsl     x12, x27, #11                   /* pos * 2048 bytes */
+    add     x1, x28, x12
+    adrp    x0, mixer_k
+    add     x0, x0, :lo12:mixer_k
+    mov     x2, #2048
+    bl      mix_copy32
+    lsl     x12, x27, #11
+    add     x1, x28, #0x20000
+    add     x1, x1, x12
+    adrp    x0, mixer_v
+    add     x0, x0, :lo12:mixer_v
+    mov     x2, #2048
+    bl      mix_copy32
+    add     x12, x28, #0x40000              /* attention state slot */
+    str     w27, [x12, #4]                  /* start position */
+
+    /* Copy interleaved Q+gate and pack rotated Q contiguously. */
+    adrp    x0, mixer_qg
+    add     x0, x0, :lo12:mixer_qg
+    add     x1, x23, #0x4000
+    mov     x2, #0x8000
+    bl      mix_copy32
+    mov     x24, #0
+    mov     x26, x23
+    adrp    x25, mixer_qg
+    add     x25, x25, :lo12:mixer_qg
+.Latt_gb_pack:
+    lsl     x9, x24, #11
+    add     x0, x25, x9
+    mov     x1, x26
+    mov     x2, #1024
+    bl      mix_copy32
+    add     x26, x26, #1024
+    add     x24, x24, #1
+    cmp     x24, #16
+    b.lt    .Latt_gb_pack
+
+    /* 128-byte launch packet; only documented fields are populated. */
+    adrp    x9, mix_args
+    add     x9, x9, :lo12:mix_args
+    stp     xzr, xzr, [x9, #0]
+    stp     xzr, xzr, [x9, #16]
+    stp     xzr, xzr, [x9, #32]
+    stp     xzr, xzr, [x9, #48]
+    stp     xzr, xzr, [x9, #64]
+    stp     xzr, xzr, [x9, #80]
+    stp     xzr, xzr, [x9, #96]
+    stp     xzr, xzr, [x9, #112]
+    str     x23, [x9, #0x00]                /* packed rotated Q */
+    str     x28, [x9, #0x08]                /* k_cache */
+    add     x10, x28, #0x20000
+    str     x10, [x9, #0x10]                /* v_cache */
+    add     x10, x23, #0x4000
+    str     x10, [x9, #0x18]                /* interleaved Q+gate */
+    add     x10, x23, #0x10000
+    str     x10, [x9, #0x20]                /* output */
+    add     x10, x28, #0x40000
+    str     x10, [x9, #0x28]                /* state */
+    mov     w10, #16
+    str     w10, [x9, #0x30]                /* nhead */
+    mov     w10, #2
+    str     w10, [x9, #0x34]                /* nkv */
+    mov     w10, #3
+    str     w10, [x9, #0x38]                /* gqa_shift */
+    movz    w10, #0x3D80, lsl #16           /* 0.0625f scale */
+    str     w10, [x9, #0x3c]
+    mov     w0, #32
+    mov     x1, x9
+    mov     w2, #16
+    mov     w3, #128
+    bl      gb_launch
+    cbnz    w0, q4_gpu_error
+
+    add     x0, x23, #0x10000
+    adrp    x1, mixer_att_o
+    add     x1, x1, :lo12:mixer_att_o
+    mov     x2, #16384
+    bl      mix_copy32
+    b       .Latt_proj
+.else
     /* cache[layer][kv_h][pos][256] for k and v */
     adrp    x26, mixer_k_cache
     add     x26, x26, :lo12:mixer_k_cache
@@ -784,7 +991,9 @@ q4_attn:
     add     x20, x20, #1
     cmp     x20, #16
     b.lt    .Latt_head
+.endif
 
+.Latt_proj:
     /* dst = o @ attn_output.weight */
     mov     w0, w19
     mov     w1, #26
@@ -891,8 +1100,13 @@ mixer_rope_flag:  .space 16
     .align 4
 /* [40 layers][3 rows][8192 f32] */
 mixer_conv_state: .space 3932160
+
+.ifndef GB10
 /* [40 layers][32 heads][128][128 f32] */
 mixer_ssm_state:  .space 83886080
 /* [40 layers][2 kv_heads][64 tokens][256 f32], K and V */
 mixer_k_cache:    .space 5242880
 mixer_v_cache:    .space 5242880
+.else
+    .include "mix.inc"
+.endif

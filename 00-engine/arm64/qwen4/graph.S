@@ -51,11 +51,33 @@ g_logits:   .skip VOCAB * 4         /* step logits */
 g_moe_log:  .skip EXPERTS * 4       /* MoE router logits/probabilities */
 g_sel:      .skip TOPK * 4          /* selected expert indices */
 g_w:        .skip TOPK * 4          /* normalized expert weights */
+    .ifdef GB10
+g_tgate:    .skip FF * 4 * TOPK     /* expert gate/silu-mul buffer, 8 ranks */
+g_tup:      .skip FF * 4 * TOPK     /* expert up buffer, 8 ranks */
+g_tout:     .skip D * 4 * TOPK      /* expert down output, 8 ranks */
+    .else
 g_tgate:    .skip FF * 4            /* expert gate/silu-mul buffer */
 g_tup:      .skip FF * 4            /* expert up buffer */
 g_tout:     .skip D * 4             /* expert down output */
+    .endif
 
     .text
+
+    .ifdef GB10
+/* Grouped expert launch: caller sets x2 input, ranks come from g_sel. */
+.macro GB_EXPERTS slot, dst
+    mov     w0, w19
+    mov     w1, #\slot
+    adrp    x3, \dst
+    add     x3, x3, :lo12:\dst
+    adrp    x4, g_sel
+    add     x4, x4, :lo12:g_sel
+    bl      gb_experts
+    cbz     w0, .Lgb_ok\@
+    b       q4_gpu_error
+.Lgb_ok\@:
+.endm
+    .endif
 
 /* ===================================================================
  * vector sigmoid in place: x0 = f32*, x1 = count
@@ -431,6 +453,39 @@ q4_moe:
     subs    w3, w3, #1
     b.ne    .Lmoe_zero
 
+    .ifdef GB10
+    mov     x2, x20
+    GB_EXPERTS SLOT_FFN_GATE_EXPS, g_tgate
+    mov     x2, x20
+    GB_EXPERTS SLOT_FFN_UP_EXPS, g_tup
+
+    adrp    x0, g_tgate
+    add     x0, x0, :lo12:g_tgate
+    adrp    x1, g_tup
+    add     x1, x1, :lo12:g_tup
+    mov     x2, #FF * TOPK
+    bl      silu_mul
+
+    adrp    x2, g_tgate
+    add     x2, x2, :lo12:g_tgate
+    GB_EXPERTS SLOT_FFN_DOWN_EXPS, g_tout
+
+    mov     w22, #0
+.Lmoe_acc:
+    adrp    x4, g_w
+    add     x4, x4, :lo12:g_w
+    ldr     s0, [x4, x22, lsl #2]
+    mov     x0, x21
+    adrp    x1, g_tout
+    add     x1, x1, :lo12:g_tout
+    lsl     x5, x22, #13               /* rank * D * 4 bytes */
+    add     x1, x1, x5
+    mov     x2, #D
+    bl      saxpy_f32
+    add     w22, w22, #1
+    cmp     w22, #TOPK
+    b.lo    .Lmoe_acc
+    .else
     mov     w22, #0
 .Lmoe_k:
     cmp     w22, #TOPK
@@ -481,6 +536,7 @@ q4_moe:
     bl      saxpy_f32
     add     w22, w22, #1
     b       .Lmoe_k
+    .endif
 
 .Lmoe_shared:
     mov     w0, w19
@@ -679,32 +735,6 @@ q4_step:
 
     mov     w0, #40
     mov     w1, #SLOT_GLOBAL_OUTPUT
-.ifdef GB10
-    /* GB10 LM head: raw Q6_K output.weight on GPU, no CPU fallback. */
-    bl      q4_tensor
-    cbz     x0, .Lstep_gb10_fail
-    cmp     w1, #14                     /* GGML_TYPE_Q6_K */
-    b.ne    .Lstep_gb10_fail
-    cmp     w2, #D
-    b.ne    .Lstep_gb10_fail
-    movz    w9, #0xCA00                 /* VOCAB = 248320 = 0x3ca00 */
-    movk    w9, #0x3, lsl #16
-    cmp     w3, w9
-    b.ne    .Lstep_gb10_fail
-    adrp    x1, g_x
-    add     x1, x1, :lo12:g_x
-    adrp    x2, g_logits
-    add     x2, x2, :lo12:g_logits
-    mov     w3, w9
-    bl      gb_head
-    cbnz    w0, .Lstep_gb10_fail
-    adrp    x0, g_logits
-    add     x0, x0, :lo12:g_logits
-    b       .Lstep_ret
-.Lstep_gb10_fail:
-    mov     x0, xzr
-    b       .Lstep_ret
-.else
     adrp    x2, g_x
     add     x2, x2, :lo12:g_x
     adrp    x3, g_logits
@@ -714,7 +744,6 @@ q4_step:
     adrp    x0, g_logits
     add     x0, x0, :lo12:g_logits
     b       .Lstep_ret
-.endif
 .Lstep_ret0:
     mov     x0, xzr
 .Lstep_ret:

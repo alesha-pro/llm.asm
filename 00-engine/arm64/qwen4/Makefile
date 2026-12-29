@@ -36,7 +36,7 @@ TARGET := $(BUILD)/qwen4-gb10$(DUMP_SUFFIX)
 EXTRA_ASFLAGS += --defsym GB10=1
 GB10_HEAD_BUILD := $(abspath $(BUILD))/gb10-head
 include gb10/Makefile.inc
-GB10_EXTRA_OBJS := $(OBJDIR)/channel.o $(GB10_HEAD_OBJ)
+GB10_EXTRA_OBJS := $(OBJDIR)/channel.o $(OBJDIR)/cache.o $(OBJDIR)/matvec.o $(OBJDIR)/experts.o $(GB10_HEAD_OBJ)
 GB10_EXTRA_ASFLAGS := -I gb10
 else
 ifeq ($(DUMP_LOGITS),1)
@@ -92,8 +92,9 @@ $(OBJDIR)/loader.o: $(LAYOUT)
 $(OBJDIR)/quant.o: quant.inc
 
 ifeq ($(GB10),1)
-$(OBJDIR)/channel.o: gb10/channel.S | $(BUILD_DIRS)
+$(OBJDIR)/channel.o $(OBJDIR)/cache.o $(OBJDIR)/matvec.o $(OBJDIR)/experts.o: $(OBJDIR)/%.o: gb10/%.S | $(BUILD_DIRS)
 	$(AS) $(ASFLAGS) -o $@ $<
+$(OBJDIR)/mixer.o: $(wildcard gb10/mix.inc)
 endif
 
 $(TARGET): $(OBJS) $(GB10_EXTRA_OBJS)

@@ -1364,4 +1364,15 @@ gb_open:
     ret
 .size gb_open, .-gb_open
 
+// ============================================================================
+// gb_alloc(x0=size) -> x0 CPU/GPU-same coherent SYS VA, or 0 on failure.
+// Caller must have initialized the GPU via gb_scratch() first.
+// ============================================================================
+.globl gb_alloc
+.type gb_alloc, %function
+gb_alloc:
+    mov w1, #1
+    b alloc_sys
+.size gb_alloc, .-gb_alloc
+
 .section .note.GNU-stack,"",%progbits

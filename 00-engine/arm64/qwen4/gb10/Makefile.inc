@@ -3,9 +3,11 @@
 #   make -f gb10/Makefile.inc gb10-head
 #
 # Produces:
-#   $(GB10_HEAD_BUILD)/kernels.o          qwen35-moe kernels.o, -DSASS_SM120,
-#                                         no GGML_COMMON (no QWEN4_GSQ)
-#   $(GB10_HEAD_BUILD)/gb_head_kernel.inc exact k_gemv_q6k_1w bytes via readelf
+#   $(GB10_HEAD_BUILD)/kernels.o          qwen35-moe SM120 + QWEN4_GSQ pack
+#                                         (pack.asm wrapper, no GSQ_MMQ/
+#                                         GGML_COMMON)
+#   $(GB10_HEAD_BUILD)/gb_head_kernel.inc 15 packed kernel images + 33-slot
+#                                         ABI table via readelf
 #   $(GB10_HEAD_BUILD)/head.o             assembled gb_head()
 
 GB10_HEAD_MAKEFILE := $(abspath $(lastword $(MAKEFILE_LIST)))
@@ -23,6 +25,9 @@ GB10_READELF ?= readelf
 GB10_AS ?= as
 GB10_HEAD_ASFLAGS ?= --fatal-warnings -march=armv8-a
 GB10_NASM ?= nasm
+GB10_PACK_NASM := $(if $(findstring /,$(GB10_NASM)),$(abspath $(GB10_NASM)),$(GB10_NASM))
+GB10_PACK_ASM := $(GB10_HEAD_DIR)/pack.asm
+GB10_PACK_SASS_DEFINES := -DSASS_SM120 -DQWEN4_GSQ
 
 ifneq (,$(findstring /,$(GB10_NASM)))
 GB10_HEAD_NASM_DIR := $(dir $(abspath $(GB10_NASM)))
@@ -34,16 +39,28 @@ endif
 $(GB10_HEAD_BUILD):
 	mkdir -p $@
 
-.PHONY: gb10-head-force gb10-head
+.PHONY: gb10-head-force gb10-head gb10-pack
 gb10-head-force:
 
 gb10-head: $(GB10_HEAD_OBJ)
 
-$(GB10_HEAD_KERNELS): gb10-head-force | $(GB10_HEAD_BUILD)
+gb10-pack: $(GB10_HEAD_KERNELS)
+
+$(GB10_HEAD_KERNELS): $(GB10_PACK_ASM) gb10-head-force | $(GB10_HEAD_BUILD)
 	PATH="$(GB10_HEAD_PATH)" $(MAKE) -C "$(GB10_QWEN35_DIR)" \
 		BUILD="$(abspath $(GB10_HEAD_BUILD))" \
-		SASS_DEFINES=-DSASS_SM120 GGML_COMMON= \
-		"$(abspath $(GB10_HEAD_BUILD))/kernels.o"
+		SASS_DEFINES="$(GB10_PACK_SASS_DEFINES)" GGML_COMMON= \
+		"$(abspath $(GB10_HEAD_BUILD))/sass.flags" \
+		"$(abspath $(GB10_HEAD_BUILD))/q8_imma.inc" \
+		"$(abspath $(GB10_HEAD_BUILD))/decode_quant.inc" \
+		"$(abspath $(GB10_HEAD_BUILD))/swiglu_q8.inc"
+	cd "$(GB10_QWEN35_DIR)" && PATH="$(GB10_HEAD_PATH)" $(GB10_PACK_NASM) \
+		-Werror -f elf64 $(GB10_PACK_SASS_DEFINES) \
+		-I./ -I"$(abspath $(GB10_HEAD_BUILD))/" \
+		-I"$(GB10_ROOT)/00-engine/runtime/http-server/" \
+		-I"$(GB10_QWEN35_DIR)/../dense/" \
+		-I"$(GB10_ROOT)/shared/" \
+		-o "$(abspath $(GB10_HEAD_KERNELS))" "$(GB10_PACK_ASM)"
 
 $(GB10_HEAD_INC): $(GB10_HEAD_KERNELS) $(GB10_HEAD_DIR)/extract_kernel.py | $(GB10_HEAD_BUILD)
 	$(GB10_PYTHON) -B "$(GB10_HEAD_DIR)/extract_kernel.py" \

@@ -50,7 +50,7 @@ Free continuations can diverge from llama.cpp. For example the raw prefix
 `27 + 15 =` (17 22 478 220 16 20 283) produced 907 here and 220 with
 llama.cpp b13171 on GB10.
 
-## Use the GB10 output projection
+## Run the backbone on GB10
 
 The opt-in build targets PCI 10de:2e12. I tested it on Linux AArch64 with
 4 KiB pages, NVIDIA open kernel module 580.178.04 and compute capability
@@ -63,22 +63,34 @@ readelf -d build/qwen4-gb10
 ./build/qwen4-gb10 "$MAIN" "$PLE" 4 760
 ```
 
-The four IDs are 2614, 1898, 4774 and 279. The backbone runs on one CPU
-thread. The GPU computes all 248320 output logits. The CPU selects the
-maximum from those scores. A device or submission failure stops decoding.
+The four IDs are 2614, 1898, 4774 and 279. Use the same executable for
+the chat command above. A device, allocation or submission failure stops
+decoding, including during prompt processing.
 
-The build extracts the original `k_gemv_q6k_1w` from the SM120 assembly
-pack. It leaves the upstream SM86-only GSQ host guard in place. The GB10
-device reported compute class 0xCEC0, usermode class 0xC661 and RM SM
-version 0x0A04. The launcher uses QMD v5 with SASS version 0xA4. A single
-compute channel reads the input vector and unmodified Q6_K rows in chunks
-of up to 1024 rows. It writes one score per row, then signals completion
-before the CPU reuses the buffer.
+All 40 blocks use the GB10. It runs the matrix-vector products for PLE,
+the four residual streams, attention, the recurrent projections, routing,
+the eight selected experts and the shared expert. It also updates the
+30 recurrent states, computes the 10 gated attention outputs, and produces
+all 248320 final logits. The ARM64 thread still performs token and PLE
+lookups, convolution, normalization, RoPE, mixing, top-k selection, the
+shared expert's scalar gate, pointwise operations and greedy selection.
 
-This path allocates 1 MiB for the queue and USERD, 4 MiB for the error
-notifier and 4 MiB for staging in shared system memory. These sizes omit
-driver-managed storage. Each process owns its channel and exits after one
-sequence. The code does not request a clock boost or change driver settings.
+The build reuses the SM120 SASS macros and kernels from qwen35-moe. The
+IQ kernels consume the original blocks and FP32 inputs. They use the
+same fixed lookup tables as the ARM64 decoder. Each routed projection
+runs all eight selected experts together. A table of eight GPU addresses
+selects the original matrices without changing the order of their rows.
+The upstream SM86 host guard stays in place. The GB10 reported compute
+class 0xCEC0, usermode class 0xC661 and RM SM version 0x0A04. The launcher
+uses QMD v5 and SASS version 0xA4 on a single compute channel.
+
+The Linux process maps both input files read-only. On first use it
+copies each matrix or selected expert into coherent shared memory,
+preserving every quantized byte. Later steps reuse the copy. The cache
+grows with expert coverage and has a 16 GiB allocation limit. Allow
+additional space for the file mappings, state, the 9 MiB channel
+buffers and driver allocations. The cache belongs to one sequence
+and is released on exit. No clock or driver settings change.
 
 ## Scope
 
@@ -114,11 +126,16 @@ rows, set `GGML_BASE` to a local b13171 libggml-base.so for this test only.
 python3 -B tests/test_quant.py --gguf "$MAIN" --oracle "$GGML_BASE"
 ```
 
-On GB10, compare every first-step score for the same prefix. The largest
-absolute difference from the ARM64 head was below 0.000005 across five
-tested prompts. This test uses a tolerance of 0.0001 for the projection.
+On GB10, first run the matrix checks. The test compares 64 real rows
+per shape with ARM64 and repeats every GPU call. It checks all 13 weight
+types and the eight-expert dispatch against individual expert calls for
+all 40 layers. It also checks invalid parameters. Next compare the full
+first-step score vector for the same prefix on both builds. The tolerance
+below is specific to this short prompt and these two assembly builds.
 
 ```sh
+make GB10=1 MAIN="$MAIN" PLE="$PLE"
+python3 -B tests/test_gb10.py "$MAIN" "$PLE" --build build
 make GB10=1 DUMP_LOGITS=1 MAIN="$MAIN" PLE="$PLE"
 ./build/qwen4-gb10-logits "$MAIN" "$PLE" 1 760 6511 314 9338 369 2>build/gpu.f32
 python3 - <<'PY'

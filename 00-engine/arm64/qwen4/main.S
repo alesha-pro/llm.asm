@@ -206,6 +206,11 @@ _start:
 .Lload_error:
     address x1, msg_load
     b       .Lfail
+.ifdef GB10
+    .globl  q4_gpu_error
+    .type   q4_gpu_error, %function
+q4_gpu_error:
+.endif
 .Lstep_error:
     address x1, msg_step
     b       .Lfail
