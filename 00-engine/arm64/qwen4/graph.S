@@ -1286,8 +1286,9 @@ q4_prefill:
  * input copy and launches gb_hc_ffn with these two validated nodes as
  * trailing batch slots, so HC supplies ID1's X and copies g_x/g_inj.
  * Scratch layout: input X at +0x20000; ID2 final shared output at +0;
- * Y (+0x10000) holds the SiLU-mul gate*up result between gate/up and
- * down; Y2 (+0x24000) holds the 256 router logits. Node 0 ID1 is the
+ * the shared GU SiLU-mul gate*up result is in gb_intermediate+0 (not
+ * scratch+0x10000); Y2 (+0x24000) holds the 256 router logits. Node 0
+ * ID1 is the
  * Q8_0 shared gate+up with 256 appended F32 router CTAs (grid 384);
  * node 1 ID2 is the Q8_0 down. Router logits are copied to g_moe_log
  * after the batch, then shared output from +0 is copied to dst.
@@ -1340,14 +1341,15 @@ gb_shared_router:
 
     /* Zero both 144-byte batch nodes; unused c0 slots stay zero. */
     GB_ZERO_NODES 2
+    adrp    x14, gb_intermediate
+    ldr     x14, [x14, :lo12:gb_intermediate]
 
     /* Node 0 ID1: Q8_0 fused gate+up+SiLU plus 256 appended F32 router
      * CTAs (row = ctaid_x - 128), grid 384, CTA 128. */
     str     x23, [sp, #0]
     add     x9, x22, #0x20000
     str     x9, [sp, #8]
-    add     x9, x22, #0x10000
-    str     x9, [sp, #16]
+    str     x14, [sp, #16]
     mov     w9, #512
     str     w9, [sp, #24]
     mov     w9, #2048
@@ -1359,11 +1361,10 @@ gb_shared_router:
     str     x28, [sp, #56]              /* c0 +0x198 Yrouter scratch+0x24000 */
     GB_NODE 0, #1, #384
 
-    /* Node 1: original FP32 Q8 GEMV, Y -> X, grid 512, CTA 128. */
+    /* Node 1: original FP32 Q8 GEMV, gb_intermediate -> X, grid 512, CTA 128. */
     add     x12, sp, #144
     str     x25, [x12, #0]
-    add     x9, x22, #0x10000
-    str     x9, [x12, #8]
+    str     x14, [x12, #8]
     str     x22, [x12, #16]
     mov     w9, #2048
     str     w9, [x12, #24]

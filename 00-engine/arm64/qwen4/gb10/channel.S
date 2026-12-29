@@ -240,6 +240,10 @@
 .equ UVM_MAPEXT_LENGTH,   8
 .equ UVM_MAPEXT_ATTRS,    24
 .equ UVM_MAPEXT_ATTR_MTYPE,40
+.ifdef GB_RESIDENT
+.equ UVM_MAPEXT_ATTR_CACHING,UVM_MAPEXT_ATTRS + 20
+.equ UVM_CACHING_FORCECACHED,2
+.endif
 .equ UVM_MAPEXT_ATTR_CNT, 9240
 .equ UVM_MAPEXT_RMFD,     9248
 .equ UVM_MAPEXT_HCLIENT,  9252
@@ -651,6 +655,9 @@ reserve_next_low:
 
 // alloc_sys(x0=size, w1=want_cpu) -> x0=VA (CPU ptr if want_cpu) or 0,
 //                                      w1=hMemory (0 on failure)
+// want_cpu modes: 0 GPU-only, 1 CPU/GPU coherent. Under GB_RESIDENT, 2 is
+// GPU-only force-cached and 3 is the read-only OS-descriptor path; modes
+// 0 and 2 skip CPU reservation and CPU mapping.
 alloc_sys:
     stp x29, x30, [sp, #-64]!
     mov x29, sp
@@ -660,7 +667,11 @@ alloc_sys:
     lsr x19, x19, #12
     lsl x19, x19, #12
     mov w20, w1
+.ifdef GB_RESIDENT
+    tbz w20, #0, .Lsys_no_cpu_res
+.else
     cbz w20, .Lsys_no_cpu_res
+.endif
     mov x0, x19
     bl reserve_next_low
     b .Lsys_got_va
@@ -703,7 +714,11 @@ alloc_sys:
     bl rm_alloc
     cbz w0, .Lsys_fail
     mov w22, w0
+.ifdef GB_RESIDENT
+    tbz w20, #0, .Lsys_skip_cpu
+.else
     cbz w20, .Lsys_skip_cpu
+.endif
     mov w0, w22
     mov x1, x19
     mov x2, x21
@@ -778,6 +793,15 @@ alloc_sys:
     LEA x2, gb_mapext
     str x21, [x2, #UVM_MAPEXT_BASE]
     str x19, [x2, #UVM_MAPEXT_LENGTH]
+.ifdef GB_RESIDENT
+    // GPU-only mode 2 intermediate uses force-cached UVM; modes 0/1/3
+    // keep default caching.
+    cmp w20, #2
+    b.ne .Lsys_attr_done
+    mov w11, #UVM_CACHING_FORCECACHED
+    str w11, [x2, #UVM_MAPEXT_ATTR_CACHING]
+.Lsys_attr_done:
+.endif
     LEA x10, gb_uuid
     ldr x11, [x10]
     ldr x12, [x10, #8]
@@ -1533,5 +1557,16 @@ gb_alloc:
     mov w1, #1
     b alloc_sys
 .size gb_alloc, .-gb_alloc
+
+.ifdef GB_RESIDENT
+// 48 KiB GPU-only force-cached intermediate; CPU never touches the payload.
+.globl gb_alloc_intermediate
+.hidden gb_alloc_intermediate
+.type gb_alloc_intermediate, %function
+gb_alloc_intermediate:
+    mov w1, #2
+    b alloc_sys
+.size gb_alloc_intermediate, .-gb_alloc_intermediate
+.endif
 
 .section .note.GNU-stack,"",%progbits

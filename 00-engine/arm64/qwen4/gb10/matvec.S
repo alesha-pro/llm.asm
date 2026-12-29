@@ -601,8 +601,9 @@ gb_hc_mm:
  * x receives batch*2048 f32 from scratch+0x20000; inj receives batch
  * quadruples from the trailing down rows at scratch+0x40000+1024+j*1040
  * scaled by 0.25.  Scratch layout: packed X in [0,0x20000), mixed rows
- * in [0x20000,0x30000), packed SiLU-up input in [0x30000,0x31000),
- * raw down rows at +0x40000, raw Xn in [0x50000,0x90000).
+ * in [0x20000,0x30000), raw down rows at +0x40000, raw Xn in
+ * [0x50000,0x90000).  The GPU-only packed SiLU X up input lives at
+ * gb_intermediate+0, 512 B per row (replaces scratch+0x30000).
  * Mode: GB_RESIDENT injection path; launches ordered batch nodes
  * (down, scale/SiLU/pack, up with weighted mean).  Returns 0 on success,
  * nonzero on error.
@@ -723,15 +724,15 @@ gb_hc_tile:
     cbz     x0, .Lhp_err_weights
     mov     x26, x0
     GB_ZERO_NODES 3
+    adrp    x13, gb_intermediate
+    ldr     x13, [x13, :lo12:gb_intermediate]
     lsl     w28, w27, #1                /* node 1 grid X = 2*B */
     add     x9, x25, #0x40000
     HP_NODE 0, x24, x25, x9, 260, 8192, 8704, 8, #65, w27
     add     x9, x25, #0x40000
-    add     x10, x25, #0x30000
-    HP_NODE 1, x9, x9, x10, 8, 0, 0, 3, w28, #1
-    add     x9, x25, #0x30000
+    HP_NODE 1, x9, x9, x13, 8, 0, 0, 3, w28, #1
     add     x10, x25, #0x20000
-    HP_NODE 2, x26, x9, x10, 8192, 256, 272, 8, #512, w27
+    HP_NODE 2, x26, x13, x10, 8192, 256, 272, 8, #512, w27
     add     x9, x25, #0x50000
     str     x9, [sp, #(2 * 144 + 40)]   /* raw Xn for fused weighted mean */
     ldr     x0, [sp, #720]

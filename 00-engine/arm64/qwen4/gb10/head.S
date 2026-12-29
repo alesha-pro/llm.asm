@@ -104,6 +104,12 @@ gb_fatal: .space 1
 .balign 8
 gb_seq:   .space 8
 gb_pend:  .space 8
+.ifdef GB_RESIDENT
+.balign 8
+.globl gb_intermediate
+.hidden gb_intermediate
+gb_intermediate: .space 8
+.endif
 
 .section .text
 .balign 4
@@ -349,6 +355,17 @@ gb_scratch:
     b.ne    .Lscratch_pcas
 .endif
 
+.ifdef GB_RESIDENT
+    // 48 KiB GPU-only intermediate (gb_intermediate): reused sequentially
+    // across HC, router and MoE; each GPU producer overwrites it before
+    // any GPU consumer reads it. CPU never touches the payload (GPU-only
+    // mapping, channel alloc mode 2).
+    mov     x0, #0xc000
+    bl      gb_alloc_intermediate
+    cbz     x0, .Lscratch_fatal_init
+    adrp    x9, gb_intermediate
+    str     x0, [x9, :lo12:gb_intermediate]
+.endif
     adrp    x9, gb_ready
     mov     w10, #1
     strb    w10, [x9, :lo12:gb_ready]

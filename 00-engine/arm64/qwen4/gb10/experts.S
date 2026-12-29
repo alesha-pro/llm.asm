@@ -27,11 +27,12 @@
  *           x4 = selected[8]) is resident mode 2.  It stages gate/up and
  * down into one weight table and launches three ordered batch nodes:
  * GU (E_TYPE), packed tmp (kernel 3), then down (E_DTYPE).
- * Scratch for the three nodes: input X at +0x00000; GU halves at
- * +0x10000 (gate) and +0x14000 (up); packed tmp at +0x20000; down output
- * at +0x30000; GPU table at +0x120000 (gate +0x00, up +0x40, down
- * +0x80); down stride E_DSTRIDE >> 11 goes in node 2 slot 5; IQ codebook
- * at +0x180000.  E_MODE is 0 single, 1 gate/up, 2 routed.
+ * Scratch for the three nodes: input X at scratch+0x00000; in the 48 KiB
+ * gb_intermediate buffer gate at +0x0000, up at +0x4000, packed activation
+ * at +0x8000; down output at scratch+0x30000; GPU table at scratch+0x120000
+ * (gate +0x00, up +0x40, down +0x80); down stride E_DSTRIDE >> 11 goes in
+ * node 2 slot 5; IQ codebook at scratch+0x180000.  E_MODE is 0 single,
+ * 1 gate/up, 2 routed.
  *
  * Scratch layout: x at +0x00000, y at +0x10000, GPU weight pointer table
  * at +0x120000 (8 entries for gb_experts, 16 for gb_gate_up), interleaved
@@ -385,26 +386,28 @@ gb_routed:
     mov     x1, sp
     mov     x2, #128
     bl      gb_copy16
+    adrp    x13, gb_intermediate
+    ldr     x13, [x13, :lo12:gb_intermediate]
+    str     x13, [sp, #16]
     ldr     w11, [x26, #E_TYPE]
     ldr     w12, [x26, #E_M]
     lsl     w12, w12, #2
     GB_NODE 0, w11, w12
 
-    /* Node 1: packed tmp at +0x20000 from GU gate/up halves. */
+    /* Node 1: pack GU gate (+0) and up (+0x4000) to +0x8000. */
     add     x12, sp, #144
-    add     x9, x22, #0x10000
-    str     x9, [x12, #0]
-    add     x9, x22, #0x14000
+    str     x13, [x12, #0]
+    add     x9, x13, #0x4000
     str     x9, [x12, #8]
-    add     x9, x22, #0x20000
+    add     x9, x13, #0x8000
     str     x9, [x12, #16]
     ldr     w9, [x26, #E_DTYPE]
     str     w9, [x12, #24]
     GB_NODE 1, #3, #32
 
-    /* Node 2: down from packed tmp, table+0x80 and E_DSTRIDE>>11. */
+    /* Node 2: down from packed activation +0x8000 to scratch+0x30000. */
     add     x12, sp, #288
-    add     x9, x22, #0x20000
+    add     x9, x13, #0x8000
     str     x9, [x12, #8]
     add     x9, x22, #0x30000
     str     x9, [x12, #16]
