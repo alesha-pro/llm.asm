@@ -122,6 +122,36 @@
 .equ NVOS46_STATUS,   56
 .equ NVOS46_FLAGS_MAP,0x00008110
 
+.ifdef GB_RESIDENT
+// Read-only OS-descriptor mapping constants for R580.178.04. Numeric ABI
+// definitions only (no driver source): NVOS02 layout from nvos.h;
+// NV_ESC_RM_ALLOC_MEMORY 0x27 from nv_escape.h, encoded as _IOWR('F',0x27,56).
+.equ IOCTL_NV_RM_ALLOC_MEMORY,        0xc0384627
+.equ NV01_MEMORY_SYSTEM_OS_DESCRIPTOR, 0x00000071
+.equ NVOS02_SIZE,        56
+.equ NVOS02_HROOT,       0
+.equ NVOS02_HPARENT,     4
+.equ NVOS02_HNEW,        8
+.equ NVOS02_HCLASS,      12
+.equ NVOS02_FLAGS,       16
+.equ NVOS02_PMEMORY,     24
+.equ NVOS02_LIMIT,       32
+.equ NVOS02_STATUS,      40
+.equ NVOS02_FD,          48
+// NVOS02 flags 0x40641010: MAPPING_NO_MAP 1<<30, DEVICE_READ_ONLY 1<<22,
+// USER_READ_ONLY 1<<21, GPU_CACHEABLE_YES 1<<18, CACHED 1<<12,
+// NONCONTIGUOUS 1<<4.
+.equ NVOS02_FLAGS_RO,    0x40641010
+// Handle written to NVOS02 hNew and reused as hMemory.
+.equ OS_DESCRIPTOR_HANDLE, 0x06000001
+// NVOS46_FLAGS_MAP (0x8110: 4KB page 1<<8, snoop 1<<4, offset fixed 1<<15)
+// plus read-only access bit 0.
+.equ NVOS46_FLAGS_MAP_RO, 0x00008111
+// UVM external allocation memory type 3 (read-only).
+.equ UVM_MAPEXT_MTYPE_RO, 3
+.equ GB_MAP_CHUNK,       0x04000000
+.endif
+
 .equ NV0080_SIZE,         56
 .equ NV0080_DEVICE_ID,    0
 .equ NV0080_HCLIENT_SHARE,4
@@ -715,6 +745,12 @@ alloc_sys:
     str w22, [x9, #NVOS46_HMEMORY]
     str x19, [x9, #NVOS46_LENGTH]
     mov w11, #NVOS46_FLAGS_MAP
+.ifdef GB_RESIDENT
+    cmp w20, #3
+    b.ne .Lsys_nv46_flags
+    ldr w11, =NVOS46_FLAGS_MAP_RO
+.Lsys_nv46_flags:
+.endif
     str w11, [x9, #NVOS46_FLAGS]
     str x21, [x9, #NVOS46_DMAOFFSET]
     LEA x3, gb_fd_ctl
@@ -727,6 +763,15 @@ alloc_sys:
     LEA x2, gb_tmp
     ldr w3, [x2, #NVOS46_STATUS]
     cbnz w3, .Lsys_fail
+.ifdef GB_RESIDENT
+    cmp w20, #3
+    b.ne .Lsys_nv46_dma_ok
+    ldr x3, [x2, #NVOS46_DMAOFFSET]
+    cmp x3, x21
+    b.eq .Lsys_nv46_dma_ok
+    b .Lsys_fail
+.Lsys_nv46_dma_ok:
+.endif
     LEA x0, gb_mapext
     mov x1, #UVM_MAPEXT_SIZE
     bl zero_mem
@@ -739,6 +784,12 @@ alloc_sys:
     str x11, [x2, #UVM_MAPEXT_ATTRS]
     str x12, [x2, #UVM_MAPEXT_ATTRS + 8]
     mov w11, #1
+.ifdef GB_RESIDENT
+    cmp w20, #3
+    b.ne .Lsys_mtype_ok
+    mov w11, #UVM_MAPEXT_MTYPE_RO
+.Lsys_mtype_ok:
+.endif
     str w11, [x2, #UVM_MAPEXT_ATTR_MTYPE]
     mov x11, #1
     str x11, [x2, #UVM_MAPEXT_ATTR_CNT]
@@ -770,6 +821,114 @@ alloc_sys:
     ldp x19, x20, [sp, #16]
     ldp x29, x30, [sp], #64
     ret
+
+.ifdef GB_RESIDENT
+// .Lmap_chunk(x0=CPU page base, x1=length<=GB_MAP_CHUNK, x2=reserved GPU VA,
+//             w3=unique OS descriptor handle)
+// Registers one read-only OS descriptor chunk, then shares the GPU-only UVM
+// mapping path.
+.Lmap_chunk:
+    stp x29, x30, [sp, #-64]!
+    mov x29, sp
+    stp x19, x20, [sp, #16]
+    stp x21, x22, [sp, #32]
+    mov x20, x0
+    mov x19, x1
+    mov x21, x2
+    mov w22, w3
+    LEA x0, gb_tmp
+    mov x1, #NVOS02_SIZE
+    bl zero_mem
+    LEA x9, gb_tmp
+    LEA x10, gb_hroot
+    ldr w11, [x10]
+    str w11, [x9, #NVOS02_HROOT]
+    LEA x10, gb_hdevice
+    ldr w11, [x10]
+    str w11, [x9, #NVOS02_HPARENT]
+    str w22, [x9, #NVOS02_HNEW]
+    mov w11, #NV01_MEMORY_SYSTEM_OS_DESCRIPTOR
+    str w11, [x9, #NVOS02_HCLASS]
+    ldr w11, =NVOS02_FLAGS_RO
+    str w11, [x9, #NVOS02_FLAGS]
+    str x20, [x9, #NVOS02_PMEMORY]
+    sub x11, x19, #1
+    str x11, [x9, #NVOS02_LIMIT]
+    str wzr, [x9, #NVOS02_STATUS]
+    mov w11, #-1
+    str w11, [x9, #NVOS02_FD]
+    LEA x3, gb_fd_dev
+    ldr w0, [x3]
+    ldr w1, =IOCTL_NV_RM_ALLOC_MEMORY
+    LEA x2, gb_tmp
+    bl do_ioctl
+    cmp x0, #0
+    b.lt .Lsys_fail
+    LEA x2, gb_tmp
+    ldr w3, [x2, #NVOS02_STATUS]
+    cbnz w3, .Lsys_fail
+    mov w20, #3
+    b .Lsys_skip_cpu
+
+// ============================================================================
+// gb_map_readonly(x0=CPU page-aligned read-only VMA base, x1=size)
+//   -> x0=GPU read-only VA or 0 on failure.
+// Registers the caller's existing pages in GB_MAP_CHUNK OS descriptors (no
+// CPU mmap, no copy, no write), then maps each chunk through UVM.
+// ============================================================================
+    .globl gb_map_readonly
+    .type gb_map_readonly, %function
+gb_map_readonly:
+    stp x29, x30, [sp, #-64]!
+    mov x29, sp
+    stp x19, x20, [sp, #16]
+    stp x21, x22, [sp, #32]
+    mov x20, x0
+    mov x19, x1
+    cbz x20, .Lsys_fail
+    cbz x19, .Lsys_fail
+    tst x20, #0xfff
+    b.ne .Lsys_fail
+    tst x19, #0xfff
+    b.ne .Lsys_fail
+    movz x2, #4, lsl #32
+    cmp x19, x2
+    b.hi .Lsys_fail
+    adds x2, x20, x19
+    b.cs .Lsys_fail
+
+    mov x0, x19
+    bl next_low_gpu
+    cbz x0, .Lsys_fail
+    mov x21, x0
+    mov x22, x21
+    ldr w3, =OS_DESCRIPTOR_HANDLE
+    str w3, [sp, #48]
+.Lromap_loop:
+    ldr x1, =GB_MAP_CHUNK
+    cmp x19, x1
+    csel x1, x19, x1, lo
+    str x1, [sp, #56]
+    mov x0, x20
+    mov x2, x22
+    ldr w3, [sp, #48]
+    bl .Lmap_chunk
+    ldr x3, [sp, #56]
+    cmp x0, x22
+    b.ne .Lsys_fail
+    add x20, x20, x3
+    add x22, x22, x3
+    subs x19, x19, x3
+    b.eq .Lromap_done
+    ldr w3, [sp, #48]
+    add w3, w3, #1
+    str w3, [sp, #48]
+    b .Lromap_loop
+.Lromap_done:
+    mov x0, x21
+    b .Lsys_done
+.size gb_map_readonly, .-gb_map_readonly
+.endif
 
 // ============================================================================
 // gb_open() -> x0=4 MiB coherent SYS staging base (CPU==GPU VA), w1=stage code

@@ -14,6 +14,29 @@
 
     .text
     .globl q4_load, q4_tensor, q4_mm
+.ifdef GB_RESIDENT
+    .globl q4_main_span
+
+/* q4_main_span() -> x0 main mapping base or null if not loaded,
+ *                   x1 exact main file length. */
+q4_main_span:
+    adrp    x9, q4_loaded
+    add     x9, x9, :lo12:q4_loaded
+    ldr     w10, [x9]
+    cmp     w10, #1
+    b.ne    .Lqms_null
+    adrp    x9, q4_main_base
+    add     x9, x9, :lo12:q4_main_base
+    ldr     x0, [x9]
+    adrp    x10, q4_layout_meta
+    add     x10, x10, :lo12:q4_layout_meta
+    ldr     x1, [x10]
+    ret
+.Lqms_null:
+    mov     x0, xzr
+    mov     x1, xzr
+    ret
+.endif
 
 /* Validate one mapped file against its layout.inc metadata record.
  * x0 = mmap base, x1 = 64-byte metadata record; returns w0 = 0 ok / 1 bad.
@@ -197,6 +220,10 @@ q4_load:
     adrp    x9, q4_loaded
     add     x9, x9, :lo12:q4_loaded
     str     wzr, [x9]
+.ifdef GB_RESIDENT
+    bl      gb_cache_begin_load
+    cbnz    w0, .Lld_fail
+.endif
     cbz     x23, .Lld_fail
     cbz     x24, .Lld_fail
 

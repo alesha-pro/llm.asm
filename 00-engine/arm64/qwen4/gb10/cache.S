@@ -3,18 +3,35 @@
 //
 // Repository license: MITNC-1.0 (see LICENSE).
 //
-// gb_weights(raw_ptr, size) maps an immutable CPU weight tensor to a
-// coherent CPU/GPU-same VA allocated through gb_alloc(). Keys are
+// Lazy mode: gb_weights(raw_ptr, size) copies an immutable CPU weight tensor
+// to a coherent CPU/GPU-same VA allocated through gb_alloc(). Keys are
 // (raw_ptr, size) in an open-addressed static hash table. Small tensors
 // bump-allocate in 64 MiB slabs; tensors larger than one slab get one
 // dedicated allocation rounded up to 4 KiB. Copy is exact (32-byte units,
-// no overread) and leaves the source bytes untouched. Total allocated
-// bytes are bounded at 16 GiB. No environment, no runtime, one lifetime.
+// no overread) and leaves the source bytes untouched.
+//
+// Resident mode (GB_RESIDENT): gb_resident() registers the already validated
+// read-only main mapping once through gb_map_readonly(); gb_weights() then
+// aliases tensors fully inside that mapping to the GPU VA without copying or
+// writing. Total allocated bytes are bounded at 16 GiB. No environment, no
+// runtime, one lifetime.
+//
+// Resident lifetime: gb_preload_gpu is 0 before a preload, the GPU VA after a
+// successful preload, or -1 once invalidated or left incomplete. gb_resident
+// stores -1 before gb_map_readonly and publishes the GPU VA last; a failure
+// keeps -1 so gb_weights() and gb_resident() fail closed without aliasing
+// stale CPU pages. q4_load calls gb_cache_begin_load() after it unmaps and
+// resets its mapping; if any weight addresses were already cached, the sticky
+// -1 makes reloading fail closed and require a fresh process, with no stale
+// reuse or retry.
 //
 // Exports:
 //   gb_weights(x0=raw immutable ptr, x1=byte size multiple 32) -> x0 GPU ptr or 0
-//   gb_cache_bytes (u64 allocated bytes including slab/page slack)
-//   gb_cache_used  (u64 raw payload bytes copied)
+//   gb_cache_bytes (u64 allocated bytes including slab/page slack; resident
+//                   mode: rounded main mapping length)
+//   gb_cache_used  (u64 raw payload bytes copied lazily; resident mode:
+//                   exact main file length)
+//   gb_resident()  (GB_RESIDENT only) -> w0 = 0 ok / 1 rejected
 // ============================================================================
 
 .equ GB_SLAB_SIZE,   0x4000000          // 64 MiB
@@ -39,6 +56,11 @@ gb_cache_bytes:         .space 8
 gb_cache_used:          .space 8
 gb_cache_slab_next:     .space 8
 gb_cache_slab_end:      .space 8
+.ifdef GB_RESIDENT
+gb_preload_cpu:         .space 8
+// 0 lazy, GPU VA preloaded, -1 invalidated/incomplete (sticky).
+gb_preload_gpu:         .space 8
+.endif
 
 .balign 32
 gb_cache_slots:
@@ -87,6 +109,31 @@ gb_weights:
     ldr x12, =GB_LIMIT_SIZE
     cmp x20, x12
     b.hi .Lfail
+
+.ifdef GB_RESIDENT
+    // Preloaded: alias into the single read-only main mapping when fully inside.
+    LEA x9, gb_preload_gpu
+    ldr x10, [x9]
+    cmn x10, #1
+    b.eq .Lfail
+    cbz x10, .Lnot_preloaded
+    tst x19, #31
+    b.ne .Lfail
+    LEA x9, gb_preload_cpu
+    ldr x11, [x9]
+    LEA x9, gb_cache_used
+    ldr x12, [x9]
+    cbz x12, .Lfail
+    sub x13, x19, x11
+    cmp x13, x12
+    b.hi .Lfail
+    sub x12, x12, x13
+    cmp x20, x12
+    b.hi .Lfail
+    add x0, x10, x13
+    b .Lret
+.Lnot_preloaded:
+.endif
 
     // Static open-addressed (ptr, size) hash table lookup.
     ldr x9, =0x9e3779b97f4a7c15
@@ -213,53 +260,107 @@ gb_weights:
 .size gb_weights, .-gb_weights
 
 .ifdef GB_RESIDENT
-.equ GB_RESIDENT_LAYERS, 40
-.equ GB_RESIDENT_EXPERTS, 256
-.equ GB_RESIDENT_SLOT_FIRST, 7
-.equ GB_RESIDENT_SLOT_LAST, 9
+
+// Hidden helper for q4_load, called after it unmaps and resets its mapping.
+// w0 = 0 only when no weight addresses have been cached yet; otherwise sets
+// the sticky -1 sentinel and returns 1, so reloading fails closed and needs a
+// fresh process with no stale reuse or retry.
+.globl gb_cache_begin_load
+.hidden gb_cache_begin_load
+.type gb_cache_begin_load, %function
+gb_cache_begin_load:
+    LEA x9, gb_cache_bytes
+    ldr x10, [x9]
+    LEA x9, gb_preload_gpu
+    ldr x11, [x9]
+    orr x12, x10, x11
+    cbz x12, .Lgcbl_clean
+    mov x10, #-1
+    str x10, [x9]
+    mov w0, #1
+    ret
+.Lgcbl_clean:
+    mov w0, wzr
+    ret
+.size gb_cache_begin_load, .-gb_cache_begin_load
 
 .globl gb_resident
 .type gb_resident, %function
 gb_resident:
     stp x29, x30, [sp, #-64]!
     mov x29, sp
-    stp x19, x20, [sp, #16]
-    stp x21, x22, [sp, #32]
-    str x23, [sp, #48]
+    stp x19, x20, [sp, #32]
+    str x21, [sp, #48]
 
     bl gb_iq_scratch
     cbz x0, .Lgr_fail
 
-    mov w19, wzr
-.Lgr_layer:
-    mov w20, #GB_RESIDENT_SLOT_FIRST
-.Lgr_slot:
-    mov w0, w19
-    mov w1, w20
-    bl q4_tensor
+    bl q4_main_span
     cbz x0, .Lgr_fail
-    mov x21, x0
-    mov x22, x4
-    cbz x22, .Lgr_fail
+    mov x19, x0                    // CPU mapping base
+    mov x20, x1                    // exact main length
+    tst x19, #4095
+    b.ne .Lgr_fail
+    cbz x20, .Lgr_fail
+    ldr x12, =GB_LIMIT_SIZE        // 16 GiB
+    cmp x20, x12
+    b.hi .Lgr_fail
 
-    mov x23, xzr
-.Lgr_expert:
-    mul x1, x23, x22
-    add x0, x21, x1
-    mov x1, x22
-    bl gb_weights
+    // Round mapping length up to 4 KiB; overflow-free below 16 GiB.
+    add x21, x20, #4095
+    lsr x21, x21, #12
+    lsl x21, x21, #12
+
+    // Reject occupied cache unless this is the same preloaded instance.
+    LEA x9, gb_preload_gpu
+    ldr x10, [x9]
+    cmn x10, #1
+    b.eq .Lgr_fail
+    cbz x10, .Lgr_check_empty
+    LEA x9, gb_preload_cpu
+    ldr x11, [x9]
+    cmp x11, x19
+    b.ne .Lgr_fail
+    LEA x9, gb_cache_bytes
+    ldr x11, [x9]
+    cmp x11, x21
+    b.ne .Lgr_fail
+    LEA x9, gb_cache_used
+    ldr x11, [x9]
+    cmp x11, x20
+    b.ne .Lgr_fail
+    mov w0, wzr
+    b .Lgr_ret
+
+.Lgr_check_empty:
+    LEA x9, gb_cache_bytes
+    ldr x11, [x9]
+    cbnz x11, .Lgr_fail
+    LEA x9, gb_cache_used
+    ldr x11, [x9]
+    cbnz x11, .Lgr_fail
+
+    // Incomplete until the map succeeds. Failure leaves the sticky sentinel so
+    // no retry or fallback can alias stale CPU pages; publish the VA last.
+    LEA x9, gb_preload_gpu
+    mov x10, #-1
+    str x10, [x9]
+
+    // Map the validated main file read-only into the GPU address space.
+    mov x0, x19
+    mov x1, x21
+    bl gb_map_readonly
     cbz x0, .Lgr_fail
-    add x23, x23, #1
-    cmp x23, #GB_RESIDENT_EXPERTS
-    b.lo .Lgr_expert
+    mov x11, x0                    // GPU alias
 
-    add w20, w20, #1
-    cmp w20, #GB_RESIDENT_SLOT_LAST
-    b.le .Lgr_slot
-
-    add w19, w19, #1
-    cmp w19, #GB_RESIDENT_LAYERS
-    b.lo .Lgr_layer
+    LEA x9, gb_preload_cpu
+    str x19, [x9]
+    LEA x9, gb_cache_bytes
+    str x21, [x9]
+    LEA x9, gb_cache_used
+    str x20, [x9]
+    LEA x9, gb_preload_gpu
+    str x11, [x9]                  // publish last
 
     mov w0, wzr
     b .Lgr_ret
@@ -267,9 +368,8 @@ gb_resident:
 .Lgr_fail:
     mov w0, #1
 .Lgr_ret:
-    ldr x23, [sp, #48]
-    ldp x21, x22, [sp, #32]
-    ldp x19, x20, [sp, #16]
+    ldr x21, [sp, #48]
+    ldp x19, x20, [sp, #32]
     ldp x29, x30, [sp], #64
     ret
 .size gb_resident, .-gb_resident
