@@ -4,7 +4,12 @@
 // Exports:
 //   gb_scratch() -> x0 = 2 MiB same-VA scratch (stage + 0x200000), or 0.
 //   gb_launch(w0 = kernel ID, x1 = args[128], w2 = grid X, w3 = threads X)
-//       -> w0 = 0 ok, nonzero error.
+//       -> w0 = 0 ok, nonzero error. Synchronous, grid Y = 1.
+//   gb_launch_q8(w0 = 8, x1 = args[128], w2 = grid X, w3 = 128, w4 = batch 1..8)
+//       -> w0 = 0 ok, nonzero error. Synchronous, grid Y = batch.
+//   gb_start(w0 = kernel ID, x1 = args[128], w2 = grid X, w3 = threads X)
+//       -> w0 = 0 one outstanding work item, nonzero error.
+//   gb_finish() -> w0 wait status. Call after every successful gb_start.
 //
 // QMD v05 field positions follow 00-engine/kernels/sm86/dense/qmd_v5_table.inc
 // (NVIDIA open-gpu-doc clc6c0qmd.h / clcec0qmd.h via nvrm.asm).
@@ -41,6 +46,7 @@
 .equ GB_ERR_INIT,       5
 .equ GB_ERR_SUBMIT,     6
 .equ GB_ERR_TIMEOUT,    7
+.equ GB_ERR_BUSY,       8
 
 .equ GB_KERNEL_ID_MASK, 0x1E0E77101 // IDs 0,8,12,13,14,16,17,18,21,22,23,29,30,31,32
 
@@ -82,6 +88,7 @@ gb_ready: .space 1
 gb_fatal: .space 1
 .balign 8
 gb_seq:   .space 8
+gb_pend:  .space 8
 
 .section .text
 .balign 4
@@ -290,31 +297,36 @@ gb_scratch:
 .size gb_scratch, .-gb_scratch
 
 // ============================================================================
-// gb_launch(w0 = kernel ID, x1 = args[128], w2 = grid X, w3 = threads X)
-// -> w0 = 0 ok, nonzero error. Synchronous, bounded launch.
+// launch_issue(w0 = kernel ID, x1 = args[128], w2 = grid X, w3 = threads X,
+//              w4 = grid Y)
+// -> w0 = 0 one work item submitted (sequence in gb_pend), nonzero error.
 // ============================================================================
-.globl gb_launch
-.type gb_launch, %function
-gb_launch:
+.type launch_issue, %function
+launch_issue:
     stp     x29, x30, [sp, #-16]!
     mov     x29, sp
     stp     x19, x20, [sp, #-16]!
     stp     x21, x22, [sp, #-16]!
     stp     x23, x24, [sp, #-16]!
+    stp     x25, x26, [sp, #-16]!
 
     mov     w19, w0                    // ID
     mov     x20, x1                    // args
     mov     w21, w2                    // grid X
+    mov     w25, w4                    // grid Y
 
     cmp     w19, #32
-    b.hi    .Llaunch_err_args
+    b.hi    .Lissue_err_args
     mov     x9, #1
     lsl     x9, x9, x19
     ldr     x10, =GB_KERNEL_ID_MASK
     tst     x9, x10
-    b.eq    .Llaunch_err_args
-    cbz     x20, .Llaunch_err_args
-    cbz     w21, .Llaunch_err_args
+    b.eq    .Lissue_err_args
+    cbz     x20, .Lissue_err_args
+    cbz     w21, .Lissue_err_args
+    sub     w9, w25, #1
+    cmp     w9, #7
+    b.hi    .Lissue_err_args
 
     // Expected CTA threads: 32 for IQ4_XS/BF16 (23,30), 128 otherwise.
     mov     w10, #128
@@ -324,7 +336,7 @@ gb_launch:
     cmp     w19, #30
     csel    w9, w11, w9, eq
     cmp     w3, w9
-    b.ne    .Llaunch_err_args
+    b.ne    .Lissue_err_args
     ldr     x22, =GB_QMD88_BASE
     mov     w9, w3
     add     x22, x22, x9               // CTA(threads,1,1) + regs/barrier
@@ -335,26 +347,34 @@ gb_launch:
     add     x9, x9, x19, lsl #3
     ldr     w23, [x9]                  // offset from gb_head_sass
     ldr     w24, [x9, #4]              // bytes
-    cbz     w24, .Llaunch_err_args
+    cbz     w24, .Lissue_err_args
     tst     w23, #15
-    b.ne    .Llaunch_err_args
+    b.ne    .Lissue_err_args
     ldr     x10, =gb_head_sass_size
     cmp     x23, x10
-    b.hi    .Llaunch_err_args
+    b.hi    .Lissue_err_args
     sub     x11, x10, x23
     cmp     x24, x11
-    b.hi    .Llaunch_err_args
+    b.hi    .Lissue_err_args
 
     // Sticky fatal state.
     adrp    x9, gb_fatal
     ldrb    w10, [x9, :lo12:gb_fatal]
-    cbz     w10, .Llaunch_init
+    cbz     w10, .Lissue_ready
     mov     w0, w10
-    b       .Llaunch_epi
+    b       .Lissue_epi
 
-.Llaunch_init:
+.Lissue_ready:
+    // One outstanding work item only.
+    adrp    x9, gb_pend
+    ldr     x10, [x9, :lo12:gb_pend]
+    cbz     x10, .Lissue_init
+    mov     w0, #GB_ERR_BUSY
+    b       .Lissue_epi
+
+.Lissue_init:
     bl      gb_scratch
-    cbz     x0, .Llaunch_initfail
+    cbz     x0, .Lissue_initfail
     sub     x19, x0, #GB_SCRATCH_OFF    // stage base
 
     // Program address + prefetch size at QMD +0x80, prefetch addr at +0xEC.
@@ -380,7 +400,8 @@ gb_launch:
     ldr     x9, =GB_QMD90_SHARED
     str     x9, [x19, #(GB_QMD5_OFF + 0x90)]
     str     w21, [x19, #(GB_QMD5_OFF + 0x9c)]
-    ldr     x9, =0x0000000100000001
+    mov     w9, w25
+    movk    x9, #1, lsl #32              // grid Z = 1
     str     x9, [x19, #(GB_QMD5_OFF + 0xA0)]
 
     // Copy 128 bytes of kernel arguments to c0 + 0x160.
@@ -410,42 +431,155 @@ gb_launch:
     add     x0, x19, #GB_PB_OFF
     mov     w1, #8
     bl      gb_submit
-    cbnz    w0, .Llaunch_fatal_submit
-    add     x0, x19, #GB_SEM_OFF
-    mov     x1, x24
-    bl      gb_wait_sem
-    cbnz    w0, .Llaunch_fatal_timeout
+    cbnz    w0, .Lissue_fatal_submit
 
+    // Record pending completion sequence for launch_wait/gb_finish.
+    adrp    x9, gb_pend
+    str     x24, [x9, :lo12:gb_pend]
     mov     w0, #0
-    b       .Llaunch_epi
+    b       .Lissue_epi
 
-.Llaunch_err_args:
+.Lissue_err_args:
     mov     w0, #GB_ERR_ARGS
-    b       .Llaunch_epi
-.Llaunch_initfail:
+    b       .Lissue_epi
+.Lissue_initfail:
     adrp    x9, gb_fatal
     ldrb    w10, [x9, :lo12:gb_fatal]
     cbnz    w10, 2f
     mov     w10, #GB_ERR_INIT
     strb    w10, [x9, :lo12:gb_fatal]
 2:  mov     w0, w10
-    b       .Llaunch_epi
-.Llaunch_fatal_submit:
+    b       .Lissue_epi
+.Lissue_fatal_submit:
     mov     w10, #GB_ERR_SUBMIT
-    b       .Llaunch_fatal
-.Llaunch_fatal_timeout:
-    mov     w10, #GB_ERR_TIMEOUT
-.Llaunch_fatal:
+.Lissue_fatal:
     adrp    x9, gb_fatal
     strb    w10, [x9, :lo12:gb_fatal]
     mov     w0, w10
-.Llaunch_epi:
+.Lissue_epi:
+    ldp     x25, x26, [sp], #16
     ldp     x23, x24, [sp], #16
     ldp     x21, x22, [sp], #16
     ldp     x19, x20, [sp], #16
     ldp     x29, x30, [sp], #16
     ret
+.size launch_issue, .-launch_issue
+
+// ============================================================================
+// launch_wait() -> w0 = 0 ok, nonzero error. Waits for pending item.
+// ============================================================================
+.type launch_wait, %function
+launch_wait:
+    stp     x29, x30, [sp, #-16]!
+    mov     x29, sp
+    stp     x19, x20, [sp, #-16]!
+
+    adrp    x9, gb_pend
+    ldr     x20, [x9, :lo12:gb_pend]
+    cbz     x20, .Lwait_none
+    str     xzr, [x9, :lo12:gb_pend]
+    adrp    x9, gb_stage
+    ldr     x19, [x9, :lo12:gb_stage]
+    add     x0, x19, #GB_SEM_OFF
+    mov     x1, x20
+    bl      gb_wait_sem
+    cbnz    w0, .Lwait_timeout
+    mov     w0, #0
+    b       .Lwait_epi
+
+.Lwait_none:
+    adrp    x9, gb_fatal
+    ldrb    w10, [x9, :lo12:gb_fatal]
+    cbz     w10, .Lwait_no_item
+    mov     w0, w10
+    b       .Lwait_epi
+.Lwait_no_item:
+    mov     w0, #GB_ERR_ARGS
+    b       .Lwait_epi
+.Lwait_timeout:
+    mov     w10, #GB_ERR_TIMEOUT
+    adrp    x9, gb_fatal
+    strb    w10, [x9, :lo12:gb_fatal]
+    mov     w0, w10
+.Lwait_epi:
+    ldp     x19, x20, [sp], #16
+    ldp     x29, x30, [sp], #16
+    ret
+.size launch_wait, .-launch_wait
+
+// ============================================================================
+// gb_launch(w0 = kernel ID, x1 = args[128], w2 = grid X, w3 = threads X)
+// -> w0 = 0 ok, nonzero error. Synchronous, bounded launch, grid Y = 1.
+// ============================================================================
+.globl gb_launch
+.type gb_launch, %function
+gb_launch:
+    stp     x29, x30, [sp, #-16]!
+    mov     x29, sp
+    mov     w4, #1
+    bl      launch_issue
+    cbnz    w0, .Llaunch_ret
+    bl      launch_wait
+.Llaunch_ret:
+    ldp     x29, x30, [sp], #16
+    ret
 .size gb_launch, .-gb_launch
+
+// ============================================================================
+// gb_launch_q8(w0 = 8, x1 = args[128], w2 = grid X, w3 = 128, w4 = batch 1..8)
+// -> w0 = 0 ok, nonzero error. Synchronous, bounded launch, grid Y = batch.
+// ============================================================================
+.globl gb_launch_q8
+.type gb_launch_q8, %function
+gb_launch_q8:
+    stp     x29, x30, [sp, #-16]!
+    mov     x29, sp
+    cmp     w0, #8
+    b.ne    .Lq8_err_args
+    cmp     w3, #128
+    b.ne    .Lq8_err_args
+    sub     w9, w4, #1
+    cmp     w9, #7
+    b.hi    .Lq8_err_args
+    bl      launch_issue
+    cbnz    w0, .Lq8_ret
+    bl      launch_wait
+.Lq8_ret:
+    ldp     x29, x30, [sp], #16
+    ret
+.Lq8_err_args:
+    mov     w0, #GB_ERR_ARGS
+    b       .Lq8_ret
+.size gb_launch_q8, .-gb_launch_q8
+
+// ============================================================================
+// gb_start(w0 = kernel ID, x1 = args[128], w2 = grid X, w3 = threads X)
+// -> w0 = 0 one outstanding work item, nonzero error. Finish with gb_finish.
+// ============================================================================
+.globl gb_start
+.type gb_start, %function
+gb_start:
+    stp     x29, x30, [sp, #-16]!
+    mov     x29, sp
+    mov     w4, #1
+    bl      launch_issue
+    ldp     x29, x30, [sp], #16
+    ret
+.size gb_start, .-gb_start
+
+// ============================================================================
+// gb_finish() -> w0 = 0 ok, nonzero error. Waits for the outstanding item.
+// Always call after a successful gb_start, even if CPU staging failed.
+// ============================================================================
+.globl gb_finish
+.type gb_finish, %function
+gb_finish:
+    stp     x29, x30, [sp, #-16]!
+    mov     x29, sp
+    bl      launch_wait
+    ldp     x29, x30, [sp], #16
+    ret
+.size gb_finish, .-gb_finish
 
 // ============================================================================
 // Local helpers (AAPCS64; preserve x19-x28)

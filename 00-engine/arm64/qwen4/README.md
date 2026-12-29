@@ -77,9 +77,19 @@ shared expert's scalar gate, pointwise operations and greedy selection.
 
 The build reuses the SM120 SASS macros and kernels from qwen35-moe. The
 IQ kernels consume the original blocks and FP32 inputs. They use the
-same fixed lookup tables as the ARM64 decoder. Each routed projection
-runs all eight selected experts together. A table of eight GPU addresses
-selects the original matrices without changing the order of their rows.
+same fixed lookup tables as the ARM64 decoder. One launch computes
+the gate and up projections for all eight selected experts. While the
+GPU works, the CPU stages the down weights for those experts. It waits
+for completion before it reuses the input, output or address table.
+The down projection uses a second launch and preserves expert order.
+
+During prefill the GB10 build groups up to eight prompt positions at
+a time. It runs each layer across the group and uses the second grid
+dimension for the two Q8_0 projections that mix the residual streams.
+Within each layer the convolution, recurrent and attention states
+advance in token order. The final prompt position and each generated
+token use the single-position path.
+
 The upstream SM86 host guard stays in place. The GB10 reported compute
 class 0xCEC0, usermode class 0xC661 and RM SM version 0x0A04. The launcher
 uses QMD v5 and SASS version 0xA4 on a single compute channel.
@@ -100,7 +110,8 @@ The model uses four residual streams, PLE in block 1, 30 recurrent layers,
 10 attention layers and eight routed experts plus a shared expert per layer.
 All positions fit inside the 2048-token sparse attention selection limit.
 This path skips the indexer and the optional next-token prediction block.
-It has no server, batching, multimodal input or persistent session.
+It has no server, multi-sequence batching, multimodal input or persistent
+session.
 
 The CPU build uses FP32 activations and decodes the original mixed-quant
 blocks as it computes each dot product. It links the existing ARM64 math,
@@ -129,9 +140,12 @@ python3 -B tests/test_quant.py --gguf "$MAIN" --oracle "$GGML_BASE"
 On GB10, first run the matrix checks. The test compares 64 real rows
 per shape with ARM64 and repeats every GPU call. It checks all 13 weight
 types and the eight-expert dispatch against individual expert calls for
-all 40 layers. It also checks invalid parameters. Next compare the full
-first-step score vector for the same prefix on both builds. The tolerance
-below is specific to this short prompt and these two assembly builds.
+all 40 layers. It compares the combined gate and up projections with
+separate launches and checks batches of 2 to 8 positions against
+single-position calls byte for byte. It also checks invalid parameters.
+Next compare all first-step scores for the same prefix on both builds.
+The tolerance below is specific to this short prompt and these two
+assembly builds.
 
 ```sh
 make GB10=1 MAIN="$MAIN" PLE="$PLE"

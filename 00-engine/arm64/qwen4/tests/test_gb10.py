@@ -14,7 +14,12 @@ invalid type and unaligned K are rejected without writing dst. The harness
 then compares gb_experts for all 40 layers slots 7, 8 and 9 against eight
 individual q4_mm/gb_gemv calls on fixed distinct experts (including 0 and
 255), checks invalid expert index 256 is rejected, and emits a 32-byte
-summary record. No model paths or weight bytes are stored in this source.
+summary record. It also compares gb_gate_up contiguous gate+up output with
+ordinary grouped slots 7 and 8 on all 40 layers and rejects ID 256, then
+checks gb_hc_mm exact bytes for batches 2..8 on both down and up shapes
+against individual q4_mm calls and rejects batch 0, batch 9, and invalid
+slots. Two 32-byte extension summaries cover those checks. No model paths
+or weight bytes are stored in this source.
 """
 
 import argparse
@@ -39,6 +44,9 @@ BUILD_OBJS = ("loader.o", "syscalls.o", "quant.o", "channel.o",
 SUMMARY_MAGIC = 0x47425831
 SUMMARY_BYTES = 32
 SUMMARY_EXPECT = (SUMMARY_MAGIC, 40, 3, 120, 960, 3932160, 1, 0)
+GATE_UP_EXPECT = (0x47425832, 40, 80, 1310720, 1, 0, 0, 0)
+HC_MM_EXPECT = (0x47425833, 7, 2, 14, 70, 1183280, 6, 0)
+EXTRA_BYTES = 2 * SUMMARY_BYTES
 
 
 def collect_cases(info):
@@ -131,13 +139,20 @@ def main():
 
     raw = run_harness(cases, main_path, ple_path, build_dir)
     payload = len(cases) * 3 * ROWS * 4
-    if len(raw) != payload + SUMMARY_BYTES:
+    tail = SUMMARY_BYTES + EXTRA_BYTES
+    if len(raw) != payload + tail:
         raise SystemExit("test_gb10: harness returned %d bytes, expected %d" %
-                         (len(raw), payload + SUMMARY_BYTES))
-    summary = struct.unpack("<8I", raw[-SUMMARY_BYTES:])
+                         (len(raw), payload + tail))
+    summary = struct.unpack("<8I", raw[-tail:-EXTRA_BYTES])
     if summary != SUMMARY_EXPECT:
         raise SystemExit("test_gb10: bad grouped summary: %r" % (summary,))
-    data = np.frombuffer(raw[:-SUMMARY_BYTES], dtype="<f4").reshape(
+    gate_up = struct.unpack("<8I", raw[-EXTRA_BYTES:-SUMMARY_BYTES])
+    hc_mm = struct.unpack("<8I", raw[-SUMMARY_BYTES:])
+    if gate_up != GATE_UP_EXPECT:
+        raise SystemExit("test_gb10: bad gate_up summary: %r" % (gate_up,))
+    if hc_mm != HC_MM_EXPECT:
+        raise SystemExit("test_gb10: bad hc_mm summary: %r" % (hc_mm,))
+    data = np.frombuffer(raw[:-tail], dtype="<f4").reshape(
         len(cases), 3, ROWS)
 
     failures = 0
@@ -168,6 +183,15 @@ def main():
           "checks PASS, %d failures" %
           (summary[1], summary[2], summary[3], summary[4], summary[5],
            summary[6], summary[7]))
+    print("gb10 gate_up: %d layers, %d/%d combined outputs exact, "
+          "%d bytes exact, %d invalid-ID checks PASS, %d failures" %
+          (gate_up[1], gate_up[2], gate_up[2], gate_up[3], gate_up[4],
+           gate_up[5]))
+    print("gb10 hc_mm: batches 2..%d, %d down/up shapes, %d batch calls, "
+          "%d/%d scalar comparisons exact, %d bytes exact, %d negative "
+          "checks PASS, %d failures" %
+          (hc_mm[1] + 1, hc_mm[2], hc_mm[3], hc_mm[4], hc_mm[4],
+           hc_mm[5], hc_mm[6], hc_mm[7]))
     print("gb10 parity: %d/%d cases, %d/%d formats, %d failures, "
           "negative checks PASS, worst scaled=%.3g" %
           (len(cases) - failures, len(cases), len(types),

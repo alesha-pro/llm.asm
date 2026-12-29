@@ -135,6 +135,29 @@ _start:
     cbnz    w0, .Lload_error
 
     mov     x27, xzr                    /* position */
+.ifdef GB10
+    sub     x28, x24, #1                /* prompt positions to prefill */
+.Lprefill_loop:
+    cmp     x28, #2
+    b.lo    .Lprefill_tail
+    mov     x9, #8
+    cmp     x28, x9
+    csel    x21, x28, x9, lo            /* batch = min(remaining, 8) */
+    mov     x0, x26
+    mov     w1, w27
+    mov     w2, w21
+    bl      q4_prefill
+    add     x27, x27, x21
+    sub     x28, x28, x21
+    b       .Lprefill_loop
+.Lprefill_tail:
+    cbz     x28, .Lprompt_last
+    mov     x0, x26
+    mov     w1, w27
+    mov     w2, wzr                     /* skip output HC and head */
+    bl      q4_step
+    add     x27, x27, #1
+.else
 .Lprompt_pre:
     sub     x9, x24, #1
     cmp     x27, x9
@@ -145,6 +168,7 @@ _start:
     bl      q4_step
     add     x27, x27, #1
     b       .Lprompt_pre
+.endif
 .Lprompt_last:
     mov     x0, x26
     mov     w1, w27

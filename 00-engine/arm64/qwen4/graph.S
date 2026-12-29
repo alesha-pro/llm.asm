@@ -54,7 +54,19 @@ g_w:        .skip TOPK * 4          /* normalized expert weights */
     .ifdef GB10
 g_tgate:    .skip FF * 4 * TOPK     /* expert gate/silu-mul buffer, 8 ranks */
 g_tup:      .skip FF * 4 * TOPK     /* expert up buffer, 8 ranks */
+.if (g_tup - g_tgate) != FF * 4 * TOPK
+    .err "g_tup must immediately follow g_tgate"
+.endif
 g_tout:     .skip D * 4 * TOPK      /* expert down output, 8 ranks */
+/* GB10 layer-major prefill tile buffers (up to 8 positions). */
+.balign 64
+gbt_res:    .skip 8 * 32768          /* residual states, 4 streams/position */
+gbt_xn:     .skip 8 * 32768          /* RMS-normalized streams, packed */
+gbt_gate:   .skip 8 * 32768          /* HC up output, packed */
+gbt_x:      .skip 8 * 8192           /* mixed mixer inputs */
+gbt_li:     .skip 8 * 260 * 4        /* HC down outputs, 260 f32/position */
+gbt_lip:    .skip 8 * 256 * 4        /* compacted silu inputs, 256 f32/position */
+gbt_inj:    .skip 8 * HC * 4         /* HC injections, 4 f32/position */
     .else
 g_tgate:    .skip FF * 4            /* expert gate/silu-mul buffer */
 g_tup:      .skip FF * 4            /* expert up buffer */
@@ -454,10 +466,17 @@ q4_moe:
     b.ne    .Lmoe_zero
 
     .ifdef GB10
+    mov     w0, w19
+    mov     w1, #SLOT_FFN_GATE_EXPS
     mov     x2, x20
-    GB_EXPERTS SLOT_FFN_GATE_EXPS, g_tgate
-    mov     x2, x20
-    GB_EXPERTS SLOT_FFN_UP_EXPS, g_tup
+    adrp    x3, g_tgate
+    add     x3, x3, :lo12:g_tgate
+    adrp    x4, g_sel
+    add     x4, x4, :lo12:g_sel
+    bl      gb_gate_up
+    cbz     w0, .Lmoe_gu_ok
+    b       q4_gpu_error
+.Lmoe_gu_ok:
 
     adrp    x0, g_tgate
     add     x0, x0, :lo12:g_tgate
@@ -752,3 +771,360 @@ q4_step:
     ldp     x21, x22, [sp, #16]
     ldp     x19, x20, [sp], #64
     ret
+
+.ifdef GB10
+/* ===================================================================
+ * Batched hyper-connection mix over a prefill tile.
+ * w0 = layer, w1 = norm slot, w2 = down slot, w3 = up slot,
+ * w4 = batch 1..8.  Reads gbt_res, writes gbt_x and gbt_inj.
+ * =================================================================== */
+.Lprefill_hc:
+    stp     x29, x30, [sp, #-96]!
+    mov     x29, sp
+    stp     x19, x20, [sp, #16]
+    stp     x21, x22, [sp, #32]
+    stp     x23, x24, [sp, #48]
+    stp     x25, x26, [sp, #64]
+    stp     x27, x28, [sp, #80]
+    mov     w19, w0                     /* layer */
+    mov     w21, w2                     /* down slot */
+    mov     w22, w3                     /* up slot */
+    mov     w23, w4                     /* batch */
+
+    mov     w0, w19
+    bl      q4_tensor                   /* x0 = norm weights */
+    mov     x24, x0
+
+    /* RMS-normalize each stream of each position into packed xn. */
+    mov     w25, #0                     /* j */
+.Lhc_rms_j:
+    cmp     w25, w23
+    b.hs    .Lhc_rms_done
+    mov     w26, #0                     /* stream */
+.Lhc_rms_c:
+    cmp     w26, #HC
+    b.hs    .Lhc_rms_c_done
+    lsl     x9, x25, #15                /* j * 32768 */
+    lsl     x10, x26, #13               /* stream * 8192 */
+    adrp    x0, gbt_xn
+    add     x0, x0, :lo12:gbt_xn
+    add     x0, x0, x9
+    add     x0, x0, x10
+    adrp    x1, gbt_res
+    add     x1, x1, :lo12:gbt_res
+    add     x1, x1, x9
+    add     x1, x1, x10
+    mov     x2, x24
+    add     x2, x2, x10
+    mov     x3, #D
+    movz    w5, #EPS_LO
+    movk    w5, #EPS_HI, lsl #16
+    fmov    s0, w5
+    bl      rmsnorm
+    add     w26, w26, #1
+    b       .Lhc_rms_c
+.Lhc_rms_c_done:
+    add     w25, w25, #1
+    b       .Lhc_rms_j
+.Lhc_rms_done:
+
+    mov     w0, w19
+    mov     w1, w21
+    adrp    x2, gbt_xn
+    add     x2, x2, :lo12:gbt_xn
+    adrp    x3, gbt_li
+    add     x3, x3, :lo12:gbt_li
+    mov     w4, w23
+    bl      gb_hc_mm
+    cbz     w0, .Lhc_down_ok
+    b       q4_gpu_error
+.Lhc_down_ok:
+
+    /* Scale 260 rows by 1/4, save 4 injections, silu first 256, pack. */
+    mov     w25, #0
+.Lhc_li_j:
+    cmp     w25, w23
+    b.hs    .Lhc_li_done
+    mov     x26, #1040                  /* 260 * 4 */
+    mul     x26, x25, x26
+    adrp    x27, gbt_li
+    add     x27, x27, :lo12:gbt_li
+    add     x27, x27, x26
+    mov     x9, x27
+    mov     w10, #65                    /* 260 / 4 */
+    fmov    v1.4s, #0.25
+.Lhc_scale:
+    ldr     q0, [x9]
+    fmul    v0.4s, v0.4s, v1.4s
+    str     q0, [x9], #16
+    subs    w10, w10, #1
+    b.ne    .Lhc_scale
+    ldr     q0, [x27, #1024]            /* rows 256..259 */
+    lsl     x9, x25, #4
+    adrp    x10, gbt_inj
+    add     x10, x10, :lo12:gbt_inj
+    str     q0, [x10, x9]
+    mov     x0, x27
+    mov     x1, #256
+    bl      graph_silu_inplace
+    lsl     x9, x25, #10                /* j * 1024 bytes */
+    adrp    x10, gbt_lip
+    add     x10, x10, :lo12:gbt_lip
+    add     x10, x10, x9
+    mov     x0, x27
+    mov     w11, #64                    /* 256 floats / 4 */
+.Lhc_pack:
+    ldr     q0, [x0], #16
+    str     q0, [x10], #16
+    subs    w11, w11, #1
+    b.ne    .Lhc_pack
+    add     w25, w25, #1
+    b       .Lhc_li_j
+.Lhc_li_done:
+
+    mov     w0, w19
+    mov     w1, w22
+    adrp    x2, gbt_lip
+    add     x2, x2, :lo12:gbt_lip
+    adrp    x3, gbt_gate
+    add     x3, x3, :lo12:gbt_gate
+    mov     w4, w23
+    bl      gb_hc_mm
+    cbz     w0, .Lhc_up_ok
+    b       q4_gpu_error
+.Lhc_up_ok:
+
+    /* sigmoid(up), then mean of xn * sigmoid(up) across 4 streams. */
+    mov     w25, #0
+.Lhc_x_j:
+    cmp     w25, w23
+    b.hs    .Lhc_x_done
+    lsl     x26, x25, #15
+    adrp    x27, gbt_gate
+    add     x27, x27, :lo12:gbt_gate
+    add     x27, x27, x26
+    mov     x0, x27
+    mov     x1, #HC_N
+    bl      graph_sigmoid_vec
+    adrp    x0, gbt_xn
+    add     x0, x0, :lo12:gbt_xn
+    add     x0, x0, x26
+    mov     x1, x27
+    lsl     x9, x25, #13
+    adrp    x2, gbt_x
+    add     x2, x2, :lo12:gbt_x
+    add     x2, x2, x9
+    mov     w3, #D / 4
+    fmov    v17.4s, #0.25
+.Lhc_mean:
+    ldr     q0, [x0]
+    ldr     q1, [x1]
+    fmul    v16.4s, v0.4s, v1.4s
+    ldr     q0, [x0, #8192]
+    ldr     q1, [x1, #8192]
+    fmla    v16.4s, v0.4s, v1.4s
+    ldr     q0, [x0, #16384]
+    ldr     q1, [x1, #16384]
+    fmla    v16.4s, v0.4s, v1.4s
+    ldr     q0, [x0, #24576]
+    ldr     q1, [x1, #24576]
+    fmla    v16.4s, v0.4s, v1.4s
+    fmul    v16.4s, v16.4s, v17.4s
+    str     q16, [x2], #16
+    add     x0, x0, #16
+    add     x1, x1, #16
+    subs    w3, w3, #1
+    b.ne    .Lhc_mean
+    add     w25, w25, #1
+    b       .Lhc_x_j
+.Lhc_x_done:
+    ldp     x27, x28, [sp, #80]
+    ldp     x25, x26, [sp, #64]
+    ldp     x23, x24, [sp, #48]
+    ldp     x21, x22, [sp, #32]
+    ldp     x19, x20, [sp, #16]
+    ldp     x29, x30, [sp], #96
+    ret
+
+/* ===================================================================
+ * q4_prefill(x0 = token history, w1 = start position, w2 = count 1..8)
+ * Layer-major output-free prefill: embeddings, 40 layers, ascending
+ * positions within each layer, no final output HC/head.
+ * =================================================================== */
+    .globl  q4_prefill
+    .type   q4_prefill, %function
+q4_prefill:
+    stp     x29, x30, [sp, #-96]!
+    mov     x29, sp
+    stp     x19, x20, [sp, #16]
+    stp     x21, x22, [sp, #32]
+    stp     x23, x24, [sp, #48]
+    stp     x25, x26, [sp, #64]
+    stp     x27, x28, [sp, #80]
+    mov     x19, x0                     /* token history */
+    mov     w21, w1                     /* start position */
+    mov     w22, w2                     /* batch */
+
+    /* Embed each prompt token into its four residual streams. */
+    mov     w0, #40
+    mov     w1, #SLOT_GLOBAL_TOKEN_EMBD
+    bl      q4_tensor
+    mov     x24, x0                     /* raw embedding weights */
+    mov     w25, w2                     /* columns */
+    mov     w23, #0
+.Lpf_emb_j:
+    cmp     w23, w22
+    b.hs    .Lpf_emb_done
+    add     w9, w21, w23
+    ldr     w10, [x19, x9, lsl #2]
+    mul     x3, x10, x25
+    lsl     x3, x3, #1                  /* BF16 row stride */
+    add     x3, x24, x3
+    lsl     x8, x23, #15
+    adrp    x4, gbt_res
+    add     x4, x4, :lo12:gbt_res
+    add     x4, x4, x8
+    mov     x9, x4
+    mov     w5, #D / 8
+.Lpf_emb_loop:
+    ldr     q0, [x3], #16
+    shll    v1.4s, v0.4h, #16
+    shll2   v2.4s, v0.8h, #16
+    str     q1, [x4], #16
+    str     q2, [x4], #16
+    subs    w5, w5, #1
+    b.ne    .Lpf_emb_loop
+    mov     w6, #1
+.Lpf_tile_c:
+    cmp     w6, #HC
+    b.hs    .Lpf_tile_done
+    lsl     x7, x6, #13
+    add     x5, x9, x7
+    mov     x10, x9
+    mov     w11, #D * 4 / 32
+.Lpf_tile_copy:
+    ldp     q0, q1, [x10], #32
+    stp     q0, q1, [x5], #32
+    subs    w11, w11, #1
+    b.ne    .Lpf_tile_copy
+    add     w6, w6, #1
+    b       .Lpf_tile_c
+.Lpf_tile_done:
+    add     w23, w23, #1
+    b       .Lpf_emb_j
+.Lpf_emb_done:
+
+    mov     w20, #0                     /* layer */
+.Lpf_layer:
+    cmp     w20, #40
+    b.hs    .Lpf_done
+    cmp     w20, #1
+    b.ne    .Lpf_no_ple
+    mov     w23, #0
+.Lpf_ple_j:
+    cmp     w23, w22
+    b.hs    .Lpf_no_ple
+    lsl     x9, x23, #15
+    adrp    x0, gbt_res
+    add     x0, x0, :lo12:gbt_res
+    add     x0, x0, x9
+    mov     x1, x19
+    add     w2, w21, w23
+    bl      q4_ple
+    add     w23, w23, #1
+    b       .Lpf_ple_j
+.Lpf_no_ple:
+
+    mov     w0, w20
+    mov     w1, #SLOT_HC_ATTN_NORM
+    mov     w2, #SLOT_HC_ATTN_DOWN
+    mov     w3, #SLOT_HC_ATTN_UP
+    mov     w4, w22
+    bl      .Lprefill_hc
+
+    /* Sequence mixer per position, ascending. */
+    mov     w23, #0
+.Lpf_mix_j:
+    cmp     w23, w22
+    b.hs    .Lpf_mix_done
+    lsl     x9, x23, #13
+    adrp    x1, gbt_x
+    add     x1, x1, :lo12:gbt_x
+    add     x1, x1, x9
+    adrp    x2, g_o
+    add     x2, x2, :lo12:g_o
+    add     w3, w21, w23
+    mov     w0, w20
+    and     w5, w20, #3
+    cmp     w5, #3
+    b.eq    .Lpf_attn_call
+    bl      q4_gdn
+    b       .Lpf_mix_called
+.Lpf_attn_call:
+    bl      q4_attn
+.Lpf_mix_called:
+    lsl     x9, x23, #15
+    adrp    x0, gbt_res
+    add     x0, x0, :lo12:gbt_res
+    add     x0, x0, x9
+    adrp    x1, g_o
+    add     x1, x1, :lo12:g_o
+    lsl     x10, x23, #4
+    adrp    x2, gbt_inj
+    add     x2, x2, :lo12:gbt_inj
+    add     x2, x2, x10
+    bl      graph_hc_combine
+    add     w23, w23, #1
+    b       .Lpf_mix_j
+.Lpf_mix_done:
+
+    /* Output-free prefill: layer 39 FFN has no consumer after K/V update. */
+    cmp     w20, #39
+    b.eq    .Lpf_next_layer
+
+    mov     w0, w20
+    mov     w1, #SLOT_HC_FFN_NORM
+    mov     w2, #SLOT_HC_FFN_DOWN
+    mov     w3, #SLOT_HC_FFN_UP
+    mov     w4, w22
+    bl      .Lprefill_hc
+
+    mov     w23, #0
+.Lpf_moe_j:
+    cmp     w23, w22
+    b.hs    .Lpf_next_layer
+    mov     w0, w20
+    lsl     x9, x23, #13
+    adrp    x1, gbt_x
+    add     x1, x1, :lo12:gbt_x
+    add     x1, x1, x9
+    adrp    x2, g_o
+    add     x2, x2, :lo12:g_o
+    add     w3, w21, w23
+    bl      q4_moe
+    lsl     x9, x23, #15
+    adrp    x0, gbt_res
+    add     x0, x0, :lo12:gbt_res
+    add     x0, x0, x9
+    adrp    x1, g_o
+    add     x1, x1, :lo12:g_o
+    lsl     x10, x23, #4
+    adrp    x2, gbt_inj
+    add     x2, x2, :lo12:gbt_inj
+    add     x2, x2, x10
+    bl      graph_hc_combine
+    add     w23, w23, #1
+    b       .Lpf_moe_j
+.Lpf_next_layer:
+    add     w20, w20, #1
+    b       .Lpf_layer
+.Lpf_done:
+    ldp     x27, x28, [sp, #80]
+    ldp     x25, x26, [sp, #64]
+    ldp     x23, x24, [sp, #48]
+    ldp     x21, x22, [sp, #32]
+    ldp     x19, x20, [sp, #16]
+    ldp     x29, x30, [sp], #96
+    ret
+    .size   q4_prefill, .-q4_prefill
+.endif
