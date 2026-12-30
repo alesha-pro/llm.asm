@@ -633,14 +633,30 @@ section .rodata align=256
     ARG32 R14,6
     ARG32 R15,7
     ARG32 R16,8
-    ADDR R8,R8,R58,4                 ; Y + linear_row*4
+%ifndef GB_RESIDENT
+    ADDR R8,R8,R58,4
+%endif
     S_LOP3_R R17,R10,R11,LOP3_OR,ALU
     S_ISETP_U32_I CMP_EQ,P0,R17,0,CTRL_YLD(13)
     S_BRA %%single,PRED_P0
+%ifdef GB_RESIDENT
+    %assign GB_IQ_GU_SHIFT 13        ; gate/up rows per token = 16 ranks * 512
+    %assign GB_IQ_DOWN_SHIFT 14      ; down rows per token = 8 * 2048
+    ; Folded eight-token table path: gate/up (R15=9), down (R15=11).
+    ; Null-table calls branch to %%single and skip this block.
+    S_ISETP_U32_I CMP_EQ,P1,R15,9,CTRL_YLD(13)
+    S_SHF_R_U32_I R2,R58,GB_IQ_DOWN_SHIFT,CTRL_ALU(1)
+    S_SHF_R_U32_I R2,R58,GB_IQ_GU_SHIFT,CTRL_ALU(1),PRED_P1
+    S_LOP3_I R58,R58,((1 << GB_IQ_DOWN_SHIFT) - 1),LOP3_AND,CTRL_ALU(5)
+    S_LOP3_I R58,R58,((1 << GB_IQ_GU_SHIFT) - 1),LOP3_AND,CTRL_ALU(3),PRED_P1
+    S_IMAD_WIDE_U32_I R6,R2,0x80000,R6,CTRL_ALU(1)
+    S_IMAD_WIDE_U32_I R10,R2,0x80000,R10,CTRL_ALU(1)
+    S_IMAD_WIDE_U32_I R8,R2,0x80000,R8,CTRL_ALU(1)
+%endif
     S_SHF_R_U32_R R17,R58,R15,ALU    ; rank = linear_row >> shift
     S_IADD3_I R18,R14,-1,RZ,ALU      ; M-1
     S_LOP3_R R2,R58,R18,LOP3_AND,ALU ; row within rank
-    ADDR R10,R10,R17,8               ; table + rank*8
+    ADDR R10,R10,R17,8
     S_LDG_E_64 R4,R10,0,CTRL_WR(0,1) ; W = table[rank]
     S_IMAD_R R18,R17,R16,RZ,ALU      ; rank*input_stride
     S_IMAD_I R18,R0,8,R18,ALU        ; + lane*8 elements
@@ -655,7 +671,10 @@ section .rodata align=256
     S_IMAD_I R18,R0,8,RZ,ALU
     ADDR R6,R6,R18,(4-2*GB_IQ_DP21)
 %%row_ready:
-    S_IMAD_WIDE_U32_R R4,R2,R13,R4,ALU ; W + row*row_bytes
+%ifdef GB_RESIDENT
+    ADDR R8,R8,R58,4
+%endif
+    S_IMAD_WIDE_U32_R R4,R2,R13,R4,ALU
     S_MOV_I R19,0,ALU
     S_MOV_I R20,0,ALU
 %if GB_IQ_DP21

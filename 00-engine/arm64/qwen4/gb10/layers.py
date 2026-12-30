@@ -380,6 +380,9 @@ def emit_layers(main_info, make_descriptor, slot_name, TYPE_INFO):
     # ID11 router, ID9 GDN norm and ID5 HC norm consuming residual R fold
     # eight tokens into their original kernel at eight times the CTA grid;
     # ID5 arena-pointer nodes keep scalar repetition.
+    iq_gate_up_shape = (2048, 2048, 512, 9, 0, arena(TABLE))
+    iq_down_shape = (4096, 512, 2048, 11, 512, arena(TABLE + 128))
+
     def tile_schedule(kid, grid, args):
         if kid in (3, 6):
             tile_id = 27 if kid == 3 else 28
@@ -409,6 +412,10 @@ def emit_layers(main_info, make_descriptor, slot_name, TYPE_INFO):
         elif kid == 31:
             tile_id, tile_grid = 31, grid
         elif kid in (9, 11):
+            tile_id, tile_grid = kid, grid * 8
+        elif kid in GU_TYPES and (
+                grid, args[4], args[6], args[7], args[8], args[3]
+                ) in (iq_gate_up_shape, iq_down_shape):
             tile_id, tile_grid = kid, grid * 8
         elif kid == 5 and args and isinstance(args[0], Ptr) and \
                 args[0].base == BASE_RESIDUAL:

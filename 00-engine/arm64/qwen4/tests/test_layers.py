@@ -35,8 +35,8 @@ ATTN_ID = 32
 NODE_BYTES = 144
 EXPECTED_LAYERS = 40
 EXPECTED_NODES = 995
-EXPECTED_RECORDS = 2227
-EXPECTED_PRUNED_RECORDS = 2182
+EXPECTED_RECORDS = 1667
+EXPECTED_PRUNED_RECORDS = 1636
 SCALE16 = f32(0.0625)
 PLE_BUF = 0x18000
 TILE_BYTES = 8
@@ -45,6 +45,17 @@ GROUP_LAYERS = 4
 GROUP_MAX_NODES = 1024
 STATE_READ_ONLY_IDS = {ATTN_ID}
 DURABLE_STATE_BASES = {BASE_STATE, BASE_CONV}
+EXPERT_KIDS = (16, 17, 18, 21, 22, 29)
+# Independent grouped IQ expectations keyed by the original node layout
+# (grid, K, M, log2 M, stride, table offset): (tile grid, rows per token,
+# expected type counts over 40 layers). Gate/up uses 8192 rows per token and
+# down uses 16384; each folded tile launch multiplies the grid by eight.
+IQ_GROUPS = {
+    (2048, 2048, 512, 9, 0, TABLE): (
+        16384, 8192, {16: 5, 17: 4, 18: 3, 21: 18, 22: 9, 29: 1}),
+    (4096, 512, 2048, 11, 512, TABLE + 128): (
+        32768, 16384, {16: 1, 17: 1, 18: 4, 21: 30, 22: 4, 29: 0}),
+}
 # Independent expected tile shapes keyed by (source kid, grid, third field):
 # third field is the slot-8 head count, "R" for ID5 residual input, "arena"
 # for ID5 arena input, otherwise None. Only positive tile shapes are listed,
@@ -69,7 +80,7 @@ TILE_SHAPES = {
     (31, 1024, None): (31, 1024),
 }
 EXPECTED_TILES = {
-    (0, 0): 176,
+    (0, 0): 96,
     (1, 3072): 40,
     (2, 4096): 40,
     (8, 4096): 80,
@@ -83,10 +94,25 @@ EXPECTED_TILES = {
     (28, 512): 80,
     (31, 1024): 30,
 }
-EXPECTED_GROUPS = [265, 217, 216, 215, 216, 217, 218, 222, 221, 220]
-EXPECTED_PRUNED_GROUPS = [265, 217, 216, 215, 216, 217, 218, 222, 221, 175]
+for _layout, (_tile_grid, _rows, _type_counts) in IQ_GROUPS.items():
+    _grid = _layout[0]
+    for _kid, _count in _type_counts.items():
+        if not _count:
+            continue
+        assert (_kid, _grid, None) not in TILE_SHAPES
+        TILE_SHAPES[_kid, _grid, None] = (_kid, _tile_grid)
+        assert (_kid, _tile_grid) not in EXPECTED_TILES
+        EXPECTED_TILES[_kid, _tile_grid] = _count
+EXPECTED_GROUPS = [209, 161, 160, 159, 160, 161, 162, 166, 165, 164]
+EXPECTED_PRUNED_GROUPS = [209, 161, 160, 159, 160, 161, 162, 166, 165, 133]
 assert all(count > 0 for count in EXPECTED_TILES.values())
 assert all(shape[0] > 0 and shape[1] > 0 for shape in TILE_SHAPES.values())
+for _key, (_tile_grid, _rows, _type_counts) in IQ_GROUPS.items():
+    _grid = _key[0]
+    assert sum(_type_counts.values()) == 40, _key
+    assert _grid * 4 == _rows and _tile_grid == _grid * 8, _key
+assert sum(EXPECTED_GROUPS) == EXPECTED_RECORDS
+assert sum(EXPECTED_PRUNED_GROUPS) == EXPECTED_PRUNED_RECORDS
 
 assert ATTN_TOKENS == 2048
 assert ATTN_ROW_BYTES == 512 * 4
@@ -484,10 +510,28 @@ def check_tile_meta(layers, tiles, desc):
     counts = {}
     id5_variants = {"R": 0, "arena": 0}
     headless = []
+    iq_counts = {key: {kid: 0 for kid in type_counts}
+                 for key, (_, _, type_counts) in IQ_GROUPS.items()}
+    iq_total = 0
     for (layer, node), (mask, tile_id, tile_grid) in zip(flat, tiles):
         expected_mask = sum(1 << slot for slot, base in node.bases.items()
                             if base == BASE_ARENA)
         assert mask == expected_mask, (layer, node.kid, mask, expected_mask)
+        if node.kid in EXPERT_KIDS:
+            shape_key = (node.grid, node.args[4], node.args[6],
+                         node.args[7], node.args[8], node.args[3])
+            assert shape_key in IQ_GROUPS, (layer, node.kid, shape_key)
+            exp_grid, exp_rows, _ = IQ_GROUPS[shape_key]
+            assert node.bases.get(3) == BASE_ARENA, (layer, node.kid)
+            assert node.args[0] == 0 and node.args[11] == 0 and \
+                node.bases.get(11) == BASE_IQ, (layer, node.kid, node.args)
+            assert (tile_id, tile_grid) == (node.kid, exp_grid), (
+                layer, node.kid, node.grid, tile_id, tile_grid,
+                (node.kid, exp_grid))
+            assert node.grid * 4 == exp_rows and \
+                tile_grid == node.grid * 8, (layer, node.kid, exp_rows)
+            iq_counts[shape_key][node.kid] += 1
+            iq_total += 1
         head = node.args[8] if node.kid in (12, 13, 23) else None
         if node.kid == 5:
             if node.bases.get(0) == BASE_RESIDUAL:
@@ -512,6 +556,9 @@ def check_tile_meta(layers, tiles, desc):
     assert len(headless) == EXPECTED_LAYERS, len(headless)
     assert id5_variants == {"R": 81, "arena": 2}, id5_variants
     assert counts == EXPECTED_TILES, counts
+    assert iq_total == 80, iq_total
+    assert iq_counts == {key: type_counts
+                         for key, (_, _, type_counts) in IQ_GROUPS.items()}, iq_counts
     assert counts[(GDN_ID, 1024)] == GDN_LAYERS, counts
     id1 = [node for _, node in flat if node.kid == 1]
     assert len(id1) == EXPECTED_LAYERS, len(id1)
@@ -660,6 +707,22 @@ def check(build_dir):
                                  struct.unpack_from("<I", tile, pos + 4)[0] + 1)
                 break
         bad_grid[".rodata.gb_tile"] = bytes(tile)
+        flat = [(layer, node) for layer, nodes in enumerate(layers)
+                for node in nodes]
+        expert_at = next(index for index, (_, node) in enumerate(flat)
+                         if node.kid in EXPERT_KIDS and node.grid == 2048)
+        bad_table = dict(build_sections)
+        data = bytearray(build_sections[".data"])
+        slot = expert_at * NODE_BYTES + 3 * 8
+        assert struct.unpack_from("<Q", data, slot)[0] == TABLE
+        struct.pack_into("<Q", data, slot, TABLE + 128)
+        bad_table[".data"] = bytes(data)
+        bad_shift = dict(build_sections)
+        data = bytearray(build_sections[".data"])
+        slot = expert_at * NODE_BYTES + 7 * 8
+        assert struct.unpack_from("<Q", data, slot)[0] == 9
+        struct.pack_into("<Q", data, slot, 10)
+        bad_shift[".data"] = bytes(data)
 
         def expect_invalid(label, artifact):
             try:
@@ -671,8 +734,8 @@ def check(build_dir):
         expect_invalid("broken relocation", bad_reloc)
         expect_invalid("wrong tile mask", bad_mask)
         expect_invalid("wrong tile grid", bad_grid)
-        flat = [(layer, node) for layer, nodes in enumerate(layers)
-                for node in nodes]
+        expect_invalid("wrong expert table", bad_table)
+        expect_invalid("wrong expert shift", bad_shift)
         at14 = next(index for index, (_, node) in enumerate(flat)
                     if node.kid == 14)
         bad_arg = dict(build_sections)
@@ -693,7 +756,16 @@ def check(build_dir):
                 ("mutated ID14", lambda node: node.kid == 14,
                  (14, 4095)),
                 ("mutated ID2", lambda node: node.kid == 2,
-                 (2, 4095))):
+                 (2, 4095)),
+                ("scalar expert gate/up",
+                 lambda node: node.kid == 21 and node.grid == 2048,
+                 (0, 0)),
+                ("wrong expert gate/up grid",
+                 lambda node: node.kid == 21 and node.grid == 2048,
+                 (21, 8192)),
+                ("wrong expert down grid",
+                 lambda node: node.kid == 21 and node.grid == 4096,
+                 (21, 16384))):
             at = next(index for index, (_, node) in enumerate(flat)
                       if pick(node))
             bad = dict(build_sections)
