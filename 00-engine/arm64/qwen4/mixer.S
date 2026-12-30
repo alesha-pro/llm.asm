@@ -4,7 +4,8 @@
  *          gate, per-head RMSNorm, ssm_out projection.
  *   attn(): head-interleaved q/gate, per-head q/k RMSNorm + partial RoPE
  *          (64 of 256 dims, base 1e7), GQA 2 KV heads, all cells selected
- *          for a sequence of at most 64 tokens, sigmoid(gate), out proj.
+ *          for a sequence of at most 64 tokens (2048 under GB_RESIDENT),
+ *          sigmoid(gate), out proj.
  * Static .bss holds the single-sequence state, initially zero.
  * Only q4_gdn and q4_attn are exported; shared math/attention helpers are
  * linked separately (shared/arm64/math.S, 01-qwen3-inference/arm64/attention.S).
@@ -663,7 +664,7 @@ q4_gdn_projected:
 /* ================================================================== *
  * void q4_attn(uint32 layer w0, const float *input x1, float *dst x2,
  *              uint32 pos w3)
- * 64-token max -> QSA selects all cells 0..pos.
+ * 64-token max (2048 under GB_RESIDENT) -> QSA selects all cells 0..pos.
  * q4_attn_projected takes the 9216 projected floats in x1.
  * ================================================================== */
 q4_attn:
@@ -822,8 +823,13 @@ q4_attn_projected:
     mov     x20, x0                         /* persistent state base */
     mov     x23, x1                         /* 2 MiB scratch */
     lsr     x9, x19, #2                     /* compact attention layer index */
+.ifdef GB_RESIDENT
+    lsl     x10, x9, #23                    /* * 0x800000 */
+    add     x10, x10, x9, lsl #7            /* + * 0x80 -> * 0x800080 */
+.else
     lsl     x10, x9, #18                    /* * 0x40000 */
     add     x10, x10, x9, lsl #7            /* + * 0x80 -> * 0x40080 */
+.endif
     mov     x11, #30
     lsl     x11, x11, #21                   /* 30 * 2 MiB */
     add     x28, x20, x11
@@ -837,13 +843,21 @@ q4_attn_projected:
     mov     x2, #2048
     bl      mix_copy32
     lsl     x12, x27, #11
+.ifdef GB_RESIDENT
+    add     x1, x28, #0x400000
+.else
     add     x1, x28, #0x20000
+.endif
     add     x1, x1, x12
     adrp    x0, mixer_v
     add     x0, x0, :lo12:mixer_v
     mov     x2, #2048
     bl      mix_copy32
+.ifdef GB_RESIDENT
+    add     x12, x28, #0x800000             /* attention state slot */
+.else
     add     x12, x28, #0x40000              /* attention state slot */
+.endif
     str     w27, [x12, #4]                  /* start position */
 
     /* Copy interleaved Q+gate and pack rotated Q contiguously. */
@@ -880,13 +894,21 @@ q4_attn_projected:
     stp     xzr, xzr, [x9, #112]
     str     x23, [x9, #0x00]                /* packed rotated Q */
     str     x28, [x9, #0x08]                /* k_cache */
+.ifdef GB_RESIDENT
+    add     x10, x28, #0x400000
+.else
     add     x10, x28, #0x20000
+.endif
     str     x10, [x9, #0x10]                /* v_cache */
     add     x10, x23, #0x4000
     str     x10, [x9, #0x18]                /* interleaved Q+gate */
     add     x10, x23, #0x10000
     str     x10, [x9, #0x20]                /* output */
+.ifdef GB_RESIDENT
+    add     x10, x28, #0x800000
+.else
     add     x10, x28, #0x40000
+.endif
     str     x10, [x9, #0x28]                /* state */
     mov     w10, #16
     str     w10, [x9, #0x30]                /* nhead */
@@ -1169,7 +1191,8 @@ mixer_inv_freq:   .space 256
 mixer_rope_flag:  .space 16
 
     .align 4
-/* [40 layers][3 rows][8192 f32] */
+/* Legacy CPU convolution state [40 layers][3 rows][8192 f32].
+ * GPU plans keep convolution history in C; layer.S zeroes it at init. */
 mixer_conv_state: .space 3932160
 
 .ifndef GB10

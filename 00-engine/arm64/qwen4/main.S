@@ -2,7 +2,8 @@
  *
  * Interface: qwen4 MAIN PLE COUNT ID [ID ...]
  * Each COUNT and ID is strict unsigned decimal. COUNT >= 1, IDs are in
- * 0..248319, and the number of IDs plus COUNT is at most 64.
+ * 0..248319, and the number of IDs plus COUNT is at most 64
+ * (2048 under GB_RESIDENT).
  * Greedy tokens print one per line on stdout and stop after an EOG token.
  */
 
@@ -126,7 +127,11 @@ _start:
 .endif
     cmp     x20, #5                     /* MAIN PLE COUNT ID */
     b.lo    .Lusage_error
+.ifdef GB_RESIDENT
+    cmp     x20, #2051                  /* 2047 IDs plus one minimum COUNT */
+.else
     cmp     x20, #67                    /* 63 IDs plus one minimum COUNT */
+.endif
     b.hi    .Lbounds_error
     ldr     x22, [x19, #16]             /* argv[1] main path */
     ldr     x23, [x19, #24]             /* argv[2] ple path */
@@ -135,13 +140,21 @@ _start:
     sub     x24, x20, #4                /* prompt ID count */
     ldr     x0, [x19, #32]              /* argv[3] COUNT */
     cbz     x0, .Lbounds_error
+.ifdef GB_RESIDENT
+    mov     x1, #2048
+.else
     mov     x1, #64
+.endif
     bl      parse_dec
     cbnz    w1, .Lbounds_error
     cbz     x0, .Lbounds_error          /* COUNT >= 1 */
     mov     x25, x0
     add     x9, x24, x25
+.ifdef GB_RESIDENT
+    cmp     x9, #2048                   /* IDs + COUNT <= 2048 */
+.else
     cmp     x9, #64                     /* IDs + COUNT <= 64 */
+.endif
     b.hi    .Lbounds_error
 
     address x26, token_hist
@@ -319,4 +332,8 @@ flag_preload:
     .bss
     .balign 4
 token_hist:
+.ifdef GB_RESIDENT
+    .space  2048 * 4
+.else
     .space  64 * 4
+.endif

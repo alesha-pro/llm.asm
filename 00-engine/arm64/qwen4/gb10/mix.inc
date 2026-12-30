@@ -1,8 +1,16 @@
 /* GB10 mixer helpers and shared persistent state.
  * Kernel arg layouts follow kernels/sm86/qwen35-moe/kernels_decode.asm.
  */
+.ifdef GB_RESIDENT
+    .equ MIX_GB_STATE_BYTES, ((30 * 0x200000 + 10 * 0x800080 + 4095) & ~4095)
+.else
     .equ MIX_GB_STATE_BYTES, ((30 * 0x200000 + 10 * 0x40080 + 4095) & ~4095)
+.endif
     .text
+.ifdef GB_RESIDENT
+    .globl mix_gb_ready
+    .hidden mix_gb_ready
+.endif
     .type mix_gb_ready, %function
 mix_gb_ready:
     stp     x29, x30, [sp, #-32]!
@@ -82,9 +90,14 @@ mix_copy32:
     .align 4
 /* Persistent state layout (single gb_alloc, zeroed once):
  *   +0x000000: 30 GDN states, 2 MiB each (0x3C00000 bytes)
+ * GB_RESIDENT:
+ *   +0x3C00000: 10 attention blocks, 0x800080 bytes each:
+ *               K cache 0x400000, V cache 0x400000, state 0x80
+ *   Rounded total: 0x8C01000 bytes.
+ * Default GB10:
  *   +0x3C00000: 10 attention blocks, 0x40080 bytes each:
  *               K cache 0x20000, V cache 0x20000, state 0x80
- * Rounded total: 0x3E81000 bytes. */
+ *   Rounded total: 0x3E81000 bytes. */
 mix_gb_state:
     .space 8
 mix_args:
