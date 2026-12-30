@@ -521,6 +521,68 @@ launch_issue:
     cmp     x24, x11
     b.hi    .Lissue_err_args
 
+.ifdef GB_RESIDENT
+    // Reject malformed IQ grouped launches before staging or submission:
+    // tiled calls need a W table, marker 8, Y=1 and their exact shape/grid;
+    // scalar table grids stay within their grouped sizes. Direct table-free
+    // calls keep their arbitrary shapes and grids.
+    movz    w9, #0x2067, lsl #16
+    lsr     x9, x9, x19
+    tbz     x9, #0, .Liq_guard_ok
+    ldr     x9, [x20, #24]              // arg3: grouped W table
+    ldr     w10, [x20, #36]             // arg4 high: tile marker
+    cbnz    x9, .Liq_guard_table
+    cbnz    w10, .Lissue_err_args
+    b       .Liq_guard_ok
+.Liq_guard_table:
+    cmp     w10, #0
+    b.eq    .Liq_guard_shape
+    cmp     w10, #8
+    b.ne    .Lissue_err_args
+    cmp     w25, #1
+    b.ne    .Lissue_err_args
+.Liq_guard_shape:
+    ldr     w9, [x20, #32]              // arg4 low: K
+    ldr     w11, [x20, #48]             // arg6: M
+    ldr     w12, [x20, #56]             // arg7: row shift
+    ldr     w13, [x20, #64]             // arg8: input stride
+    cmp     w9, #2048
+    b.ne    .Liq_guard_down
+    cmp     w11, #512
+    b.ne    .Lissue_err_args
+    cmp     w12, #9
+    b.ne    .Lissue_err_args
+    cmp     w13, #0
+    b.ne    .Lissue_err_args
+    cbnz    w10, .Liq_guard_tile_gu
+    cmp     w21, #2048
+    b.hi    .Lissue_err_args
+    b       .Liq_guard_ok
+.Liq_guard_tile_gu:
+    cmp     w21, #16384
+    b.ne    .Lissue_err_args
+    b       .Liq_guard_ok
+.Liq_guard_down:
+    cmp     w9, #512
+    b.ne    .Lissue_err_args
+    cmp     w11, #2048
+    b.ne    .Lissue_err_args
+    cmp     w12, #11
+    b.ne    .Lissue_err_args
+    cmp     w13, #512
+    b.ne    .Lissue_err_args
+    cbnz    w10, .Liq_guard_tile_down
+    cmp     w21, #4096
+    b.hi    .Lissue_err_args
+    b       .Liq_guard_ok
+.Liq_guard_tile_down:
+    cmp     w19, #29
+    b.eq    .Lissue_err_args
+    cmp     w21, #32768
+    b.ne    .Lissue_err_args
+.Liq_guard_ok:
+.endif
+
     // Sticky fatal state.
     adrp    x9, gb_fatal
     ldrb    w10, [x9, :lo12:gb_fatal]

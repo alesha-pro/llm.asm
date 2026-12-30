@@ -235,6 +235,8 @@ layout and the schedule. It checks layer boundaries, pointer fields,
 expert strides and state offsets without opening the GPU. Run it from
 the same source directory after building with `GB10=1 RESIDENT=1`.
 
+`python3 -B tests/test_iq_launch.py build/gb10-resident-head/head.o` checks the resident IQ launch guard offline with channel stubs and the assembled head object.
+
 To test parallel prefill on GB10, build the resident logits executable.
 The test links a second executable that steps through the same prompt
 one position at a time. It compares all 248,320 first-step scores byte
