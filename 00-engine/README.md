@@ -159,8 +159,11 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
 | `nvidia-gm107` | **Quadro K2200 / GTX 750 Ti / 750** | `sm50` | - | Verified (Quadro K2200, [`kernels/sm50/dense/`](kernels/sm50/dense/README.md)) | **Bare-metal Help Wanted** |
 | `nvidia-gk210` | **Tesla K80** | `sm37` | — | — (kernel pack and host programs build; no driver path yet) | **In progress** ([`kernels/sm37/`](kernels/sm37/README.md)) |
 | `nvidia-gb20x` | **RTX 5090 / 5090 Laptop / 5080** | `sm120` | Verified (RTX 5090: Qwen3.5-35B-A3B serving, [M5](PORTING_SM120.md)) | Verified (RTX 5090: `asm-llm-gpu`, `qwen35`; RTX 5090 Laptop: `qwen35` with Qwen3.5 and Qwen4) | **Verified on RTX 5090 and 5090 Laptop** ([`PORTING_SM120.md`](PORTING_SM120.md)); bare-metal on the Laptop GPU and the RTX 5080 untested |
+| `nvidia-gb10` | **GB10** (Linux AArch64) | `sm121` | — | [Qwen4-35B-A3B](kernels/sm121/README.md) | Verified with IQ3_XXS and Q8_0 PLE on GB10 |
 | `amd-rdna3` | **RX 7900 XTX / XT (`gfx1100`)** | `rdna3` | — | Verified (RX 7900 XTX: dense Qwen3 and Qwen4-35B-A3B, [`kernels/gfx1100/`](kernels/gfx1100/README.md)) | **Bare-metal Help Wanted** |
 | `intel-xe` | **Intel Arc (`Xe-HPG`)** | `xe` | — | — | **Help Wanted** |
+
+For **GB10** on AArch64, run `make TARGET=nvidia-gb10 test-cpu` to check the launch interface without a GPU or model. To build the decoder, pass `MAIN` and `PLE` as described in the [GB10 build instructions](kernels/sm121/README.md).
 
 For **AMD Radeon RX 6600** (`gfx1032`, RDNA 2) and **AMD Radeon AI PRO R9700** (`gfx1201`, RDNA 4) on Linux, build the standalone [`gfx1032`](kernels/gfx1032/README.md) (`make -C kernels/gfx1032`) or [`gfx1201`](kernels/gfx1201/README.md) (`make -C kernels/gfx1201`) engines from this directory. Both run through Linux KFD.
 

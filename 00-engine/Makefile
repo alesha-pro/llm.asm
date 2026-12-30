@@ -1,8 +1,13 @@
 # 00-engine (llm.asm) — Pure x86-64 NASM + Hand-Assembled GPU Machine-Code Engine
-# Zero C. Zero C++. Zero libc. Zero libcuda.so. Zero nvcc/ptxas. Built ONLY with nasm + ld.
+# Zero C. Zero C++. Zero libc. Zero libcuda.so. Zero nvcc/ptxas. Default targets build with
+# nasm + ld; the opt-in nvidia-gb10 target uses GNU as/ld for AArch64 Linux.
 
 TARGET  ?= nvidia-ga10x
 include targets/$(TARGET).mk
+ifdef TARGET_ENGINE_MK
+# Opt-in target with standalone engine rules (for example nvidia-gb10 AArch64 Linux).
+include $(TARGET_ENGINE_MK)
+else
 
 BIN     := $(or $(TARGET_BIN),bin)
 GPU_KERNEL_DIR ?= $(GPU_ISA)
@@ -170,3 +175,4 @@ help:
 	@echo "  make test-cpu                          - Run CPU test suites (http-server, cli, scheduler)"
 	@echo "  make test-trace                        - Record and compare the SM86 engines' launch traces (no GPU)"
 	@echo "  make clean                             - Remove bin/ and all build/ artifacts"
+endif
