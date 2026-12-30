@@ -529,8 +529,14 @@ KERNEL k_gemv_q8_1w
     PTR                 R56, 5
     S_LOP3_R            R16, R56, R57, LOP3_OR, CTRL_ALU(6)
     S_ISETP_U32_I       CMP_NE, P5, R16, 0, CTRL_YLD(13)
-    S_SHL_I             R1, R1, 2, CTRL_ALU(6), PRED_NP5
-    S_IMAD_I            R1, R14, 2047, R1, CTRL_ALU(6), PRED_P5
+    ; Fused tiles dispatch 8 tokens on CTAID_X>>9: R1=4*CTA+warp carries
+    ; token R1>>11. R16 keeps that token for P5 (NP5 leaves the OR test's
+    ; zero); split the 2048-row local stream before adding warp*2047.
+    ; The extra 0x80000 stride selects the token's 512 KiB Xn/Y/X slice.
+    S_SHF_R_U32_I       R16, R1, 11, CTRL_ALU(1), PRED_P5
+    S_SHL_I             R1, R1, 2, CTRL_ALU(1), PRED_NP5
+    S_LOP3_I            R1, R1, 2047, LOP3_AND, CTRL_ALU(5), PRED_P5
+    S_IMAD_I            R1, R14, 2047, R1, CTRL_ALU(5), PRED_P5
     S_ISETP_U32_R       CMP_GE, P0, R1, R2, CTRL_YLD(13)
     S_EXIT              PRED_P0, CTRL_ALU(4)
 
@@ -538,12 +544,15 @@ KERNEL k_gemv_q8_1w
     S_IMAD_R            R14, R36, R2, R1, CTRL_ALU(6), PRED_NP5
     S_IMAD_I            R14, R36, 2048, R1, CTRL_ALU(6), PRED_P5
     S_IMAD_WIDE_U32_I   R38, R14, 4, R38, CTRL_ALU(1)  ; Y row0
-    S_IMAD_R            R15, R36, R3, RZ, CTRL_ALU(6)
+    S_IMAD_R            R15, R36, R3, RZ, CTRL_ALU(3)
+    S_IMAD_WIDE_U32_I   R56, R16, 0x80000, R56, CTRL_ALU(1) ; Xn token
+    S_IMAD_WIDE_U32_I   R38, R16, 0x80000, R38, CTRL_ALU(2) ; Y token
     S_IMAD_WIDE_U32_I   R8, R15, 2, R8, CTRL_ALU(1)    ; X batch offset
     S_IMAD_WIDE_U32_R   R6, R1, R4, R6, CTRL_ALU(1)    ; W row0 base
 
     S_SHF_R_U32_I       R14, R0, 2, CTRL_ALU(1)
-    S_LOP3_I            R15, R0, 3, LOP3_AND, CTRL_ALU(6)
+    S_LOP3_I            R15, R0, 3, LOP3_AND, CTRL_ALU(2)
+    S_IMAD_WIDE_U32_I   R8, R16, 0x80000, R8, CTRL_ALU(4) ; X token
     S_LOP3_I            R16, R14, 1, LOP3_AND, CTRL_ALU(5)
     S_ISETP_U32_I       CMP_NE, P4, R16, 0, CTRL_ALU(1)
     S_IMAD_I            R17, R14, 34, RZ, CTRL_ALU(6)
@@ -552,7 +561,7 @@ KERNEL k_gemv_q8_1w
     S_LOP3_I            R18, R18, 0xfffffffc, LOP3_AND, CTRL_ALU(4)
     S_IMAD_WIDE_U32_I   R10, R17, 1, R6, CTRL_ALU(1)   ; scale ptr row0
     S_IMAD_WIDE_U32_I   R6, R18, 1, R6, CTRL_ALU(1)    ; qW ptr row0
-    S_IMAD_WIDE_U32_I   R8, R0, 16, R8, CTRL_ALU(4)    ; X += 16*lane
+    S_IMAD_WIDE_U32_I   R8, R0, 16, R8, CTRL_ALU(6)    ; X += 16*lane
 
     S_LDG_E_128         R16, R8, 0, CTRL_WR(0, 1)
     S_LDG_E             R12, R6, 0, CTRL_WR(1, 1)

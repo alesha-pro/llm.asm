@@ -363,8 +363,10 @@ def emit_layers(main_info, make_descriptor, slot_name, TYPE_INFO):
     # Kernels 3/6 use tile kernels 27/28 at eight times the token grid.
     # Kernel 1 (grid 384) tiles eight tokens as tile kernel 1 with grid 3072.
     # The ID8 HC down projection (K=8192, M=260, grid 65, 8704 row bytes)
-    # uses tile kernel 20 with grid 260; the ID8 HC up projection stays
-    # scalar. Kernels 12/13/23 have optional leading BF16 heads: slot 8
+    # uses tile kernel 20 with grid 260; the fused HC up projection
+    # (K=256, M=8192, grid 512, Xn nonzero) uses tile kernel 8 with grid 4096
+    # (eight tokens, token = R1>>11 in the kernel).
+    # Kernels 12/13/23 have optional leading BF16 heads: slot 8
     # holds the head CTA count (0 for output projections); kernels 15/19
     # add seven extra token CTAs per head, and tile kernel 26 projection
     # CTAs process one pair of positions, four pairs covering 8.
@@ -382,6 +384,10 @@ def emit_layers(main_info, make_descriptor, slot_name, TYPE_INFO):
         elif kid == 8 and grid == 65 and \
                 args[3] == pair(260, 8192) and args[4] == 8704:
             tile_id, tile_grid = 20, 260
+        elif kid == 8 and grid == 512 and \
+                args[3] == pair(8192, 256) and args[4] == 272 and \
+                args[5] == arena(XN):
+            tile_id, tile_grid = 8, 4096
         elif kid in (12, 13):
             tile_id = 15 if kid == 12 else 19
             tile_grid = grid + 7 * args[8]
