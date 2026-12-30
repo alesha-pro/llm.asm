@@ -37,10 +37,12 @@
     .equ GB_TILE_R_BYTES,   (GB_TILE_POS_OFF + GB_TILE_TOKENS * GB_TILE_POS_STRIDE)
     .equ GB_TILE_R_ALLOC,   ((GB_TILE_R_BYTES + 0xfff) & ~0xfff)
     .equ GB_TILE_LAYERS,    40
+    .equ GB_TILE_LAST_LAYER, (GB_TILE_LAYERS - 1)
     .equ GB_TILE_GROUP_LAYERS, 4
     .equ GB_TILE_GROUPS,    10
     .equ GB_GROUP_MAX_NODES, 1024
     .equ GB_GROUP_STRIDE,   (GB_GROUP_MAX_NODES * GB_NODE_BYTES)
+    .equ GB_KERNEL_QK_NORM_ROPE_KV, 10
 
     .macro GB_MOV32 reg, val
     movz    \reg, #((\val >> 16) & 0xffff), lsl #16
@@ -520,7 +522,7 @@ gb_tile_build:
     b.eq    .Ltb_id_r
     cmp     w10, #30
     b.eq    .Ltb_id30
-    cmp     w10, #10
+    cmp     w10, #GB_KERNEL_QK_NORM_ROPE_KV
     b.eq    .Ltb_id10
     cmp     w10, #32
     b.eq    .Ltb_id32
@@ -576,6 +578,13 @@ gb_tile_build:
     add     x25, x25, #1
     b       .Ltb_token
 .Ltb_node_done:
+    /* Final-layer suffix after ID10 has no durable output in tile prefill. */
+    ldr     w10, [x26, #128]
+    cmp     w24, #GB_TILE_LAST_LAYER
+    b.ne    .Ltb_node_next
+    cmp     w10, #GB_KERNEL_QK_NORM_ROPE_KV
+    b.eq    .Ltb_layer_done
+.Ltb_node_next:
     add     x26, x26, #GB_NODE_BYTES
     add     x28, x28, #8
     sub     x27, x27, #1

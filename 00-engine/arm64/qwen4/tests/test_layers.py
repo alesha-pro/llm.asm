@@ -39,8 +39,11 @@ EXPECTED_RECORDS = 4467
 SCALE16 = f32(0.0625)
 PLE_BUF = 0x18000
 TILE_BYTES = 8
+TILE_TOKENS = 8
 GROUP_LAYERS = 4
 GROUP_MAX_NODES = 1024
+STATE_READ_ONLY_IDS = {ATTN_ID}
+DURABLE_STATE_BASES = {BASE_STATE, BASE_CONV}
 # Independent expected tile shapes keyed by (source kid, grid, prefix CTAs);
 # None for IDs without a slot-8 head count. Zero means scalar repeat.
 TILE_SHAPES = {
@@ -433,7 +436,29 @@ def check_layer(layer, nodes, desc):
                {11: BASE_IQ})
 
 
-def check_tile_meta(layers, tiles):
+def durable_state_writer(node):
+    if node.kid in STATE_READ_ONLY_IDS:
+        return False
+    return any(base in DURABLE_STATE_BASES for base in node.bases.values())
+
+
+def final_layer_cut(layers, desc):
+    final = len(layers) - 1
+    assert (final, 21) in desc and (final, 14) not in desc, final
+    writers = [index for index, node in enumerate(layers[final])
+               if durable_state_writer(node)]
+    assert len(writers) == 1, (final, writers)
+    cut = writers[0]
+    node = layers[final][cut]
+    assert node.kid == 10, (final, node.kid)
+    assert cut + 1 < len(layers[final]), "decode final layer suffix missing"
+    for node in layers[final][cut + 1:]:
+        assert BASE_CONV not in node.bases.values(), (final, node.kid)
+        assert not durable_state_writer(node), (final, node.kid)
+    return final, cut
+
+
+def check_tile_meta(layers, tiles, desc):
     flat = [(layer, node) for layer, nodes in enumerate(layers)
             for node in nodes]
     assert len(flat) == len(tiles) == EXPECTED_NODES
@@ -456,20 +481,35 @@ def check_tile_meta(layers, tiles):
     assert counts == EXPECTED_TILES, counts
     assert counts[(GDN_ID, 1024)] == GDN_LAYERS, counts
 
+    final, cut = final_layer_cut(layers, desc)
     index = 0
-    groups = []
+    full_groups = []
+    pruned_groups = []
+    pruned_suffix = 0
     for group in range(EXPECTED_LAYERS // GROUP_LAYERS):
-        expanded = 0
-        for layer in layers[group * GROUP_LAYERS:(group + 1) * GROUP_LAYERS]:
-            for _ in layer:
-                expanded += 1 if tiles[index][1] else 8
+        full = 0
+        pruned = 0
+        for layer in range(group * GROUP_LAYERS,
+                           (group + 1) * GROUP_LAYERS):
+            for node_index, _ in enumerate(layers[layer]):
+                count = 1 if tiles[index][1] else TILE_TOKENS
                 index += 1
-        assert 0 < expanded <= GROUP_MAX_NODES, (group, expanded)
-        groups.append(expanded)
+                full += count
+                if layer == final and node_index > cut:
+                    pruned_suffix += count
+                else:
+                    pruned += count
+        assert 0 < pruned <= GROUP_MAX_NODES, (group, pruned)
+        full_groups.append(full)
+        pruned_groups.append(pruned)
     assert index == len(tiles)
-    assert len(groups) == EXPECTED_LAYERS // GROUP_LAYERS
-    assert groups == EXPECTED_GROUPS, groups
-    assert sum(groups) == EXPECTED_RECORDS, sum(groups)
+    assert full_groups == EXPECTED_GROUPS, full_groups
+    assert sum(full_groups) == EXPECTED_RECORDS, sum(full_groups)
+    assert pruned_suffix > 0, pruned_suffix
+    expected_pruned = list(full_groups)
+    expected_pruned[final // GROUP_LAYERS] -= pruned_suffix
+    assert pruned_groups == expected_pruned, pruned_groups
+    assert sum(pruned_groups) == sum(full_groups) - pruned_suffix
 
 
 def check_plan(layers, relocs, raw, desc, tiles):
@@ -478,7 +518,7 @@ def check_plan(layers, relocs, raw, desc, tiles):
     assert total_nodes == EXPECTED_NODES, total_nodes
     for layer, nodes in enumerate(layers):
         check_layer(layer, nodes, desc)
-    check_tile_meta(layers, tiles)
+    check_tile_meta(layers, tiles, desc)
     attn_layers = [layer for layer in range(EXPECTED_LAYERS) if (layer, 21) in desc]
     assert attn_layers == list(range(3, EXPECTED_LAYERS, 4))
     gdn_layers = [layer for layer in range(EXPECTED_LAYERS) if (layer, 14) in desc]
