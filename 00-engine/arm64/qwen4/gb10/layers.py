@@ -81,6 +81,10 @@ SSM_OUT_TYPES = {12, 13, 14, 23}
 ATTN_OUT_TYPES = {12, 13, 14}
 GU_TYPES = {16, 17, 18, 21, 22, 29}
 DOWN_TYPES = {16, 17, 18, 21, 22}
+TILE_TOKENS = 8
+TILE_FLAG_KERNELS = frozenset((1, 14, 16, 17, 18, 21, 22, 29))
+GROUP_LAYERS = 4
+GROUP_MAX_NODES = 1024
 
 # CTA thread overrides and active resident IDs must match head.S
 # .Lissue_slot and extract_kernel.py; all other active IDs use 128 threads.
@@ -150,6 +154,85 @@ def node(kernel_id, grid, *args):
         else:
             raise TypeError("invalid node argument %r" % (arg,))
     return (kernel_id, grid, args)
+
+
+IQ_GATE_UP_SHAPE = (2048, 2048, 512, 9, 0, arena(TABLE))
+IQ_DOWN_SHAPE = (4096, 512, 2048, 11, 512, arena(TABLE + 128))
+
+
+def tile_schedule(kid, grid, args):
+    if kid in (3, 6):
+        tile_id = 27 if kid == 3 else 28
+        tile_grid = grid * 8
+    elif kid == 1 and grid == 384:
+        tile_id, tile_grid = 1, 3072
+    elif kid == 2 and grid == 512 and \
+            args[3] == pair(2048, 512) and args[4] == 544:
+        tile_id, tile_grid = 2, 4096
+    elif kid == 8 and grid == 65 and \
+            args[3] == pair(260, 8192) and args[4] == 8704:
+        tile_id, tile_grid = 20, 260
+    elif kid == 8 and grid == 512 and \
+            args[3] == pair(8192, 256) and args[4] == 272 and \
+            args[5] == arena(XN):
+        tile_id, tile_grid = 8, 4096
+    elif kid == 14 and grid == 512 and \
+            args[3] == pair(2048, 4096):
+        tile_id, tile_grid = 14, 4096
+    elif kid in (12, 13):
+        tile_id = 15 if kid == 12 else 19
+        tile_grid = grid + 7 * args[8]
+    elif kid == 23:
+        tile_id, tile_grid = 26, 4 * (grid + args[8])
+    elif kid == 31:
+        tile_id, tile_grid = 31, grid
+    elif kid in (9, 11):
+        tile_id, tile_grid = kid, grid * 8
+    elif kid in GU_TYPES:
+        shape = (grid, args[4], args[6], args[7], args[8], args[3])
+        if shape == IQ_GATE_UP_SHAPE or \
+                (shape == IQ_DOWN_SHAPE and kid in DOWN_TYPES):
+            tile_id, tile_grid = kid, grid * 8
+        else:
+            raise ValueError("invalid expert node kernel %d grid %d" %
+                             (kid, grid))
+    elif kid == 5 and args and isinstance(args[0], Ptr) and \
+            args[0].base == BASE_RESIDUAL:
+        tile_id, tile_grid = 5, grid * 8
+    else:
+        return 0, 0
+    if not 0 < tile_grid <= 0xffffffff:
+        raise ValueError("tile grid %d out of range for kernel %d" %
+                         (tile_grid, kid))
+    return tile_id, tile_grid
+
+
+def make_tile_meta(arena_mask, kid, grid, args):
+    tile_id, tile_grid = tile_schedule(kid, grid, args)
+    if tile_id == 0:
+        if tile_grid != 0:
+            raise ValueError("scalar tile metadata grid %d for kernel %d" %
+                             (tile_grid, kid))
+        return arena_mask, 0, 0, 0
+    token_count = 0
+    if tile_id in TILE_FLAG_KERNELS:
+        if args[4] >> 32:
+            raise ValueError("tile kernel %d arg4 high word must be zero" %
+                             tile_id)
+        if arena_mask & (1 << 4):
+            raise ValueError("tile kernel %d arena mask includes slot 4" %
+                             tile_id)
+        token_count = TILE_TOKENS
+    if not 0 <= arena_mask <= 0xffff:
+        raise ValueError("tile arena mask %#x out of range" % arena_mask)
+    if not 0 <= tile_id <= 0xff:
+        raise ValueError("tile kernel ID %d out of 8-bit range" % tile_id)
+    if not 0 <= token_count <= 0xff:
+        raise ValueError("tile token count %d out of 8-bit range" %
+                         token_count)
+    if not 0 <= tile_grid <= 0xffffffff:
+        raise ValueError("tile grid %d out of 32-bit range" % tile_grid)
+    return arena_mask, tile_id, token_count, tile_grid
 
 
 def emit_layers(main_info, make_descriptor, slot_name, TYPE_INFO):
@@ -358,21 +441,23 @@ def emit_layers(main_info, make_descriptor, slot_name, TYPE_INFO):
         raise ValueError("attention block count %d" % len(attn_ranks))
 
     # One 8-byte tile record per plan node in .rodata.gb_tile:
-    # u16 BASE_ARENA arg-slot mask, u16 tile kernel ID, u32 tile grid.
-    # Zero tile ID/grid repeats the scalar node for each of eight tokens.
+    # u16 BASE_ARENA arg-slot mask, u8 tile kernel ID, u8 token_count,
+    # u32 tile grid. token_count is 8 only for tile kernels in
+    # TILE_FLAG_KERNELS that read c0[0x184] as the eight-token marker,
+    # otherwise zero. Zero tile ID/grid/token_count repeats the scalar node
+    # for each of eight tokens.
     # Kernels 3/6 use tile kernels 27/28 at eight times the token grid.
     # Kernel 1 (grid 384) tiles eight tokens as tile kernel 1 with grid 3072.
     # The ID8 HC down projection (K=8192, M=260, grid 65, 8704 row bytes)
     # uses tile kernel 20 with grid 260; the fused HC up projection
-    # (K=256, M=8192, grid 512, Xn nonzero) uses tile kernel 8 with grid 4096
-    # (eight tokens, token = R1>>11 in the kernel).
+    # (K=256, M=8192, grid 512, Xn nonzero) uses tile kernel 8 with grid 4096.
     # Kernels 12/13/23 have optional leading BF16 heads: slot 8
     # holds the head CTA count (0 for output projections); kernels 15/19
     # add seven extra token CTAs per head, and tile kernel 26 projection
     # CTAs process one pair of positions, four pairs covering 8.
     # ID14 Q6_K output projection (K=4096, M=2048, grid 512, row bytes 3360)
     # tiles eight tokens as tile kernel 14 with grid 4096; the source arg4
-    # high word (reserved add_res field) must be zero.
+    # high word (reserved add_res field) must be zero for every marked tile.
     # The ID2 shared-down projection (grid 512, M=2048, K=512, stride 544)
     # tiles eight tokens as tile kernel 2 with grid 4096.
     # ID31 GDN keeps its grid and collapses eight token nodes into one T=8
@@ -380,59 +465,14 @@ def emit_layers(main_info, make_descriptor, slot_name, TYPE_INFO):
     # ID11 router, ID9 GDN norm and ID5 HC norm consuming residual R fold
     # eight tokens into their original kernel at eight times the CTA grid;
     # ID5 arena-pointer nodes keep scalar repetition.
-    iq_gate_up_shape = (2048, 2048, 512, 9, 0, arena(TABLE))
-    iq_down_shape = (4096, 512, 2048, 11, 512, arena(TABLE + 128))
-
-    def tile_schedule(kid, grid, args):
-        if kid in (3, 6):
-            tile_id = 27 if kid == 3 else 28
-            tile_grid = grid * 8
-        elif kid == 1 and grid == 384:
-            if args[4] >> 32:
-                raise ValueError("ID1 tile arg4 high word must be zero")
-            tile_id, tile_grid = 1, 3072
-        elif kid == 2 and grid == 512 and \
-                args[3] == pair(2048, 512) and args[4] == 544:
-            tile_id, tile_grid = 2, 4096
-        elif kid == 8 and grid == 65 and \
-                args[3] == pair(260, 8192) and args[4] == 8704:
-            tile_id, tile_grid = 20, 260
-        elif kid == 8 and grid == 512 and \
-                args[3] == pair(8192, 256) and args[4] == 272 and \
-                args[5] == arena(XN):
-            tile_id, tile_grid = 8, 4096
-        elif kid == 14 and grid == 512 and \
-                args[3] == pair(2048, 4096):
-            if args[4] >> 32:
-                raise ValueError("ID14 tile arg4 high word must be zero")
-            tile_id, tile_grid = 14, 4096
-        elif kid in (12, 13):
-            tile_id = 15 if kid == 12 else 19
-            tile_grid = grid + 7 * args[8]
-        elif kid == 23:
-            tile_id, tile_grid = 26, 4 * (grid + args[8])
-        elif kid == 31:
-            tile_id, tile_grid = 31, grid
-        elif kid in (9, 11):
-            tile_id, tile_grid = kid, grid * 8
-        elif kid in GU_TYPES and (
-                grid, args[4], args[6], args[7], args[8], args[3]
-                ) in (iq_gate_up_shape, iq_down_shape):
-            tile_id, tile_grid = kid, grid * 8
-        elif kid == 5 and args and isinstance(args[0], Ptr) and \
-                args[0].base == BASE_RESIDUAL:
-            tile_id, tile_grid = 5, grid * 8
-        else:
-            return 0, 0
-        if not 0 < tile_grid <= 0xffffffff:
-            raise ValueError("tile grid %d out of range for kernel %d" %
-                             (tile_grid, kid))
-        return tile_id, tile_grid
-
+    if len(layers) % GROUP_LAYERS:
+        raise ValueError("layer count %d is not a multiple of %d" %
+                         (len(layers), GROUP_LAYERS))
     lines = [".section .data", ".balign 16", "gb_layer_nodes:"]
     index = []
     relocs = []
     tile_meta = []
+    group_records = [0] * (len(layers) // GROUP_LAYERS)
     node_pos = 0
     for layer, nodes in enumerate(layers):
         index.append((node_pos * 144, len(nodes)))
@@ -452,8 +492,15 @@ def emit_layers(main_info, make_descriptor, slot_name, TYPE_INFO):
                 lines.append("    .quad 0x%016x" % value)
             lines.append("    .word %d, %d, %d, 1" %
                          (kid, grid, THREADS.get(kid, 128)))
-            tile_meta.append((arena_mask,) + tile_schedule(kid, grid, padded))
+            meta = make_tile_meta(arena_mask, kid, grid, padded)
+            tile_meta.append(meta)
+            group_records[layer // GROUP_LAYERS] += (
+                1 if meta[1] else TILE_TOKENS)
             node_pos += 1
+    for group, count in enumerate(group_records):
+        if count > GROUP_MAX_NODES:
+            raise ValueError("tile group %d has %d nodes, limit %d" %
+                             (group, count, GROUP_MAX_NODES))
     lines += ["gb_layer_nodes_end:", ".section .rodata", ".balign 8",
               "gb_layer_index:"]
     for offset, count in index:
@@ -465,8 +512,9 @@ def emit_layers(main_info, make_descriptor, slot_name, TYPE_INFO):
               ".section .rodata.gb_tile,\"a\"",
               ".balign 8",
               "gb_tile_meta:"]
-    for arena_mask, tile_id, tile_grid in tile_meta:
-        lines.append("    .hword %d, %d" % (arena_mask, tile_id))
+    for arena_mask, tile_id, token_count, tile_grid in tile_meta:
+        lines.append("    .hword %d" % arena_mask)
+        lines.append("    .byte %d, %d" % (tile_id, token_count))
         lines.append("    .word %d" % tile_grid)
     lines += ["gb_tile_meta_end:", ".text"]
     return "\n".join(lines) + "\n"

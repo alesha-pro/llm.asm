@@ -3,7 +3,9 @@
  * initialisation, PLE staging and single-plan replay of the whole layer.
  * Resident tile prefill expands the bound plan operator-major for 8 positions
  * into ten 4-layer groups using generated per-node tile metadata and
- * per-token arena slices, R, PLE embed and position slots.
+ * per-token arena slices, R, PLE embed and position slots. Each token owns
+ * its residual; residuals are not copied back, and only shared history (GDN
+ * state/conv and attention K/V) crosses token boundaries.
  */
     .text
 
@@ -353,11 +355,14 @@ gb_layer_common:
 
 /* Build the ten immutable 4-layer group lists from already bound plan nodes.
  * Layout per group: layer, node (original order), token j=0..7.
- * Generated 8-byte metadata per plan node selects a tile descriptor (one
- * token-zero node with its tile ID/grid) or eight scalar token nodes; its
- * BASE_ARENA arg mask adds the j<<19 private slice; threads/gy remain
- * unchanged from the source node. ID31 tile nodes also switch arg10 to one
- * GB_ARENA_SLICE-byte stride over GB_TILE_TOKENS positions.
+ * Generated 8-byte metadata (<HBBI: u16 BASE_ARENA mask, u8 tile ID,
+ * u8 token_count, u32 tile grid) per plan node selects a tile descriptor
+ * (one token-zero node with its tile ID/grid) or eight scalar token nodes;
+ * its BASE_ARENA arg mask adds the j<<19 private slice; threads/gy remain
+ * unchanged from the source node. A nonzero token_count writes the
+ * GB_TILE_TOKENS marker to arg4 high (c0[0x184]). ID31 tile nodes also
+ * switch arg10 to one GB_ARENA_SLICE-byte stride over GB_TILE_TOKENS
+ * positions.
  * Only R (base 2 offset 0), ID30 arg1 embed pointer, ID10 arg9 /
  * ID32 arg5 attention state pointers and those arena slices change; ID10/32
  * state blocks are shared across attention layers because those kernels only
@@ -399,6 +404,8 @@ gb_tile_build:
     /* Parallel tile metadata must cover every plan node exactly once. */
     adrp    x9, gb_tile_meta
     add     x9, x9, :lo12:gb_tile_meta
+    tst     x9, #7
+    b.ne    .Ltb_fail
     adrp    x10, gb_tile_meta_end
     add     x10, x10, :lo12:gb_tile_meta_end
     sub     x10, x10, x9
@@ -557,31 +564,21 @@ gb_tile_build:
     b.ne    .Ltb_fail
     str     x2, [x22, #40]
 .Ltb_id_done:
-    /* Generated metadata: nonzero tile ID replaces the token-zero node
-     * with one tile descriptor whose threads/gy remain unchanged from the
-     * source node; zero repeats the scalar node eight times. */
-    ldrh    w10, [x28, #2]
+    /* Generated <HBBI metadata: nonzero tile ID replaces the token-zero
+     * node with one tile descriptor whose threads/gy remain unchanged from
+     * the source node; zero repeats the scalar node eight times. A nonzero
+     * token_count byte writes the eight-token marker into c0[0x184]. */
+    ldrb    w10, [x28, #2]
     cbz     w10, .Ltb_advance
     ldr     w11, [x28, #4]
     str     w10, [x22, #128]
     str     w11, [x22, #132]
     cmp     w10, #31
     b.eq    .Ltb_id31
-    cmp     w10, #14
-    b.eq    .Ltb_tile14
-    cmp     w10, #1
-    b.ne    .Ltb_advance
-    mov     w12, #3072
-    cmp     w11, w12
-    b.ne    .Ltb_advance
-    b       .Ltb_tile_flag
-.Ltb_tile14:
-    mov     w12, #4096
-    cmp     w11, w12
-    b.ne    .Ltb_advance
-.Ltb_tile_flag:
+    ldrb    w12, [x28, #3]
+    cbz     w12, .Ltb_advance
     mov     w12, #GB_TILE_TOKENS
-    str     w12, [x22, #36]             /* ID1/ID14 arg4 high: tile token count */
+    str     w12, [x22, #36]             /* arg4 high: tile token marker */
     b       .Ltb_advance
 .Ltb_id31:
     GB_MOV32 w11, (GB_ARENA_SLICE >> 2)
@@ -595,7 +592,9 @@ gb_tile_build:
     add     x25, x25, #1
     b       .Ltb_token
 .Ltb_node_done:
-    /* Final-layer suffix after ID10 has no durable output in tile prefill. */
+    /* Final-layer suffix after ID10 is cut in tile prefill: each residual
+     * belongs to its own token and never crosses a token boundary, so only
+     * shared history (GDN state/conv and attention K/V) survives the cut. */
     ldr     w10, [x26, #128]
     cmp     w24, #GB_TILE_LAST_LAYER
     b.ne    .Ltb_node_next

@@ -46,6 +46,13 @@ GROUP_MAX_NODES = 1024
 STATE_READ_ONLY_IDS = {ATTN_ID}
 DURABLE_STATE_BASES = {BASE_STATE, BASE_CONV}
 EXPERT_KIDS = (16, 17, 18, 21, 22, 29)
+# Tiled kernels that read c0[0x184] as the eight-token marker; every other
+# scalar or tiled record must clear its token_count byte.
+TILE_FLAG_KERNELS = frozenset((1, 14, 16, 17, 18, 21, 22, 29))
+
+
+def expected_marker(tile_id):
+    return TILE_TOKENS if tile_id in TILE_FLAG_KERNELS else 0
 # Independent grouped IQ expectations keyed by the original node layout
 # (grid, K, M, log2 M, stride, table offset): (tile grid, rows per token,
 # expected type counts over 40 layers). Gate/up uses 8192 rows per token and
@@ -289,8 +296,10 @@ def decode_layers(sections, symbols, info, weights):
     assert cursor == len(raw) // NODE_BYTES
     tile_raw = sections[".rodata.gb_tile"]
     assert symbols["gb_tile_meta"] == 0, symbols["gb_tile_meta"]
+    assert symbols["gb_tile_meta"] % TILE_BYTES == 0, symbols["gb_tile_meta"]
     assert symbols["gb_tile_meta_end"] == len(tile_raw) == EXPECTED_NODES * TILE_BYTES
-    tiles = list(struct.iter_unpack("<HHI", tile_raw))
+    assert len(tile_raw) % TILE_BYTES == 0, len(tile_raw)
+    tiles = list(struct.iter_unpack("<HBBI", tile_raw))
     assert len(tiles) == cursor
     return layers, relocs, raw, tiles
 
@@ -513,10 +522,21 @@ def check_tile_meta(layers, tiles, desc):
     iq_counts = {key: {kid: 0 for kid in type_counts}
                  for key, (_, _, type_counts) in IQ_GROUPS.items()}
     iq_total = 0
-    for (layer, node), (mask, tile_id, tile_grid) in zip(flat, tiles):
+    for (layer, node), (mask, tile_id, token_count, tile_grid) in zip(flat, tiles):
         expected_mask = sum(1 << slot for slot, base in node.bases.items()
                             if base == BASE_ARENA)
         assert mask == expected_mask, (layer, node.kid, mask, expected_mask)
+        if tile_id == 0:
+            assert (token_count, tile_grid) == (0, 0), (
+                layer, node.kid, token_count, tile_grid)
+        else:
+            assert 0 < tile_grid <= 0xffffffff, (layer, node.kid, tile_grid)
+            marker = expected_marker(tile_id)
+            assert token_count == marker, (
+                layer, node.kid, tile_id, token_count, marker)
+            if marker:
+                assert node.args[4] >> 32 == 0, (
+                    layer, node.kid, tile_id, node.args[4])
         if node.kid in EXPERT_KIDS:
             shape_key = (node.grid, node.args[4], node.args[6],
                          node.args[7], node.args[8], node.args[3])
@@ -550,12 +570,13 @@ def check_tile_meta(layers, tiles, desc):
         if node.kid in (1, 14):
             row_bytes = {1: 2176, 14: 3360}[node.kid]
             assert node.args[4] == row_bytes, (layer, node.kid, node.args[4])
-            assert node.args[4] >> 32 == 0, (layer, node.kid, node.args[4])
         if node.kid in (12, 13, 14, 23) and node.grid == 512:
             assert node.args[8] == 0, (layer, node.kid)
             headless.append(node.kid)
     assert len(headless) == EXPECTED_LAYERS, len(headless)
     assert id5_variants == {"R": 81, "arena": 2}, id5_variants
+    assert {tile_id for (_, tile_id, token_count, _) in tiles
+            if token_count} == set(TILE_FLAG_KERNELS)
     assert counts == EXPECTED_TILES, counts
     assert iq_total == 80, iq_total
     assert iq_counts == {key: type_counts
@@ -670,6 +691,16 @@ def check_negative(info):
         return layout.slot_name(target, slot, main_info)
     reject("reordered attention layer", slot_name=reordered)
 
+    expert_args = [0, plan.arena(X), plan.arena(GU), plan.arena(TABLE),
+                   2048, 0, 512, 9, 0, 0, 0, plan.S] + [0] * 4
+    expert_args[8] = 1
+    try:
+        plan.tile_schedule(21, 2048, expert_args)
+    except ValueError:
+        pass
+    else:
+        raise SystemExit("test_layers: accepted invalid expert node")
+
 
 def check(build_dir):
     with tempfile.TemporaryDirectory(prefix="q4_layers_") as temp_dir:
@@ -703,13 +734,15 @@ def check(build_dir):
         bad_grid = dict(build_sections)
         tile = bytearray(build_sections[".rodata.gb_tile"])
         for pos in range(0, len(tile), TILE_BYTES):
-            if struct.unpack_from("<H", tile, pos + 2)[0]:
+            if tile[pos + 2]:
                 struct.pack_into("<I", tile, pos + 4,
                                  struct.unpack_from("<I", tile, pos + 4)[0] + 1)
                 break
         bad_grid[".rodata.gb_tile"] = bytes(tile)
         flat = [(layer, node) for layer, nodes in enumerate(layers)
                 for node in nodes]
+        tiles = list(struct.iter_unpack("<HBBI",
+                                        build_sections[".rodata.gb_tile"]))
         expert_at = next(index for index, (_, node) in enumerate(flat)
                          if node.kid in EXPERT_KIDS and node.grid == 2048)
         bad_table = dict(build_sections)
@@ -724,6 +757,27 @@ def check(build_dir):
         assert struct.unpack_from("<Q", data, slot)[0] == 9
         struct.pack_into("<Q", data, slot, 10)
         bad_shift[".data"] = bytes(data)
+        bad_expert = dict(build_sections)
+        data = bytearray(build_sections[".data"])
+        slot = expert_at * NODE_BYTES + 8 * 8
+        assert struct.unpack_from("<Q", data, slot)[0] == 0
+        struct.pack_into("<Q", data, slot, 1)
+        bad_expert[".data"] = bytes(data)
+        flagged_at = next(index for index, (_, tile_id, token_count, _)
+                          in enumerate(tiles)
+                          if expected_marker(tile_id) == TILE_TOKENS)
+        missing_marker = dict(build_sections)
+        tile = bytearray(build_sections[".rodata.gb_tile"])
+        struct.pack_into("<B", tile, flagged_at * TILE_BYTES + 3, 0)
+        missing_marker[".rodata.gb_tile"] = bytes(tile)
+        unmarked_at = next(index for index, (_, tile_id, token_count, _)
+                           in enumerate(tiles)
+                           if tile_id and expected_marker(tile_id) == 0)
+        spurious_marker = dict(build_sections)
+        tile = bytearray(build_sections[".rodata.gb_tile"])
+        struct.pack_into("<B", tile, unmarked_at * TILE_BYTES + 3,
+                         TILE_TOKENS)
+        spurious_marker[".rodata.gb_tile"] = bytes(tile)
 
         def expect_invalid(label, artifact):
             try:
@@ -737,7 +791,10 @@ def check(build_dir):
         expect_invalid("wrong tile grid", bad_grid)
         expect_invalid("wrong expert table", bad_table)
         expect_invalid("wrong expert shift", bad_shift)
-        for kid in (1, 14):
+        expect_invalid("invalid expert node", bad_expert)
+        expect_invalid("missing tile marker", missing_marker)
+        expect_invalid("spurious tile marker", spurious_marker)
+        for kid in sorted(TILE_FLAG_KERNELS):
             at = next(index for index, (_, node) in enumerate(flat)
                       if node.kid == kid)
             bad_arg = dict(build_sections)
@@ -772,8 +829,9 @@ def check(build_dir):
                       if pick(node))
             bad = dict(build_sections)
             tile = bytearray(build_sections[".rodata.gb_tile"])
-            mask = struct.unpack_from("<H", tile, at * TILE_BYTES)[0]
-            struct.pack_into("<HHI", tile, at * TILE_BYTES, mask, *shape)
+            mask, _, _ = struct.unpack_from("<HBB", tile, at * TILE_BYTES)
+            struct.pack_into("<HBBI", tile, at * TILE_BYTES, mask,
+                             shape[0], expected_marker(shape[0]), shape[1])
             bad[".rodata.gb_tile"] = bytes(tile)
             expect_invalid(label, bad)
         return "GDN ID%d, attention ID%d, %d layers, %d nodes" % (
