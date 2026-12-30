@@ -148,12 +148,21 @@ including normalization and RoPE, and carries the residual streams
 across layers. The CPU looks up token and PLE rows, supplies positions
 and selects the highest-scoring token.
 
-For every eight prompt positions before the last one, the decoder submits
-ten groups of four layers. Each layer processes all eight positions in
-order before the next layer starts. The eight positions have separate
-residual, embedding and position buffers. Each group can reuse its
-descriptors on the next tile. Any remaining positions use the same
-single-position schedule as decode and skip the output head.
+The decoder processes eight prompt positions at a time, leaving the
+last position for the first prediction. It submits ten groups of four
+layers per tile. Within a layer, each operation processes the tile before
+the next operation starts. The Q4_K and Q5_K kernels load each weight
+block once for all eight positions. IQ4_XS projections share weights
+between pairs of positions. The router still selects experts separately
+for each position.
+
+Each position has its own 512 KiB scratch area, for 4 MiB in total.
+Convolution and recurrent updates follow token order. Each attention
+query reads keys and values only through its own position. In the last
+layer, prefill stops after writing the keys and values because later
+positions need only the cache. The next tile reuses the descriptors.
+Partial tiles use the single-position schedule with the output head
+disabled.
 
 For the last prompt position and each decode step, one submission covers
 all 40 layers. Each of its 995 kernels has a compute descriptor and an
@@ -225,6 +234,20 @@ The offline `test_layers.py` check uses GNU binutils to read the generated
 layout and the schedule. It checks layer boundaries, pointer fields,
 expert strides and state offsets without opening the GPU. Run it from
 the same source directory after building with `GB10=1 RESIDENT=1`.
+
+To test parallel prefill on GB10, build the resident logits executable.
+The test links a second executable that steps through the same prompt
+one position at a time. It compares all 248,320 first-step scores byte
+for byte and up to four generated IDs for lengths 9, 16, 17 and 20.
+The processes run sequentially with `--preload`. To check for changes in
+shared kernels, add `--reference PATH` to the test command. Use a
+separately built resident logits executable from the earlier revision.
+This also checks a one-token prompt against that executable.
+
+```sh
+make GB10=1 RESIDENT=1 DUMP_LOGITS=1 MAIN="$MAIN" PLE="$PLE"
+python3 -B tests/test_prefill.py "$MAIN" "$PLE" --build build
+```
 
 Next compare all first-step scores for the same prefix on both builds.
 The tolerance below is specific to this short prompt and these two
