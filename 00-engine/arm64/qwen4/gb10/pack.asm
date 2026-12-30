@@ -395,6 +395,95 @@ section .rodata align=256
 %endmacro
 %endif
 
+%ifdef GB_RESIDENT
+; Resident GB10 IQ readers (IQ_DOT 16/17/18/22): X on barrier 0, independent
+; packed weight fields on barrier 1, dependent grid/sign reads on barrier 2.
+%macro GB_IQ_HEADER 1
+    S_LDG_E_128 R40,R6,0,CTRL_WR(0,1)
+    S_LDG_E_128 R44,R6,16,CTRL_WR(0,1)
+    S_SHF_R_U32_I R30,R0,2,ALU
+    S_LOP3_I R31,R0,3,LOP3_AND,ALU
+    S_LDG_E_U16 R24,R4,0,CTRL_WR(1,1)
+    %if %1 = 16 || %1 = 18
+        %if %1 = 16
+            %define PACK_SIZE 66
+            ADDR R22,R4,R30,8
+            ADDR R32,R22,R31,1
+            S_LDG_E_U8 R27,R32,2,CTRL_WR(1,1)
+            S_LDG_E_U16 R26,R22,6,CTRL_WR(1,1)
+            S_LDG_E_U16 R25,R22,8,CTRL_WR(1,2)
+        %else
+            %define PACK_SIZE 98
+            ADDR R22,R4,R30,4
+            ADDR R32,R4,R0,2
+            S_LDG_E_U8 R27,R32,2,CTRL_WR(1,1)
+            S_LDG_E_U8 R28,R32,3,CTRL_WR(1,1)
+            S_LDG_E_U16 R26,R22,66,CTRL_WR(1,1)
+            S_LDG_E_U16 R25,R22,68,CTRL_WR(1,2)
+        %endif
+        S_IMAD_I R26,R25,65536,R26,CTRL_WAIT(2,6)
+        S_SHF_R_U32_I R25,R25,12,ALU
+        S_IMAD_I R32,R31,7,RZ,ALU
+        S_SHF_R_U32_R R26,R26,R32,ALU
+        S_LOP3_I R26,R26,127,LOP3_AND,ALU
+        ADDR R22,R38,R26,1
+        S_LDG_E_U8 R26,R22,0,CTRL_WR(2,1)
+        %if %1 = 16
+            ADDR R32,R38,R27,8
+            S_LDG_E_64 R34,R32,128,CTRL_WR(2,1)
+        %else
+            ADDR R32,R38,R27,4
+            ADDR R50,R38,R28,4
+            S_LDG_E R34,R32,14464,CTRL_WR(2,1)
+            S_LDG_E R35,R50,14464,CTRL_WR(2,1)
+        %endif
+    %else
+        ADDR R22,R4,R30,1
+        %if %1 = 17
+            %define PACK_SIZE 74
+            S_LDG_E_U8 R25,R22,66,CTRL_WR(1,1)
+            ADDR R32,R4,R0,2
+            S_LDG_E_U16 R27,R32,2,CTRL_WR(1,2)
+            S_SHF_R_U32_I R26,R27,9,CTRL_WAIT(2,6)
+            S_LOP3_I R27,R27,511,LOP3_AND,ALU
+            ADDR R32,R38,R26,1
+            S_LDG_E_U8 R26,R32,0,CTRL_WR(2,1)
+            ADDR R22,R38,R27,8
+            S_LDG_E_64 R34,R22,2176,CTRL_WR(2,1)
+        %else
+            %define PACK_SIZE 82
+            S_LDG_E_U8 R25,R22,74,CTRL_WR(1,1)
+            S_LDG_E_U8 R28,R22,66,CTRL_WR(1,1)
+            ADDR R32,R4,R0,1
+            S_LDG_E_U8 R27,R32,2,CTRL_WR(1,1)
+            S_LDG_E_U8 R26,R32,34,CTRL_WR(1,2)
+            S_SHL_I R32,R31,1,CTRL_WAIT(2,6)
+            S_SHF_R_U32_R R28,R28,R32,ALU
+            S_LOP3_I R28,R28,3,LOP3_AND,ALU
+            S_IMAD_I R27,R28,256,R27,ALU
+            ADDR R22,R38,R27,8
+            S_LDG_E_64 R34,R22,6272,CTRL_WR(2,1)
+        %endif
+        S_LOP3_I R52,R31,2,LOP3_AND,ALU
+        S_SHL_I R52,R52,1,ALU
+        S_SHF_R_U32_R R25,R25,R52,ALU
+        S_LOP3_I R25,R25,15,LOP3_AND,ALU
+    %endif
+    HALF R24,R24
+    S_MOV_I R52,1,ALU
+    S_IMAD_I R25,R25,2,R52,ALU
+    S_I2F_S32 R25,R25,CTRL_ALU(6)
+    S_FMUL_R R24,R24,R25,ALU
+    %if %1 = 18
+        S_FMUL_I R24,R24,0x3e800000,ALU
+    %else
+        S_FMUL_I R24,R24,0x3e000000,ALU
+    %endif
+    S_MOV_I R36,0x4b000000,ALU
+    S_NOP CTRL_WAIT(5,1)
+%endmacro
+%endif
+
 %macro GB_PACK_IQ 2
     %ifdef GB_RESIDENT
         %assign GB_IQ_DP21 (%2 = 21)
