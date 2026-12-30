@@ -35,7 +35,8 @@ ATTN_ID = 32
 NODE_BYTES = 144
 EXPECTED_LAYERS = 40
 EXPECTED_NODES = 995
-EXPECTED_RECORDS = 3410
+EXPECTED_RECORDS = 3130
+EXPECTED_PRUNED_RECORDS = 3071
 SCALE16 = f32(0.0625)
 PLE_BUF = 0x18000
 TILE_BYTES = 8
@@ -49,6 +50,7 @@ DURABLE_STATE_BASES = {BASE_STATE, BASE_CONV}
 # for ID5 arena input, otherwise None. Only positive tile shapes are listed,
 # unlisted shapes repeat scalars.
 TILE_SHAPES = {
+    (1, 384, None): (1, 3072),
     (3, 2, None): (27, 16), (3, 16, None): (27, 128),
     (3, 32, None): (27, 256), (3, 64, None): (27, 512),
     (5, 4, "R"): (5, 32),
@@ -64,7 +66,8 @@ TILE_SHAPES = {
     (31, 1024, None): (31, 1024),
 }
 EXPECTED_TILES = {
-    (0, 0): 345,
+    (0, 0): 305,
+    (1, 3072): 40,
     (5, 32): 81, (9, 256): 30, (11, 8): 40,
     (15, 512): 7, (15, 3200): 6, (15, 4096): 1,
     (19, 512): 20, (19, 3200): 14, (19, 4096): 3,
@@ -74,8 +77,8 @@ EXPECTED_TILES = {
     (28, 512): 80,
     (31, 1024): 30,
 }
-EXPECTED_GROUPS = [384, 336, 335, 341, 335, 329, 344, 334, 333, 339]
-EXPECTED_PRUNED_GROUPS = [384, 336, 335, 341, 335, 329, 344, 334, 333, 273]
+EXPECTED_GROUPS = [356, 308, 307, 313, 307, 301, 316, 306, 305, 311]
+EXPECTED_PRUNED_GROUPS = [356, 308, 307, 313, 307, 301, 316, 306, 305, 252]
 assert all(count > 0 for count in EXPECTED_TILES.values())
 assert all(shape[0] > 0 and shape[1] > 0 for shape in TILE_SHAPES.values())
 
@@ -501,6 +504,9 @@ def check_tile_meta(layers, tiles, desc):
     assert id5_variants == {"R": 81, "arena": 2}, id5_variants
     assert counts == EXPECTED_TILES, counts
     assert counts[(GDN_ID, 1024)] == GDN_LAYERS, counts
+    id1 = [node for _, node in flat if node.kid == 1]
+    assert len(id1) == EXPECTED_LAYERS, len(id1)
+    assert all((node.grid, node.threads) == (384, 128) for node in id1)
 
     final, cut = final_layer_cut(layers, desc)
     assert final == EXPECTED_LAYERS - 1, final
@@ -533,6 +539,7 @@ def check_tile_meta(layers, tiles, desc):
     expected_pruned[final // GROUP_LAYERS] -= pruned_suffix
     assert pruned_groups == expected_pruned == EXPECTED_PRUNED_GROUPS, pruned_groups
     assert sum(pruned_groups) == sum(full_groups) - pruned_suffix
+    assert sum(pruned_groups) == EXPECTED_PRUNED_RECORDS
 
 
 def check_plan(layers, relocs, raw, desc, tiles):
@@ -655,6 +662,23 @@ def check(build_dir):
         expect_invalid("broken relocation", bad_reloc)
         expect_invalid("wrong tile mask", bad_mask)
         expect_invalid("wrong tile grid", bad_grid)
+        flat = [(layer, node) for layer, nodes in enumerate(layers)
+                for node in nodes]
+        for label, pick, shape in (
+                ("tiled arena ID5",
+                 lambda node: node.kid == 5 and
+                 node.bases.get(0) == BASE_ARENA, (5, 32)),
+                ("scalar ID5 R",
+                 lambda node: node.kid == 5 and
+                 node.bases.get(0) == BASE_RESIDUAL, (0, 0))):
+            at = next(index for index, (_, node) in enumerate(flat)
+                      if pick(node))
+            bad = dict(build_sections)
+            tile = bytearray(build_sections[".rodata.gb_tile"])
+            mask = struct.unpack_from("<H", tile, at * TILE_BYTES)[0]
+            struct.pack_into("<HHI", tile, at * TILE_BYTES, mask, *shape)
+            bad[".rodata.gb_tile"] = bytes(tile)
+            expect_invalid(label, bad)
         return "GDN ID%d, attention ID%d, %d layers, %d nodes" % (
             GDN_ID, ATTN_ID, len(layers), sum(len(nodes) for nodes in layers))
 

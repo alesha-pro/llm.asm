@@ -620,6 +620,9 @@ KERNEL %1
     S_MOV_C0            R7, 0x164, CTRL_ALU(1)
     S_MOV_C0            R8, 0x168, CTRL_ALU(1)          ; x_va
     S_MOV_C0            R9, 0x16c, CTRL_ALU(1)
+%if %%quad
+    S_IMAD_WIDE_U32_I   R8, R54, 0x80000, R8, CTRL_ALU(6) ; X + token*0x80000
+%endif
     S_MOV_C0            R46, 0x188, CTRL_ALU(1)         ; w_up_va
     S_MOV_C0            R47, 0x18c, CTRL_ALU(1)
     S_MOV_I             R28, 1, CTRL_ALU(1)
@@ -779,6 +782,9 @@ KERNEL %1
     ; SiLU(gate) * up -> Y[ctaid_y * M + row]
     S_MOV_C0            R6, 0x170, CTRL_ALU(1)
     S_MOV_C0            R7, 0x174, CTRL_ALU(1)
+%if %%quad
+    S_IMAD_WIDE_U32_I   R6, R54, 0x80000, R6, CTRL_ALU(6) ; Y + token*0x80000
+%endif
     S_MOV_C0            R2, 0x178, CTRL_ALU(1)
     S_MOV_I             R24, F32_NEG_80, CTRL_ALU(1)
     S_MOV_I             R25, F32_POS_80, CTRL_ALU(1)

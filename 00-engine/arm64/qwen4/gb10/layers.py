@@ -361,6 +361,7 @@ def emit_layers(main_info, make_descriptor, slot_name, TYPE_INFO):
     # u16 BASE_ARENA arg-slot mask, u16 tile kernel ID, u32 tile grid.
     # Zero tile ID/grid repeats the scalar node for each of eight tokens.
     # Kernels 3/6 use tile kernels 27/28 at eight times the token grid.
+    # Kernel 1 (grid 384) tiles eight tokens as tile kernel 1 with grid 3072.
     # The ID8 HC down projection (K=8192, M=260, grid 65, 8704 row bytes)
     # uses tile kernel 20 with grid 260; the ID8 HC up projection stays
     # scalar. Kernels 12/13/23 have optional leading BF16 heads: slot 8
@@ -376,6 +377,8 @@ def emit_layers(main_info, make_descriptor, slot_name, TYPE_INFO):
         if kid in (3, 6):
             tile_id = 27 if kid == 3 else 28
             tile_grid = grid * 8
+        elif kid == 1 and grid == 384:
+            tile_id, tile_grid = 1, 3072
         elif kid == 8 and grid == 65 and \
                 args[3] == pair(260, 8192) and args[4] == 8704:
             tile_id, tile_grid = 20, 260

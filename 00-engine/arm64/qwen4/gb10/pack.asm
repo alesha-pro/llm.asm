@@ -23,14 +23,19 @@
     S_NOP               CTRL_WAIT(1, 6)
 %endmacro
 
-; Appended F32 router CTAs for the shared expert gate/up launch (grid 384):
-; CTAs 0..127 run the original Q8_0 gate+up path; CTAs 128..383 compute one
-; row of the raw F32 256x2048 router matrix (row = ctaid_x - 128), 128
-; threads, K=2048 hard-coded, same arithmetic order as k_gemv_f32_4w.
+; Appended F32 router CTAs for the shared expert gate/up launch: per-token
+; groups of 384 CTAs (up to 3072 CTAs). Within each group CTAs 0..127 run
+; the original Q8_0 gate+up path; CTAs 128..383 compute one row of the raw
+; F32 256x2048 router matrix for token ctaid_x/384 (row = local CTA - 128),
+; 128 threads, K=2048 hard-coded, same arithmetic order as k_gemv_f32_4w.
 ; W from c0+0x190 (args+48), X from c0+0x168 (args+8), Y from c0+0x198
 ; (args+56). Uses only R0..R61; R2/R4/R6 are even pointer pairs and the
 ; 128-bit load destinations are 4-aligned.
 %macro GB_ROUTER_TAIL 0
+    ; R54 = CTAID_X / 384 = (x * ceil(2^20 / 384)) >> 20, exact for x <= 3071.
+    S_IMAD_I            R54, R1, 2731, RZ, CTRL_WAIT(3, 6)
+    S_SHF_R_U32_I       R54, R54, 20, CTRL_ALU(6)
+    S_IMAD_I            R1, R54, -384, R1, CTRL_ALU(6)
     S_ISETP_U32_I       CMP_LT, P0, R1, 128, CTRL_WAIT_YLD(3, 13)
     S_BRA               %%normal, PRED_P0, CTRL_ALU(5)
 
@@ -47,10 +52,12 @@
     S_MOV_C0            R4, 0x168, CTRL_ALU(1)          ; X
     S_MOV_C0            R5, 0x16c, CTRL_ALU(1)
     S_IMAD_WIDE_U32_I   R4, R43, 1, R4, CTRL_ALU(6)     ; X + tid*16
+    S_IMAD_WIDE_U32_I   R4, R54, 0x80000, R4, CTRL_ALU(6) ; X + token*0x80000
 
     S_MOV_C0            R6, 0x198, CTRL_ALU(1)          ; Yrouter
     S_MOV_C0            R7, 0x19c, CTRL_ALU(1)
     S_IMAD_WIDE_U32_I   R6, R1, 4, R6, CTRL_ALU(6)      ; Y + row*4
+    S_IMAD_WIDE_U32_I   R6, R54, 0x80000, R6, CTRL_ALU(6) ; Y + token*0x80000
 
     S_MOV_I             R40, F32_ZERO, CTRL_ALU(1)      ; even accumulator
     S_MOV_I             R41, F32_ZERO, CTRL_ALU(1)      ; odd accumulator
