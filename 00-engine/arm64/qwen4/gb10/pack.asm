@@ -695,7 +695,6 @@ GB_PACK_IQ k_gemv_iq1m,29
 %ifdef GB_RESIDENT
 %assign Q8_PLANAR 0
 
-; Shared body for the generic Q8 DP4A loop and the K8192 split-warp loop.
 %macro GB_Q8_DP4A_BODY 0
     EMIT_Q8_LOAD_W_SAFE 12, 1, 0
     S_LDG_E_128         R16, R8, 0, CTRL_WR_RD_WAIT(3, 0, 0, 1)
@@ -928,11 +927,42 @@ KERNEL k_gemv_q8_1w
     S_IMAD_I            R42, R0, 4, R42, CTRL_ALU(6)    ; + lane*4
 
 .q8_split_lp:
-    GB_Q8_DP4A_BODY
-    S_NOP               CTRL_WAIT(16, 2)
-    S_STS               R42, 0, R24, CTRL_RD(5, 1)
-    S_STS               R42, 128, R21, CTRL_RD(5, 1)
-    S_IADD3_I           R42, R42, 256, RZ, CTRL_WAIT(32, 6)
+    ; Four independent chunk load groups per iteration use write barriers 0..3.
+    ; Each chunk waits on its own barrier before consuming its loads.
+    %assign c 0
+    %rep 4
+        %assign wb (44 + 4*c)
+        %assign xb (12 + 4*c)
+        S_LDG_E             (wb + 0), R6,  (c*272 + 0), CTRL_WR(c, 1)
+        S_LDG_E             (wb + 1), R6,  (c*272 + 4), CTRL_WR(c, 1)
+        S_LDG_E             (wb + 2), R6,  (c*272 + 8), CTRL_WR(c, 1), PRED_NP4
+        S_LDG_E_U16         (wb + 3), R10, (c*272),     CTRL_WR(c, 2)
+        S_LDG_E_128         (xb + 0), R8,  (c*512),     CTRL_WR(c, 1)
+        %assign c c + 1
+    %endrep
+    %assign c 0
+    %rep 4
+        %assign wb (44 + 4*c)
+        %assign xb (12 + 4*c)
+        ; Wait chunk c loads on barrier c; scale conversion uses barrier 4.
+        S_F16_TO_F32_H0     (xb + 3), (wb + 3), CTRL_WR_WAIT(4, (1 << c), 1)
+        S_SHF_R_U32_2R      (wb + 0), (wb + 0), 16, (wb + 1), CTRL_ALU(1), PRED_NP4
+        S_SHF_R_U32_2R      (wb + 1), (wb + 1), 16, (wb + 2), CTRL_ALU(4), PRED_NP4
+        S_IDP4A_S8          (wb + 2), (xb + 0), (wb + 0), RZ, CTRL_ALU(1)
+        S_FMUL_R            (wb + 0), (xb + 3), (xb + 2), CTRL_WAIT(16, 4)
+        S_IDP4A_S8          (wb + 2), (xb + 1), (wb + 1), (wb + 2), CTRL_ALU(5)
+        ; 6-cycle issue gap plus wait bar 4 keeps I2F before its STS consume.
+        S_I2F_S32           (wb + 2), (wb + 2), CTRL_WR(4, 6)
+        S_STS               R42, (c*256),       (wb + 2), CTRL_RD_WAIT(5, 16, 1)
+        S_STS               R42, (c*256 + 128), (wb + 0), CTRL_RD(5, 1)
+        %assign c c + 1
+    %endrep
+    S_IMAD_WIDE_U32_I   R6,  R28, 1088, R6,  CTRL_ALU(1)
+    S_IMAD_WIDE_U32_I   R10, R28, 1088, R10, CTRL_ALU(1)
+    S_IMAD_WIDE_U32_I   R8,  R28, 2048, R8,  CTRL_ALU(1)
+    S_IADD3_I           R3,  R3,  -4,   RZ,  CTRL_ALU(5)
+    S_ISETP_U32_I       CMP_NE, P1, R3, 0,   CTRL_YLD(13)
+    S_IADD3_I           R42, R42, 1024, RZ,  CTRL_WAIT(32, 6)
     S_BRA               .q8_split_lp, PRED_P1, CTRL_ALU(5)
 
     S_BAR_SYNC          CTRL_WAIT(32, 6)
