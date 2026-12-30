@@ -7,6 +7,18 @@
 ; with yield=1; independent write/read barriers per concurrent pipe).
 ; ============================================================================
 
+; K-quant X activation loads. GB10 resident builds (GB_GATHER4 defined) use
+; L2 evict-last for X to keep activations resident; other builds use plain.
+%ifmacro GB_GATHER4 3
+    %define K_GEMV_X64  S_LDG_E_64_L2EL
+    %define K_GEMV_X128 S_LDG_E_128_L2EL
+%else
+    %define K_GEMV_X64  S_LDG_E_64
+    %define K_GEMV_X128 S_LDG_E_128
+%endif
+
+; ============================================================================
+
 ; ============================================================================
 ; 1. k_embed_q8_fast
 ;    Vectorized Q8_0 token embedding lookup & dequant -> FP32 [T, dim].
@@ -242,6 +254,11 @@ KERNEL k_embed_q8_fast
 ; ============================================================================
 %macro Q8_GEMV_1W 2
 %assign Q8_PLANAR %2
+%ifmacro GB_GATHER4 3
+    %assign %%quad (%2 = 0)
+%else
+    %assign %%quad 0
+%endif
 KERNEL %1
     S_S2R               R0, SR_TID_X, CTRL_WR(0, 1)
     S_S2R               R1, SR_CTAID_X, CTRL_WR(1, 1)
@@ -262,6 +279,13 @@ KERNEL %1
     S_SHF_R_U32_I       R14, R0, 5, CTRL_WAIT(7, 1)     ; warp (0..3), wait bars 0+1+2
     S_LOP3_I            R0, R0, 31, LOP3_AND, CTRL_ALU(6) ; lane (0..31)
     S_IMAD_I            R1, R1, 4, R14, CTRL_ALU(6)     ; g_row = ctaid_x*4 + warp
+%if %%quad
+    ; Tile grid 4096: row bits 11..13 select token, grid 512 gives 0.
+    S_SHF_R_U32_I       R14, R1, 11, CTRL_ALU(6)        ; token
+    S_LOP3_I            R1, R1, 2047, LOP3_AND, CTRL_ALU(6) ; local row
+    S_IMAD_WIDE_U32_I   R8, R14, 0x80000, R8, CTRL_ALU(6)  ; X token slice
+    S_IMAD_WIDE_U32_I   R38, R14, 0x80000, R38, CTRL_ALU(6) ; Y token slice
+%endif
 
     ; Check multi_proj flag (bit 2)
     S_LOP3_I            R13, R12, 4, LOP3_AND, CTRL_ALU(6)
@@ -418,6 +442,11 @@ KERNEL %1
         %assign _d (_d >> 1)
     %endrep
 
+%if %%quad
+    ; GB10 ID2 (flags=0): keep all lanes alive for the CTA store relay.
+    GB_GATHER4          R1, R0, R29
+    S_STG_E_128         R38, 0, R16, CTRL_ALU(6)
+%else
     S_ISETP_U32_I       CMP_NE, P0, R0, 0, CTRL_YLD(13)
     S_EXIT              PRED_P0, CTRL_ALU(4)
 
@@ -448,6 +477,7 @@ KERNEL %1
 
 .q8_1w_store:
     S_STG_E             R38, 0, R29, CTRL_ALU(6)
+%endif
     FINISH
 %endmacro
 Q8_GEMV_1W k_gemv_q8_1w, 0
@@ -578,9 +608,17 @@ KERNEL k_gemv_q8_4w
 ;    c0[0x188] u64 w_up_va
 ; ============================================================================
 %macro Q8_SWIGLU_KERNEL 2
+%ifmacro GB_GATHER4 3
+    %assign %%quad (%2 = 1)
+%else
+    %assign %%quad 0
+%endif
 KERNEL %1
     S_S2R               R0, SR_TID_X, CTRL_WR(0, 1)
     S_S2R               R1, SR_CTAID_X, CTRL_WR(1, 1)
+%if %%quad
+    GB_ROUTER_TAIL
+%endif
     S_S2R               R36, SR_CTAID_Y, CTRL_WR(2, 1)
     S_MOV_C0            R2, 0x178, CTRL_ALU(1)          ; M
     S_MOV_C0            R3, 0x17c, CTRL_ALU(1)          ; K
@@ -589,6 +627,9 @@ KERNEL %1
     S_MOV_C0            R7, 0x164, CTRL_ALU(1)
     S_MOV_C0            R8, 0x168, CTRL_ALU(1)          ; x_va
     S_MOV_C0            R9, 0x16c, CTRL_ALU(1)
+%if %%quad
+    S_IMAD_WIDE_U32_I   R8, R54, 0x80000, R8, CTRL_ALU(6) ; X + token*0x80000
+%endif
     S_MOV_C0            R46, 0x188, CTRL_ALU(1)         ; w_up_va
     S_MOV_C0            R47, 0x18c, CTRL_ALU(1)
     S_MOV_I             R28, 1, CTRL_ALU(1)
@@ -739,13 +780,18 @@ KERNEL %1
     S_FADD_R            R29, R29, R22, CTRL_ALU(1)
     S_FADD_R            R39, R39, R26, CTRL_ALU(6)
 %else
+%if %%quad == 0
     S_ISETP_U32_I       CMP_NE, P0, R0, 0, CTRL_YLD(13)
     S_EXIT              PRED_P0, CTRL_ALU(4)
+%endif
 %endif
 
     ; SiLU(gate) * up -> Y[ctaid_y * M + row]
     S_MOV_C0            R6, 0x170, CTRL_ALU(1)
     S_MOV_C0            R7, 0x174, CTRL_ALU(1)
+%if %%quad
+    S_IMAD_WIDE_U32_I   R6, R54, 0x80000, R6, CTRL_ALU(6) ; Y + token*0x80000
+%endif
     S_MOV_C0            R2, 0x178, CTRL_ALU(1)
     S_MOV_I             R24, F32_NEG_80, CTRL_ALU(1)
     S_MOV_I             R25, F32_POS_80, CTRL_ALU(1)
@@ -759,7 +805,12 @@ KERNEL %1
     S_MUFU              MUFU_RCP, R26, R26, CTRL_WR(0, 4)
     S_FMUL_R            R29, R29, R26, CTRL_WAIT(1, 6)
     S_FMUL_R            R29, R29, R39, CTRL_ALU(6)
+%if %%quad
+    GB_GATHER4          R1, R0, R29
+    S_STG_E_128         R6, 0, R16, CTRL_ALU(6)
+%else
     S_STG_E             R6, 0, R29, CTRL_ALU(6)
+%endif
     FINISH
 %endmacro
 
@@ -840,6 +891,9 @@ Q8_SWIGLU_KERNEL k_gemv_q8_swiglu_4w, 4
 KERNEL k_gemv_q4k_1w
     S_S2R               R0, SR_TID_X, CTRL_WR(0, 1)
     S_S2R               R1, SR_CTAID_X, CTRL_WR(1, 1)
+%ifmacro GB_BF16_PREFIX 0
+    GB_BF16_PREFIX
+%endif
     S_S2R               R37, SR_CTAID_Y, CTRL_WR(2, 1)
     S_MOV_C0            R2, 0x178, CTRL_ALU(1)          ; M
     S_MOV_C0            R3, 0x17c, CTRL_ALU(1)          ; K
@@ -883,8 +937,8 @@ KERNEL k_gemv_q4k_1w
     ; 2-stage ping-pong loop
     S_LDG_E_128         R12, R6,  0,   CTRL_WR_RD_WAIT(1, 0, 0, 1)
     S_LDG_E             R30, R10, 0,   CTRL_WR_RD_WAIT(1, 0, 0, 1)
-    S_LDG_E_128         R16, R8,  0,   CTRL_WR_RD_WAIT(3, 0, 0, 1)
-    S_LDG_E_128         R20, R8,  128, CTRL_WR_RD_WAIT(4, 0, 0, 2)
+    K_GEMV_X128         R16, R8,  0,   CTRL_WR_RD_WAIT(3, 0, 0, 1)
+    K_GEMV_X128         R20, R8,  128, CTRL_WR_RD_WAIT(4, 0, 0, 2)
     S_IMAD_WIDE_U32_I   R6,  R28, Q4K_BLOCK_BYTES, R6,  CTRL_WAIT(1, 1)
     S_IMAD_WIDE_U32_I   R10, R28, Q4K_BLOCK_BYTES, R10, CTRL_ALU(1)
     S_IMAD_WIDE_U32_I   R8,  R28, 1024,            R8,  CTRL_ALU(1)
@@ -897,8 +951,8 @@ KERNEL k_gemv_q4k_1w
     EMIT_Q4K_COMPUTE_BLK 12, 30, 2
     S_BRA               .q4_1w_done, PRED_NP1, CTRL_ALU(5)
 
-    S_LDG_E_128         R16, R8,  0,   CTRL_WR_RD_WAIT(3, 0, 0, 1)
-    S_LDG_E_128         R20, R8,  128, CTRL_WR_RD_WAIT(4, 0, 0, 2)
+    K_GEMV_X128         R16, R8,  0,   CTRL_WR_RD_WAIT(3, 0, 0, 1)
+    K_GEMV_X128         R20, R8,  128, CTRL_WR_RD_WAIT(4, 0, 0, 2)
     S_IMAD_WIDE_U32_I   R6,  R28, Q4K_BLOCK_BYTES, R6,  CTRL_WAIT(1, 1)
     S_IMAD_WIDE_U32_I   R10, R28, Q4K_BLOCK_BYTES, R10, CTRL_ALU(1)
     S_IMAD_WIDE_U32_I   R8,  R28, 1024,            R8,  CTRL_ALU(1)
@@ -910,8 +964,8 @@ KERNEL k_gemv_q4k_1w
     EMIT_Q4K_COMPUTE_BLK 40, 44, 4
     S_BRA               .q4_1w_done, PRED_NP1, CTRL_ALU(5)
 
-    S_LDG_E_128         R16, R8,  0,   CTRL_WR_RD_WAIT(3, 0, 0, 1)
-    S_LDG_E_128         R20, R8,  128, CTRL_WR_RD_WAIT(4, 0, 0, 2)
+    K_GEMV_X128         R16, R8,  0,   CTRL_WR_RD_WAIT(3, 0, 0, 1)
+    K_GEMV_X128         R20, R8,  128, CTRL_WR_RD_WAIT(4, 0, 0, 2)
     S_IMAD_WIDE_U32_I   R6,  R28, Q4K_BLOCK_BYTES, R6,  CTRL_WAIT(1, 1)
     S_IMAD_WIDE_U32_I   R10, R28, Q4K_BLOCK_BYTES, R10, CTRL_ALU(1)
     S_IMAD_WIDE_U32_I   R8,  R28, 1024,            R8,  CTRL_ALU(1)
@@ -927,6 +981,9 @@ KERNEL k_gemv_q4k_1w
         %assign _d (_d >> 1)
     %endrep
 
+%ifmacro GB_GATHER4 3
+    GB_PACK4_STG
+%else
     S_ISETP_U32_I       CMP_NE, P0, R0, 0, CTRL_YLD(13)
     S_EXIT              PRED_P0, CTRL_ALU(4)
 
@@ -943,6 +1000,7 @@ KERNEL k_gemv_q4k_1w
 .q4_1w_st:
     S_STG_E             R6, 0, R29, CTRL_ALU(6)
     FINISH
+%endif
 
 ; ============================================================================
 ; 6. k_moe_gate_up_swiglu_q4k
@@ -1743,11 +1801,22 @@ KERNEL k_gemv_q6k_1w
     S_MOV_C0            R7, 0x164, CTRL_ALU(1)
     S_MOV_C0            R8, 0x168, CTRL_ALU(1)
     S_MOV_C0            R9, 0x16c, CTRL_ALU(1)
+%ifmacro GB_GATHER4 3
+    S_MOV_C0            R38, 0x184, CTRL_ALU(1)         ; tile token count (0 scalar, 8 tile)
+%endif
     S_MOV_I             R28, 1, CTRL_ALU(1)
     S_MOV_I             R29, F32_ZERO, CTRL_ALU(4)
 
+%ifmacro GB_GATHER4 3
+    S_ISETP_U32_I       CMP_EQ, P2, R38, 8, CTRL_ALU(6)
+%endif
     S_SHF_R_U32_I       R5, R0, 5, CTRL_WAIT(3, 1)
     S_LOP3_I            R0, R0, 31, LOP3_AND, CTRL_ALU(6)
+%ifmacro GB_GATHER4 3
+    S_MOV_I             R38, 0, CTRL_ALU(1), PRED_NP2
+    S_LOP3_I            R38, R1, 7, LOP3_AND, CTRL_ALU(6), PRED_P2
+    S_SHF_R_U32_I       R1, R1, 3, CTRL_ALU(6), PRED_P2
+%endif
     S_IMAD_I            R1, R1, 4, R5, CTRL_ALU(6)
     S_ISETP_U32_R       CMP_GE, P0, R1, R2, CTRL_YLD(13)
     S_EXIT              PRED_P0, CTRL_ALU(4)
@@ -1779,6 +1848,10 @@ KERNEL k_gemv_q6k_1w
     S_SHF_R_U32_I       R3, R3, 8, CTRL_ALU(1)
     S_MOV_I             R4, F32_MAGIC_B0, CTRL_ALU(1)
     S_MOV_I             R5, F32_MAGIC_B1, CTRL_ALU(6)
+%ifmacro GB_GATHER4 3
+    S_IMAD_I            R37, R38, 64, R37, CTRL_ALU(1)  ; token * 64 batch stride
+    S_IMAD_WIDE_U32_I   R8, R38, 0x80000, R8, CTRL_ALU(1) ; token * arena slice
+%endif
 
 .q6_1w_lp:
     S_LDG_E_U16         R16, R10, 0,   CTRL_WR_RD_WAIT(1, 0, 0, 1)
@@ -1791,10 +1864,10 @@ KERNEL k_gemv_q6k_1w
     S_LDG_E_S8          R33, R14, 6,   CTRL_WR_RD_WAIT(2, 0, 0, 1)
     S_LDG_E_U16         R34, R6,  208, CTRL_WR_RD_WAIT(2, 0, 0, 1)
 
-    S_LDG_E_64          R20, R8,  0,   CTRL_WR_RD_WAIT(3, 0, 0, 1)
-    S_LDG_E_64          R22, R8,  128, CTRL_WR_RD_WAIT(3, 0, 0, 1)
-    S_LDG_E_64          R24, R8,  256, CTRL_WR_RD_WAIT(4, 0, 0, 1)
-    S_LDG_E_64          R26, R8,  384, CTRL_WR_RD_WAIT(4, 0, 0, 4)
+    K_GEMV_X64          R20, R8,  0,   CTRL_WR_RD_WAIT(3, 0, 0, 1)
+    K_GEMV_X64          R22, R8,  128, CTRL_WR_RD_WAIT(3, 0, 0, 1)
+    K_GEMV_X64          R24, R8,  256, CTRL_WR_RD_WAIT(4, 0, 0, 1)
+    K_GEMV_X64          R26, R8,  384, CTRL_WR_RD_WAIT(4, 0, 0, 4)
 
     S_IMAD_WIDE_U32_I   R6,  R28, Q6K_BLOCK_BYTES, R6,  CTRL_WAIT(1, 1)
     S_IMAD_WIDE_U32_I   R10, R28, Q6K_BLOCK_BYTES, R10, CTRL_ALU(1)
@@ -1873,6 +1946,9 @@ KERNEL k_gemv_q6k_1w
         %assign _d (_d >> 1)
     %endrep
 
+%ifmacro GB_GATHER4 3
+    GB_PACK4_STG
+%else
     S_ISETP_U32_I       CMP_NE, P0, R0, 0, CTRL_YLD(13)
     S_EXIT              PRED_P0, CTRL_ALU(4)
 
@@ -1889,6 +1965,7 @@ KERNEL k_gemv_q6k_1w
 .q6_1w_st:
     S_STG_E             R6, 0, R29, CTRL_ALU(6)
     FINISH
+%endif
 
 ; ============================================================================
 ; 10. k_gemv_f32_4w (4-Warp/Row Vectorized LDG.E.128 F32 GEMV + Optional 2nd Matrix!)
@@ -2566,7 +2643,9 @@ KERNEL k_conv4_l2_fused
 ;     c0[0x1a0] u64 out_va         ([T, valuewidth] f32)
 ;     c0[0x1a8] u32 Hk
 ;     c0[0x1ac] u32 Hv
-;     c0[0x1b0] u32 v_stride
+;     c0[0x1b0] u32 v_stride       (GB10 resident T>1 prefill: element stride
+;                                  of every Q/K/V/alpha/beta/out slice, 0x20000
+;                                  = 0x80000 bytes; T=1 skips the output advance)
 ;     c0[0x1b4] u32 T
 ; ============================================================================
 %if _gdn_packed
@@ -2648,11 +2727,31 @@ KERNEL k_delta128_fast
     S_LDG_E             R38, R8,  0, CTRL_WR_RD_WAIT(4, 0, 0, 2) ; v (bar 4)
 
     ; Advance input pointers while loads fly (wait rd_bar 0 = mask 1, wait S on iter 0!)
-    S_IMAD_WIDE_U32_I   R4,  R18, 512, R4,  CTRL_WAIT(1, 1)
-    S_IMAD_WIDE_U32_I   R6,  R18, 512, R6,  CTRL_ALU(1)
-    S_IMAD_WIDE_U32_I   R8,  R20, 4,   R8,  CTRL_ALU(1)
-    S_IMAD_WIDE_U32_I   R10, R19, 4,   R10, CTRL_ALU(1)
-    S_IMAD_WIDE_U32_I   R12, R19, 4,   R12, CTRL_ALU(1)
+    ; GB10 resident prefill (T>1): all token slices use the R20 stride
+    ; (0x20000 elements = 0x80000 bytes); T=1 skips the output advance below.
+%ifmacro GB_GATHER4 3
+%if !_gdn_packed
+%define GB_D128_WIDE 1
+%else
+%define GB_D128_WIDE 0
+%endif
+%else
+%define GB_D128_WIDE 0
+%endif
+%if GB_D128_WIDE
+    %define GB_D128_INC0 R20, 4
+    %define GB_D128_INC1 R20, 4
+    %define GB_D128_OUT  R20, 4
+%else
+    %define GB_D128_INC0 R18, 512
+    %define GB_D128_INC1 R19, 4
+    %define GB_D128_OUT  R19, 512
+%endif
+    S_IMAD_WIDE_U32_I   R4,  GB_D128_INC0, R4,  CTRL_WAIT(1, 1)
+    S_IMAD_WIDE_U32_I   R6,  GB_D128_INC0, R6,  CTRL_ALU(1)
+    S_IMAD_WIDE_U32_I   R8,  R20, 4,       R8,  CTRL_ALU(1)
+    S_IMAD_WIDE_U32_I   R10, GB_D128_INC1, R10, CTRL_ALU(1)
+    S_IMAD_WIDE_U32_I   R12, GB_D128_INC1, R12, CTRL_ALU(1)
 
 %include "gdn_decay.inc"
 
@@ -2697,14 +2796,37 @@ KERNEL k_delta128_fast
     %endrep
 
     S_FMUL_I            R40, R40, F32_INV_SQRT128, CTRL_ALU(6)
+%ifmacro GB_GATHER4 3
+%if !_gdn_packed
+    S_ISETP_U32_I       CMP_EQ, P0, R21, 1, CTRL_YLD(13)
+    S_BRA               .d128_last, PRED_P0, CTRL_ALU(5)
+%endif
+%endif
     S_STG_E             R16, 0, R40, CTRL_RD(0, 2), PRED_P5
     S_IADD3_I           R21, R21, -1, RZ, CTRL_ALU(PAD120(4, 1))
     S_ISETP_U32_I       CMP_NE, P1, R21, 0, CTRL_YLD(13)
-    S_IMAD_WIDE_U32_I   R16, R19, 512, R16, CTRL_WAIT(1, 4)
+    S_IMAD_WIDE_U32_I   R16, GB_D128_OUT, R16, CTRL_WAIT(1, 4)
+%undef GB_D128_WIDE
+%undef GB_D128_INC0
+%undef GB_D128_INC1
+%undef GB_D128_OUT
     S_BRA               .d128_lp, PRED_P1, CTRL_ALU(5)
 
     ; Write updated state S[0..3] back to VRAM ONCE!
+%ifmacro GB_GATHER4 3
+%if !_gdn_packed
+.d128_last:
+%endif
+%endif
     S_STG_E_128         R14, 0, R32, CTRL_ALU(6)
+%ifmacro GB_GATHER4 3
+%if !_gdn_packed
+    S_MOV_R             R6, R16, CTRL_ALU(1)
+    S_MOV_R             R7, R17, CTRL_ALU(6)
+    GB_GATHER4          R1, R0, R40
+    S_STG_E_128         R6, 0, R16, CTRL_ALU(6)
+%endif
+%endif
     FINISH
 %assign _gdn_packed _gdn_packed+1
 %endrep
@@ -3155,11 +3277,11 @@ QK_NORM_ROPE_KV k_qk_rope_wide, 2
 ;     c0[0x198] u32 gqa_shift      (log2(nhead / nkv))
 ;     c0[0x19c] f32 scale          (1.0 / sqrt(hdim))
 ; ============================================================================
-%macro KV_LOAD4 5
+%macro KV_LOAD4 5-6 PRED_PT
 %if %5 == 4
-    S_LDG_E_128         %1, %2, %3, %4
+    S_LDG_E_128         %1, %2, %3, %4, %6
 %else
-    S_LDG_E_64          %1, %2, (%3 / 2), %4
+    S_LDG_E_64          %1, %2, (%3 / 2), %4, %6
 %endif
 %endmacro
 
@@ -3173,6 +3295,14 @@ QK_NORM_ROPE_KV k_qk_rope_wide, 2
 
 %macro ATTN_GATE_DECODE 3-4 0
 KERNEL %1
+    %assign _attn_pipe 0
+%ifmacro GB_GATHER4 3
+    %if %2 == 256 && %3 == 4 && %4 == 0
+        %ifndef Q4_BLOCKS
+            %assign _attn_pipe 1
+        %endif
+    %endif
+%endif
     S_S2R               R0, SR_TID_X, CTRL_WR(0, 1)
     S_S2R               R2, SR_CTAID_X, CTRL_WR(1, 1)   ; q_h
     S_S2R               R3, SR_CTAID_Y, CTRL_WR(2, 1)   ; b
@@ -3293,9 +3423,24 @@ KERNEL %1
 %else
     S_IMAD_WIDE_U32_I   R4, R18, 1, R4, CTRL_ALU(1)
     S_IMAD_WIDE_U32_I   R6, R18, 1, R6, CTRL_ALU(6)
+%if _attn_pipe
+    ; GB10 resident pipeline: stage the first K row in split registers
+    ; R48..R51 (low) and R20..R23 (high), then move R4 to the next row.
+    KV_LOAD4            R48, R4, 0, CTRL_WR_RD_WAIT(1, 0, 0, 1), %3
+    KV_LOAD4            R20, R4, 512, CTRL_WR_RD_WAIT(1, 0, 0, 1), %3
+    S_IMAD_WIDE_U32_R   R4, R15, R14, R4, CTRL_WAIT(1, 1)
+%endif
 
 %%kv_lp:
 %endif
+%if _attn_pipe
+    ; R8 is the current t; advance it now so P1 guards the next-row K
+    ; prefetch and branch. V[t] loads on bar 2 during the K dot + softmax.
+    S_IADD3_I           R8, R8, (4+28*%4), RZ, CTRL_ALU(PAD120(4, 1))
+    S_ISETP_U32_R       CMP_LE, P1, R8, R9, CTRL_ALU(1)
+    KV_LOAD4            R24, R6, 0, CTRL_WR_RD_WAIT(2, 0, 0, 1), %3
+    KV_LOAD4            R28, R6, 512, CTRL_WR_RD_WAIT(2, 0, 0, 2), %3
+%else
     KV_LOAD4            R16, R4, 0, CTRL_WR_RD_WAIT(1, 0, 0, 1), %3
 %if %2 == 256
     KV_LOAD4            R20, R4, 512, CTRL_WR_RD_WAIT(1, 0, 0, 1), %3
@@ -3309,6 +3454,7 @@ KERNEL %1
     S_IMAD_WIDE_U32_R   R6, R15, R14, R6, CTRL_ALU(1)
     S_IADD3_I           R8, R8, (4+28*%4), RZ, CTRL_ALU(PAD120(4, 1))
     S_ISETP_U32_R       CMP_LE, P1, R8, R9, CTRL_ALU(1)
+%endif
 
 %if %3 == 2
     KV_EXPAND4 R16, 2
@@ -3321,15 +3467,33 @@ KERNEL %1
 %endif
 %endif
     ; Wait bar 1 (mask=2, K[t]): compute dot(Q, K)
+%if _attn_pipe
+    S_FMUL_R            R16, R48, R32, CTRL_WAIT(2, 1)
+    S_FMUL_R            R17, R49, R33, CTRL_ALU(4)
+    S_FFMA_R            R16, R50, R34, R16, CTRL_ALU(1)
+    S_FFMA_R            R17, R51, R35, R17, CTRL_ALU(4)
+%else
     S_FMUL_R            R16, R16, R32, CTRL_WAIT(2, 1)
     S_FMUL_R            R17, R17, R33, CTRL_ALU(4)
     S_FFMA_R            R16, R18, R34, R16, CTRL_ALU(1)
     S_FFMA_R            R17, R19, R35, R17, CTRL_ALU(4)
+%endif
 %if %2 == 256
     S_FFMA_R            R16, R20, R36, R16, CTRL_ALU(1)
     S_FFMA_R            R17, R21, R37, R17, CTRL_ALU(4)
     S_FFMA_R            R16, R22, R38, R16, CTRL_ALU(1)
+%if _attn_pipe
+    S_FFMA_R            R17, R23, R39, R17, CTRL_ALU(1)
+%else
     S_FFMA_R            R17, R23, R39, R17, CTRL_ALU(4)
+%endif
+%endif
+%if _attn_pipe
+    ; Prefetch the next valid K row into the now-dead split K registers
+    ; while the shuffle, softmax and V update run. P1 guarantees the
+    ; next t <= max_t = start_pos + b; no load beyond the loop bound.
+    KV_LOAD4            R48, R4, 0, CTRL_WR_RD_WAIT(1, 0, 0, 1), %3, PRED_P1
+    KV_LOAD4            R20, R4, 512, CTRL_WR_RD_WAIT(1, 0, 0, 1), %3, PRED_P1
 %endif
     S_FADD_R            R16, R16, R17, CTRL_ALU(4)
     %assign _d 16
@@ -3373,6 +3537,11 @@ KERNEL %1
     S_FFMA_R            R47, R31, R19, R47, CTRL_ALU(4)
 %else
     S_NOP               CTRL_ALU(4)
+%endif
+%if _attn_pipe
+    ; Advance both pointers after all loop loads have read R4/R6 (RD bar 0).
+    S_IMAD_WIDE_U32_R   R4, R15, R14, R4, CTRL_WAIT(1, 1)
+    S_IMAD_WIDE_U32_R   R6, R15, R14, R6, CTRL_ALU(1)
 %endif
     S_BRA               %%kv_lp, PRED_P1, CTRL_ALU(5)
 
@@ -3731,7 +3900,11 @@ KERNEL k_moe_router_topk_256
 
     S_LOP3_I            R2, R0, 31, LOP3_AND, CTRL_WAIT(3, 1) ; lane (0..31)
     S_SHF_R_U32_I       R3, R0, 5, CTRL_ALU(1)          ; warp (0..7)
+%ifmacro GB_RANK_TABLE 0
+    S_IMAD_I            R20, R1, 0x20000, R0, CTRL_ALU(6) ; token*slice + tid
+%else
     S_IMAD_R            R20, R1, R10, R0, CTRL_ALU(6)   ; b*experts + tid
+%endif
     S_IMAD_WIDE_U32_I   R4, R20, 4, R4, CTRL_ALU(1)
     S_ISETP_U32_R       CMP_LT, P0, R0, R10, CTRL_YLD(13)
     S_LDG_E             R13, R4, 0, CTRL_WR(0, 4), PRED_P0
@@ -3772,7 +3945,11 @@ KERNEL k_moe_router_topk_256
     S_FSUB_R            R19, R13, R15, CTRL_ALU(6)
     S_FMUL_I            R19, R19, F32_LOG2E, CTRL_ALU(6)
     S_MUFU              MUFU_EX2, R19, R19, CTRL_WR(2, 4)
+%ifmacro GB_RANK_TABLE 0
+    S_MOV_I             R18, F32_ZERO, CTRL_ALU(6)
+%else
     S_MOV_I             R18, F32_ZERO, CTRL_ALU(4)
+%endif
     S_FSEL_R            R19, R19, R18, P0, CTRL_WAIT(4, 6)
 
 %ifdef GSQ_MMQ
@@ -3833,7 +4010,11 @@ KERNEL k_moe_router_topk_256
     S_LDS               R15, RZ, 332, CTRL_WR(0, 4)
     S_ISETP_U32_R       CMP_LT, P0, R0, R10, CTRL_WAIT_YLD(1, 13)
     S_FMUL_R            R19, R19, R15, CTRL_ALU(6)
+%ifmacro GB_RANK_TABLE 0
+    S_MOV_I             R13, F32_NEG_INF, CTRL_ALU(6)
+%else
     S_MOV_I             R13, F32_NEG_INF, CTRL_ALU(1)
+%endif
     S_FSEL_R            R13, R19, R13, P0, CTRL_ALU(6)
 
 .rt_rank_lp:
@@ -3947,7 +4128,11 @@ KERNEL k_moe_router_topk_256
     S_LDS               R18, R21, 64,  CTRL_WR(0, 1)    ; id[tid]
     S_LDS               R20, R21, 192, CTRL_WR(1, 1)    ; p[tid]
     S_LDS               R22, RZ,  324, CTRL_WR(1, 1)    ; norm_scale
+%ifmacro GB_RANK_TABLE 0
+    S_IMAD_I            R23, R1, 0x20000, R0, CTRL_ALU(6) ; token*slice + tid
+%else
     S_IMAD_R            R23, R1, R11, R0, CTRL_ALU(6)   ; b*topk + tid
+%endif
     S_IMAD_WIDE_U32_I   R6, R23, 4, R6, CTRL_ALU(1)
     S_IMAD_WIDE_U32_I   R8, R23, 4, R8, CTRL_ALU(4)
     S_FMUL_R            R20, R20, R22, CTRL_WAIT(2, 6)
@@ -3956,6 +4141,9 @@ KERNEL k_moe_router_topk_256
 %endif
     S_STG_E             R6, 0, R18, CTRL_WAIT(1, 1)
     S_STG_E             R8, 0, R20, CTRL_ALU(6)
+%ifmacro GB_RANK_TABLE 0
+    GB_RANK_TABLE
+%endif
     FINISH
 
 %ifndef SASS_SM120

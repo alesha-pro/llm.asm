@@ -172,10 +172,20 @@ KERNEL k_hc_norm4
 
     ; stream_idx = b * 4 + c
     S_IMAD_I            R39, R38, 4, R1, CTRL_WAIT(6, 6)
+%ifmacro GB_RANK_TABLE 0
+    S_SHF_R_U32_I       R2, R1, 2, CTRL_ALU(1)          ; token = ctaid_x >> 2
+    S_LOP3_I            R15, R1, 3, LOP3_AND, CTRL_ALU(5) ; c = ctaid_x & 3
+%endif
     S_IMAD_R            R14, R39, R10, RZ, CTRL_ALU(6)  ; stream_idx * dim
     S_IMAD_WIDE_U32_I   R4, R14, 4, R4, CTRL_ALU(1)     ; x_base
+%ifmacro GB_RANK_TABLE 0
+    S_IMAD_WIDE_U32_I   R8, R14, 4, R8, CTRL_ALU(6)     ; y_base (R8 <- R8 next)
+    S_IMAD_WIDE_U32_I   R8, R2, 0x78000, R8, CTRL_ALU(1) ; y token slice (0x80000-0x8000)
+    S_IMAD_R            R14, R15, R10, RZ, CTRL_ALU(6)  ; c * dim
+%else
     S_IMAD_WIDE_U32_I   R8, R14, 4, R8, CTRL_ALU(1)     ; y_base
     S_IMAD_R            R14, R1, R10, RZ, CTRL_ALU(6)   ; c * dim
+%endif
     S_IMAD_WIDE_U32_I   R6, R14, 4, R6, CTRL_ALU(4)     ; w_base
 
     S_LOP3_I            R2, R0, 31, LOP3_AND, CTRL_WAIT(1, 1) ; lane
@@ -1374,8 +1384,16 @@ KERNEL k_rmsnorm_sigmoid_heads
     S_MOV_C0            R12, 0x180, CTRL_ALU(1)
     S_MOV_C0            R13, 0x184, CTRL_ALU(4)
 
+%ifmacro GB_RANK_TABLE 0
+    S_LOP3_I            R3, R1, 31, LOP3_AND, CTRL_WAIT(7, 6) ; head = ctaid_x & 31
+    S_IMAD_I            R14, R3, 128, R0, CTRL_ALU(6)          ; head*128 + tid
+    S_IMAD_R            R14, R2, R12, R14, CTRL_ALU(6)         ; + ctaid_y*stride
+    S_SHF_R_U32_I       R3, R1, 5, CTRL_ALU(6)                 ; token = ctaid_x >> 5
+    S_IMAD_I            R14, R3, 0x20000, R14, CTRL_ALU(6)     ; + token*slice elems
+%else
     S_IMAD_I            R14, R1, 128, R0, CTRL_WAIT(7, 6)
     S_IMAD_R            R14, R2, R12, R14, CTRL_ALU(6)
+%endif
     S_IMAD_WIDE_U32_I   R4,  R14, 4, R4,  CTRL_ALU(1)
     S_IMAD_WIDE_U32_I   R6,  R0,  4, R6,  CTRL_ALU(1)
     S_IMAD_WIDE_U32_I   R8,  R14, 4, R8,  CTRL_ALU(1)
@@ -1446,6 +1464,9 @@ KERNEL k_rmsnorm_sigmoid_heads
 KERNEL k_gemv_q5k_1w
     S_S2R               R0, SR_TID_X, CTRL_WR(0, 1)
     S_S2R               R1, SR_CTAID_X, CTRL_WR(1, 1)
+%ifmacro GB_BF16_PREFIX 0
+    GB_BF16_PREFIX
+%endif
     S_S2R               R37, SR_CTAID_Y, CTRL_WR(2, 1)
     S_MOV_C0            R2, 0x178, CTRL_ALU(1)          ; M
     S_MOV_C0            R3, 0x17c, CTRL_ALU(1)          ; K
@@ -1494,8 +1515,8 @@ KERNEL k_gemv_q5k_1w
     S_LDG_E_128         R12, R6,  0,   CTRL_WR_RD_WAIT(1, 0, 0, 1)
     S_LDG_E             R30, R10, 0,   CTRL_WR_RD_WAIT(1, 0, 0, 1)
     S_LDG_E             R31, R42, 0,   CTRL_WR_RD_WAIT(1, 0, 0, 1)
-    S_LDG_E_128         R16, R8,  0,   CTRL_WR_RD_WAIT(3, 0, 0, 1)
-    S_LDG_E_128         R20, R8,  128, CTRL_WR_RD_WAIT(4, 0, 0, 2)
+    K_GEMV_X128         R16, R8,  0,   CTRL_WR_RD_WAIT(3, 0, 0, 1)
+    K_GEMV_X128         R20, R8,  128, CTRL_WR_RD_WAIT(4, 0, 0, 2)
     S_IMAD_WIDE_U32_I   R6,  R28, Q5K_BLOCK_BYTES, R6,  CTRL_WAIT(1, 1)
     S_IMAD_WIDE_U32_I   R10, R28, Q5K_BLOCK_BYTES, R10, CTRL_ALU(1)
     S_IMAD_WIDE_U32_I   R42, R28, Q5K_BLOCK_BYTES, R42, CTRL_ALU(1)
@@ -1510,8 +1531,8 @@ KERNEL k_gemv_q5k_1w
     EMIT_Q5K_COMPUTE_STAGE 12, 30, 31, 2, 0
     S_BRA               .q5_1w_done, PRED_NP1, CTRL_ALU(5)
 
-    S_LDG_E_128         R16, R8,  0,   CTRL_WR_RD_WAIT(3, 0, 0, 1)
-    S_LDG_E_128         R20, R8,  128, CTRL_WR_RD_WAIT(4, 0, 0, 2)
+    K_GEMV_X128         R16, R8,  0,   CTRL_WR_RD_WAIT(3, 0, 0, 1)
+    K_GEMV_X128         R20, R8,  128, CTRL_WR_RD_WAIT(4, 0, 0, 2)
     S_IMAD_WIDE_U32_I   R6,  R28, Q5K_BLOCK_BYTES, R6,  CTRL_WAIT(1, 1)
     S_IMAD_WIDE_U32_I   R10, R28, Q5K_BLOCK_BYTES, R10, CTRL_ALU(1)
     S_IMAD_WIDE_U32_I   R42, R28, Q5K_BLOCK_BYTES, R42, CTRL_ALU(1)
@@ -1525,8 +1546,8 @@ KERNEL k_gemv_q5k_1w
     EMIT_Q5K_COMPUTE_STAGE 48, 52, 53, 4, 0
     S_BRA               .q5_1w_done, PRED_NP1, CTRL_ALU(5)
 
-    S_LDG_E_128         R16, R8,  0,   CTRL_WR_RD_WAIT(3, 0, 0, 1)
-    S_LDG_E_128         R20, R8,  128, CTRL_WR_RD_WAIT(4, 0, 0, 2)
+    K_GEMV_X128         R16, R8,  0,   CTRL_WR_RD_WAIT(3, 0, 0, 1)
+    K_GEMV_X128         R20, R8,  128, CTRL_WR_RD_WAIT(4, 0, 0, 2)
     S_IMAD_WIDE_U32_I   R6,  R28, Q5K_BLOCK_BYTES, R6,  CTRL_WAIT(1, 1)
     S_IMAD_WIDE_U32_I   R10, R28, Q5K_BLOCK_BYTES, R10, CTRL_ALU(1)
     S_IMAD_WIDE_U32_I   R42, R28, Q5K_BLOCK_BYTES, R42, CTRL_ALU(1)
@@ -1543,6 +1564,9 @@ KERNEL k_gemv_q5k_1w
         %assign _d (_d >> 1)
     %endrep
 
+%ifmacro GB_GATHER4 3
+    GB_PACK4_STG
+%else
     S_ISETP_U32_I       CMP_NE, P0, R0, 0, CTRL_YLD(13)
     S_EXIT              PRED_P0, CTRL_ALU(4)
 
@@ -1559,6 +1583,7 @@ KERNEL k_gemv_q5k_1w
 .q5_1w_st:
     S_STG_E             R6, 0, R29, CTRL_ALU(6)
     FINISH
+%endif
 
 ; ============================================================================
 ; 12. k_mtp_pack_eh

@@ -799,11 +799,26 @@ KERNEL k_gemv_q8_mmvq_small
 .q8s_store:
     S_STG_E R24, 0, R29, CTRL_ALU(6)
     FINISH
+%endif
+
+%ifdef GSQ_MMQ
+    %define GB_EMIT_MMVQ 1
+%endif
+%ifdef GB_MMVQ
+    %ifndef GB_EMIT_MMVQ
+        %define GB_EMIT_MMVQ 1
+    %endif
+%endif
+%ifdef GB_EMIT_MMVQ
 
 ; =============================================================================
-; k_gemv_iq4xs_mmvq — Bit-exact llama.cpp mmvq.cu IQ4_XS x Q8_1 DP4A GEMV
-;   VDR=4, QI/VDR=8, nwarps=4, block_x=128, grid_x=N, regs=48, shmem=1024
-;   SMEM[0..383]: 4-warp reduction (3 * 32 * 4B), SMEM[512..1023]: 256 x u16
+; k_gemv_iq4xs_mmvq — IQ4_XS x Q8_1 DP4A GEMV
+;   Upstream path (no GB_GATHER4) is bit-exact to llama.cpp mmvq.cu:
+;   VDR=4, QI/VDR=8, nwarps=4, block_x=128, grid_x=N, regs=48, shmem=1024;
+;   SMEM[0..383]: 4-warp reduction (3 * 32 * 4B).
+;   GB10 split path (GB_GATHER4 defined): one warp per row, grid_x=N/4,
+;   block_x=128, shape/stride require K multiple of 1024 and cover the new
+;   one-warp geometry for K=2048/4096; SMEM[512..1023] holds the LUT.
 ;   kvalues_iq4nl pair LUT copied from iq_va + 33920.
 ;   Args (c0):
 ;     0x160: w_va (raw GGUF block_iq4_xs), 0x168: xq_va (imma_q),
@@ -811,13 +826,28 @@ KERNEL k_gemv_q8_mmvq_small
 ;     0x188: N, 0x18c: K (% 256 == 0), 0x190: row_stride, 0x194: flags (bit0=add_res)
 ; =============================================================================
 %macro GSQ_XS_MMVQ 1
+    %assign %%pair 0
+%if %1 == 2
+    %ifmacro GB_GATHER4 3
+        %assign %%pair 1
+    %endif
+%endif
     %assign %%lut 512
     %if %1 > 1
-        ; Leave room for all four 384-byte warp reduction slices.
-        %assign %%lut 1536
+        %if %%pair == 0
+            ; Leave room for all four 384-byte warp reduction slices.
+            %assign %%lut 1536
+        %endif
     %endif
     S_S2R R0, SR_TID_X, CTRL_WR(0, 1)
     S_S2R R1, SR_CTAID_X, CTRL_WR(1, 1)
+%ifmacro GB_BF16_PREFIX 0
+    %if %%pair
+        GB_BF16_PREFIX_TILE 1
+    %else
+        GB_BF16_PREFIX
+    %endif
+%endif
     S_MOV_C0 R2, 0x188, CTRL_ALU(1)                    ; N
     S_MOV_C0 R3, 0x18c, CTRL_ALU(1)                    ; K
     S_MOV_C0 R4, 0x160, CTRL_ALU(1)                    ; w_va lo
@@ -834,6 +864,14 @@ KERNEL k_gemv_q8_mmvq_small
     S_MOV_C0 R15, 0x194, CTRL_WAIT(3, 6)               ; flags (wait R0, R1)
     S_ISETP_U32_R CMP_GE, P0, R1, R2, CTRL_YLD(13)
     S_EXIT PRED_P0, CTRL_ALU(5)
+%if %%pair
+    ; Token pair p: R46 = token1 (0,2,4,6). Shift Xq/Xsc/Y bases to
+    ; token1; token2 is +0x80000 in the same buffers. Weights shared.
+    S_SHL_I R46, R46, 19, CTRL_ALU(6)
+    S_IMAD_WIDE_U32_I R6, R46, 1, R6, CTRL_ALU(6)
+    S_IMAD_WIDE_U32_I R8, R46, 1, R8, CTRL_ALU(6)
+    S_IMAD_WIDE_U32_I R10, R46, 1, R10, CTRL_ALU(6)
+%endif
 
     ; Load 512B kvalues_iq4nl pair LUT (iq_va + 33920) into SMEM[512..1023]
     S_MOV_I R16, 33920, CTRL_ALU(6)
@@ -844,6 +882,31 @@ KERNEL k_gemv_q8_mmvq_small
     S_STS R17, %%lut, R20, CTRL_RD(0, 4)
     S_BAR_SYNC CTRL_WAIT(1, 6)
 
+%ifmacro GB_GATHER4 3
+    ; GB10 shape/stride: grid_x=N/4 (requires N multiple of 4), block_x=128
+    ; (4 warps); warp w owns row 4*CTAID_X+w (W stride row_stride bytes,
+    ; Y stride 4 B). Within a warp
+    ; blk=(tid>>3)&3 and s=tid&7 split lanes into four block groups; each
+    ; iteration covers 4 blocks (1024 values) and advances blk by 4. Thus
+    ; K=2048 runs 2 full iterations, K=4096 runs 4, K=8192 runs 8.
+    S_SHF_R_U32_I R16, R0, 3, CTRL_ALU(1)              ; blk = tid >> 3
+    S_SHF_R_U32_I R12, R0, 5, CTRL_ALU(1)              ; warp = tid >> 5 (0..3)
+    S_LOP3_I R13, R0, 31, LOP3_AND, CTRL_ALU(1)        ; lane = tid & 31
+    S_SHF_R_U32_I R18, R3, 8, CTRL_ALU(1)              ; nblks = K >> 8
+    S_LOP3_I R17, R0, 7, LOP3_AND, CTRL_ALU(1)         ; s = tid & 7 (0..7)
+    S_MOV_R R44, RZ, CTRL_ALU(3)                       ; acc = 0.0f
+%if %%pair
+    S_MOV_R R58, RZ, CTRL_ALU(3)                       ; acc2 = 0.0f
+%endif
+    S_LOP3_I R16, R16, 3, LOP3_AND, CTRL_ALU(1)        ; blk = (tid >> 3) & 3
+    S_IMAD_I R1, R1, 4, R12, CTRL_ALU(6)               ; row = CTAID_X*4 + warp
+    S_ISETP_U32_R CMP_GE, P0, R1, R2, CTRL_ALU(1)
+    S_IMAD_WIDE_U32_R R4, R1, R14, R4, CTRL_ALU(1)     ; row_base = w_va + row*row_stride
+    S_MOV_I R2, 4, CTRL_ALU(1)                         ; R2 (M) dead -> blk stride 4
+    S_ISETP_U32_R CMP_GE, P1, R16, R18, CTRL_YLD(13)
+    S_EXIT PRED_P0, CTRL_ALU(5)
+    S_BRA %%iq4xs_red, PRED_P1, CTRL_ALU(5)
+%else
     ; Thread mapping matching mmvq.cu (VDR=4, QI/VDR=8, nwarps=4); R12:R13 (iq_va) dead now -> reuse
     S_SHF_R_U32_I R12, R0, 5, CTRL_ALU(1)              ; warp = tid >> 5 (0..3)
     S_LOP3_I R13, R0, 31, LOP3_AND, CTRL_ALU(1)        ; lane = tid & 31
@@ -860,15 +923,16 @@ KERNEL k_gemv_q8_mmvq_small
         S_MOV_R (R44+%%b),RZ,CTRL_ALU(1)
         %assign %%b %%b+1
     %endrep
-    S_BRA .iq4xs_nw4, PRED_NP3, CTRL_ALU(5)
+    S_BRA %%iq4xs_nw4, PRED_NP3, CTRL_ALU(5)
     S_MOV_I R2, 8, CTRL_ALU(1)
     S_ISETP_U32_I CMP_GE, P1, R12, 2, CTRL_YLD(13)
-    S_BRA .iq4xs_red, PRED_P1, CTRL_ALU(5)
-.iq4xs_nw4:
+    S_BRA %%iq4xs_red, PRED_P1, CTRL_ALU(5)
+%%iq4xs_nw4:
     S_ISETP_U32_R CMP_GE, P1, R16, R18, CTRL_YLD(13)
-    S_BRA .iq4xs_red, PRED_P1, CTRL_ALU(5)
+    S_BRA %%iq4xs_red, PRED_P1, CTRL_ALU(5)
+%endif
 
-.iq4xs_loop:
+%%iq4xs_loop:
     S_IMAD_WIDE_U32_I R20, R16, 136, R4, CTRL_ALU(1)   ; blk_ptr = row_base + blk*136
     S_SHL_I R19, R17, 4, CTRL_ALU(1)                   ; s * 16
     S_SHL_I R30, R16, 3, CTRL_ALU(6)                   ; blk * 8
@@ -877,6 +941,7 @@ KERNEL k_gemv_q8_mmvq_small
     S_IMAD_WIDE_U32_I R32, R30, 32, R6, CTRL_ALU(1)    ; x_ptr = xq_va + q8_blk*32
     S_IMAD_WIDE_U32_I R34, R30, 8, R8, CTRL_ALU(6)     ; xsc_ptr = xsc_va + q8_blk*8
 
+%if %%pair == 0
     %assign %%b 1
     %rep %1-1
         %assign %%p (R44+4*%%b)
@@ -888,15 +953,26 @@ KERNEL k_gemv_q8_mmvq_small
         S_MOV_R (R86+%%b),RZ,CTRL_ALU(1)
         %assign %%b %%b+1
     %endrep
-    ; Issue all 6 global loads (8B aligned for block_iq4_xs, 16B aligned for xq)
+%endif
+    ; Issue all global loads (8B aligned for block_iq4_xs, 16B aligned for xq)
     S_LDG_E_64 R28, R20, 0, CTRL_WR(0, 1)              ; R28 = d|(scales_h<<16), R29 = scales_l
     S_LDG_E_64 R24, R22, 8, CTRL_WR(1, 1)              ; q[0], q[1]
     S_LDG_E_64 R26, R22, 16, CTRL_WR(1, 1)             ; q[2], q[3]
     S_LDG_E_128 R36, R32, 0, CTRL_WR(2, 1)             ; u0[0..3]
     S_LDG_E_128 R40, R32, 16, CTRL_WR(2, 1)            ; u1[0..3]
+%if %%pair
+    S_LDG_E_128 R48, R32, 0x80000, CTRL_WR(2, 1)       ; token2 u0[0..3]
+    S_LDG_E_128 R52, R32, 0x80010, CTRL_WR(2, 1)       ; token2 u1[0..3]
+%endif
     S_LDG_E R31, R34, 0, CTRL_WR(3, 4)                 ; d_x
+%if %%pair
+    S_LDG_E R56, R34, 0x80000, CTRL_WR(3, 4)           ; token2 d_x
+%endif
 
-    S_MOV_R R30, RZ, CTRL_WAIT(15, 6)                  ; sumi = 0; wait all 6 loads
+    S_MOV_R R30, RZ, CTRL_WAIT(15, 6)                  ; sumi = 0; wait all loads
+%if %%pair
+    S_MOV_R R57, RZ, CTRL_ALU(1)                       ; sumi2 = 0
+%endif
 
     %assign _j 0
     %rep 4
@@ -916,6 +992,12 @@ KERNEL k_gemv_q8_mmvq_small
         S_PRMT_I R20, R34, 0x5410, R35, CTRL_ALU(6)
         S_PRMT_I R21, R19, 0x6420, R20, CTRL_ALU(1)    ; v.x (low nibbles)
         S_PRMT_I R22, R19, 0x7531, R20, CTRL_ALU(6)    ; v.y (high nibbles)
+%if %%pair
+        S_IDP4A_S8 R30, R21, (R36+_j), R30, CTRL_ALU(3)
+        S_IDP4A_S8 R57, R21, (R48+_j), R57, CTRL_ALU(3)
+        S_IDP4A_S8 R30, R22, (R40+_j), R30, CTRL_ALU(6)
+        S_IDP4A_S8 R57, R22, (R52+_j), R57, CTRL_ALU(6)
+%else
         S_IDP4A_S8 R30, R21, (R36+_j), R30, CTRL_ALU(6)
         S_IDP4A_S8 R30, R22, (R40+_j), R30, CTRL_ALU(6)
         %assign %%b 1
@@ -924,6 +1006,7 @@ KERNEL k_gemv_q8_mmvq_small
             S_IDP4A_S8 (R86+%%b),R22,(R56+8*%%b+_j),(R86+%%b),ALU
             %assign %%b %%b+1
         %endrep
+%endif
         %assign _j (_j + 1)
     %endrep
 
@@ -937,6 +1020,19 @@ KERNEL k_gemv_q8_mmvq_small
     S_LOP3_I R19, R19, 15, LOP3_AND, CTRL_ALU(1)
     S_LOP3_I R20, R20, 48, LOP3_AND, CTRL_ALU(6)
     S_IADD3_I R19, R19, -32, R20, CTRL_ALU(6)          ; ls - 32
+%if %%pair
+    S_IMAD_R R30, R30, R19, RZ, CTRL_ALU(6)            ; sumi1 * (ls - 32)
+    S_IMAD_R R57, R57, R19, RZ, CTRL_ALU(6)            ; sumi2 * (ls - 32)
+    S_I2F_S32 R30, R30, CTRL_ALU(6)                    ; float(sumi1 * (ls - 32))
+    S_I2F_S32 R57, R57, CTRL_ALU(6)                    ; float(sumi2 * (ls - 32))
+    S_FMUL_R R45, R21, R31, CTRL_ALU(6)                ; d1 = d_w * d_x1
+    S_FMUL_R R46, R21, R56, CTRL_ALU(6)                ; d2 = d_w * d_x2
+    ; GB10 split FMUL then FADD per token (never a fused FFMA chain).
+    S_FMUL_R R47, R45, R30, CTRL_ALU(6)                ; tmp1 = d1 * sumf1
+    S_FADD_R R44, R44, R47, CTRL_ALU(6)                ; acc1 += tmp1
+    S_FMUL_R R47, R46, R57, CTRL_ALU(6)                ; tmp2 = d2 * sumf2
+    S_FADD_R R58, R58, R47, CTRL_ALU(6)                ; acc2 += tmp2
+%else
     %assign %%b 1
     %rep %1-1
         S_IMAD_R (R86+%%b),(R86+%%b),R19,RZ,CTRL_ALU(1)
@@ -948,16 +1044,39 @@ KERNEL k_gemv_q8_mmvq_small
     S_IMAD_R R30, R30, R19, RZ, CTRL_ALU(6)            ; sumi * (ls - 32)
     S_I2F_S32 R30, R30, CTRL_ALU(6)                    ; float(sumi * (ls - 32))
     S_FMUL_R R21, R21, R31, CTRL_ALU(6)                ; d = d_w * d_x
+%ifmacro GB_GATHER4 3
+    ; GB10 one-warp/row path on K=2048/4096 accumulates several blocks per
+    ; lane. Keep the split FMUL then FADD so each block product is rounded
+    ; before the FP32 add (matching the reference per-block product plus
+    ; reduction adds) instead of folding into a fused FFMA chain.
+    S_FMUL_R R45, R21, R30, CTRL_ALU(6)                ; tmp = d * sumf
+    S_FADD_R R44, R44, R45, CTRL_ALU(6)                ; acc += tmp
+%else
     S_FFMA_R R44, R21, R30, R44, CTRL_ALU(6)           ; acc += d * sumf
+%endif
+%endif
 
     S_IADD3_R R16, R16, R2, RZ, CTRL_ALU(6)
     S_ISETP_U32_R CMP_LT, P1, R16, R18, CTRL_YLD(13)
-    S_BRA .iq4xs_loop, PRED_P1, CTRL_ALU(5)
+    S_BRA %%iq4xs_loop, PRED_P1, CTRL_ALU(5)
 
-.iq4xs_red:
+%%iq4xs_red:
+%if %%pair
+    ; Independent per-token butterflies (same 16..1 order); then lane 0 of
+    ; each warp stores its row for token1 and token2. Scalar stores keep
+    ; both row results bit-identical to the single-token kernel.
+    REDUCE_FP32_PAIR R44, R58, R20, R21
+    S_ISETP_U32_I CMP_NE, P0, R13, 0, CTRL_YLD(13)
+    S_IMAD_WIDE_U32_I R10, R1, 4, R10, CTRL_ALU(6)
+    S_EXIT PRED_P0, CTRL_ALU(5)
+    S_STG_E R10, 0, R44, CTRL_ALU(6)
+    S_STG_E R10, 0x80000, R58, CTRL_ALU(6)
+    FINISH
+%else
 %if %1 > 1
     VERIFY_REDUCE %1,R44,R12,R13,R10,0x188
 %else
+%ifnmacro GB_GATHER4 3
     ; Exact mmvq.cu nwarps=4 / nwarps=2 reduction in SMEM[0..383]
     S_ISETP_U32_I CMP_GT, P2, R12, 0, CTRL_YLD(13)
     S_IADD3_I R19, R12, -1, RZ, CTRL_ALU(6)
@@ -973,27 +1092,50 @@ KERNEL k_gemv_q8_mmvq_small
     S_FADD_R R44, R44, R20, CTRL_WAIT(1, 6)
     S_FADD_R R44, R44, R21, CTRL_WAIT(2, 6)
     S_FADD_R R44, R44, R22, CTRL_WAIT(4, 6)
+%endif
+    ; Shared final butterfly. Under GB_MMVQ each warp already owns one full
+    ; row; the non-GB path has relayed warp partials through SMEM[0..383] so
+    ; every warp now holds its R44 result with R1=row, R13=lane, R10:R11=Y.
     %assign _d 16
     %rep 5
         S_SHFL_BFLY R20, R44, _d, CTRL_WR(1, 4)
         S_FADD_R R44, R44, R20, CTRL_WAIT(2, 6)
         %assign _d (_d >> 1)
     %endrep
+%ifmacro GB_GATHER4 3
+    ; GB10: CTA owns rows 4*CTA+{0..3} (requires N multiple of 4) and
+    ; add_res is disabled. Four-row store relay; warp0 lane0 then emits one
+    ; STG.128 for the whole CTA.
+    GB_GATHER4 R1, R13, R44
+    S_IMAD_WIDE_U32_I R10, R1, 4, R10, CTRL_ALU(6)
+    S_STG_E_128 R10, 0, R16, CTRL_ALU(6)
+    FINISH
+%else
     S_ISETP_U32_I CMP_NE, P0, R13, 0, CTRL_YLD(13)
     S_EXIT PRED_P0, CTRL_ALU(5)
     S_IMAD_WIDE_U32_I R10, R1, 4, R10, CTRL_ALU(6)
     S_LOP3_I R19, R15, 1, LOP3_AND, CTRL_ALU(6)
     S_ISETP_U32_I CMP_EQ, P2, R19, 0, CTRL_YLD(13)
-    S_BRA .iq4xs_store, PRED_P2, CTRL_ALU(5)
+    S_BRA %%iq4xs_store, PRED_P2, CTRL_ALU(5)
     S_LDG_E R20, R10, 0, CTRL_WR(1, 4)
     S_FADD_R R44, R44, R20, CTRL_WAIT(2, 6)
-.iq4xs_store:
+%%iq4xs_store:
     S_STG_E R10, 0, R44, CTRL_ALU(6)
     FINISH
+%endif
+%endif
 %endif
 %endmacro
 KERNEL k_gemv_iq4xs_mmvq
     GSQ_XS_MMVQ 1
+%ifmacro GB_GATHER4 3
+; ID26 resident-only eight-token tile kernel: pair token reuse of decoded
+; IQ4_XS weights. Same args as ID23; gx = (M/4)*4 + 8*head_ctas, 128 threads,
+; 1 KiB SMEM, <= R61. Prefix CTAs cover 8*head_ctas token/head rows; main
+; CTAs handle token pairs p=0..3 for rows 4*row_cta+{0..3}.
+KERNEL k_gb_iq4xs_tile
+    GSQ_XS_MMVQ 2
+%endif
 
 ; =============================================================================
 ; EMIT_MV_Q45K_MMVQ %1 (4=Q4_K, 5=Q5_K) — Bit-exact llama.cpp mmvq.cu DP4A GEMV
