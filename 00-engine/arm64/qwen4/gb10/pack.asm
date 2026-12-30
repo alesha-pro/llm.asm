@@ -277,60 +277,186 @@ section .rodata align=256
 %ifdef GB_RESIDENT
 ; IQ3_S DP4A: one 256-value block per warp, eight values per lane. X is the
 ; packed 16-byte record [8 s8 q, f32 d, 4 pad] at R6 (four records per 32
-; input values, produced by gb_pack8). The raw 110-byte weight block decodes
-; to two signed-byte grids, transformed by the 8-byte sign mask at
-; iq_base+34432; IDP4A accumulates against q bytes directly, no SMEM.
+; input values, produced by gb_pack8). Each raw 110-byte weight block is
+; read in place (f16 d, qs, qh, 32 sign bytes, 4 scale bytes). ID21 expands
+; each lane's sign byte into signed-byte masks with PRMT to transform two
+; 4-byte grid lookups in registers, then IDP4A accumulates against q bytes
+; directly, no SMEM.
+; Raw W field loads for one 110-byte IQ3_S block at R4 + offset. Address
+; pairs R22, R32, R48, R36 are shared by both blocks; offset adds the block
+; stride (0 or 110) to every immediate.
+%macro GB_IQ3S_LOADW 6
+    S_LDG_E_U16 %1,R4,(%6),CTRL_WR(1,2)
+    S_LDG_E_U16 %2,R22,(%6)+2,CTRL_WR(1,2)
+    S_LDG_E_U8  %3,R32,(%6)+74,CTRL_WR(1,2)
+    S_LDG_E_U8  %4,R48,(%6)+66,CTRL_WR(1,2)
+    S_LDG_E_U8  %5,R36,(%6)+106,CTRL_WR(1,2)
+%endmacro
+
+; One 256-value block epilogue: XOR/add signed grids, DP4A, scale by d_w*scale
+; then d_x, and fold into R20. %11 is the barrier wait mask.
+%macro GB_IQ3S_CONSUME 11
+    S_LOP3_R            %1,%1,%5,LOP3_XOR,CTRL_WAIT(%11,1)
+    S_LOP3_R            %2,%2,%6,LOP3_XOR,CTRL_ALU(4)
+    S_IADD3_R           %1,%1,%7,RZ,CTRL_ALU(1)
+    S_IADD3_R           %2,%2,%8,RZ,CTRL_ALU(4)
+    S_IDP4A_S8          R21,%1,%3,RZ,CTRL_ALU(5)
+    S_IDP4A_S8          R21,%2,%4,R21,CTRL_ALU(5)
+    S_I2F_S32           R21,R21,CTRL_ALU(6)
+    S_FMUL_R            R21,R21,%9,CTRL_ALU(4)
+    S_FMUL_R            R21,R21,%10,CTRL_ALU(4)
+    S_FADD_R            R20,R20,R21,CTRL_ALU(1)
+%endmacro
+
 %macro GB_IQ3S_DP 0
-    %define PACK_SIZE 110
-    S_LDG_E_128 R40,R6,0,CTRL_WR(0,1)
-    S_IMAD_WIDE_U32_I R22,R0,2,R4,CTRL_ALU(6)
-    S_IMAD_WIDE_U32_I R32,R0,1,R4,CTRL_ALU(6)
-    S_SHF_R_U32_I R30,R0,2,CTRL_ALU(6)
-    S_SHF_R_U32_I R31,R0,3,CTRL_ALU(6)
-    S_LDG_E_U16 R24,R4,0,CTRL_WR(1,2)
-    S_LDG_E_U16 R27,R22,2,CTRL_WR(1,1)
-    S_LDG_E_U8 R26,R32,74,CTRL_WR(1,1)
-    S_IMAD_WIDE_U32_I R48,R30,1,R4,CTRL_ALU(6)
-    S_IMAD_WIDE_U32_I R36,R31,1,R4,CTRL_ALU(6)
-    S_LOP3_I R31,R0,3,LOP3_AND,CTRL_ALU(6)
-    S_LOP3_I R30,R0,4,LOP3_AND,CTRL_ALU(6)
-    S_LDG_E_U8 R29,R48,66,CTRL_WR(1,1)
-    S_LDG_E_U8 R25,R36,106,CTRL_WR(1,1)
-    S_SHL_I R31,R31,1,CTRL_ALU(6)
-    S_NOP CTRL_WAIT(2,1)
-    S_SHF_R_U32_R R29,R29,R31,CTRL_ALU(6)
-    S_SHF_R_U32_R R25,R25,R30,CTRL_ALU(6)
-    S_SHF_R_U32_I R28,R27,8,CTRL_ALU(6)
-    S_LOP3_I R27,R27,255,LOP3_AND,CTRL_ALU(6)
-    S_LOP3_I R32,R29,1,LOP3_AND,CTRL_ALU(6)
-    S_LOP3_I R33,R29,2,LOP3_AND,CTRL_ALU(6)
-    S_LOP3_I R25,R25,15,LOP3_AND,CTRL_ALU(6)
-    S_F16_TO_F32_H0 R24,R24,CTRL_ALU(6)
-    S_IMAD_I R27,R32,256,R27,CTRL_ALU(6)
-    S_IMAD_I R28,R33,128,R28,CTRL_ALU(6)
-    S_MOV_I R37,1,CTRL_ALU(6)
-    S_IMAD_I R25,R25,2,R37,CTRL_ALU(6)
-    S_IMAD_WIDE_U32_I R22,R27,4,R38,CTRL_ALU(6)
-    S_IMAD_WIDE_U32_I R32,R28,4,R38,CTRL_ALU(6)
-    S_IMAD_WIDE_U32_I R48,R26,8,R38,CTRL_ALU(6)
-    S_LDG_E R34,R22,15488,CTRL_WR(2,1)
-    S_LDG_E R35,R32,15488,CTRL_WR(2,1)
-    S_LDG_E_64 R44,R48,34432,CTRL_WR(2,1)
-    S_I2F_S32 R25,R25,CTRL_ALU(6)
-    S_FMUL_R R24,R24,R25,CTRL_ALU(6)
-    S_NOP CTRL_WAIT(5,1)
-    S_LOP3_R R34,R34,R44,LOP3_XOR,CTRL_ALU(6)
-    S_LOP3_R R35,R35,R45,LOP3_XOR,CTRL_ALU(6)
-    S_LOP3_I R44,R44,0x01010101,LOP3_AND,CTRL_ALU(6)
-    S_LOP3_I R45,R45,0x01010101,LOP3_AND,CTRL_ALU(6)
-    S_IADD3_R R34,R34,R44,RZ,CTRL_ALU(6)
-    S_IADD3_R R35,R35,R45,RZ,CTRL_ALU(6)
-    S_IDP4A_S8 R21,R34,R40,RZ,CTRL_ALU(6)
-    S_IDP4A_S8 R21,R35,R41,R21,CTRL_ALU(6)
-    S_I2F_S32 R21,R21,CTRL_ALU(6)
-    S_FMUL_R R21,R21,R24,CTRL_ALU(6)
-    S_FMUL_R R21,R21,R42,CTRL_ALU(6)
-    S_FADD_R R20,R20,R21,CTRL_ALU(6)
+    ; Lane-only factors hoisted out of the K block loop: R50=1,
+    ; R51=(lane&3)<<1 (qh shift), R52=lane&4 (scale shift),
+    ; R53=lane>>2, R54=lane>>3.
+    S_LOP3_I            R51,R0,3,LOP3_AND,CTRL_ALU(1)
+    S_SHF_R_U32_I       R53,R0,2,CTRL_ALU(1)
+    S_SHF_R_U32_I       R54,R0,3,CTRL_ALU(1)
+    S_LOP3_I            R52,R0,4,LOP3_AND,CTRL_ALU(1)
+    S_MOV_I             R50,1,CTRL_ALU(1)
+    S_SHL_I             R51,R51,1,CTRL_ALU(1)
+    ; R19 is zero at entry. A paired iteration needs two blocks: skip the
+    ; pair loop when R19 + 512 > K (R12). R19 is a multiple of 256.
+    S_IADD3_I           R27,R19,512,RZ,CTRL_ALU(5)
+    S_ISETP_U32_R       CMP_GT,P0,R27,R12,CTRL_YLD(13)
+    S_BRA               %%tail_check,PRED_P0,CTRL_ALU(5)
+
+%%pair:
+    ; Both 110-byte blocks share address pairs; block 1 uses +110 immediate
+    ; offsets. X records are 16 bytes each, 512 bytes apart per block.
+    S_IMAD_WIDE_U32_I   R22,R0,2,R4,CTRL_ALU(1)
+    S_IMAD_WIDE_U32_I   R32,R0,1,R4,CTRL_ALU(1)
+    S_IMAD_WIDE_U32_I   R48,R53,1,R4,CTRL_ALU(1)
+    S_IMAD_WIDE_U32_I   R36,R54,1,R4,CTRL_ALU(1)
+    S_LDG_E_128         R40,R6,0,CTRL_WR(0,2)
+    S_LDG_E_128         R44,R6,512,CTRL_WR(0,2)
+    GB_IQ3S_LOADW       R24,R27,R26,R29,R25,0
+    GB_IQ3S_LOADW       R14,R15,R16,R17,R18,110
+    ; Next-pair bound computed before the bar 1 wait: R19+1024 <= K.
+    S_IADD3_I           R55,R19,1024,RZ,CTRL_ALU(1)
+    ; Both blocks' raw W fields are in flight on bar 1. Decode block 0 and
+    ; block 1 back to back; grid lookups overlap each other and later decode.
+    S_SHF_R_U32_R       R29,R29,R51,CTRL_WAIT(2,1)
+    S_SHF_R_U32_R       R17,R17,R51,CTRL_ALU(1)
+    S_SHF_R_U32_I       R28,R27,8,CTRL_ALU(1)
+    S_SHF_R_U32_I       R13,R15,8,CTRL_ALU(1)
+    S_LOP3_I            R1,R26,15,LOP3_AND,CTRL_ALU(1)
+    S_LOP3_I            R59,R16,15,LOP3_AND,CTRL_ALU(1)
+    S_SHF_R_U32_I       R2,R26,4,CTRL_ALU(1)
+    S_LOP3_I            R27,R27,255,LOP3_AND,CTRL_ALU(1)
+    S_LOP3_I            R15,R15,255,LOP3_AND,CTRL_ALU(1)
+    S_SHF_R_U32_I       R60,R16,4,CTRL_ALU(1)
+    S_SHF_R_U32_R       R25,R25,R52,CTRL_ALU(1)
+    S_SHF_R_U32_R       R18,R18,R52,CTRL_ALU(1)
+    S_F16_TO_F32_H0     R24,R24,CTRL_ALU(1)
+    S_F16_TO_F32_H0     R14,R14,CTRL_ALU(1)
+    S_LOP3_I            R32,R29,1,LOP3_AND,CTRL_ALU(1)
+    S_LOP3_I            R56,R17,1,LOP3_AND,CTRL_ALU(1)
+    S_LOP3_I            R33,R29,2,LOP3_AND,CTRL_ALU(1)
+    S_LOP3_I            R57,R17,2,LOP3_AND,CTRL_ALU(1)
+    S_IMAD_I            R1,R1,0x10204080,RZ,CTRL_ALU(1)
+    S_IMAD_I            R27,R32,256,R27,CTRL_ALU(1)
+    S_IMAD_I            R15,R56,256,R15,CTRL_ALU(1)
+    S_IMAD_I            R28,R33,128,R28,CTRL_ALU(1)
+    S_IMAD_I            R13,R57,128,R13,CTRL_ALU(1)
+    S_IMAD_WIDE_U32_I   R22,R27,4,R38,CTRL_ALU(1)
+    S_IMAD_WIDE_U32_I   R48,R15,4,R38,CTRL_ALU(1)
+    S_IMAD_WIDE_U32_I   R32,R28,4,R38,CTRL_ALU(1)
+    S_IMAD_WIDE_U32_I   R36,R13,4,R38,CTRL_ALU(1)
+    S_IMAD_I            R59,R59,0x10204080,RZ,CTRL_ALU(1)
+    S_LDG_E             R34,R22,15488,CTRL_WR(2,2)
+    S_LDG_E             R35,R32,15488,CTRL_WR(2,2)
+    S_LDG_E             R30,R48,15488,CTRL_WR(3,2)
+    S_LDG_E             R31,R36,15488,CTRL_WR(3,2)
+    S_IMAD_I            R2,R2,0x10204080,RZ,CTRL_ALU(1)
+    S_IMAD_I            R60,R60,0x10204080,RZ,CTRL_ALU(1)
+    S_LOP3_I            R25,R25,15,LOP3_AND,CTRL_ALU(1)
+    S_LOP3_I            R18,R18,15,LOP3_AND,CTRL_ALU(1)
+    S_PRMT_I            R1,R1,0xba98,RZ,CTRL_ALU(1)
+    S_PRMT_I            R59,R59,0xba98,RZ,CTRL_ALU(1)
+    S_PRMT_I            R2,R2,0xba98,RZ,CTRL_ALU(1)
+    S_PRMT_I            R60,R60,0xba98,RZ,CTRL_ALU(1)
+    S_IMAD_I            R25,R25,2,R50,CTRL_ALU(1)
+    S_IMAD_I            R18,R18,2,R50,CTRL_ALU(1)
+    S_LOP3_I            R3,R1,0x01010101,LOP3_AND,CTRL_ALU(1)
+    S_LOP3_I            R61,R59,0x01010101,LOP3_AND,CTRL_ALU(1)
+    S_LOP3_I            R10,R2,0x01010101,LOP3_AND,CTRL_ALU(1)
+    S_LOP3_I            R11,R60,0x01010101,LOP3_AND,CTRL_ALU(1)
+    S_I2F_S32           R25,R25,CTRL_ALU(1)
+    S_I2F_S32           R18,R18,CTRL_ALU(4)
+    ; R19 += 512 fills the I2F delay slot before the FMULs.
+    S_IADD3_I           R19,R19,512,RZ,CTRL_ALU(1)
+    S_FMUL_R            R24,R24,R25,CTRL_ALU(1)
+    S_FMUL_R            R14,R14,R18,CTRL_ALU(1)
+    ; Advance the W pointer after the bar 1 wait cleared its late reads.
+    S_IMAD_WIDE_U32_I   R4,R50,220,R4,CTRL_ALU(1)
+    ; R55 <= K decides whether another pair follows. The predicate is tested
+    ; by the loop branch after two consumes (>13 cycles).
+    S_ISETP_U32_R       CMP_LE,P0,R55,R12,CTRL_ALU(1)
+    ; Block 0: wait X (bar 0) and grid lookup (bar 2), fold into R20.
+    GB_IQ3S_CONSUME     R34,R35,R40,R41,R1,R2,R3,R10,R24,R42,5
+    ; Advance the X pointer now that bar 0 cleared the X load late reads.
+    S_IMAD_WIDE_U32_I   R6,R50,1024,R6,CTRL_ALU(1)
+    ; Block 1: wait its grid lookup (bar 3), fold into R20 after block 0.
+    GB_IQ3S_CONSUME     R30,R31,R44,R45,R59,R60,R61,R11,R14,R46,8
+    S_BRA               %%pair,PRED_P0,CTRL_ALU(5)
+
+%%tail_check:
+    ; One block remains only when R19 < K (odd multiple of 256).
+    S_ISETP_U32_R       CMP_GE,P0,R19,R12,CTRL_YLD(13)
+    S_BRA               %%done,PRED_P0,CTRL_ALU(5)
+    S_LDG_E_128         R40,R6,0,CTRL_WR(0,2)
+    S_IMAD_WIDE_U32_I   R22,R0,2,R4,CTRL_ALU(1)
+    S_IMAD_WIDE_U32_I   R32,R0,1,R4,CTRL_ALU(1)
+    S_IMAD_WIDE_U32_I   R48,R53,1,R4,CTRL_ALU(1)
+    S_IMAD_WIDE_U32_I   R36,R54,1,R4,CTRL_ALU(1)
+    S_LDG_E_U16         R24,R4,0,CTRL_WR(1,2)
+    S_LDG_E_U16         R27,R22,2,CTRL_WR(1,2)
+    S_LDG_E_U8          R26,R32,74,CTRL_WR(1,2)
+    S_LDG_E_U8          R29,R48,66,CTRL_WR(1,2)
+    S_LDG_E_U8          R25,R36,106,CTRL_WR(1,3)
+    S_SHF_R_U32_R       R29,R29,R51,CTRL_WAIT(2,1)
+    S_LOP3_I            R44,R26,15,LOP3_AND,CTRL_ALU(1)
+    S_SHF_R_U32_I       R45,R26,4,CTRL_ALU(1)
+    S_SHF_R_U32_I       R28,R27,8,CTRL_ALU(1)
+    S_LOP3_I            R27,R27,255,LOP3_AND,CTRL_ALU(1)
+    S_SHF_R_U32_R       R25,R25,R52,CTRL_ALU(1)
+    S_F16_TO_F32_H0     R24,R24,CTRL_ALU(1)
+    S_LOP3_I            R32,R29,1,LOP3_AND,CTRL_ALU(1)
+    S_LOP3_I            R33,R29,2,LOP3_AND,CTRL_ALU(1)
+    S_IMAD_I            R44,R44,0x10204080,RZ,CTRL_ALU(1)
+    S_IMAD_I            R45,R45,0x10204080,RZ,CTRL_ALU(1)
+    S_LOP3_I            R25,R25,15,LOP3_AND,CTRL_ALU(1)
+    S_IMAD_I            R27,R32,256,R27,CTRL_ALU(1)
+    S_IMAD_I            R28,R33,128,R28,CTRL_ALU(1)
+    S_PRMT_I            R44,R44,0xba98,RZ,CTRL_ALU(1)
+    S_PRMT_I            R45,R45,0xba98,RZ,CTRL_ALU(1)
+    S_IMAD_I            R25,R25,2,R50,CTRL_ALU(1)
+    S_IMAD_WIDE_U32_I   R22,R27,4,R38,CTRL_ALU(1)
+    S_IMAD_WIDE_U32_I   R32,R28,4,R38,CTRL_ALU(1)
+    S_IADD3_I           R19,R19,256,RZ,CTRL_ALU(1)
+    S_IMAD_WIDE_U32_I   R4,R50,110,R4,CTRL_ALU(1)
+    S_I2F_S32           R25,R25,CTRL_ALU(1)
+    S_LDG_E             R34,R22,15488,CTRL_WR(2,2)
+    S_LDG_E             R35,R32,15488,CTRL_WR(2,2)
+    S_LOP3_I            R46,R44,0x01010101,LOP3_AND,CTRL_ALU(1)
+    S_LOP3_I            R47,R45,0x01010101,LOP3_AND,CTRL_ALU(1)
+    S_FMUL_R            R24,R24,R25,CTRL_ALU(1)
+    S_LOP3_R            R34,R34,R44,LOP3_XOR,CTRL_WAIT(5,1)
+    S_LOP3_R            R35,R35,R45,LOP3_XOR,CTRL_ALU(1)
+    S_IMAD_WIDE_U32_I   R6,R50,512,R6,CTRL_ALU(3)
+    S_IADD3_R           R34,R34,R46,RZ,CTRL_ALU(1)
+    S_IADD3_R           R35,R35,R47,RZ,CTRL_ALU(4)
+    S_IDP4A_S8          R21,R34,R40,RZ,CTRL_ALU(5)
+    S_IDP4A_S8          R21,R35,R41,R21,CTRL_ALU(5)
+    S_I2F_S32           R21,R21,CTRL_ALU(6)
+    S_FMUL_R            R21,R21,R24,CTRL_ALU(4)
+    S_FMUL_R            R21,R21,R42,CTRL_ALU(4)
+    S_FADD_R            R20,R20,R21,CTRL_ALU(6)
+%%done:
 %endmacro
 %endif
 
@@ -532,13 +658,12 @@ section .rodata align=256
     S_IMAD_WIDE_U32_R R4,R2,R13,R4,ALU ; W + row*row_bytes
     S_MOV_I R19,0,ALU
     S_MOV_I R20,0,ALU
+%if GB_IQ_DP21
+    GB_IQ3S_DP
+%else
     %define GROUPS 8
 %%block:
-    %if GB_IQ_DP21
-        GB_IQ3S_DP
-    %else
-        IQ_DOT %2,0
-    %endif
+    IQ_DOT %2,0
     S_IADD3_I R19,R19,GROUPS*32,RZ,ALU
     S_MOV_I R32,1,ALU
     ADDR R4,R4,R32,PACK_SIZE
@@ -546,6 +671,7 @@ section .rodata align=256
     ADDR R6,R6,R32,GROUPS*(128-64*GB_IQ_DP21)
     S_ISETP_U32_R CMP_LT,P0,R19,R12,CTRL_YLD(13)
     S_BRA %%block,PRED_P0
+%endif
     REDUCE R20,R21,S_FADD_R
 %ifmacro GB_GATHER4 3
     GB_GATHER4 R58,R0,R20
