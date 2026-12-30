@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Build the Qwen4-35B-A3B GGUF loader layout tables (layout.inc).
 
-Usage: layout.py MAIN.gguf PLE.gguf > layout.inc
+Usage: layout.py MAIN.gguf PLE.gguf [--layers] > layout.inc
 
 Reads GGUF metadata and tensor indices only.  The weight data section is
 never read.  Validates the supported model layout: metadata values, split
@@ -9,7 +9,9 @@ metadata, tensor names/dimensions/types, byte bounds and PLE metadata.
 Also checks the FNV-1a 64 hash of the metadata/header bytes.  Weight
 contents are not read or verified here; SHA-256 of the model files must be
 checked separately.  Emits position-independent assembler descriptors plus
-the metadata hash for the runtime loader to check.
+the metadata hash for the runtime loader to check.  With --layers, emits
+the GB10 whole-layer node tables instead; both outputs run the same input
+validation and size/FNV checks.
 """
 import math
 import os
@@ -701,10 +703,15 @@ def slot_name(layer, slot, main):
 
 
 def main(argv):
-    if len(argv) != 3:
-        sys.stderr.write("usage: layout.py MAIN.gguf PLE.gguf > layout.inc\n")
+    args = list(argv[1:])
+    layers = False
+    if "--layers" in args:
+        args.remove("--layers")
+        layers = True
+    if len(args) != 2:
+        sys.stderr.write("usage: layout.py MAIN.gguf PLE.gguf [--layers] > layout.inc\n")
         return 2
-    main_path, ple_path = argv[1], argv[2]
+    main_path, ple_path = args[0], args[1]
     try:
         main_info = parse_gguf(main_path)
         ple_info = parse_gguf(ple_path)
@@ -729,10 +736,16 @@ def main(argv):
             fail("main metadata/header FNV hash mismatch")
         if ple_info["fnv"] != EXPECTED_PLE_META_FNV:
             fail("PLE metadata/header FNV hash mismatch")
-    except (LayoutError, OSError, ValueError, struct.error) as e:
+        if layers:
+            import gb10.layers
+            out = gb10.layers.emit_layers(main_info, make_descriptor,
+                                         slot_name, TYPE_INFO)
+    except (LayoutError, OSError, ValueError, struct.error, ImportError) as e:
         sys.stderr.write("layout.py: %s\n" % e)
         return 1
-    sys.stdout.write(emit_layout(main_info, ple_info, mult, off, voc))
+    if not layers:
+        out = emit_layout(main_info, ple_info, mult, off, voc)
+    sys.stdout.write(out)
     return 0
 
 

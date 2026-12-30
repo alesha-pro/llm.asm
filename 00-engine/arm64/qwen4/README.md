@@ -28,9 +28,10 @@ while the process runs.
 
 ## Generate token IDs
 
-Supply a positive output limit followed by decimal prompt IDs. The total
-budget is 64 tokens including the prompt. The program writes one greedy ID
-per line and stops after emitting an end token or reaching the limit.
+Supply a positive output limit followed by decimal prompt IDs. The CPU
+and default GB10 builds accept 64 tokens in total. The optional DP4A build
+accepts 2048. Both limits include the prompt. The program writes one greedy
+ID per line and stops after emitting an end token or reaching the limit.
 Supply all template tokens explicitly. There is no automatic BOS.
 
 ```sh
@@ -71,7 +72,7 @@ All 40 blocks use the GB10. It runs the matrix-vector products for PLE,
 the four residual streams, attention, the recurrent projections, routing,
 the eight selected experts and the shared expert. It also updates the
 30 recurrent states, computes the 10 gated attention outputs, and produces
-all 248320 final logits. The ARM64 thread still performs token and PLE
+all 248320 final logits. By default the ARM64 thread performs token and PLE
 lookups, convolution, normalization, RoPE, mixing, top-k selection, the
 shared expert's scalar gate, pointwise operations and greedy selection.
 
@@ -83,7 +84,7 @@ experts. While the GPU works, the CPU stages their down weights. It waits
 for completion before it reuses the input, output or address table.
 The down projection uses a second launch and preserves expert order.
 
-During prefill the GB10 build groups up to eight prompt positions at
+During prefill the default GB10 build groups up to eight positions at
 a time. It runs each layer across the group and uses the second grid
 dimension for the two Q8_0 projections that mix the residual streams.
 Within each layer the convolution, recurrent and attention states
@@ -109,58 +110,69 @@ object directories and executables.
 
 ```sh
 make GB10=1 RESIDENT=1 MAIN="$MAIN" PLE="$PLE"
+python3 -B tests/test_layers.py --build build
 python3 -B tests/test_gb10.py "$MAIN" "$PLE" --build build --resident
 ./build/qwen4-gb10-resident "$MAIN" "$PLE" 4 760
-./build/qwen4-gb10-resident "$MAIN" "$PLE" 24 760
 
-# Allow enough free unified memory to pin the entire main file.
-./build/qwen4-gb10-resident --preload "$MAIN" "$PLE" 24 760
+# Check free unified memory before registering the entire main file.
+./build/qwen4-gb10-resident --preload "$MAIN" "$PLE" 4 760
 ```
 
-Without `--preload` the cache grows as the router selects experts.
-With `--preload` the driver registers the read-only pages of the main
-GGUF in chunks of at most 64 MiB. It maps them into a contiguous GPU
-address range before the first step. This pins about 14.47 GiB for this
-file and avoids a second copy of the weights. The CPU still reads the
-separate PLE table on demand. Both modes preserve the original weight
-bytes, limit the weight cache to 16 GiB and accept at most 64 tokens
-including the prompt.
+Both forms accept up to 2048 tokens including the prompt. They retain all
+weight bytes and use the same 16 GiB weight cache limit. Without
+`--preload` the cache grows as the router selects experts. With
+`--preload` the driver registers the main GGUF read-only in chunks of
+at most 64 MiB. The GPU sees a contiguous address range backed by the
+existing pages. This pins about 14.47 GiB for this file. The CPU reads the
+separate PLE table on demand. The 30 recurrent states and 10 pairs of
+FP32 key and value caches use about 140 MiB in total.
 
-The mapping uses the NVIDIA R580 Linux OS descriptor and UVM interfaces
-on a 4 KiB page system. Check available memory before running it. Keep
-both files unchanged until the process exits. A failed registration stops
-inference. Start a new process to retry or load another model after the
-first weights have been cached.
+Registration uses the NVIDIA R580 Linux OS descriptor and UVM interfaces
+on a system with 4 KiB pages. Keep both files unchanged until the process
+exits. A failed registration stops inference. Start a new process to retry
+or load another model.
 
 For DP4A, each group of 32 activation values shares an FP32 scale equal
 to its largest absolute value divided by 127. The kernels use signed
-8-bit dot products and accumulate scaled results in FP32. The ARM64
-thread packs inputs for Q8_0, IQ3_S and IQ4_XS. The GPU also packs the
-results of the fused activation kernels consumed by Q8_0 and IQ3_S.
+8-bit dot products for Q8_0, IQ3_S and IQ4_XS, then accumulate scaled
+results in FP32. The GPU can feed a packed activation directly to the
+next projection.
 
-The resident launcher submits up to five kernels in order. Each kernel
-has its own QMD and argument buffer. Only the last signals completion
-to the CPU. The GPU reuses a 48 KiB buffer for intermediate results.
+### Preloading and GPU scheduling
 
-* One submission runs the routed experts' gate and up projections,
-  SwiGLU with activation packing, and the down projection.
-* Three kernels run the hyper-connection projections, SiLU, and weighted
-  stream reduction for up to eight prompt positions. During decode the
-  feed-forward block adds two kernels to the same submission. The first
-  computes the shared gate and up projections and the router scores in
-  one grid. The second computes the shared down projection.
-* The mixer combines projections with common inputs, including attention
-  Q, K, and V. During prefill, the GPU processes up to four independent
-  input projections per submission. The mixer then updates the state in
-  token order.
+The build generates the schedule from the validated tensor descriptors.
+At runtime, the decoder binds weight and scratch addresses once. The
+GPU evaluates router scores, selects eight experts per layer and writes
+their addresses in rank order. It updates recurrent state and attention,
+including normalization and RoPE, and carries the residual streams
+across layers. The CPU looks up token and PLE rows, supplies positions
+and selects the highest-scoring token.
 
-Rounding activations can change the selected experts, scores and output
-IDs. Use the default build for FP32 inputs. The resident hardware test
-rounds the CPU reference inputs for these dot products independently.
-Its tolerance measures kernel arithmetic after rounding. For a whole
-model comparison build with `GB10=1 RESIDENT=1 DUMP_LOGITS=1` and compare
-the first-step scores from `build/qwen4-gb10-resident-logits` separately.
-The score tolerance in Tests applies only to the default GB10 build.
+For every eight prompt positions before the last one, the decoder submits
+ten groups of four layers. Each layer processes all eight positions in
+order before the next layer starts. The eight positions have separate
+residual, embedding and position buffers. Each group can reuse its
+descriptors on the next tile. Any remaining positions use the same
+single-position schedule as decode and skip the output head.
+
+For the last prompt position and each decode step, one submission covers
+all 40 layers. Each of its 995 kernels has a compute descriptor and an
+argument buffer. The descriptors form a dependency chain. Only the last
+signals the CPU. Subsequent steps reuse the chain and advance the completion
+sequence. The final residual mixing and vocabulary projection use three
+more submissions. A failed launch ends the sequence.
+
+Without `--preload` the runtime submits up to five kernels at a time.
+During prefill, the mixer can submit four independent input projections
+together and advance the states in token order.
+
+Rounding activations and changing reduction order can change the selected
+experts, scores and output IDs. The resident hardware test rounds the CPU
+reference inputs for the relevant dot products independently. Its tolerance
+measures kernel arithmetic after rounding. For a whole-model comparison,
+build with `GB10=1 RESIDENT=1 DUMP_LOGITS=1` and compare the first-step
+scores from `build/qwen4-gb10-resident-logits` separately. The score
+tolerance in Tests applies only to the default GB10 build.
 
 ## Scope
 
@@ -208,6 +220,11 @@ against individual projections in all 40 layers. It compares the five-kernel
 submission with separate groups of three and two kernels. It also checks
 that invalid batches leave the output buffers untouched. This test uses GNU
 `objcopy` to expose private symbols in a temporary copy of `graph.o`.
+
+The offline `test_layers.py` check uses GNU binutils to read the generated
+layout and the schedule. It checks layer boundaries, pointer fields,
+expert strides and state offsets without opening the GPU. Run it from
+the same source directory after building with `GB10=1 RESIDENT=1`.
 
 Next compare all first-step scores for the same prefix on both builds.
 The tolerance below is specific to this short prompt and these two

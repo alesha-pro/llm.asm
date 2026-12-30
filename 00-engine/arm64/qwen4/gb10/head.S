@@ -9,6 +9,10 @@
 //       -> w0 = 0 ok, nonzero error. Synchronous, grid Y = batch.
 //   gb_launch_batch(x0 = nodes, w1 = count 1..5)       (GB_RESIDENT only)
 //       -> w0 = 0 ok, nonzero error. Synchronous, up to five 144-byte nodes.
+//   gb_launch_plan(x0 = nodes, w1 = count 1..1280, x2 = 32-byte cache)
+//       (GB_RESIDENT only) -> w0 = 0 ok, nonzero error. Synchronous, grid Y = 1,
+//       caches validated DEP0-chain records and the first PCAS packet in one
+//       dedicated allocation.
 //   gb_start(w0 = kernel ID, x1 = args[128], w2 = grid X, w3 = threads X)
 //       -> w0 = 0 one outstanding work item, nonzero error.
 //   gb_finish() -> w0 wait status. Call after every successful gb_start.
@@ -80,6 +84,35 @@
 .equ GB_HDR_INV_SKED,       0x200120A6
 .equ GB_HDR_SEND_PCAS,      0x200120AD
 .equ GB_HDR_SEND_SIG_PCAS2, 0x200120B0
+
+.ifdef GB_RESIDENT
+.equ GB_PLAN_MAX_NODES,       1280
+.equ GB_PLAN_CAP_LEN,         0x480   // cbuf 0x300 + QMD 0x180
+.equ GB_PLAN_TAG,             0x4742504C414E3031
+.endif
+
+// Patch the 64-bit release sequence in a QMD slot base and advance gb_seq.
+// Caller supplies the slot base (GB_QMD5_OFF is added here), the register
+// holding the root stage base (GB_SEM_OFF is added here), and both x/w names
+// of the sequence output register. Clobbers x9..x12.
+.macro GB_RELEASE_SEQ out, outw, base, sembase
+    adrp    x9, gb_seq
+    ldr     \out, [x9, :lo12:gb_seq]
+    add     \out, \out, #1
+    str     \out, [x9, :lo12:gb_seq]
+    add     x10, \sembase, #GB_SEM_OFF
+    lsr     x11, x10, #32
+    and     x11, x11, #0xff
+    mov     w12, \outw
+    lsl     x12, x12, #32
+    orr     x12, x12, x11
+    str     x12, [\base, #(GB_QMD5_OFF + 0x40)]
+    lsr     x11, \out, #32
+    movz    x12, #1
+    lsl     x12, x12, #48              // CWD_MEMBAR_TYPE=L1_SYSMEMBAR
+    orr     x12, x12, x11
+    str     x12, [\base, #(GB_QMD5_OFF + 0x48)]
+.endm
 
 .section .rodata
 .balign 256
@@ -434,12 +467,22 @@ launch_issue:
     cmp     w9, #7
     b.hi    .Lissue_err_args
 
-    // Expected CTA threads: 32 for ID 30. ID 23 requires 32 in the default
-    // build and 128 in GB_RESIDENT. All other IDs require 128.
+    // Expected CTA threads: 32 for ID 30. Resident IDs 5, 11, 24, and 25
+    // require 256. ID 23 requires 32 in the default build and 128 in
+    // GB_RESIDENT. All other IDs require 128.
     mov     w10, #128
     mov     w11, #32
 .ifdef GB_RESIDENT
     mov     w9, w10
+    mov     w12, #256
+    cmp     w19, #5
+    csel    w9, w12, w9, eq
+    cmp     w19, #11
+    csel    w9, w12, w9, eq
+    cmp     w19, #24
+    csel    w9, w12, w9, eq
+    cmp     w19, #25
+    csel    w9, w12, w9, eq
 .else
     cmp     w19, #23
     csel    w9, w11, w10, eq
@@ -561,10 +604,12 @@ launch_issue:
     bl      copy_bytes32
 
 .ifdef GB_RESIDENT
-    // The pushbuffer's ordered PCAS packets sequence the slots. Each non-tail
-    // QMD is independent (DEP0 at +0x2a/+0x30 stays zero from init), keeps
-    // its release disabled with clean payload, and does not touch the user
-    // semaphore. Only the tail enables RELEASE0 and publishes the sequence.
+    // Batch path: the ordered PCAS packets in GB_PB_OFF sequence the slots.
+    // Each non-tail QMD is independent (DEP0 at +0x2a/+0x30 stays zero from
+    // init), keeps its release disabled with clean payload, and does not touch
+    // the user semaphore. Only the tail enables RELEASE0 and publishes the
+    // sequence. gb_launch_plan restages slot 0 through this non-tail path,
+    // then rewrites DEP0 chaining and the tail release in its cache.
     sub     w9, w27, #1
     cmp     w26, w9
     b.eq    .Lissue_tail
@@ -585,26 +630,11 @@ launch_issue:
     strh    w9, [x19, #(GB_QMD5_OFF + 0x24)]   // RELEASE0 enable on
 .endif
     // Monotonic release sequence. Patch RELEASE0 addr high byte and payload.
-    adrp    x9, gb_seq
-    ldr     x24, [x9, :lo12:gb_seq]
-    add     x24, x24, #1
-    str     x24, [x9, :lo12:gb_seq]
 .ifdef GB_RESIDENT
-    add     x10, x28, #GB_SEM_OFF
+    GB_RELEASE_SEQ x24, w24, x19, x28
 .else
-    add     x10, x19, #GB_SEM_OFF
+    GB_RELEASE_SEQ x24, w24, x19, x19
 .endif
-    lsr     x11, x10, #32
-    and     x11, x11, #0xff
-    mov     w12, w24
-    lsl     x12, x12, #32
-    orr     x12, x12, x11
-    str     x12, [x19, #(GB_QMD5_OFF + 0x40)]
-    lsr     x11, x24, #32
-    movz    x12, #1
-    lsl     x12, x12, #48              // CWD_MEMBAR_TYPE=L1_SYSMEMBAR
-    orr     x12, x12, x11
-    str     x12, [x19, #(GB_QMD5_OFF + 0x48)]
 
 .ifdef GB_RESIDENT
     add     x0, x28, #GB_PB_OFF
@@ -932,3 +962,277 @@ gb_wait_sem:
 .size gb_wait_sem, .-gb_wait_sem
 
 .ltorg
+.ifdef GB_RESIDENT
+// ============================================================================
+// gb_launch_plan(x0 = immutable nodes @144B, w1 = count 1..1280,
+//                x2 = caller-owned 32-byte cache storage, initially zero)
+// -> w0 = 0 ok, nonzero error. Synchronous, grid Y = 1 only.
+// Nodes and cache must be 8-byte aligned; cache storage is unique per list
+// pointer and count.
+// First call validates all nodes and captures cbuf/QMD DEP0-chain records in
+// one dedicated 4 KiB-rounded coherent allocation plus one 8-dword PCAS packet.
+// Later calls with the same list pointer and count patch only the tail release
+// sequence and submit only the first PCAS packet.
+// ============================================================================
+.globl gb_launch_plan
+.hidden gb_launch_plan
+.type gb_launch_plan, %function
+gb_launch_plan:
+    stp     x29, x30, [sp, #-112]!
+    mov     x29, sp
+    stp     x19, x20, [sp, #16]
+    stp     x21, x22, [sp, #32]
+    stp     x23, x24, [sp, #48]
+    stp     x25, x26, [sp, #64]
+    stp     x27, x28, [sp, #80]
+
+    cbz     x0, .Lplan_err_args
+    cbz     x2, .Lplan_err_args
+    sub     w9, w1, #1
+    cmp     w9, #(GB_PLAN_MAX_NODES - 1)
+    b.hi    .Lplan_err_args
+    tst     x0, #7
+    b.ne    .Lplan_err_args
+    tst     x2, #7
+    b.ne    .Lplan_err_args
+
+    mov     x19, x0                     // nodes base
+    mov     w20, w1                     // count (zero-extended)
+    mov     x21, x2                     // cache storage
+
+    ldr     x9, [x21, #0]
+    ldr     x10, [x21, #8]
+    ldr     x11, [x21, #16]
+    ldr     x12, [x21, #24]
+    ldr     x13, =GB_PLAN_TAG
+    cmp     x12, x13
+    b.ne    .Lplan_not_init
+
+    // Replay cache must match the same list pointer and count.
+    cmp     x9, x19
+    b.ne    .Lplan_err_args
+    mov     w14, w20
+    cmp     x10, x14
+    b.ne    .Lplan_err_args
+    cbz     x11, .Lplan_err_args
+    tst     x11, #0xfff
+    b.ne    .Lplan_err_args
+    lsr     x15, x11, #40
+    cbnz    x15, .Lplan_err_args
+    lsl     x15, x20, #11              // 0x800 * count
+    add     x15, x15, #32              // + first PCAS packet
+    add     x15, x15, #0xfff
+    lsr     x15, x15, #12
+    lsl     x15, x15, #12              // rounded total
+    add     x16, x11, x15
+    lsr     x16, x16, #40
+    cbnz    x16, .Lplan_err_args
+    mov     x23, x11
+    mov     w25, #1                     // replay path
+    b       .Lplan_common
+
+.Lplan_not_init:
+    orr     x14, x9, x10
+    orr     x14, x14, x11
+    orr     x14, x14, x12
+    cbnz    x14, .Lplan_err_args
+    mov     w25, #0                     // init path
+
+.Lplan_common:
+    adrp    x9, gb_fatal
+    ldrb    w10, [x9, :lo12:gb_fatal]
+    cbz     w10, .Lplan_not_fatal
+    mov     w0, w10
+    b       .Lplan_ret
+.Lplan_not_fatal:
+    adrp    x9, gb_pend
+    ldr     x10, [x9, :lo12:gb_pend]
+    cbz     x10, .Lplan_not_busy
+    mov     w0, #GB_ERR_BUSY
+    b       .Lplan_ret
+.Lplan_not_busy:
+    bl      gb_scratch
+    cbz     x0, .Lplan_scratch_fail
+    sub     x22, x0, #GB_SCRATCH_OFF    // root stage base
+    cbnz    w25, .Lplan_launch
+
+    // First call validates every node before allocating (grid Y must be 1).
+    // w5=0 and w6=2 select .Lissue_slot's non-tail path: validation never
+    // enables RELEASE0 or advances gb_seq.
+    mov     x24, x19
+    mov     w26, w20
+.Lplan_val_loop:
+    ldr     w4, [x24, #140]
+    cmp     w4, #1
+    b.ne    .Lplan_err_args
+    ldr     w0, [x24, #128]
+    ldr     w2, [x24, #132]
+    ldr     w3, [x24, #136]
+    mov     x1, x24
+    mov     w5, #0
+    mov     w6, #2
+    bl      .Lissue_slot
+    cbnz    w0, .Lplan_ret
+    add     x24, x24, #144
+    subs    w26, w26, #1
+    b.ne    .Lplan_val_loop
+
+    // Dedicated area: count * 0x800 slots + one 32-byte PCAS packet, 4K rounded.
+    lsl     x27, x20, #11
+    add     x27, x27, #32
+    add     x27, x27, #0xfff
+    lsr     x27, x27, #12
+    lsl     x27, x27, #12
+    mov     x0, x27
+    bl      gb_alloc
+    cbz     x0, .Lplan_alloc_fail
+    mov     x23, x0
+    tst     x23, #0xfff
+    b.ne    .Lplan_range_fail
+    lsr     x9, x23, #40
+    cbnz    x9, .Lplan_range_fail
+    add     x10, x23, x27
+    lsr     x11, x10, #40
+    cbnz    x11, .Lplan_range_fail
+
+    // Zero the whole coherent allocation before capturing any slot.
+    mov     x9, x23
+    mov     x10, x27
+.Lplan_zero:
+    stp     xzr, xzr, [x9], #16
+    subs    x10, x10, #16
+    b.ne    .Lplan_zero
+
+    // Capture each validated node into its 0x800-byte dedicated slot.
+    mov     x24, x19
+    mov     x27, x23
+    mov     w25, #0
+.Lplan_cap_loop:
+    ldr     w0, [x24, #128]
+    ldr     w2, [x24, #132]
+    ldr     w3, [x24, #136]
+    mov     w4, #1                     // validated grid Y = 1
+    mov     x1, x24
+    mov     w5, #0
+    mov     w6, #2                     // non-tail staging, no release/seq side effects
+    bl      .Lissue_slot
+    cbnz    w0, .Lplan_ret
+    add     x0, x22, #GB_CBUF_OFF
+    add     x1, x27, #GB_CBUF_OFF
+    mov     x2, #GB_PLAN_CAP_LEN
+    bl      copy_bytes32
+    // QMD CBUF0 points at this dedicated slot's own cbuf.
+    add     x9, x27, #GB_CBUF_OFF
+    lsr     x10, x9, #6
+    mov     x11, #0x30
+    lsl     x11, x11, #51
+    orr     x10, x10, x11
+    add     x9, x27, #GB_QMD5_OFF
+    str     x10, [x9, #0xA8]
+    mov     w10, #0x09
+    str     w10, [x9, #0xE8]
+    // Only the tail enables RELEASE0; non-tail slots chain to the next slot
+    // through DEP0. Every slot keeps its copied QMD cache-invalidation fields
+    // and CWD_MEMBAR_TYPE.
+    sub     w10, w20, #1
+    cmp     w25, w10
+    b.eq    .Lplan_cap_tail
+    mov     w10, #0x100c
+    strh    w10, [x9, #0x24]           // RELEASE0 enable off
+    mov     w10, #0x13
+    strb    w10, [x9, #0x2A]           // DEP0 enable|action|prefetch
+    add     x11, x27, #(0x800 + GB_QMD5_OFF)
+    lsr     x11, x11, #8
+    str     w11, [x9, #0x30]           // DEP0 pointer = next QMD VA >> 8
+    movz    x12, #1
+    lsl     x12, x12, #48
+    str     x12, [x9, #0x48]           // CWD_MEMBAR_TYPE=L1_SYSMEMBAR, clean payload
+    add     x10, x22, #GB_SEM_OFF      // root semaphore
+    lsr     x11, x10, #32
+    and     x11, x11, #0xff
+    str     x11, [x9, #0x40]           // clean release data
+    str     w10, [x9, #0x3C]
+    b       .Lplan_cap_next
+.Lplan_cap_tail:
+    mov     w10, #0x100d
+    strh    w10, [x9, #0x24]           // RELEASE0 enable on
+    strb    wzr, [x9, #0x2A]           // clear DEP0 control incl force
+    str     wzr, [x9, #0x30]           // clear DEP0 pointer
+.Lplan_cap_next:
+    add     x24, x24, #144
+    add     x27, x27, #0x800
+    add     w25, w25, #1
+    cmp     w25, w20
+    b.lo    .Lplan_cap_loop
+
+    // Capture the first PCAS packet once after full capture; retarget it to
+    // dedicated slot 0.
+    lsl     x28, x20, #11
+    add     x28, x23, x28              // dedicated packet after slots
+    add     x0, x22, #GB_PB_OFF
+    mov     x1, x28
+    mov     x2, #32
+    bl      copy_bytes32
+    add     x9, x23, #GB_QMD5_OFF
+    lsr     x9, x9, #8
+    str     w9, [x28, #20]
+
+    // Publish the cache after all records and packet are captured.
+    str     x19, [x21, #0]
+    mov     x9, x20
+    str     x9, [x21, #8]
+    str     x23, [x21, #16]
+    ldr     x9, =GB_PLAN_TAG
+    str     x9, [x21, #24]
+
+.Lplan_launch:
+    // Tail slot base = base + (count - 1) * 0x800; patch sequence only.
+    sub     x24, x20, #1
+    lsl     x24, x24, #11
+    add     x24, x23, x24
+    GB_RELEASE_SEQ x25, w25, x24, x22
+    dsb     sy
+    lsl     x0, x20, #11
+    add     x0, x23, x0                // first PCAS packet after slots
+    mov     w1, #8                     // one 8-dword PCAS packet
+    bl      gb_submit
+    cbnz    w0, .Lplan_fatal_submit
+    adrp    x9, gb_pend
+    str     x25, [x9, :lo12:gb_pend]
+    bl      launch_wait
+    b       .Lplan_ret
+
+.Lplan_err_args:
+    mov     w0, #GB_ERR_ARGS
+    b       .Lplan_ret
+.Lplan_scratch_fail:
+    adrp    x9, gb_fatal
+    ldrb    w10, [x9, :lo12:gb_fatal]
+    cbnz    w10, 1f
+    mov     w10, #GB_ERR_INIT
+    strb    w10, [x9, :lo12:gb_fatal]
+1:  mov     w0, w10
+    b       .Lplan_ret
+.Lplan_alloc_fail:
+    mov     w10, #GB_ERR_INIT
+    b       .Lplan_fatal
+.Lplan_range_fail:
+    mov     w10, #GB_ERR_STAGE_RANGE
+    b       .Lplan_fatal
+.Lplan_fatal_submit:
+    mov     w10, #GB_ERR_SUBMIT
+.Lplan_fatal:
+    adrp    x9, gb_fatal
+    strb    w10, [x9, :lo12:gb_fatal]
+    mov     w0, w10
+.Lplan_ret:
+    ldp     x27, x28, [sp, #80]
+    ldp     x25, x26, [sp, #64]
+    ldp     x23, x24, [sp, #48]
+    ldp     x21, x22, [sp, #32]
+    ldp     x19, x20, [sp, #16]
+    ldp     x29, x30, [sp], #112
+    ret
+.size gb_launch_plan, .-gb_launch_plan
+.ltorg
+.endif

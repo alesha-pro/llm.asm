@@ -50,6 +50,8 @@ gb_cache_slab_end:      .space 8
 .ifdef GB_RESIDENT
 gb_preload_cpu:         .space 8
 // 0 lazy, GPU VA preloaded, -1 invalidated/incomplete (sticky).
+.globl gb_preload_gpu
+.hidden gb_preload_gpu
 gb_preload_gpu:         .space 8
 .endif
 

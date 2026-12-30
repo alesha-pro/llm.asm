@@ -2759,7 +2759,11 @@ KERNEL k_delta128_fast
     S_BRA               .d128_lp, PRED_P1, CTRL_ALU(5)
 
     ; Write updated state S[0..3] back to VRAM ONCE!
+%ifmacro GB_GATHER4 3
+%if !_gdn_packed
 .d128_last:
+%endif
+%endif
     S_STG_E_128         R14, 0, R32, CTRL_ALU(6)
 %ifmacro GB_GATHER4 3
 %if !_gdn_packed
@@ -4020,6 +4024,9 @@ KERNEL k_moe_router_topk_256
 %endif
     S_STG_E             R6, 0, R18, CTRL_WAIT(1, 1)
     S_STG_E             R8, 0, R20, CTRL_ALU(6)
+%ifmacro GB_RANK_TABLE 0
+    GB_RANK_TABLE
+%endif
     FINISH
 
 %ifndef SASS_SM120

@@ -1,5 +1,6 @@
 /* Qwen4-35B-A3B (qwen4exp) AArch64 graph: hyper-connections, MoE, step.
- * Target: AArch64 ABI v1, single sequence up to 64 tokens.
+ * Target: AArch64 ABI v1, single sequence up to 64 tokens
+ * (2048 under GB_RESIDENT).
  * Uses shared/arm64/math.S and 01-qwen3-inference/arm64/attention.S.
  * All scratch state is static .bss (zero at program start).
  */
@@ -711,6 +712,14 @@ q4_step:
     mov     x19, x0
     mov     w20, w1
     mov     w21, w2
+.ifdef GB_RESIDENT
+    /* Preload is fixed on entry: reject sticky -1 before any work. */
+    adrp    x9, gb_preload_gpu
+    add     x9, x9, :lo12:gb_preload_gpu
+    ldr     x22, [x9]
+    cmn     x22, #1
+    b.eq    q4_gpu_error
+.endif
     ldr     w24, [x19, x20, lsl #2]     /* token at position */
 
     mov     w0, #40
@@ -753,6 +762,17 @@ q4_step:
     add     w7, w7, #1
     b       .Lstep_tile
 .Lstep_tile_done:
+.ifdef GB_RESIDENT
+    cbz     x22, .Lstep_layers_legacy
+    adrp    x0, g_res
+    add     x0, x0, :lo12:g_res
+    mov     x1, x19
+    mov     w2, w20
+    bl      gb_decode_blocks
+    cbnz    w0, q4_gpu_error
+    b       .Lstep_layers_done
+.Lstep_layers_legacy:
+.endif
 
     mov     w22, #0
 .Lstep_layer:
@@ -1070,6 +1090,46 @@ q4_prefill:
     mov     x19, x0                     /* token history */
     mov     w21, w1                     /* start position */
     mov     w22, w2                     /* batch */
+.ifdef GB_RESIDENT
+    /* --preload is fixed on entry. Preload uses the GPU plan for prefill
+     * and decode; lazy mode keeps the CPU path. Fatal state rejects. */
+    adrp    x9, gb_preload_gpu
+    add     x9, x9, :lo12:gb_preload_gpu
+    ldr     x10, [x9]
+    cbz     x10, .Lpf_lazy_check
+    cmn     x10, #1
+    b.eq    q4_gpu_error
+    adrp    x9, gb_layer_state
+    add     x9, x9, :lo12:gb_layer_state
+    ldr     w10, [x9]
+    cmp     w10, #1
+    b.hi    q4_gpu_error
+    /* Exactly 8 tokens use one GPU tile; other counts use serial q4_step
+     * decode without duplicate tile embedding or final head. */
+    cmp     w22, #8
+    b.ne    .Lpf_preload_steps
+    mov     w20, #1
+    b       .Lpf_embed
+.Lpf_lazy_check:
+    adrp    x9, gb_layer_state
+    add     x9, x9, :lo12:gb_layer_state
+    ldr     w10, [x9]
+    cbnz    w10, q4_gpu_error
+    mov     w20, #0
+    b       .Lpf_embed
+.Lpf_preload_steps:
+    mov     w23, #0
+.Lpf_step_loop:
+    cmp     w23, w22
+    b.hs    .Lpf_done
+    mov     x0, x19
+    add     w1, w21, w23
+    mov     w2, wzr
+    bl      q4_step
+    add     w23, w23, #1
+    b       .Lpf_step_loop
+.Lpf_embed:
+.endif
 
     /* Embed each prompt token into its four residual streams. */
     mov     w0, #40
@@ -1119,7 +1179,9 @@ q4_prefill:
     add     w23, w23, #1
     b       .Lpf_emb_j
 .Lpf_emb_done:
-
+.ifdef GB_RESIDENT
+    cbnz    w20, .Lpf_preload_tile
+.endif
     mov     w20, #0                     /* layer */
 .Lpf_layer:
     cmp     w20, #40
@@ -1274,6 +1336,16 @@ q4_prefill:
     ldp     x19, x20, [sp, #16]
     ldp     x29, x30, [sp], #96
     ret
+.ifdef GB_RESIDENT
+.Lpf_preload_tile:
+    adrp    x0, gbt_res
+    add     x0, x0, :lo12:gbt_res
+    mov     x1, x19
+    mov     w2, w21
+    bl      gb_prefill_blocks
+    cbnz    w0, q4_gpu_error
+    b       .Lpf_done
+.endif
     .size   q4_prefill, .-q4_prefill
 .endif
 
@@ -1466,4 +1538,9 @@ gb_shared_router:
     ldp     x29, x30, [sp], #96
     ret
     .size gb_shared_router, .-gb_shared_router
+.endif
+
+.ifdef GB_RESIDENT
+    .include "layers.inc"
+    .include "layer.S"
 .endif

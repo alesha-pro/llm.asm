@@ -24,18 +24,10 @@
     .equ PLE_EOS, 248044
     .equ Q8_0_ROW_BYTES, 136          /* 128/32 blocks, 34 bytes each */
 
-    .text
-    .align 2
-    .global q4_ple
-    .type q4_ple, %function
-q4_ple:
-    stp     x19, x20, [sp, #-96]!
-    stp     x21, x22, [sp, #16]
-    stp     x23, x24, [sp, #32]
-    stp     x25, x26, [sp, #48]
-    stp     x27, x28, [sp, #64]
-    stp     x29, x30, [sp, #80]
-
+/* Shared PLE embedding gather: 16 heads * 128 f32 from Q8_0 rows.
+ * Expects x0=destination[8192], x1=token history, w2=position; sets x19=arg0.
+ * emb=1 writes fixed .Lple_emb (inline q4_ple); emb=0 writes x21=x19. */
+    .macro PLE_GATHER_BODY emb
     mov     x19, x0                     /* residual */
     mov     x20, x1                     /* token history */
     mov     w21, w2                     /* zero-based position */
@@ -46,19 +38,19 @@ q4_ple:
     movk    w24, #0x0003, lsl #16
     mov     x25, x24                    /* ctx1 default eos */
     mov     x26, x24                    /* ctx2 default eos */
-    cbz     x21, .Lctx_done
+    cbz     x21, .Lctx_done\@
     sub     x9, x21, #1
     ldr     w10, [x20, x9, lsl #2]
     cmp     w10, w24
-    b.eq    .Lctx_done                  /* eos cuts all older context */
+    b.eq    .Lctx_done\@                  /* eos cuts all older context */
     mov     x25, x10
-    cbz     x9, .Lctx_done              /* pos == 1: no ctx2 */
+    cbz     x9, .Lctx_done\@              /* pos == 1: no ctx2 */
     sub     x9, x21, #2
     ldr     w10, [x20, x9, lsl #2]
     cmp     w10, w24
-    b.eq    .Lctx_done
+    b.eq    .Lctx_done\@
     mov     x26, x10
-.Lctx_done:
+.Lctx_done\@:
     /* mixed2 = ctx0*mult0 ^ ctx1*mult1 (low 64 bits).
      * mixed3 = mixed2 ^ ctx2*mult2. */
     adrp    x9, ple_mult
@@ -77,14 +69,18 @@ q4_ple:
     mov     w1, #SLOT_PER_LAYER_EMBD
     bl      q4_tensor
     mov     x20, x0                     /* raw Q8_0 base */
-    adrp    x21, .Lple_emb
-    add     x21, x21, :lo12:.Lple_emb
+    .if \emb
+        adrp    x21, .Lple_emb
+        add     x21, x21, :lo12:.Lple_emb
+    .else
+        mov     x21, x19
+    .endif
     adrp    x26, ple_voc
     add     x26, x26, :lo12:ple_voc
     adrp    x27, ple_off
     add     x27, x27, :lo12:ple_off
     mov     x24, xzr                    /* row slot h = 0..15 */
-.Lple_row:
+.Lple_row\@:
     cmp     x24, #PLE_HEADS_PER_NGRAM
     csel    x9, x22, x23, lo            /* h<8 uses ngram 2 */
     ldr     x10, [x26, x24, lsl #3]     /* head_vocab_sizes[h] */
@@ -96,7 +92,7 @@ q4_ple:
     add     x13, x13, x12, lsl #3       /* row * 136 */
     add     x13, x20, x13               /* raw block pointer */
     mov     x14, #4                     /* four Q8_0 blocks per row */
-.Lple_blk:
+.Lple_blk\@:
     ldr     h0, [x13], #2
     fcvt    s0, h0
     dup     v16.4s, v0.s[0]
@@ -140,10 +136,32 @@ q4_ple:
     str     q6, [x21], #16
     str     q7, [x21], #16
     subs    x14, x14, #1
-    b.ne    .Lple_blk
+    b.ne    .Lple_blk\@
     add     x24, x24, #1
     cmp     x24, #16
-    b.lo    .Lple_row
+    b.lo    .Lple_row\@
+    .endm
+
+    .text
+    .align 2
+    .global q4_ple
+    .type q4_ple, %function
+q4_ple:
+    stp     x19, x20, [sp, #-96]!
+    stp     x21, x22, [sp, #16]
+    stp     x23, x24, [sp, #32]
+    stp     x25, x26, [sp, #48]
+    stp     x27, x28, [sp, #64]
+    stp     x29, x30, [sp, #80]
+
+.ifdef GB_RESIDENT
+    mov     x19, x0                     /* residual */
+    adrp    x0, .Lple_emb
+    add     x0, x0, :lo12:.Lple_emb
+    bl      ple_gather
+.else
+    PLE_GATHER_BODY 1
+.endif
 
     /* key = W_key @ emb [8192], val = W_val @ emb [2048]. */
     mov     w0, #PLE_LAYER
@@ -421,6 +439,40 @@ q4_ple:
     ldp     x19, x20, [sp], #96
     ret
     .size q4_ple, . - q4_ple
+
+.ifdef GB_RESIDENT
+/* GB_RESIDENT GPU handoff: gb_ple_fetch(x0=dst[8192], x1=history,
+ * w2=position) shares ple_gather. The GPU keeps PLE history in C, which
+ * layer.S zeroes at plan init; no CPU ring transfer is needed. */
+    .align 2
+    .type ple_gather, %function
+ple_gather:
+    stp     x19, x20, [sp, #-96]!
+    stp     x21, x22, [sp, #16]
+    stp     x23, x24, [sp, #32]
+    stp     x25, x26, [sp, #48]
+    stp     x27, x28, [sp, #64]
+    stp     x29, x30, [sp, #80]
+
+    PLE_GATHER_BODY 0
+
+    ldp     x29, x30, [sp, #80]
+    ldp     x27, x28, [sp, #64]
+    ldp     x25, x26, [sp, #48]
+    ldp     x23, x24, [sp, #32]
+    ldp     x21, x22, [sp, #16]
+    ldp     x19, x20, [sp], #96
+    ret
+    .size ple_gather, . - ple_gather
+
+    .align 2
+    .globl gb_ple_fetch
+    .hidden gb_ple_fetch
+    .type gb_ple_fetch, %function
+gb_ple_fetch:
+    b       ple_gather
+    .size gb_ple_fetch, . - gb_ple_fetch
+.endif
 
     .bss
     .align 4

@@ -17,6 +17,7 @@ vpath %.S . $(UPSTREAM_QWEN3) $(UPSTREAM_SHARED)
 
 BUILD := build
 LAYOUT := $(BUILD)/layout.inc
+LAYERS := $(BUILD)/layers.inc
 
 ifeq ($(DUMP_LOGITS),1)
 DUMP_SUFFIX := -logits
@@ -94,6 +95,11 @@ $(OBJDIR)/channel.o $(OBJDIR)/cache.o $(OBJDIR)/matvec.o $(OBJDIR)/experts.o: $(
 $(OBJDIR)/mixer.o: $(wildcard gb10/mix.inc)
 ifeq ($(RESIDENT),1)
 $(OBJDIR)/matvec.o $(OBJDIR)/graph.o $(OBJDIR)/experts.o: gb10/batch.inc
+$(LAYERS): $(LAYOUT) gb10/layers.py | $(BUILD)
+	@tmp=$@.tmp.$$$$; \
+	python3 -B layout.py "$(MAIN)" "$(PLE)" --layers > "$$tmp" || { rc=$$?; rm -f "$$tmp"; exit $$rc; }; \
+	mv -f "$$tmp" "$@"
+$(OBJDIR)/graph.o: $(LAYERS) gb10/layer.S
 endif
 endif
 

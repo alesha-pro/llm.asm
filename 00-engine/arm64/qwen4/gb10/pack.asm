@@ -1,4 +1,4 @@
-; SM120 Qwen4 backbone kernel pack: 15 default / 18 resident kernels in the
+; SM120 Qwen4 backbone kernel pack: 15 default / 26 resident kernels in the
 ; shared GB10 ABI.
 ; Wrapper is assembled from the qwen35-moe directory so the upstream
 ; kernels.asm and its includes resolve unchanged.
@@ -188,6 +188,31 @@
     S_IMAD_WIDE_U32_I   R6, R12, 4, R6, CTRL_WAIT(1, 6)
     S_STG_E_128         R6, 0, R16, CTRL_ALU(6)
     FINISH
+%endmacro
+%endif
+%ifdef GB_RESIDENT
+; ID11 rank pointer table: publish gate/up/down expert pointers for ranks 0..7.
+; Args: +40 Wtable[24] u64, +48 gate_base, +56 up_base, +64 down_base,
+; +72 u32 gate_stride_bytes, +76 u32 down_stride_bytes. R18=id, R0=rank.
+%macro GB_RANK_TABLE 0
+    S_MOV_C0            R24, 0x188, CTRL_ALU(1)         ; Wtable lo
+    S_MOV_C0            R25, 0x18c, CTRL_ALU(1)         ; Wtable hi
+    S_MOV_C0            R26, 0x190, CTRL_ALU(1)         ; gate_base lo
+    S_MOV_C0            R27, 0x194, CTRL_ALU(1)         ; gate_base hi
+    S_MOV_C0            R28, 0x198, CTRL_ALU(1)         ; up_base lo
+    S_MOV_C0            R29, 0x19c, CTRL_ALU(1)         ; up_base hi
+    S_MOV_C0            R30, 0x1a0, CTRL_ALU(1)         ; down_base lo
+    S_MOV_C0            R31, 0x1a4, CTRL_ALU(1)         ; down_base hi
+    S_MOV_C0            R32, 0x1a8, CTRL_ALU(1)         ; gate_stride_bytes
+    S_MOV_C0            R33, 0x1ac, CTRL_ALU(1)         ; down_stride_bytes
+    S_LOP3_I            R34, R18, 255, LOP3_AND, CTRL_ALU(6) ; id & 255
+    S_IMAD_WIDE_U32_I   R24, R0, 8, R24, CTRL_ALU(1)    ; Wtable + rank*8
+    S_IMAD_WIDE_U32_R   R36, R34, R32, R26, CTRL_ALU(1) ; gate + id*stride
+    S_IMAD_WIDE_U32_R   R38, R34, R32, R28, CTRL_ALU(1) ; up + id*stride
+    S_IMAD_WIDE_U32_R   R40, R34, R33, R30, CTRL_ALU(6) ; down + id*stride
+    S_STG_E_64          R24, 0,   R36, CTRL_ALU(1)
+    S_STG_E_64          R24, 64,  R38, CTRL_ALU(1)
+    S_STG_E_64          R24, 128, R40, CTRL_ALU(6)
 %endmacro
 %endif
 %include "kernels.asm"
@@ -702,6 +727,9 @@ KERNEL k_gb_silu_pack
     PTR                 R8, 2
     S_MOV_C0            R10, ARG(3), CTRL_ALU(1)
     S_IMAD_I            R2, R1, 128, R0, CTRL_ALU(6)
+    ; Raw F32 pack modes 0/1; legacy 8/21/other types keep activation path.
+    S_ISETP_U32_I       CMP_LT, P0, R10, 2, CTRL_YLD(13)
+    S_BRA               .Lpk_raw, PRED_P0, CTRL_ALU(5)
     S_SHL_I             R11, R2, 2, CTRL_ALU(6)
     ; type 8 reads 260-row HC: add 4 pad floats per 256 values to byte offset only.
     S_ISETP_U32_I       CMP_EQ, P1, R10, 8, CTRL_YLD(13)
@@ -734,6 +762,14 @@ KERNEL k_gb_silu_pack
     S_IMAD_WIDE_U32_I   R14, R2, 4, R8, CTRL_ALU(6)
     S_STG_E             R14, 0, R32, CTRL_ALU(6)
     S_BRA               .Lpk_done, PRED_PT, CTRL_ALU(5)
+.Lpk_raw:
+    ; Raw source is ARG0 only; ARG1 is planar AUX for type 1, never input.
+    S_SHL_I             R11, R2, 2, CTRL_ALU(6)
+    S_IMAD_WIDE_U32_I   R14, R11, 1, R4, CTRL_ALU(6)
+    S_LDG_E             R32, R14, 0, CTRL_WR(4, 6)
+    S_MOV_I             R49, 0x3f800000, CTRL_ALU(6)  ; 1.0
+    S_MOV_I             R50, 0x42fe0000, CTRL_ALU(6)  ; 127.0
+    S_NOP               CTRL_WAIT(16, 6)              ; wait raw load
 .Lpk_pack:
     S_LOP3_I            R33, R32, 0x7fffffff, LOP3_AND, CTRL_ALU(6)
     %assign pk_dist 16
@@ -769,10 +805,13 @@ KERNEL k_gb_silu_pack
     S_IADD3_R           R40, R40, R43, RZ, CTRL_ALU(6)
     S_IMIN_S32_I        R40, R40, 127, CTRL_ALU(6)
     S_IMAX_S32_I        R40, R40, 0xffffff81, CTRL_ALU(6)
-    S_BRA               .Lpk_store, PRED_PT, CTRL_ALU(5)
+    S_BRA               .Lpk_after_quant, PRED_PT, CTRL_ALU(5)
 .Lpk_zero:
     S_MOV_I             R40, 0, CTRL_ALU(6)
     S_MOV_I             R35, 0, CTRL_ALU(6)
+.Lpk_after_quant:
+    S_ISETP_U32_I       CMP_EQ, P1, R10, 1, CTRL_YLD(13)
+    S_BRA               .Lpk_planar, PRED_P1, CTRL_ALU(5)
 .Lpk_store:
     S_SHF_R_U32_I       R41, R2, 3, CTRL_ALU(6)
     S_SHL_I             R41, R41, 4, CTRL_ALU(6)
@@ -785,8 +824,23 @@ KERNEL k_gb_silu_pack
     S_STG_E             R14, 12, RZ, CTRL_ALU(6), PRED_P3
 .Lpk_done:
     FINISH
+.Lpk_planar:
+    ; Planar signed q bytes to ARG2; [f32 scale, 0] per group to ARG1.
+    S_IMAD_WIDE_U32_I   R14, R2, 1, R8, CTRL_ALU(6)
+    S_STG_E_U8          R14, 0, R40, CTRL_ALU(6)
+    S_SHF_R_U32_I       R41, R2, 5, CTRL_ALU(6)
+    S_SHL_I             R42, R41, 3, CTRL_ALU(6)
+    S_IMAD_WIDE_U32_I   R16, R42, 1, R6, CTRL_ALU(6)
+    S_LOP3_I            R43, R2, 31, LOP3_AND, CTRL_ALU(6)
+    S_ISETP_U32_I       CMP_EQ, P3, R43, 0, CTRL_YLD(13)
+    S_STG_E             R16, 0, R35, CTRL_ALU(6), PRED_P3
+    S_STG_E             R16, 4, RZ, CTRL_ALU(6), PRED_P3
+    FINISH
 %endif
 
+%ifdef GB_RESIDENT
+%include "combine.inc"
+%endif
 KERNEL_ALIGN
 global gb_pack_end
 gb_pack_end:

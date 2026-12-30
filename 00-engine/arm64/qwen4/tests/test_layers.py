@@ -1,0 +1,518 @@
+#!/usr/bin/env python3
+"""Offline checks for the 2048-token GB10 Qwen4 whole-layer plan.
+
+Run in a qwen4 tree: python3 -B tests/test_layers.py --build build.
+"""
+import argparse
+import struct
+import subprocess
+import sys
+import tempfile
+from collections import namedtuple
+from pathlib import Path
+
+if not __debug__:
+    raise SystemExit("test_layers: assertions are disabled")
+sys.dont_write_bytecode = True
+ROOT = Path(__file__).absolute().parent.parent
+sys.path.insert(0, str(ROOT))
+import layout  # noqa: E402
+from gb10 import layers as plan  # noqa: E402
+from gb10.layers import (  # noqa: E402
+    ACT, ATTN_BLOCK_BYTES as ATTN_BLOCK, ATTN_BLOCKS as ATTN_LAYERS,
+    ATTN_KV_BYTES as ATTN_KV, ATTN_ROW_BYTES, ATTN_STATE_BYTES,
+    ATTN_STATE_OFFSET as ATTN_STATE, ATTN_TOKENS, ATTN_V_OFFSET as ATTN_V,
+    BASE_ARENA, BASE_CONV, BASE_IQ, BASE_LIMITS, BASE_MAIN, BASE_RESIDUAL,
+    BASE_STATE, CONV_SIZE, DELTA, DOWN, DS, EPS, f32, GDN_LAYERS,
+    GDN_STATE_BYTES as GDN_STATE, GU, HISTORY_LAYER_BYTES as CHIST, HP,
+    IDS, INV_2048, INV_256, INV_SQRT_2048, KERNEL_IDS, LI, LOGITS, ONE_F32,
+    OUT, PACK, PLE_C_EMB as PLE_EMB, PLE_C_HISTORY as PLE_HIST, POST, PROB,
+    PROJ, QKV, ROPE_STEP, SDOT, SHARED, SH_GU, STATE_SIZE, TABLE, THREADS,
+    X, XN, pair)
+
+GDN_ID = 31
+ATTN_ID = 32
+NODE_BYTES = 144
+EXPECTED_LAYERS = 40
+EXPECTED_NODES = 995
+SCALE16 = f32(0.0625)
+PLE_BUF = 0x18000
+
+assert ATTN_TOKENS == 2048
+assert ATTN_ROW_BYTES == 512 * 4
+assert ATTN_KV == ATTN_TOKENS * ATTN_ROW_BYTES == 2048 * 512 * 4
+assert (ATTN_KV, ATTN_V, ATTN_STATE, ATTN_BLOCK) == (0x400000, 0x400000, 0x800000, 0x800080)
+assert ATTN_STATE_BYTES == 0x80
+assert ATTN_V == ATTN_KV and ATTN_STATE == 2 * ATTN_KV
+assert ATTN_BLOCK == ATTN_STATE + ATTN_STATE_BYTES
+assert STATE_SIZE == ((GDN_LAYERS * GDN_STATE + ATTN_LAYERS * ATTN_BLOCK + 4095) & ~4095)
+assert PLE_HIST == GDN_LAYERS * CHIST and PLE_EMB < CONV_SIZE <= BASE_LIMITS[BASE_CONV]
+
+Node = namedtuple("Node", "kid grid threads gy args bases")
+
+FIXED_PTRS = {
+    0: {0, 1, 2},
+    1: {0, 1, 2, 5, 6, 7},
+    2: {0, 1, 2},
+    5: {0, 1, 2},
+    7: {0, 1, 2, 3, 4, 5},
+    9: {0, 1, 2, 3},
+    10: {0, 1, 2, 3, 4, 5, 6, 7, 9},
+    11: {0, 1, 2, 5, 6, 7, 8},
+    24: {0, 1, 2, 3},
+    25: {0, 1, 2, 3, 4},
+    30: {0, 1, 2, 11},
+    31: set(range(9)),
+    32: {0, 1, 2, 3, 4, 5},
+}
+
+
+def pointer_slots(node):
+    if node.kid in FIXED_PTRS:
+        return FIXED_PTRS[node.kid]
+    if node.kid in (16, 17, 18, 21, 22, 29):
+        return {1, 2, 3, 11}
+    if node.kid in (12, 13, 14, 23):
+        slots = {0, 1, 2, 3, 4} if node.kid == 23 else {0, 1, 2}
+        assert node.args[8] in (0, 16, 256), (node.kid, node.args[8])
+        if node.args[8] == 16:
+            slots |= {9, 11, 12}
+        elif node.args[8] == 256:
+            slots |= {9, 10, 11, 12}
+        return slots
+    if node.kid == 8:
+        return {0, 1, 2, 5} if node.grid == 512 else {0, 1, 2}
+    if node.kid == 6:
+        if any(node.args[3:6]):
+            return {0, 1, 2, 3, 4, 5}
+        return {0, 1, 2}
+    assert node.kid == 3, node.kid
+    if node.args[3] == 0:
+        return {0, 2}
+    return {0, 1, 2}
+
+
+def assemble(source, tmp, name, text=None):
+    if text is not None:
+        source = tmp / (name + ".inc")
+        source.write_text(text)
+    obj = tmp / (name + ".o")
+    subprocess.run(["as", "-march=armv8-a", "--fatal-warnings",
+                    "-o", str(obj), str(source)], check=True)
+    output = subprocess.check_output(["nm", "-a", str(obj)], text=True)
+    symbols = {}
+    for line in output.splitlines():
+        parts = line.split()
+        if len(parts) == 3:
+            symbols[parts[2]] = int(parts[0], 16)
+    sections = {}
+    for section in (".data", ".rodata"):
+        path = tmp / (name + section)
+        subprocess.run(["objcopy", "-j", section, "-O", "binary",
+                        str(obj), str(path)], check=True)
+        sections[section] = path.read_bytes()
+    return sections, symbols
+
+
+def load_metadata(sections, symbols):
+    raw = sections[".rodata"]
+    meta_at = symbols["q4_layout_meta"]
+    main = struct.unpack_from("<8Q", raw, meta_at)
+    ple = struct.unpack_from("<8Q", raw, meta_at + 64)
+    data_off = main[2]
+    base = symbols["q4_layout_desc"]
+    assert (main[0], ple[0], base) == (layout.EXPECTED_MAIN_SIZE, layout.EXPECTED_PLE_SIZE, 128)
+    assert 0 < data_off < main[0] and 0 < ple[2] < ple[0]
+    assert symbols["ple_mult"] == base + 41 * 33 * 32
+    assert symbols["ple_off"] == symbols["ple_mult"] + 24
+    assert symbols["ple_voc"] == symbols["ple_off"] + 128 == len(raw) - 128
+    desc = {}
+    weights = [set() for _ in range(EXPECTED_LAYERS)]
+    tensors = {}
+    block = raw[base:base + EXPECTED_LAYERS * 33 * 32]
+    for index, item in enumerate(struct.iter_unpack("<QIIIIQ", block)):
+        off, typ, cols, rows, flags, stride = item
+        if not off:
+            continue
+        layer, slot = divmod(index, 33)
+        assert flags == 0, (layer, slot, flags)
+        assert typ in layout.TYPE_INFO, (layer, slot, typ)
+        block_elems, block_bytes = layout.TYPE_INFO[typ][1:3]
+        assert cols % block_elems == 0, (layer, slot, cols)
+        row_bytes = cols // block_elems * block_bytes
+        if slot in (7, 8, 9):
+            assert stride == rows * row_bytes, (layer, slot, stride)
+            span = 256 * stride
+        else:
+            assert stride == 0, (layer, slot, stride)
+            span = rows * row_bytes
+        assert off % 32 == 0 and data_off <= off and off + span <= main[0], (layer, slot, off)
+        desc[layer, slot] = (off, typ, cols, rows, stride)
+        weights[layer].add(off)
+        if slot in (7, 8, 9):
+            dims = (cols, rows, 256)
+        elif rows == 1:
+            dims = (cols,)
+        else:
+            dims = (cols, rows)
+        name = "blk.%d.%s" % (layer, layout.SLOT_SUFFIX[slot])
+        tensors[name] = (dims, typ, off - data_off)
+    assert len(desc) == 836
+    assert sum(len(w) for w in weights) == len(desc)
+    return {"size": main[0], "data_off": data_off, "tensors": tensors}, desc, weights
+
+
+def decode_layers(sections, symbols, info, weights):
+    data = sections[".data"]
+    rodata = sections[".rodata"]
+    start = symbols["gb_layer_nodes"]
+    end = symbols["gb_layer_nodes_end"]
+    assert start == 0 and end == len(data) and end % NODE_BYTES == 0
+    raw = data[start:end]
+    index_at = symbols["gb_layer_index"]
+    reloc_at = symbols["gb_layer_relocs"]
+    reloc_end = symbols["gb_layer_relocs_end"]
+    assert (index_at, reloc_at, reloc_end) == (0, EXPECTED_LAYERS * 8, len(rodata))
+    relocs = {}
+    for position in range(reloc_at, reloc_end, 4):
+        word = struct.unpack_from("<I", rodata, position)[0]
+        field = word & 0xFFFFFF
+        base = word >> 24
+        assert 0 <= base < 6, (position, base)
+        assert field % 8 == 0 and field % NODE_BYTES < 128 and field < len(raw), (position, field)
+        assert field not in relocs, field
+        relocs[field] = base
+    layers = []
+    cursor = 0
+    for layer, (offset, count) in enumerate(struct.iter_unpack("<II", rodata[index_at:reloc_at])):
+        assert offset == cursor * NODE_BYTES, (layer, offset)
+        assert 1 <= count <= 32, (layer, count)
+        nodes = []
+        for pos in range(cursor * NODE_BYTES, (cursor + count) * NODE_BYTES, NODE_BYTES):
+            args = struct.unpack_from("<16Q", raw, pos)
+            kid, grid, threads, gy = struct.unpack_from("<4I", raw, pos + 128)
+            bases = {index: relocs[pos + index * 8]
+                     for index in range(16) if pos + index * 8 in relocs}
+            node = Node(kid, grid, threads, gy, args, bases)
+            assert kid in KERNEL_IDS, (layer, kid)
+            assert set(bases) == pointer_slots(node), (kid, grid, set(bases))
+            assert grid > 0 and gy == 1 and threads == THREADS.get(kid, 128), (kid, grid, gy, threads)
+            for index, base in bases.items():
+                value = args[index]
+                if base == BASE_MAIN:
+                    assert info["data_off"] <= value < info["size"], (kid, index, value)
+                    assert value % 32 == 0 and value in weights[layer], (layer, kid, index, value)
+                else:
+                    assert value % 8 == 0 and value < BASE_LIMITS[base], (kid, index, base, value)
+                    if base in (BASE_IQ, BASE_RESIDUAL):
+                        assert value == 0, (kid, index, base, value)
+            nodes.append(node)
+        cursor += count
+        layers.append(nodes)
+    assert len(layers) == EXPECTED_LAYERS
+    assert cursor == len(raw) // NODE_BYTES
+    return layers, relocs, raw
+
+
+def find(nodes, kid, grid):
+    found = [node for node in nodes if (node.kid, node.grid) == (kid, grid)]
+    assert len(found) == 1, (kid, grid, len(found))
+    return found[0]
+
+
+def expected_ops(layer, desc):
+    def wtype(slot):
+        return desc[layer, slot][1]
+
+    hc = [(5, 4), (3, 64), (8, 65), (3, 2), (8, 512)]
+    attn = (layer, 21) in desc
+    mix_slot, out_slot = (21, 26) if attn else (14, 20)
+    ops = []
+    if layer == 1:
+        ops.extend([(30, 8192), (30, 2048), (5, 4), (5, 4),
+                    (24, 4), (5, 4), (25, 32)])
+    ops.extend(hc)
+    if wtype(mix_slot) == 23:
+        ops.append((3, 16))
+    if attn:
+        ops.extend([(wtype(mix_slot), 2304), (10, 20), (ATTN_ID, 16)])
+    else:
+        ops.extend([(wtype(mix_slot), 3088), (7, 64), (GDN_ID, 1024), (9, 32)])
+    if wtype(out_slot) == 23:
+        ops.append((3, 32))
+    ops.extend([(wtype(out_slot), 512), (6, 64)])
+    ops.extend(hc)
+    ops.extend([(1, 384), (2, 512), (0, 1), (11, 1)])
+    if wtype(7) == 21:
+        ops.append((3, 16))
+    ops.extend([(wtype(7), 2048), (3, 32), (wtype(9), 4096), (6, 64)])
+    return ops
+
+
+def check_args(node, expected, special=None):
+    assert node.args[:len(expected)] == expected, (node.kid, expected)
+    expected_bases = special or {}
+    for index, base in node.bases.items():
+        if base != BASE_MAIN:
+            assert base == expected_bases.get(index, BASE_ARENA), (node.kid, index, base)
+
+
+def check_projection(node, desc, layer, slot, x, y, k, m, head):
+    offset, typ, cols, rows, stride = desc[layer, slot]
+    assert stride == 0, (layer, slot)
+    block_elems, block_bytes = layout.TYPE_INFO[typ][1:3]
+    row_bytes = cols // block_elems * block_bytes
+    ctas = head[0] if head is not None else 0
+    assert (node.kid, node.grid, cols, rows) == (typ, m // 4 + ctas, k, m), layer
+    if typ == 23:
+        check_args(node, (offset, PACK, DS, y, 0, pair(m, k), row_bytes), {4: BASE_IQ})
+    else:
+        check_args(node, (offset, x, y, pair(m, k), row_bytes))
+    if head is not None:
+        expected = [head[0]]
+        for head_slot in head[1]:
+            expected.append(desc[layer, head_slot][0])
+        while len(expected) < 3:
+            expected.append(0)
+        expected.extend([x, PROJ + m * 4])
+        assert node.args[8:13] == tuple(expected), layer
+
+
+def check_layer(layer, nodes, desc):
+    def off(slot):
+        return desc[layer, slot][0]
+
+    assert [(node.kid, node.grid) for node in nodes] == expected_ops(layer, desc), layer
+    for node in nodes:
+        if node.kid != 3:
+            continue
+        if node.grid == 64:
+            check_args(node, (XN, 0, PACK, 0))
+        elif node.grid == 2:
+            check_args(node, (LI, LI, HP, 8))
+        elif node.grid == 16 and node.args[3] == 0:
+            check_args(node, (X, 0, PACK, 0))
+        elif node.grid == 16 and node.args[3] == 1:
+            check_args(node, (X, DS, PACK, 1))
+        elif node.grid == 32 and node.args[3] == 1:
+            check_args(node, (POST, DS, PACK, 1))
+        else:
+            check_args(node, (GU, GU + 16384, ACT, desc[layer, 9][1]))
+    if layer == 1:
+        ple = nodes[:7]
+        check_args(ple[0], (off(27), PLE_EMB, XN, 0, 2048, 4096, 8192, 1, 1, 0, 0, 0),
+                   {1: BASE_CONV, 11: BASE_IQ})
+        check_args(ple[1], (off(28), PLE_EMB, PACK, 0, 2048, 4096, 2048, 1, 1, 0, 0, 0),
+                   {1: BASE_CONV, 11: BASE_IQ})
+        check_args(ple[2], (XN, off(29), X, pair(2048, EPS), INV_2048))
+        check_args(ple[3], (0, off(30), PLE_BUF, pair(2048, EPS), INV_2048), {0: BASE_RESIDUAL})
+        check_args(ple[4], (X, PLE_BUF, PACK, QKV, pair(2048, INV_SQRT_2048)))
+        check_args(ple[5], (QKV, off(31), DELTA, pair(2048, EPS), INV_2048))
+        check_args(ple[6], (0, QKV, DELTA, PLE_HIST, off(32), pair(8192, 1), 30),
+                   {0: BASE_RESIDUAL, 3: BASE_CONV})
+    starts = [index - 2 for index, node in enumerate(nodes) if (node.kid, node.grid) == (8, 65)]
+    assert len(starts) == 2, starts
+    for slot, start in zip((0, 3), starts):
+        hc = nodes[start:start + 5]
+        check_args(hc[0], (0, off(slot), XN, pair(2048, EPS), INV_2048), {0: BASE_RESIDUAL})
+        check_args(hc[1], (XN, 0, PACK, 0))
+        check_args(hc[2], (off(slot + 1), PACK, LI, pair(260, 8192), 8704))
+        check_args(hc[3], (LI, LI, HP, 8))
+        check_args(hc[4], (off(slot + 2), HP, X, pair(8192, 256), 272, XN))
+    attn = (layer, 21) in desc
+    if attn:
+        mix_slot, out_slot, mix_head = 21, 26, (256, (22, 23))
+    else:
+        mix_slot, out_slot, mix_head = 14, 20, (16, (15,))
+    mix = find(nodes, desc[layer, mix_slot][1], 2304 if attn else 3088)
+    check_projection(mix, desc, layer, mix_slot, X, PROJ,
+                     2048, 8192 if attn else 12288, mix_head)
+    out = find(nodes, desc[layer, out_slot][1], 512)
+    check_projection(out, desc, layer, out_slot, POST, OUT, 4096, 2048, None)
+    if attn:
+        rank = layer // 4
+        assert rank < ATTN_LAYERS, layer
+        hatt = GDN_LAYERS * GDN_STATE + rank * ATTN_BLOCK
+        assert hatt % 8 == 0 and hatt + ATTN_BLOCK <= STATE_SIZE, layer
+        k_range = (hatt, hatt + ATTN_KV)
+        v_range = (hatt + ATTN_V, hatt + ATTN_V + ATTN_KV)
+        state_range = (hatt + ATTN_STATE, hatt + ATTN_STATE + ATTN_STATE_BYTES)
+        assert k_range[1] == v_range[0] and v_range[1] == state_range[0], layer
+        assert state_range[1] <= hatt + ATTN_BLOCK, layer
+        assert state_range[0] % 8 == 0 and (state_range[0] + 4) % 4 == 0, layer
+        assert state_range[0] + 8 <= state_range[1], layer
+        n10 = find(nodes, 10, 20)
+        check_args(n10, (
+            PROJ, PROJ + 32768, PROJ + 34816, QKV,
+            hatt, hatt + ATTN_V, off(24), off(25), 0, hatt + ATTN_STATE,
+            pair(16, 2), pair(256, 64), pair(EPS, INV_256), pair(ROPE_STEP, 1)),
+            {4: BASE_STATE, 5: BASE_STATE, 9: BASE_STATE})
+        n32 = find(nodes, ATTN_ID, 16)
+        check_args(n32, (
+            QKV, hatt, hatt + ATTN_V, PROJ, POST, hatt + ATTN_STATE,
+            pair(16, 2), pair(3, SCALE16)),
+            {1: BASE_STATE, 2: BASE_STATE, 5: BASE_STATE})
+    else:
+        compact = 3 * (layer >> 2) + (layer & 3)
+        assert 0 <= compact < GDN_LAYERS, layer
+        assert (compact + 1) * CHIST <= PLE_HIST, layer
+        assert (compact + 1) * GDN_STATE <= GDN_LAYERS * GDN_STATE, layer
+        n7 = find(nodes, 7, 64)
+        check_args(n7, (
+            PROJ, off(18), compact * CHIST, QKV, QKV + 8192, QKV + 16384,
+            pair(8192, 2048), pair(4096, 16), pair(1, EPS)), {2: BASE_CONV})
+        ngdn = find(nodes, GDN_ID, 1024)
+        check_args(ngdn, (
+            QKV, QKV + 8192, QKV + 16384, PROJ + 49152 + 128,
+            PROJ + 49152, off(16), off(17), compact * GDN_STATE,
+            DELTA, pair(16, 32), pair(4096, 1)), {7: BASE_STATE})
+        n9 = find(nodes, 9, 32)
+        check_args(n9, (DELTA, off(19), PROJ + 32768, POST, pair(4096, EPS)))
+    combine = [node for node in nodes if (node.kid, node.grid) == (6, 64)]
+    assert len(combine) == 2, layer
+    check_args(combine[0], (0, OUT, LI + 1024), {0: BASE_RESIDUAL})
+    check_args(combine[1], (0, DOWN, LI + 1024, PROB, SHARED, SDOT), {0: BASE_RESIDUAL})
+    n1 = find(nodes, 1, 384)
+    check_args(n1, (off(11), X, SH_GU, pair(512, 2048), 2176, off(12), off(6), LOGITS))
+    n2 = find(nodes, 2, 512)
+    check_args(n2, (off(13), SH_GU, SHARED, pair(2048, 512), 544))
+    n0 = find(nodes, 0, 1)
+    check_args(n0, (off(10), X, SDOT, pair(1, 2048), 8192))
+    gate = desc[layer, 7]
+    up = desc[layer, 8]
+    down = desc[layer, 9]
+    assert gate[1] in plan.GU_TYPES and up[1] in plan.GU_TYPES and down[1] in plan.DOWN_TYPES, layer
+    assert gate[1] == up[1] and gate[4] == up[4] and gate[2:4] == up[2:4] == (2048, 512), layer
+    assert down[2:4] == (512, 2048), layer
+    g_rb = gate[2] // layout.TYPE_INFO[gate[1]][1] * layout.TYPE_INFO[gate[1]][2]
+    d_rb = down[2] // layout.TYPE_INFO[down[1]][1] * layout.TYPE_INFO[down[1]][2]
+    router = find(nodes, 11, 1)
+    check_args(router, (
+        LOGITS, IDS, PROB, pair(256, 8), ONE_F32, TABLE,
+        gate[0], up[0], down[0], pair(gate[4], down[4])))
+    gate_node = find(nodes, gate[1], 2048)
+    gate_input = PACK if gate[1] == 21 else X
+    check_args(gate_node, (0, gate_input, GU, TABLE, 2048, g_rb, 512, 9, 0, 0, 0, 0),
+               {11: BASE_IQ})
+    down_node = find(nodes, down[1], 4096)
+    check_args(down_node, (0, ACT, DOWN, TABLE + 128, 512, d_rb, 2048, 11, 512, 0, 0, 0),
+               {11: BASE_IQ})
+
+
+def check_plan(layers, relocs, raw, desc):
+    assert len(layers) == EXPECTED_LAYERS
+    total_nodes = sum(len(nodes) for nodes in layers)
+    assert total_nodes == EXPECTED_NODES, total_nodes
+    for layer, nodes in enumerate(layers):
+        check_layer(layer, nodes, desc)
+    attn_layers = [layer for layer in range(EXPECTED_LAYERS) if (layer, 21) in desc]
+    assert attn_layers == list(range(3, EXPECTED_LAYERS, 4))
+    gdn_layers = [layer for layer in range(EXPECTED_LAYERS) if (layer, 14) in desc]
+    assert gdn_layers == [layer for layer in range(EXPECTED_LAYERS) if layer % 4 != 3]
+    compacts = [3 * (layer >> 2) + (layer & 3) for layer in gdn_layers]
+    assert sorted(compacts) == list(range(GDN_LAYERS))
+    kids = {node.kid for nodes in layers for node in nodes}
+    assert GDN_ID in kids and ATTN_ID in kids and kids <= KERNEL_IDS
+    values = {base: set() for base in range(6)}
+    for field, base in relocs.items():
+        values[base].add(struct.unpack_from("<Q", raw, field)[0])
+    assert values[BASE_RESIDUAL] == {0}
+    assert values[BASE_IQ] == {0}
+    assert values[BASE_CONV] == {PLE_EMB, PLE_HIST} | {i * CHIST for i in range(GDN_LAYERS)}
+    state = {i * GDN_STATE for i in range(GDN_LAYERS)}
+    for rank in range(ATTN_LAYERS):
+        block = GDN_LAYERS * GDN_STATE + rank * ATTN_BLOCK
+        for offset in (0, ATTN_V, ATTN_STATE):
+            state.add(block + offset)
+    assert values[BASE_STATE] == state
+    assert all(value < BASE_LIMITS[BASE_ARENA] for value in values[BASE_ARENA])
+
+
+def validate_plan(build_sections, build_symbols, layout_sections, layout_symbols):
+    info, desc, weights = load_metadata(layout_sections, layout_symbols)
+    layers, relocs, raw = decode_layers(build_sections, build_symbols, info, weights)
+    check_plan(layers, relocs, raw, desc)
+    return info, layers
+
+
+def check_negative(info):
+    def reject(label, test_info=None, make_descriptor=layout.make_descriptor,
+               slot_name=layout.slot_name):
+        if test_info is None:
+            test_info = info
+        try:
+            plan.emit_layers(test_info, make_descriptor, slot_name, layout.TYPE_INFO)
+        except ValueError:
+            return
+        raise SystemExit("test_layers: accepted invalid input: " + label)
+
+    norm = "blk.0.hc_attn_norm.weight"
+    gate = "blk.0.ffn_gate_exps.weight"
+    wrong_tensors = dict(info["tensors"])
+    dims, typ, off = wrong_tensors[norm]
+    wrong_tensors[norm] = ((4096,) + dims[1:], typ, off)
+    reject("wrong shape", test_info=dict(info, tensors=wrong_tensors))
+    reject("truncated main", test_info=dict(info, size=info["data_off"] + 32))
+
+    def bad_stride(main_info, name, flags):
+        off, typ, cols, rows, desc_flags, stride = layout.make_descriptor(main_info, name, flags)
+        if name == gate:
+            stride += 1
+        return off, typ, cols, rows, desc_flags, stride
+    reject("bad expert stride", make_descriptor=bad_stride)
+
+    def reordered(layer, slot, main_info):
+        target = 3 if layer == 0 and 21 <= slot <= 26 else layer
+        if layer == 0 and slot == 14:
+            return None
+        return layout.slot_name(target, slot, main_info)
+    reject("reordered attention layer", slot_name=reordered)
+
+
+def check(build_dir):
+    with tempfile.TemporaryDirectory(prefix="q4_layers_") as temp_dir:
+        tmp = Path(temp_dir)
+        build_sections, build_symbols = assemble(build_dir / "layers.inc", tmp, "build_layers")
+        layout_sections, layout_symbols = assemble(build_dir / "layout.inc", tmp, "build_layout")
+        info, layers = validate_plan(
+            build_sections, build_symbols, layout_sections, layout_symbols)
+        text = plan.emit_layers(info, layout.make_descriptor,
+                                layout.slot_name, layout.TYPE_INFO)
+        sections, symbols = assemble(None, tmp, "generated", text=text)
+        names = ("gb_layer_nodes", "gb_layer_nodes_end", "gb_layer_index",
+                 "gb_layer_relocs", "gb_layer_relocs_end")
+        assert all(symbols[name] == build_symbols[name] for name in names)
+        assert sections == build_sections
+        check_negative(info)
+        bad_record = dict(build_sections)
+        data = bytearray(build_sections[".data"])
+        struct.pack_into("<Q", data, 2 * NODE_BYTES + 4 * 8, 8705)
+        bad_record[".data"] = bytes(data)
+        bad_reloc = dict(build_sections)
+        rodata = bytearray(build_sections[".rodata"])
+        struct.pack_into("<I", rodata, build_symbols["gb_layer_relocs"], 0x01000000)
+        bad_reloc[".rodata"] = bytes(rodata)
+
+        def expect_invalid(label, artifact):
+            try:
+                validate_plan(artifact, build_symbols, layout_sections, layout_symbols)
+            except AssertionError:
+                return
+            raise SystemExit("test_layers: accepted invalid artifact: " + label)
+        expect_invalid("modified record", bad_record)
+        expect_invalid("broken relocation", bad_reloc)
+        return "GDN ID%d, attention ID%d, %d layers, %d nodes" % (
+            GDN_ID, ATTN_ID, len(layers), sum(len(nodes) for nodes in layers))
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--build", type=Path, default=Path("build"))
+    build_dir = (ROOT / parser.parse_args().build).resolve()
+    if not build_dir.is_dir():
+        raise SystemExit("test_layers: build directory not found: %s" % build_dir)
+    print("layer plan tests: PASS (%s; invalid inputs rejected)" % check(build_dir))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

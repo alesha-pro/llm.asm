@@ -3,7 +3,11 @@
 
 The 15 default kernels cover the shared GEMV, delta, and attention roles.
 When the pack also defines k_gb_original_q8, resident IDs 1, 2, and 3 add
-k_gemv_q8_swiglu_1w, k_gb_original_q8, and k_gb_silu_pack for 18 kernels total.
+k_gemv_q8_swiglu_1w, k_gb_original_q8, and k_gb_silu_pack; IDs 5, 6, 7,
+9, 10, and 11 add k_hc_norm4, k_gb_combine, k_conv4_l2_fused,
+k_rmsnorm_sigmoid_heads, k_qk_norm_rope_kv, and k_moe_router_topk_256;
+and IDs 24 and 25 add k_ple_gate_bcast and k_ple_conv_add, for 26
+kernels total.
 The kernel images come verbatim from the .rodata section of the NASM pack
 object compiled with -DSASS_SM120 -DQWEN4_GSQ (no GSQ_MMQ, no GGML_COMMON).
 readelf provides the section layout and symbol table; each kernel is sliced at
@@ -157,6 +161,14 @@ def main():
             (1, "k_gemv_q8_swiglu_1w"),
             (2, "k_gb_original_q8"),
             (3, "k_gb_silu_pack"),
+            (5, "k_hc_norm4"),
+            (6, "k_gb_combine"),
+            (7, "k_conv4_l2_fused"),
+            (9, "k_rmsnorm_sigmoid_heads"),
+            (10, "k_qk_norm_rope_kv"),
+            (11, "k_moe_router_topk_256"),
+            (24, "k_ple_gate_bcast"),
+            (25, "k_ple_conv_add"),
         ])
     if "k_gemv_iq4xs_mmvq" in by_name:
         table = [
