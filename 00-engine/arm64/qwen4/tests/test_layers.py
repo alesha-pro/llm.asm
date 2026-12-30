@@ -35,8 +35,8 @@ ATTN_ID = 32
 NODE_BYTES = 144
 EXPECTED_LAYERS = 40
 EXPECTED_NODES = 995
-EXPECTED_RECORDS = 2507
-EXPECTED_PRUNED_RECORDS = 2455
+EXPECTED_RECORDS = 2227
+EXPECTED_PRUNED_RECORDS = 2182
 SCALE16 = f32(0.0625)
 PLE_BUF = 0x18000
 TILE_BYTES = 8
@@ -51,6 +51,7 @@ DURABLE_STATE_BASES = {BASE_STATE, BASE_CONV}
 # unlisted shapes repeat scalars.
 TILE_SHAPES = {
     (1, 384, None): (1, 3072),
+    (2, 512, None): (2, 4096),
     (3, 2, None): (27, 16), (3, 16, None): (27, 128),
     (3, 32, None): (27, 256), (3, 64, None): (27, 512),
     (5, 4, "R"): (5, 32),
@@ -68,8 +69,9 @@ TILE_SHAPES = {
     (31, 1024, None): (31, 1024),
 }
 EXPECTED_TILES = {
-    (0, 0): 216,
+    (0, 0): 176,
     (1, 3072): 40,
+    (2, 4096): 40,
     (8, 4096): 80,
     (14, 4096): 9,
     (5, 32): 81, (9, 256): 30, (11, 8): 40,
@@ -81,8 +83,8 @@ EXPECTED_TILES = {
     (28, 512): 80,
     (31, 1024): 30,
 }
-EXPECTED_GROUPS = [293, 245, 244, 243, 244, 245, 246, 250, 249, 248]
-EXPECTED_PRUNED_GROUPS = [293, 245, 244, 243, 244, 245, 246, 250, 249, 196]
+EXPECTED_GROUPS = [265, 217, 216, 215, 216, 217, 218, 222, 221, 220]
+EXPECTED_PRUNED_GROUPS = [265, 217, 216, 215, 216, 217, 218, 222, 221, 175]
 assert all(count > 0 for count in EXPECTED_TILES.values())
 assert all(shape[0] > 0 and shape[1] > 0 for shape in TILE_SHAPES.values())
 
@@ -689,7 +691,9 @@ def check(build_dir):
                  lambda node: node.kid == 8 and node.grid == 512,
                  (8, 4095)),
                 ("mutated ID14", lambda node: node.kid == 14,
-                 (14, 4095))):
+                 (14, 4095)),
+                ("mutated ID2", lambda node: node.kid == 2,
+                 (2, 4095))):
             at = next(index for index, (_, node) in enumerate(flat)
                       if pick(node))
             bad = dict(build_sections)

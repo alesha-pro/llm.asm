@@ -373,6 +373,8 @@ def emit_layers(main_info, make_descriptor, slot_name, TYPE_INFO):
     # ID14 Q6_K output projection (K=4096, M=2048, grid 512, row bytes 3360)
     # tiles eight tokens as tile kernel 14 with grid 4096; the source arg4
     # high word (reserved add_res field) must be zero.
+    # The ID2 shared-down projection (grid 512, M=2048, K=512, stride 544)
+    # tiles eight tokens as tile kernel 2 with grid 4096.
     # ID31 GDN keeps its grid and collapses eight token nodes into one T=8
     # node whose host patch sets the 0x80000-byte slice stride and token count.
     # ID11 router, ID9 GDN norm and ID5 HC norm consuming residual R fold
@@ -384,6 +386,9 @@ def emit_layers(main_info, make_descriptor, slot_name, TYPE_INFO):
             tile_grid = grid * 8
         elif kid == 1 and grid == 384:
             tile_id, tile_grid = 1, 3072
+        elif kid == 2 and grid == 512 and \
+                args[3] == pair(2048, 512) and args[4] == 544:
+            tile_id, tile_grid = 2, 4096
         elif kid == 8 and grid == 65 and \
                 args[3] == pair(260, 8192) and args[4] == 8704:
             tile_id, tile_grid = 20, 260

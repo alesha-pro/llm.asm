@@ -279,6 +279,13 @@ KERNEL %1
     S_SHF_R_U32_I       R14, R0, 5, CTRL_WAIT(7, 1)     ; warp (0..3), wait bars 0+1+2
     S_LOP3_I            R0, R0, 31, LOP3_AND, CTRL_ALU(6) ; lane (0..31)
     S_IMAD_I            R1, R1, 4, R14, CTRL_ALU(6)     ; g_row = ctaid_x*4 + warp
+%if %%quad
+    ; Tile grid 4096: row bits 11..13 select token, grid 512 gives 0.
+    S_SHF_R_U32_I       R14, R1, 11, CTRL_ALU(6)        ; token
+    S_LOP3_I            R1, R1, 2047, LOP3_AND, CTRL_ALU(6) ; local row
+    S_IMAD_WIDE_U32_I   R8, R14, 0x80000, R8, CTRL_ALU(6)  ; X token slice
+    S_IMAD_WIDE_U32_I   R38, R14, 0x80000, R38, CTRL_ALU(6) ; Y token slice
+%endif
 
     ; Check multi_proj flag (bit 2)
     S_LOP3_I            R13, R12, 4, LOP3_AND, CTRL_ALU(6)
