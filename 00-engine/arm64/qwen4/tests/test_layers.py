@@ -46,8 +46,6 @@ GROUP_MAX_NODES = 1024
 STATE_READ_ONLY_IDS = {ATTN_ID}
 DURABLE_STATE_BASES = {BASE_STATE, BASE_CONV}
 EXPERT_KIDS = (16, 17, 18, 21, 22, 29)
-# Tiled kernels that read c0[0x184] as the eight-token marker; every other
-# scalar or tiled record must clear its token_count byte.
 TILE_FLAG_KERNELS = frozenset((1, 14, 16, 17, 18, 21, 22, 29))
 
 

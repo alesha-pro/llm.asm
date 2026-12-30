@@ -612,6 +612,24 @@ section .rodata align=256
     S_MOV_I R36,0x4b000000,ALU
     S_NOP CTRL_WAIT(5,1)
 %endmacro
+
+; c0[0x184] tile marker: scalar 0 leaves row unchanged. Marker 8: one CTA
+; covers 4 consecutive rows, consecutive CTAs cover the 8 positions of one
+; local row group, each using its own rank table.
+%macro GB_IQ_TILE_ROW 0
+    S_MOV_C0 R17,0x184,CTRL_ALU(6)
+    S_ISETP_U32_I CMP_EQ,P1,R17,8,CTRL_ALU(5)
+    S_SHF_R_U32_I R18,R58,5,CTRL_ALU(6)              ; local CTA row group
+    S_LOP3_I R17,R58,3,LOP3_AND,CTRL_ALU(6)          ; warp within CTA
+    S_SHF_R_U32_I R2,R58,2,CTRL_ALU(6)               ; raw token bits
+    S_LOP3_I R2,R2,7,LOP3_AND,CTRL_ALU(5)            ; token 0..7
+    S_IMAD_I R18,R18,4,R17,CTRL_ALU(6)               ; local row
+    S_SEL_R R2,R2,RZ,P1,CTRL_ALU(6)                  ; zero for non-tiles
+    S_SEL_R R58,R18,R58,P1,CTRL_ALU(6)               ; keep row for non-tiles
+    S_IMAD_WIDE_U32_I R6,R2,0x80000,R6,CTRL_ALU(1)
+    S_IMAD_WIDE_U32_I R10,R2,0x80000,R10,CTRL_ALU(1)
+    S_IMAD_WIDE_U32_I R8,R2,0x80000,R8,CTRL_ALU(1)
+%endmacro
 %endif
 
 %macro GB_PACK_IQ 2
@@ -644,21 +662,7 @@ section .rodata align=256
     S_ISETP_U32_I CMP_EQ,P0,R17,0,CTRL_YLD(13)
     S_BRA %%single,PRED_P0
 %ifdef GB_RESIDENT
-    ; Tile marker c0[0x184]==8 assigns adjacent CTAs of eight to tokens:
-    ; token R2 = (row>>2)&7, local row R58 = 4*(row>>5)+(row&3).
-    ; Other calls keep token 0 and the original linear row.
-    S_MOV_C0 R17,0x184,CTRL_ALU(6)
-    S_ISETP_U32_I CMP_EQ,P1,R17,8,CTRL_ALU(5)
-    S_SHF_R_U32_I R18,R58,5,CTRL_ALU(6)              ; local CTA row group
-    S_LOP3_I R17,R58,3,LOP3_AND,CTRL_ALU(6)          ; warp within CTA
-    S_SHF_R_U32_I R2,R58,2,CTRL_ALU(6)               ; raw token bits
-    S_LOP3_I R2,R2,7,LOP3_AND,CTRL_ALU(5)            ; token 0..7
-    S_IMAD_I R18,R18,4,R17,CTRL_ALU(6)               ; local row
-    S_SEL_R R2,R2,RZ,P1,CTRL_ALU(6)                  ; zero for non-tiles
-    S_SEL_R R58,R18,R58,P1,CTRL_ALU(6)               ; keep row for non-tiles
-    S_IMAD_WIDE_U32_I R6,R2,0x80000,R6,CTRL_ALU(1)
-    S_IMAD_WIDE_U32_I R10,R2,0x80000,R10,CTRL_ALU(1)
-    S_IMAD_WIDE_U32_I R8,R2,0x80000,R8,CTRL_ALU(1)
+    GB_IQ_TILE_ROW
 %endif
     S_SHF_R_U32_R R17,R58,R15,ALU    ; rank = linear_row >> shift
     S_IADD3_I R18,R14,-1,RZ,ALU      ; M-1

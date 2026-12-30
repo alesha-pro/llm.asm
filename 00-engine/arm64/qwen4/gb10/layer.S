@@ -5,7 +5,7 @@
  * into ten 4-layer groups using generated per-node tile metadata and
  * per-token arena slices, R, PLE embed and position slots. Each token owns
  * its residual; residuals are not copied back, and only shared history (GDN
- * state/conv and attention K/V) crosses token boundaries.
+ * state/conv, PLE conv and attention K/V) crosses token boundaries.
  */
     .text
 
@@ -353,20 +353,16 @@ gb_layer_common:
     ret
     .size gb_layer_common, .-gb_layer_common
 
-/* Build the ten immutable 4-layer group lists from already bound plan nodes.
- * Layout per group: layer, node (original order), token j=0..7.
- * Generated 8-byte metadata (<HBBI: u16 BASE_ARENA mask, u8 tile ID,
- * u8 token_count, u32 tile grid) per plan node selects a tile descriptor
- * (one token-zero node with its tile ID/grid) or eight scalar token nodes;
- * its BASE_ARENA arg mask adds the j<<19 private slice; threads/gy remain
- * unchanged from the source node. A nonzero token_count writes the
- * GB_TILE_TOKENS marker to arg4 high (c0[0x184]). ID31 tile nodes also
- * switch arg10 to one GB_ARENA_SLICE-byte stride over GB_TILE_TOKENS
- * positions.
- * Only R (base 2 offset 0), ID30 arg1 embed pointer, ID10 arg9 /
- * ID32 arg5 attention state pointers and those arena slices change; ID10/32
- * state blocks are shared across attention layers because those kernels only
- * read the start_pos u32. */
+/* Build ten 4-layer group lists from bound plan nodes: layer, node, token
+ * j=0..7. Generated 8-byte metadata (<HBBI: u16 BASE_ARENA mask, u8 tile
+ * ID, u8 token_count, u32 tile grid) emits one tile descriptor with tile
+ * ID/grid in the kernel ID/grid fields and unchanged threads/gy, or repeats
+ * the scalar node per token; masked args add the j<<19 arena slice. Changed
+ * per token: R pointers (ID5 only when R, ID6/25 arg0), ID30 arg1 embed,
+ * ID10 arg9 / ID32 arg5 attention state; nonzero token_count writes
+ * GB_TILE_TOKENS to arg4 high, and ID31 tile nodes set arg10 slice stride
+ * and token count. ID10/32 state blocks are shared across attention layers
+ * since those kernels read only start_pos. */
     .type gb_tile_build, %function
 gb_tile_build:
     stp     x29, x30, [sp, #-96]!
@@ -564,10 +560,6 @@ gb_tile_build:
     b.ne    .Ltb_fail
     str     x2, [x22, #40]
 .Ltb_id_done:
-    /* Generated <HBBI metadata: nonzero tile ID replaces the token-zero
-     * node with one tile descriptor whose threads/gy remain unchanged from
-     * the source node; zero repeats the scalar node eight times. A nonzero
-     * token_count byte writes the eight-token marker into c0[0x184]. */
     ldrb    w10, [x28, #2]
     cbz     w10, .Ltb_advance
     ldr     w11, [x28, #4]
@@ -592,9 +584,9 @@ gb_tile_build:
     add     x25, x25, #1
     b       .Ltb_token
 .Ltb_node_done:
-    /* Final-layer suffix after ID10 is cut in tile prefill: each residual
-     * belongs to its own token and never crosses a token boundary, so only
-     * shared history (GDN state/conv and attention K/V) survives the cut. */
+    /* Final-layer suffix after ID10 is cut in tile prefill: all state updates
+     * complete at or before ID10 and no residual crosses a token boundary, so
+     * only shared history survives the cut. */
     ldr     w10, [x26, #128]
     cmp     w24, #GB_TILE_LAST_LAYER
     b.ne    .Ltb_node_next
