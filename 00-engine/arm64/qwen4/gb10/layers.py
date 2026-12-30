@@ -369,6 +369,9 @@ def emit_layers(main_info, make_descriptor, slot_name, TYPE_INFO):
     # CTAs process one pair of positions, four pairs covering 8.
     # ID31 GDN keeps its grid and collapses eight token nodes into one T=8
     # node whose host patch sets the 0x80000-byte slice stride and token count.
+    # ID11 router, ID9 GDN norm and ID5 HC norm consuming residual R fold
+    # eight tokens into their original kernel at eight times the CTA grid;
+    # ID5 arena-pointer nodes keep scalar repetition.
     def tile_schedule(kid, grid, args):
         if kid in (3, 6):
             tile_id = 27 if kid == 3 else 28
@@ -383,6 +386,11 @@ def emit_layers(main_info, make_descriptor, slot_name, TYPE_INFO):
             tile_id, tile_grid = 26, 4 * (grid + args[8])
         elif kid == 31:
             tile_id, tile_grid = 31, grid
+        elif kid in (9, 11):
+            tile_id, tile_grid = kid, grid * 8
+        elif kid == 5 and args and isinstance(args[0], Ptr) and \
+                args[0].base == BASE_RESIDUAL:
+            tile_id, tile_grid = 5, grid * 8
         else:
             return 0, 0
         if not 0 < tile_grid <= 0xffffffff:

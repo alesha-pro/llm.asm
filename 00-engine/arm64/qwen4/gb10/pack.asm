@@ -232,7 +232,8 @@
 %ifdef GB_RESIDENT
 ; ID11 rank pointer table: publish gate/up/down expert pointers for ranks 0..7.
 ; Args: +40 Wtable[24] u64, +48 gate_base, +56 up_base, +64 down_base,
-; +72 u32 gate_stride_bytes, +76 u32 down_stride_bytes. R18=id, R0=rank.
+; +72 u32 gate_stride_bytes, +76 u32 down_stride_bytes. R18=id, R0=rank,
+; R1=CTAID_X token slice (0 for single-token calls).
 %macro GB_RANK_TABLE 0
     S_MOV_C0            R24, 0x188, CTRL_ALU(1)         ; Wtable lo
     S_MOV_C0            R25, 0x18c, CTRL_ALU(1)         ; Wtable hi
@@ -245,6 +246,7 @@
     S_MOV_C0            R32, 0x1a8, CTRL_ALU(1)         ; gate_stride_bytes
     S_MOV_C0            R33, 0x1ac, CTRL_ALU(1)         ; down_stride_bytes
     S_LOP3_I            R34, R18, 255, LOP3_AND, CTRL_ALU(6) ; id & 255
+    S_IMAD_WIDE_U32_I   R24, R1, 0x80000, R24, CTRL_ALU(4) ; Wtable + token slice
     S_IMAD_WIDE_U32_I   R24, R0, 8, R24, CTRL_ALU(1)    ; Wtable + rank*8
     S_IMAD_WIDE_U32_R   R36, R34, R32, R26, CTRL_ALU(1) ; gate + id*stride
     S_IMAD_WIDE_U32_R   R38, R34, R32, R28, CTRL_ALU(1) ; up + id*stride

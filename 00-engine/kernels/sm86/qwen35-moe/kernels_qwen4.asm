@@ -172,10 +172,20 @@ KERNEL k_hc_norm4
 
     ; stream_idx = b * 4 + c
     S_IMAD_I            R39, R38, 4, R1, CTRL_WAIT(6, 6)
+%ifmacro GB_RANK_TABLE 0
+    S_SHF_R_U32_I       R2, R1, 2, CTRL_ALU(1)          ; token = ctaid_x >> 2
+    S_LOP3_I            R15, R1, 3, LOP3_AND, CTRL_ALU(5) ; c = ctaid_x & 3
+%endif
     S_IMAD_R            R14, R39, R10, RZ, CTRL_ALU(6)  ; stream_idx * dim
     S_IMAD_WIDE_U32_I   R4, R14, 4, R4, CTRL_ALU(1)     ; x_base
+%ifmacro GB_RANK_TABLE 0
+    S_IMAD_WIDE_U32_I   R8, R14, 4, R8, CTRL_ALU(6)     ; y_base (R8 <- R8 next)
+    S_IMAD_WIDE_U32_I   R8, R2, 0x78000, R8, CTRL_ALU(1) ; y token slice (0x80000-0x8000)
+    S_IMAD_R            R14, R15, R10, RZ, CTRL_ALU(6)  ; c * dim
+%else
     S_IMAD_WIDE_U32_I   R8, R14, 4, R8, CTRL_ALU(1)     ; y_base
     S_IMAD_R            R14, R1, R10, RZ, CTRL_ALU(6)   ; c * dim
+%endif
     S_IMAD_WIDE_U32_I   R6, R14, 4, R6, CTRL_ALU(4)     ; w_base
 
     S_LOP3_I            R2, R0, 31, LOP3_AND, CTRL_WAIT(1, 1) ; lane
@@ -1374,8 +1384,16 @@ KERNEL k_rmsnorm_sigmoid_heads
     S_MOV_C0            R12, 0x180, CTRL_ALU(1)
     S_MOV_C0            R13, 0x184, CTRL_ALU(4)
 
+%ifmacro GB_RANK_TABLE 0
+    S_LOP3_I            R3, R1, 31, LOP3_AND, CTRL_WAIT(7, 6) ; head = ctaid_x & 31
+    S_IMAD_I            R14, R3, 128, R0, CTRL_ALU(6)          ; head*128 + tid
+    S_IMAD_R            R14, R2, R12, R14, CTRL_ALU(6)         ; + ctaid_y*stride
+    S_SHF_R_U32_I       R3, R1, 5, CTRL_ALU(6)                 ; token = ctaid_x >> 5
+    S_IMAD_I            R14, R3, 0x20000, R14, CTRL_ALU(6)     ; + token*slice elems
+%else
     S_IMAD_I            R14, R1, 128, R0, CTRL_WAIT(7, 6)
     S_IMAD_R            R14, R2, R12, R14, CTRL_ALU(6)
+%endif
     S_IMAD_WIDE_U32_I   R4,  R14, 4, R4,  CTRL_ALU(1)
     S_IMAD_WIDE_U32_I   R6,  R0,  4, R6,  CTRL_ALU(1)
     S_IMAD_WIDE_U32_I   R8,  R14, 4, R8,  CTRL_ALU(1)

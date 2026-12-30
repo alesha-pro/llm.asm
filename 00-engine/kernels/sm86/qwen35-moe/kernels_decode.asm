@@ -3825,7 +3825,11 @@ KERNEL k_moe_router_topk_256
 
     S_LOP3_I            R2, R0, 31, LOP3_AND, CTRL_WAIT(3, 1) ; lane (0..31)
     S_SHF_R_U32_I       R3, R0, 5, CTRL_ALU(1)          ; warp (0..7)
+%ifmacro GB_RANK_TABLE 0
+    S_IMAD_I            R20, R1, 0x20000, R0, CTRL_ALU(6) ; token*slice + tid
+%else
     S_IMAD_R            R20, R1, R10, R0, CTRL_ALU(6)   ; b*experts + tid
+%endif
     S_IMAD_WIDE_U32_I   R4, R20, 4, R4, CTRL_ALU(1)
     S_ISETP_U32_R       CMP_LT, P0, R0, R10, CTRL_YLD(13)
     S_LDG_E             R13, R4, 0, CTRL_WR(0, 4), PRED_P0
@@ -3866,7 +3870,11 @@ KERNEL k_moe_router_topk_256
     S_FSUB_R            R19, R13, R15, CTRL_ALU(6)
     S_FMUL_I            R19, R19, F32_LOG2E, CTRL_ALU(6)
     S_MUFU              MUFU_EX2, R19, R19, CTRL_WR(2, 4)
+%ifmacro GB_RANK_TABLE 0
+    S_MOV_I             R18, F32_ZERO, CTRL_ALU(6)
+%else
     S_MOV_I             R18, F32_ZERO, CTRL_ALU(4)
+%endif
     S_FSEL_R            R19, R19, R18, P0, CTRL_WAIT(4, 6)
 
 %ifdef GSQ_MMQ
@@ -3927,7 +3935,11 @@ KERNEL k_moe_router_topk_256
     S_LDS               R15, RZ, 332, CTRL_WR(0, 4)
     S_ISETP_U32_R       CMP_LT, P0, R0, R10, CTRL_WAIT_YLD(1, 13)
     S_FMUL_R            R19, R19, R15, CTRL_ALU(6)
+%ifmacro GB_RANK_TABLE 0
+    S_MOV_I             R13, F32_NEG_INF, CTRL_ALU(6)
+%else
     S_MOV_I             R13, F32_NEG_INF, CTRL_ALU(1)
+%endif
     S_FSEL_R            R13, R19, R13, P0, CTRL_ALU(6)
 
 .rt_rank_lp:
@@ -4041,7 +4053,11 @@ KERNEL k_moe_router_topk_256
     S_LDS               R18, R21, 64,  CTRL_WR(0, 1)    ; id[tid]
     S_LDS               R20, R21, 192, CTRL_WR(1, 1)    ; p[tid]
     S_LDS               R22, RZ,  324, CTRL_WR(1, 1)    ; norm_scale
+%ifmacro GB_RANK_TABLE 0
+    S_IMAD_I            R23, R1, 0x20000, R0, CTRL_ALU(6) ; token*slice + tid
+%else
     S_IMAD_R            R23, R1, R11, R0, CTRL_ALU(6)   ; b*topk + tid
+%endif
     S_IMAD_WIDE_U32_I   R6, R23, 4, R6, CTRL_ALU(1)
     S_IMAD_WIDE_U32_I   R8, R23, 4, R8, CTRL_ALU(4)
     S_FMUL_R            R20, R20, R22, CTRL_WAIT(2, 6)

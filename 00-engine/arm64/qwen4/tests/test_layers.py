@@ -35,7 +35,7 @@ ATTN_ID = 32
 NODE_BYTES = 144
 EXPECTED_LAYERS = 40
 EXPECTED_NODES = 995
-EXPECTED_RECORDS = 4467
+EXPECTED_RECORDS = 3410
 SCALE16 = f32(0.0625)
 PLE_BUF = 0x18000
 TILE_BYTES = 8
@@ -44,12 +44,17 @@ GROUP_LAYERS = 4
 GROUP_MAX_NODES = 1024
 STATE_READ_ONLY_IDS = {ATTN_ID}
 DURABLE_STATE_BASES = {BASE_STATE, BASE_CONV}
-# Independent expected tile shapes keyed by (source kid, grid, prefix CTAs);
-# None for IDs without a slot-8 head count. Zero means scalar repeat.
+# Independent expected tile shapes keyed by (source kid, grid, third field):
+# third field is the slot-8 head count, "R" for ID5 residual input, "arena"
+# for ID5 arena input, otherwise None. Only positive tile shapes are listed,
+# unlisted shapes repeat scalars.
 TILE_SHAPES = {
     (3, 2, None): (27, 16), (3, 16, None): (27, 128),
     (3, 32, None): (27, 256), (3, 64, None): (27, 512),
+    (5, 4, "R"): (5, 32),
     (6, 64, None): (28, 512), (8, 65, None): (20, 260),
+    (9, 32, None): (9, 256),
+    (11, 1, None): (11, 8),
     (12, 512, 0): (15, 512), (12, 2304, 256): (15, 4096),
     (12, 3088, 16): (15, 3200),
     (13, 512, 0): (19, 512), (13, 2304, 256): (19, 4096),
@@ -59,7 +64,8 @@ TILE_SHAPES = {
     (31, 1024, None): (31, 1024),
 }
 EXPECTED_TILES = {
-    (0, 0): 496,
+    (0, 0): 345,
+    (5, 32): 81, (9, 256): 30, (11, 8): 40,
     (15, 512): 7, (15, 3200): 6, (15, 4096): 1,
     (19, 512): 20, (19, 3200): 14, (19, 4096): 3,
     (20, 260): 80,
@@ -68,7 +74,10 @@ EXPECTED_TILES = {
     (28, 512): 80,
     (31, 1024): 30,
 }
-EXPECTED_GROUPS = [496, 441, 440, 446, 440, 434, 449, 439, 438, 444]
+EXPECTED_GROUPS = [384, 336, 335, 341, 335, 329, 344, 334, 333, 339]
+EXPECTED_PRUNED_GROUPS = [384, 336, 335, 341, 335, 329, 344, 334, 333, 273]
+assert all(count > 0 for count in EXPECTED_TILES.values())
+assert all(shape[0] > 0 and shape[1] > 0 for shape in TILE_SHAPES.values())
 
 assert ATTN_TOKENS == 2048
 assert ATTN_ROW_BYTES == 512 * 4
@@ -464,13 +473,24 @@ def check_tile_meta(layers, tiles, desc):
     assert len(flat) == len(tiles) == EXPECTED_NODES
     assert sum(1 for _, node in flat if node.kid == GDN_ID) == GDN_LAYERS
     counts = {}
+    id5_variants = {"R": 0, "arena": 0}
     headless = []
     for (layer, node), (mask, tile_id, tile_grid) in zip(flat, tiles):
         expected_mask = sum(1 << slot for slot, base in node.bases.items()
                             if base == BASE_ARENA)
         assert mask == expected_mask, (layer, node.kid, mask, expected_mask)
         head = node.args[8] if node.kid in (12, 13, 23) else None
-        expected = TILE_SHAPES.get((node.kid, node.grid, head), (0, 0))
+        if node.kid == 5:
+            if node.bases.get(0) == BASE_RESIDUAL:
+                variant = "R"
+            else:
+                assert node.bases.get(0) == BASE_ARENA, (layer, node.bases)
+                variant = "arena"
+            id5_variants[variant] += 1
+            key = (5, node.grid, variant)
+        else:
+            key = (node.kid, node.grid, head)
+        expected = TILE_SHAPES.get(key, (0, 0))
         assert (tile_id, tile_grid) == expected, (
             layer, node.kid, node.grid, head, tile_id, tile_grid, expected)
         counts[tile_id, tile_grid] = counts.get((tile_id, tile_grid), 0) + 1
@@ -478,10 +498,12 @@ def check_tile_meta(layers, tiles, desc):
             assert node.args[8] == 0, (layer, node.kid)
             headless.append(node.kid)
     assert len(headless) == EXPECTED_LAYERS, len(headless)
+    assert id5_variants == {"R": 81, "arena": 2}, id5_variants
     assert counts == EXPECTED_TILES, counts
     assert counts[(GDN_ID, 1024)] == GDN_LAYERS, counts
 
     final, cut = final_layer_cut(layers, desc)
+    assert final == EXPECTED_LAYERS - 1, final
     index = 0
     full_groups = []
     pruned_groups = []
@@ -506,9 +528,10 @@ def check_tile_meta(layers, tiles, desc):
     assert full_groups == EXPECTED_GROUPS, full_groups
     assert sum(full_groups) == EXPECTED_RECORDS, sum(full_groups)
     assert pruned_suffix > 0, pruned_suffix
+    assert pruned_suffix == EXPECTED_GROUPS[-1] - EXPECTED_PRUNED_GROUPS[-1], pruned_suffix
     expected_pruned = list(full_groups)
     expected_pruned[final // GROUP_LAYERS] -= pruned_suffix
-    assert pruned_groups == expected_pruned, pruned_groups
+    assert pruned_groups == expected_pruned == EXPECTED_PRUNED_GROUPS, pruned_groups
     assert sum(pruned_groups) == sum(full_groups) - pruned_suffix
 
 
