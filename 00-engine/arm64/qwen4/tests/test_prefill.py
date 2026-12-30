@@ -8,10 +8,13 @@ Run in 00-engine/arm64/qwen4:
 Temporary --wrap=q4_prefill calls q4_step. Four lengths with COUNT=4
 must match first-step logits bytes and greedy IDs. The first ID is the
 first-index greedy argmax, non-finite logits are rejected, and EOM IDs
-stop generation.
+stop generation. Optional --reference PATH also compares each length
+plus scalar prompt length 1 against a separately built prior resident
+DUMP_LOGITS=1 binary.
 """
 import argparse
 import math
+import os
 import struct
 import subprocess
 import tempfile
@@ -80,15 +83,43 @@ def run_case(label, exe, argv):
     return p.stderr, ids
 
 
+def compare(length, kind, parallel, baseline):
+    pe, pt = parallel
+    be, bt = baseline
+    if pe != be:
+        score = next(i for i, (a, b) in enumerate(zip(pe, be)) if a != b) // 4
+        raise SystemExit("len=%d parallel vs %s: first score mismatch at %d" %
+                         (length, kind, score))
+    if pt != bt:
+        raise SystemExit("len=%d parallel vs %s: tokens parallel=%r %s=%r" %
+                         (length, kind, pt, kind, bt))
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("main_gguf", type=Path)
     parser.add_argument("ple_gguf", type=Path)
     parser.add_argument("--build", type=Path, default=Path("build"))
+    parser.add_argument("--reference", type=Path, metavar="PATH",
+                        help="prior resident logits binary to compare")
     args = parser.parse_args()
     main_path, ple_path, build = (
         p.expanduser().resolve() for p in (args.main_gguf, args.ple_gguf, args.build))
-    cli = build / "qwen4-gb10-resident-logits"
+    cli = (build / "qwen4-gb10-resident-logits").resolve()
+    ref = None
+    if args.reference is not None:
+        try:
+            ref = args.reference.expanduser().resolve()
+        except (OSError, RuntimeError):
+            parser.error("--reference cannot be resolved: %s" % args.reference)
+        if not ref.exists():
+            parser.error("--reference not found: %s" % args.reference)
+        if not ref.is_file():
+            parser.error("--reference is not a regular file: %s" % args.reference)
+        if not os.access(ref, os.X_OK):
+            parser.error("--reference is not executable: %s" % args.reference)
+        if ref == cli or (cli.exists() and os.path.samefile(ref, cli)):
+            parser.error("--reference must not be the test executable")
     objs = [build / "gb10-resident/logits" / (n + ".o") for n in OBJECTS]
     objs += [build / "gb10-resident-head/head.o"]
     with tempfile.TemporaryDirectory(prefix="q4_prefill_test_") as td:
@@ -98,19 +129,21 @@ def main():
         subprocess.run(["ld", "-z", "noexecstack", "-static", "-nostdlib",
                         "--wrap=q4_prefill", "-o", str(serial), str(stub)] +
                        [str(p) for p in objs], check=True)
-        for length in LENGTHS:
+        cases = [(length, True) for length in LENGTHS]
+        if ref is not None:
+            cases.append((1, False))
+        for length, check_serial in cases:
             ids = [(i * 10 + 1) % SCORES for i in range(length)]
             argv = ["--preload", str(main_path), str(ple_path), str(COUNT), *map(str, ids)]
-            pe, pt = run_case("parallel %d" % length, cli, argv)
-            se, st = run_case("serial %d" % length, serial, argv)
-            if pe != se:
-                score = next(i for i, (a, b) in enumerate(zip(pe, se)) if a != b) // 4
-                raise SystemExit("len=%d first score mismatch at %d" % (length, score))
-            if pt != st:
-                raise SystemExit("len=%d tokens parallel=%r serial=%r" %
-                                 (length, pt, st))
-            print("len=%-2d tokens=%r PASS" % (length, pt))
-    print("gb10 parallel prefill: %d lengths PASS" % len(LENGTHS))
+            parallel = run_case("parallel %d" % length, cli, argv)
+            if check_serial:
+                compare(length, "serial", parallel,
+                        run_case("serial %d" % length, serial, argv))
+            if ref is not None:
+                compare(length, "reference", parallel,
+                        run_case("reference %d" % length, ref, argv))
+            print("len=%-2d tokens=%r PASS" % (length, parallel[1]))
+    print("gb10 parallel prefill: %d lengths PASS" % len(cases))
 
 
 if __name__ == "__main__":
