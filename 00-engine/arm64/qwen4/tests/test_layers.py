@@ -547,9 +547,10 @@ def check_tile_meta(layers, tiles, desc):
         assert (tile_id, tile_grid) == expected, (
             layer, node.kid, node.grid, head, tile_id, tile_grid, expected)
         counts[tile_id, tile_grid] = counts.get((tile_id, tile_grid), 0) + 1
-        if node.kid == 14:
-            assert node.args[4] == 3360, (layer, node.args[4])
-            assert node.args[4] >> 32 == 0, (layer, node.args[4])
+        if node.kid in (1, 14):
+            row_bytes = {1: 2176, 14: 3360}[node.kid]
+            assert node.args[4] == row_bytes, (layer, node.kid, node.args[4])
+            assert node.args[4] >> 32 == 0, (layer, node.kid, node.args[4])
         if node.kid in (12, 13, 14, 23) and node.grid == 512:
             assert node.args[8] == 0, (layer, node.kid)
             headless.append(node.kid)
@@ -736,13 +737,14 @@ def check(build_dir):
         expect_invalid("wrong tile grid", bad_grid)
         expect_invalid("wrong expert table", bad_table)
         expect_invalid("wrong expert shift", bad_shift)
-        at14 = next(index for index, (_, node) in enumerate(flat)
-                    if node.kid == 14)
-        bad_arg = dict(build_sections)
-        data = bytearray(build_sections[".data"])
-        struct.pack_into("<I", data, at14 * NODE_BYTES + 36, 1)
-        bad_arg[".data"] = bytes(data)
-        expect_invalid("nonzero ID14 arg4 high", bad_arg)
+        for kid in (1, 14):
+            at = next(index for index, (_, node) in enumerate(flat)
+                      if node.kid == kid)
+            bad_arg = dict(build_sections)
+            data = bytearray(build_sections[".data"])
+            struct.pack_into("<I", data, at * NODE_BYTES + 36, 1)
+            bad_arg[".data"] = bytes(data)
+            expect_invalid("nonzero ID%d arg4 high" % kid, bad_arg)
         for label, pick, shape in (
                 ("tiled arena ID5",
                  lambda node: node.kid == 5 and

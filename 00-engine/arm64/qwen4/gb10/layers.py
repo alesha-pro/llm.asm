@@ -388,6 +388,8 @@ def emit_layers(main_info, make_descriptor, slot_name, TYPE_INFO):
             tile_id = 27 if kid == 3 else 28
             tile_grid = grid * 8
         elif kid == 1 and grid == 384:
+            if args[4] >> 32:
+                raise ValueError("ID1 tile arg4 high word must be zero")
             tile_id, tile_grid = 1, 3072
         elif kid == 2 and grid == 512 and \
                 args[3] == pair(2048, 512) and args[4] == 544:

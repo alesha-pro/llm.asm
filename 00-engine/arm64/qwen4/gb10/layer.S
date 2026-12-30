@@ -568,12 +568,20 @@ gb_tile_build:
     cmp     w10, #31
     b.eq    .Ltb_id31
     cmp     w10, #14
+    b.eq    .Ltb_tile14
+    cmp     w10, #1
     b.ne    .Ltb_advance
+    mov     w12, #3072
+    cmp     w11, w12
+    b.ne    .Ltb_advance
+    b       .Ltb_tile_flag
+.Ltb_tile14:
     mov     w12, #4096
     cmp     w11, w12
     b.ne    .Ltb_advance
+.Ltb_tile_flag:
     mov     w12, #GB_TILE_TOKENS
-    str     w12, [x22, #36]             /* ID14 arg4 high: tile token count */
+    str     w12, [x22, #36]             /* ID1/ID14 arg4 high: tile token count */
     b       .Ltb_advance
 .Ltb_id31:
     GB_MOV32 w11, (GB_ARENA_SLICE >> 2)

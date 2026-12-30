@@ -23,20 +23,24 @@
     S_NOP               CTRL_WAIT(1, 6)
 %endmacro
 
-; Appended F32 router CTAs for the shared expert gate/up launch: per-token
-; groups of 384 CTAs (up to 3072 CTAs). Within each group CTAs 0..127 run
-; the original Q8_0 gate+up path; CTAs 128..383 compute one row of the raw
-; F32 256x2048 router matrix for token ctaid_x/384 (row = local CTA - 128),
-; 128 threads, K=2048 hard-coded, same arithmetic order as k_gemv_f32_4w.
-; W from c0+0x190 (args+48), X from c0+0x168 (args+8), Y from c0+0x198
-; (args+56). Uses only R0..R61; R2/R4/R6 are even pointer pairs and the
-; 128-bit load destinations are 4-aligned.
+; Appended F32 router CTAs for the shared expert gate/up launch: 384 CTAs
+; per token (up to 3072 CTAs). Each token's shared-expert CTAs 0..127 run
+; the original Q8_0 gate+up path, four rows per CTA; each F32 router CTA
+; 128..383 computes one row of the raw F32 256x2048 router matrix (row =
+; local CTA - 128), 128 threads, K=2048 hard-coded, same arithmetic order
+; as k_gemv_f32_4w. Adjacent CTAs reference the same weights, but each
+; issues its own load. W from c0+0x190 (args+48), X from c0+0x168
+; (args+8), Y from c0+0x198 (args+56). Uses only R0..R61; R2/R4/R6 are
+; even pointer pairs and the 128-bit load destinations are 4-aligned.
 %macro GB_ROUTER_TAIL 0
-    ; R54 = CTAID_X / 384 = (x * ceil(2^20 / 384)) >> 20, exact for x <= 3071.
-    S_IMAD_I            R54, R1, 2731, RZ, CTRL_WAIT(3, 6)
-    S_SHF_R_U32_I       R54, R54, 20, CTRL_ALU(6)
-    S_IMAD_I            R1, R54, -384, R1, CTRL_ALU(6)
-    S_ISETP_U32_I       CMP_LT, P0, R1, 128, CTRL_WAIT_YLD(3, 13)
+    ; c0+0x184 tile token count: 8 interleaves token = CTAID_X & 7 and
+    ; local = CTAID_X >> 3; every scalar flag keeps token 0, local = CTAID_X.
+    S_MOV_C0            R54, 0x184, CTRL_WAIT(3, 1)     ; tile flag; wait S2R bars 0+1
+    S_ISETP_U32_I       CMP_EQ, P2, R54, 8, CTRL_ALU(7)
+    S_MOV_I             R54, 0, CTRL_ALU(6)             ; scalar token, 13-cycle guard
+    S_LOP3_I            R54, R1, 7, LOP3_AND, CTRL_ALU(6), PRED_P2
+    S_SHF_R_U32_I       R1, R1, 3, CTRL_ALU(6), PRED_P2
+    S_ISETP_U32_I       CMP_LT, P0, R1, 128, CTRL_YLD(13)
     S_BRA               %%normal, PRED_P0, CTRL_ALU(5)
 
     S_SHF_R_U32_I       R42, R0, 5, CTRL_ALU(6)         ; warp
