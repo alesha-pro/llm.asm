@@ -1,8 +1,9 @@
 /*
  * GB_RESIDENT whole-layer handoff: plan binding, convolution-history
  * initialisation, PLE staging and single-plan replay of the whole layer.
- * Resident tile prefill expands the bound plan layer-major for 8 positions
- * into ten 4-layer groups with per-token R, PLE embed and position slots.
+ * Resident tile prefill expands the bound plan operator-major for 8 positions
+ * into ten 4-layer groups using generated per-node tile metadata and
+ * per-token arena slices, R, PLE embed and position slots.
  */
     .text
 
@@ -25,6 +26,8 @@
 
     .equ GB_NODE_BYTES,     144
     .equ GB_TILE_TOKENS,    8
+    .equ GB_ARENA_SLICE,    0x80000
+    .equ GB_ARENA_ALLOC,    (GB_TILE_TOKENS * GB_ARENA_SLICE)
     .equ GB_TILE_RES_STRIDE, 0x8000
     .equ GB_TILE_EMB_STRIDE, 0x2000
     .equ GB_TILE_POS_STRIDE, 0x80
@@ -122,7 +125,7 @@ gb_layer_common:
     b.ne    .Lgb_plan_fail
     add     x27, x27, #0x180000         /* S = scratch + IQ tables */
 
-    mov     x0, #0x80000
+    GB_MOV32 x0, GB_ARENA_ALLOC         /* 8 private 0x80000 arena slices */
     bl      gb_alloc_intermediate       /* A GPU-only */
     cbz     x0, .Lgb_plan_fail
     mov     x24, x0
@@ -347,10 +350,16 @@ gb_layer_common:
     .size gb_layer_common, .-gb_layer_common
 
 /* Build the ten immutable 4-layer group lists from already bound plan nodes.
- * Layout per group: layer, token j=0..7, node (original order).
- * Only R (base 2 offset 0), ID30 arg1 embed pointer, and ID10 arg9 / ID32
- * arg5 attention state pointers change; ID10/32 state blocks are shared
- * across attention layers because those kernels only read the start_pos u32. */
+ * Layout per group: layer, node (original order), token j=0..7.
+ * Generated 8-byte metadata per plan node selects a tile descriptor (one
+ * token-zero node with its tile ID/grid) or eight scalar token nodes; its
+ * BASE_ARENA arg mask adds the j<<19 private slice; threads/gy remain
+ * unchanged from the source node. ID31 tile nodes also switch arg10 to one
+ * GB_ARENA_SLICE-byte stride over GB_TILE_TOKENS positions.
+ * Only R (base 2 offset 0), ID30 arg1 embed pointer, ID10 arg9 /
+ * ID32 arg5 attention state pointers and those arena slices change; ID10/32
+ * state blocks are shared across attention layers because those kernels only
+ * read the start_pos u32. */
     .type gb_tile_build, %function
 gb_tile_build:
     stp     x29, x30, [sp, #-96]!
@@ -384,6 +393,16 @@ gb_tile_build:
     cbz     x12, .Ltb_fail
     cmp     x12, #1280
     b.hi    .Ltb_fail
+
+    /* Parallel tile metadata must cover every plan node exactly once. */
+    adrp    x9, gb_tile_meta
+    add     x9, x9, :lo12:gb_tile_meta
+    adrp    x10, gb_tile_meta_end
+    add     x10, x10, :lo12:gb_tile_meta_end
+    sub     x10, x10, x9
+    lsl     x11, x12, #3
+    cmp     x10, x11
+    b.ne    .Ltb_fail
 
     adrp    x9, gb_plan_R
     add     x9, x9, :lo12:gb_plan_R
@@ -424,12 +443,16 @@ gb_tile_build:
     udiv    w13, w10, w12
     msub    w14, w13, w12, w10
     cbnz    w14, .Ltb_fail              /* offset must be node aligned */
-    mov     x13, #GB_NODE_BYTES
-    mul     x14, x13, x11
+    mov     x12, #GB_NODE_BYTES
+    mul     x14, x12, x11
     add     x14, x10, x14
     cmp     x14, x15
     b.hi    .Ltb_fail                   /* layer nodes within plan bounds */
-    add     x28, x7, x10                /* layer source base */
+    add     x26, x7, x10                /* layer source base */
+    mov     x27, x11                    /* remaining nodes in layer */
+    adrp    x9, gb_tile_meta
+    add     x9, x9, :lo12:gb_tile_meta
+    add     x28, x9, x13, lsl #3        /* layer metadata base */
 
     /* Expected original attention state pointer for this layer. */
     lsr     w13, w24, #2                /* attention rank = layer >> 2 */
@@ -439,10 +462,15 @@ gb_tile_build:
     GB_MOV32 x9, (GB_ATTN_BASE + GB_ATTN_STATE_OFF)
     add     x3, x3, x9
 
+.Ltb_node:
+    cbz     x27, .Ltb_layer_done
+    ldrh    w8, [x28, #0]               /* BASE_ARENA arg-slot mask */
     mov     x25, #0                     /* token j */
 .Ltb_token:
     cmp     x25, #GB_TILE_TOKENS
-    b.hs    .Ltb_layer_done
+    b.hs    .Ltb_node_done
+    cmp     x17, #GB_GROUP_MAX_NODES
+    b.hs    .Ltb_fail                   /* group capacity exceeded */
     lsl     x0, x25, #15
     add     x0, x0, x19                 /* R base + j*0x8000 */
     lsl     x1, x25, #13
@@ -451,12 +479,6 @@ gb_tile_build:
     lsl     x2, x25, #7
     add     x2, x2, x19
     add     x2, x2, x5                  /* position block + j*0x80 */
-    mov     x26, x28
-    mov     x27, x11
-.Ltb_node:
-    cbz     x27, .Ltb_token_done
-    cmp     x17, #GB_GROUP_MAX_NODES
-    b.hs    .Ltb_fail                   /* group capacity exceeded */
 
     ldp     q0, q1, [x26, #0]
     ldp     q2, q3, [x26, #32]
@@ -469,20 +491,38 @@ gb_tile_build:
     stp     q6, q7, [x22, #96]
     str     q16, [x22, #128]
 
+    /* Private arena slice: only BASE_ARENA fields take +j<<19. */
+    lsl     x9, x25, #19
+    mov     w10, w8
+    cbz     w10, .Ltb_arena_done
+    cbz     x9, .Ltb_arena_done
+.Ltb_arena_loop:
+    rbit    w11, w10
+    clz     w11, w11
+    mov     w12, #1
+    lsl     w12, w12, w11
+    bic     w10, w10, w12
+    add     x13, x22, x11, lsl #3
+    ldr     x14, [x13]
+    add     x14, x14, x9
+    str     x14, [x13]
+    cbnz    w10, .Ltb_arena_loop
+.Ltb_arena_done:
+
     /* Structural per-ID pointer fixes: ID5 norm X (only when R),
      * ID6/ID25 arg0 R, ID30 arg1 embed, ID10 arg9 / ID32 arg5 state. */
-    ldr     w8, [x22, #128]
-    cmp     w8, #5
+    ldr     w10, [x22, #128]
+    cmp     w10, #5
     b.eq    .Ltb_id5
-    cmp     w8, #6
+    cmp     w10, #6
     b.eq    .Ltb_id_r
-    cmp     w8, #25
+    cmp     w10, #25
     b.eq    .Ltb_id_r
-    cmp     w8, #30
+    cmp     w10, #30
     b.eq    .Ltb_id30
-    cmp     w8, #10
+    cmp     w10, #10
     b.eq    .Ltb_id10
-    cmp     w8, #32
+    cmp     w10, #32
     b.eq    .Ltb_id32
     b       .Ltb_id_done
 .Ltb_id5:
@@ -515,14 +555,31 @@ gb_tile_build:
     b.ne    .Ltb_fail
     str     x2, [x22, #40]
 .Ltb_id_done:
+    /* Generated metadata: nonzero tile ID replaces the token-zero node
+     * with one tile descriptor whose threads/gy remain unchanged from the
+     * source node; zero repeats the scalar node eight times. */
+    ldrh    w10, [x28, #2]
+    cbz     w10, .Ltb_advance
+    ldr     w11, [x28, #4]
+    str     w10, [x22, #128]
+    str     w11, [x22, #132]
+    cmp     w10, #31
+    b.ne    .Ltb_advance
+    GB_MOV32 w11, (GB_ARENA_SLICE >> 2)
+    str     w11, [x22, #80]             /* arg10: slice stride in floats */
+    mov     w11, #GB_TILE_TOKENS
+    str     w11, [x22, #84]             /* arg10 high: T tokens */
+.Ltb_advance:
     add     x22, x22, #GB_NODE_BYTES
     add     x17, x17, #1
-    add     x26, x26, #GB_NODE_BYTES
-    sub     x27, x27, #1
-    b       .Ltb_node
-.Ltb_token_done:
+    cbnz    w10, .Ltb_node_done
     add     x25, x25, #1
     b       .Ltb_token
+.Ltb_node_done:
+    add     x26, x26, #GB_NODE_BYTES
+    add     x28, x28, #8
+    sub     x27, x27, #1
+    b       .Ltb_node
 .Ltb_layer_done:
     add     x24, x24, #1
     tst     w24, #(GB_TILE_GROUP_LAYERS - 1)

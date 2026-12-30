@@ -2615,7 +2615,9 @@ KERNEL k_conv4_l2_fused
 ;     c0[0x1a0] u64 out_va         ([T, valuewidth] f32)
 ;     c0[0x1a8] u32 Hk
 ;     c0[0x1ac] u32 Hv
-;     c0[0x1b0] u32 v_stride
+;     c0[0x1b0] u32 v_stride       (GB10 resident T>1 prefill: element stride
+;                                  of every Q/K/V/alpha/beta/out slice, 0x20000
+;                                  = 0x80000 bytes; T=1 skips the output advance)
 ;     c0[0x1b4] u32 T
 ; ============================================================================
 %if _gdn_packed
@@ -2697,11 +2699,31 @@ KERNEL k_delta128_fast
     S_LDG_E             R38, R8,  0, CTRL_WR_RD_WAIT(4, 0, 0, 2) ; v (bar 4)
 
     ; Advance input pointers while loads fly (wait rd_bar 0 = mask 1, wait S on iter 0!)
-    S_IMAD_WIDE_U32_I   R4,  R18, 512, R4,  CTRL_WAIT(1, 1)
-    S_IMAD_WIDE_U32_I   R6,  R18, 512, R6,  CTRL_ALU(1)
-    S_IMAD_WIDE_U32_I   R8,  R20, 4,   R8,  CTRL_ALU(1)
-    S_IMAD_WIDE_U32_I   R10, R19, 4,   R10, CTRL_ALU(1)
-    S_IMAD_WIDE_U32_I   R12, R19, 4,   R12, CTRL_ALU(1)
+    ; GB10 resident prefill (T>1): all token slices use the R20 stride
+    ; (0x20000 elements = 0x80000 bytes); T=1 skips the output advance below.
+%ifmacro GB_GATHER4 3
+%if !_gdn_packed
+%define GB_D128_WIDE 1
+%else
+%define GB_D128_WIDE 0
+%endif
+%else
+%define GB_D128_WIDE 0
+%endif
+%if GB_D128_WIDE
+    %define GB_D128_INC0 R20, 4
+    %define GB_D128_INC1 R20, 4
+    %define GB_D128_OUT  R20, 4
+%else
+    %define GB_D128_INC0 R18, 512
+    %define GB_D128_INC1 R19, 4
+    %define GB_D128_OUT  R19, 512
+%endif
+    S_IMAD_WIDE_U32_I   R4,  GB_D128_INC0, R4,  CTRL_WAIT(1, 1)
+    S_IMAD_WIDE_U32_I   R6,  GB_D128_INC0, R6,  CTRL_ALU(1)
+    S_IMAD_WIDE_U32_I   R8,  R20, 4,       R8,  CTRL_ALU(1)
+    S_IMAD_WIDE_U32_I   R10, GB_D128_INC1, R10, CTRL_ALU(1)
+    S_IMAD_WIDE_U32_I   R12, GB_D128_INC1, R12, CTRL_ALU(1)
 
 %include "gdn_decay.inc"
 
@@ -2755,7 +2777,11 @@ KERNEL k_delta128_fast
     S_STG_E             R16, 0, R40, CTRL_RD(0, 2), PRED_P5
     S_IADD3_I           R21, R21, -1, RZ, CTRL_ALU(PAD120(4, 1))
     S_ISETP_U32_I       CMP_NE, P1, R21, 0, CTRL_YLD(13)
-    S_IMAD_WIDE_U32_I   R16, R19, 512, R16, CTRL_WAIT(1, 4)
+    S_IMAD_WIDE_U32_I   R16, GB_D128_OUT, R16, CTRL_WAIT(1, 4)
+%undef GB_D128_WIDE
+%undef GB_D128_INC0
+%undef GB_D128_INC1
+%undef GB_D128_OUT
     S_BRA               .d128_lp, PRED_P1, CTRL_ALU(5)
 
     ; Write updated state S[0..3] back to VRAM ONCE!

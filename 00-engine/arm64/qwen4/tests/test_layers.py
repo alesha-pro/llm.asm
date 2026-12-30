@@ -35,8 +35,37 @@ ATTN_ID = 32
 NODE_BYTES = 144
 EXPECTED_LAYERS = 40
 EXPECTED_NODES = 995
+EXPECTED_RECORDS = 4467
 SCALE16 = f32(0.0625)
 PLE_BUF = 0x18000
+TILE_BYTES = 8
+GROUP_LAYERS = 4
+GROUP_MAX_NODES = 1024
+# Independent expected tile shapes keyed by (source kid, grid, prefix CTAs);
+# None for IDs without a slot-8 head count. Zero means scalar repeat.
+TILE_SHAPES = {
+    (3, 2, None): (27, 16), (3, 16, None): (27, 128),
+    (3, 32, None): (27, 256), (3, 64, None): (27, 512),
+    (6, 64, None): (28, 512), (8, 65, None): (20, 260),
+    (12, 512, 0): (15, 512), (12, 2304, 256): (15, 4096),
+    (12, 3088, 16): (15, 3200),
+    (13, 512, 0): (19, 512), (13, 2304, 256): (19, 4096),
+    (13, 3088, 16): (19, 3200),
+    (23, 512, 0): (26, 2048), (23, 2304, 256): (26, 10240),
+    (23, 3088, 16): (26, 12416),
+    (31, 1024, None): (31, 1024),
+}
+EXPECTED_TILES = {
+    (0, 0): 496,
+    (15, 512): 7, (15, 3200): 6, (15, 4096): 1,
+    (19, 512): 20, (19, 3200): 14, (19, 4096): 3,
+    (20, 260): 80,
+    (26, 2048): 4, (26, 10240): 6, (26, 12416): 10,
+    (27, 16): 80, (27, 128): 34, (27, 256): 44, (27, 512): 80,
+    (28, 512): 80,
+    (31, 1024): 30,
+}
+EXPECTED_GROUPS = [496, 441, 440, 446, 440, 434, 449, 439, 438, 444]
 
 assert ATTN_TOKENS == 2048
 assert ATTN_ROW_BYTES == 512 * 4
@@ -106,7 +135,7 @@ def assemble(source, tmp, name, text=None):
         if len(parts) == 3:
             symbols[parts[2]] = int(parts[0], 16)
     sections = {}
-    for section in (".data", ".rodata"):
+    for section in (".data", ".rodata", ".rodata.gb_tile"):
         path = tmp / (name + section)
         subprocess.run(["objcopy", "-j", section, "-O", "binary",
                         str(obj), str(path)], check=True)
@@ -211,7 +240,12 @@ def decode_layers(sections, symbols, info, weights):
         layers.append(nodes)
     assert len(layers) == EXPECTED_LAYERS
     assert cursor == len(raw) // NODE_BYTES
-    return layers, relocs, raw
+    tile_raw = sections[".rodata.gb_tile"]
+    assert symbols["gb_tile_meta"] == 0, symbols["gb_tile_meta"]
+    assert symbols["gb_tile_meta_end"] == len(tile_raw) == EXPECTED_NODES * TILE_BYTES
+    tiles = list(struct.iter_unpack("<HHI", tile_raw))
+    assert len(tiles) == cursor
+    return layers, relocs, raw, tiles
 
 
 def find(nodes, kid, grid):
@@ -399,12 +433,52 @@ def check_layer(layer, nodes, desc):
                {11: BASE_IQ})
 
 
-def check_plan(layers, relocs, raw, desc):
+def check_tile_meta(layers, tiles):
+    flat = [(layer, node) for layer, nodes in enumerate(layers)
+            for node in nodes]
+    assert len(flat) == len(tiles) == EXPECTED_NODES
+    assert sum(1 for _, node in flat if node.kid == GDN_ID) == GDN_LAYERS
+    counts = {}
+    headless = []
+    for (layer, node), (mask, tile_id, tile_grid) in zip(flat, tiles):
+        expected_mask = sum(1 << slot for slot, base in node.bases.items()
+                            if base == BASE_ARENA)
+        assert mask == expected_mask, (layer, node.kid, mask, expected_mask)
+        head = node.args[8] if node.kid in (12, 13, 23) else None
+        expected = TILE_SHAPES.get((node.kid, node.grid, head), (0, 0))
+        assert (tile_id, tile_grid) == expected, (
+            layer, node.kid, node.grid, head, tile_id, tile_grid, expected)
+        counts[tile_id, tile_grid] = counts.get((tile_id, tile_grid), 0) + 1
+        if node.kid in (12, 13, 14, 23) and node.grid == 512:
+            assert node.args[8] == 0, (layer, node.kid)
+            headless.append(node.kid)
+    assert len(headless) == EXPECTED_LAYERS, len(headless)
+    assert counts == EXPECTED_TILES, counts
+    assert counts[(GDN_ID, 1024)] == GDN_LAYERS, counts
+
+    index = 0
+    groups = []
+    for group in range(EXPECTED_LAYERS // GROUP_LAYERS):
+        expanded = 0
+        for layer in layers[group * GROUP_LAYERS:(group + 1) * GROUP_LAYERS]:
+            for _ in layer:
+                expanded += 1 if tiles[index][1] else 8
+                index += 1
+        assert 0 < expanded <= GROUP_MAX_NODES, (group, expanded)
+        groups.append(expanded)
+    assert index == len(tiles)
+    assert len(groups) == EXPECTED_LAYERS // GROUP_LAYERS
+    assert groups == EXPECTED_GROUPS, groups
+    assert sum(groups) == EXPECTED_RECORDS, sum(groups)
+
+
+def check_plan(layers, relocs, raw, desc, tiles):
     assert len(layers) == EXPECTED_LAYERS
     total_nodes = sum(len(nodes) for nodes in layers)
     assert total_nodes == EXPECTED_NODES, total_nodes
     for layer, nodes in enumerate(layers):
         check_layer(layer, nodes, desc)
+    check_tile_meta(layers, tiles)
     attn_layers = [layer for layer in range(EXPECTED_LAYERS) if (layer, 21) in desc]
     assert attn_layers == list(range(3, EXPECTED_LAYERS, 4))
     gdn_layers = [layer for layer in range(EXPECTED_LAYERS) if (layer, 14) in desc]
@@ -430,8 +504,9 @@ def check_plan(layers, relocs, raw, desc):
 
 def validate_plan(build_sections, build_symbols, layout_sections, layout_symbols):
     info, desc, weights = load_metadata(layout_sections, layout_symbols)
-    layers, relocs, raw = decode_layers(build_sections, build_symbols, info, weights)
-    check_plan(layers, relocs, raw, desc)
+    layers, relocs, raw, tiles = decode_layers(
+        build_sections, build_symbols, info, weights)
+    check_plan(layers, relocs, raw, desc, tiles)
     return info, layers
 
 
@@ -480,7 +555,8 @@ def check(build_dir):
                                 layout.slot_name, layout.TYPE_INFO)
         sections, symbols = assemble(None, tmp, "generated", text=text)
         names = ("gb_layer_nodes", "gb_layer_nodes_end", "gb_layer_index",
-                 "gb_layer_relocs", "gb_layer_relocs_end")
+                 "gb_layer_relocs", "gb_layer_relocs_end",
+                 "gb_tile_meta", "gb_tile_meta_end")
         assert all(symbols[name] == build_symbols[name] for name in names)
         assert sections == build_sections
         check_negative(info)
@@ -492,6 +568,19 @@ def check(build_dir):
         rodata = bytearray(build_sections[".rodata"])
         struct.pack_into("<I", rodata, build_symbols["gb_layer_relocs"], 0x01000000)
         bad_reloc[".rodata"] = bytes(rodata)
+        bad_mask = dict(build_sections)
+        tile = bytearray(build_sections[".rodata.gb_tile"])
+        struct.pack_into("<H", tile, 0,
+                         struct.unpack_from("<H", tile, 0)[0] ^ 1)
+        bad_mask[".rodata.gb_tile"] = bytes(tile)
+        bad_grid = dict(build_sections)
+        tile = bytearray(build_sections[".rodata.gb_tile"])
+        for pos in range(0, len(tile), TILE_BYTES):
+            if struct.unpack_from("<H", tile, pos + 2)[0]:
+                struct.pack_into("<I", tile, pos + 4,
+                                 struct.unpack_from("<I", tile, pos + 4)[0] + 1)
+                break
+        bad_grid[".rodata.gb_tile"] = bytes(tile)
 
         def expect_invalid(label, artifact):
             try:
@@ -501,6 +590,8 @@ def check(build_dir):
             raise SystemExit("test_layers: accepted invalid artifact: " + label)
         expect_invalid("modified record", bad_record)
         expect_invalid("broken relocation", bad_reloc)
+        expect_invalid("wrong tile mask", bad_mask)
+        expect_invalid("wrong tile grid", bad_grid)
         return "GDN ID%d, attention ID%d, %d layers, %d nodes" % (
             GDN_ID, ATTN_ID, len(layers), sum(len(nodes) for nodes in layers))
 

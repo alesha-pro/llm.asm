@@ -1,4 +1,4 @@
-; SM120 Qwen4 backbone kernel pack: 15 default / 26 resident kernels in the
+; SM120 Qwen4 backbone kernel pack: 15 default / 32 resident kernels in the
 ; shared GB10 ABI.
 ; Wrapper is assembled from the qwen35-moe directory so the upstream
 ; kernels.asm and its includes resolve unchanged.
@@ -103,11 +103,28 @@
 ; x[0:2048] and store FP32 out[r]. Normal CTAs subtract the count from CTAID_X
 ; and continue the original kernel with R0/R1 preserved. Prefix CTAs use no
 ; SMEM until GB_GATHER4 and exit without FINISH.
-%macro GB_BF16_PREFIX 0
+; %1 selects the token layout: 0 keeps the original single-token prefix
+; (head_ctas threshold and binary-exact legacy bytes); 8 renders the tile
+; prefix, where each prefix CTA processes four rows of one token (token
+; CTAID_X&7 selects the +token<<19 X/Y offset, original prefix CTA is
+; CTAID_X>>3) and projection CTAs subtract 8*head_ctas. %2=1 splits that
+; projection CTA offset into IQ4 pair p (R46=2*(R1&3)) and row CTA (R1>>2);
+; wide tile kernels call with the default 0.
+%macro GB_BF16_PREFIX_BODY 2
     S_MOV_C0            R2, 0x1a0, CTRL_WAIT(3, 6)
+%if %1 == 8
+    S_SHL_I             R3, R2, 3, CTRL_ALU(6)
+    S_ISETP_U32_R       CMP_GE, P0, R1, R3, CTRL_YLD(13)
+%else
     S_ISETP_U32_R       CMP_GE, P0, R1, R2, CTRL_YLD(13)
+%endif
     S_BRA               %%bf_normal, PRED_P0, CTRL_ALU(5)
 
+%if %1 == 8
+    S_LOP3_I            R45, R1, 7, LOP3_AND, CTRL_ALU(3)
+    S_SHF_R_U32_I       R1, R1, 3, CTRL_ALU(2)
+    S_SHL_I             R45, R45, 19, CTRL_ALU(6)
+%endif
     S_SHF_R_U32_I       R3, R0, 5, CTRL_ALU(6)
     S_LOP3_I            R0, R0, 31, LOP3_AND, CTRL_ALU(6)
     S_IMAD_I            R1, R1, 4, R3, CTRL_ALU(6)
@@ -126,6 +143,9 @@
     S_MOV_C0            R6, 0x1b8, CTRL_ALU(6)
     S_MOV_C0            R7, 0x1bc, CTRL_ALU(6)
     S_IMAD_WIDE_U32_I   R6, R0, 4, R6, CTRL_ALU(6)
+%if %1 == 8
+    S_IMAD_WIDE_U32_I   R6, R45, 1, R6, CTRL_ALU(6)
+%endif
 
     S_MOV_I             R29, F32_ZERO, CTRL_ALU(6)
     S_MOV_I             R3, 8, CTRL_ALU(6)
@@ -170,10 +190,29 @@
     S_MOV_C0            R2, 0x1c0, CTRL_ALU(6)
     S_MOV_C0            R3, 0x1c4, CTRL_ALU(1)
     S_IMAD_WIDE_U32_I   R2, R1, 4, R2, CTRL_ALU(6)
+%if %1 == 8
+    S_IMAD_WIDE_U32_I   R2, R45, 1, R2, CTRL_ALU(6)
+%endif
     S_STG_E_128         R2, 0, R16, CTRL_ALU(6)
     S_EXIT              PRED_PT, CTRL_ALU(6)
 %%bf_normal:
+%if %1 == 8
+    S_IMAD_I            R1, R2, -8, R1, CTRL_ALU(6)
+%if %2 == 1
+    S_LOP3_I            R46, R1, 3, LOP3_AND, CTRL_ALU(6)
+    S_SHF_R_U32_I       R1, R1, 2, CTRL_ALU(6)
+    S_SHL_I             R46, R46, 1, CTRL_ALU(6)
+%endif
+%else
     S_IMAD_I            R1, R2, -1, R1, CTRL_ALU(6)
+%endif
+%endmacro
+
+%macro GB_BF16_PREFIX 0
+    GB_BF16_PREFIX_BODY 0, 0
+%endmacro
+%macro GB_BF16_PREFIX_TILE 0-1 0
+    GB_BF16_PREFIX_BODY 8, %1
 %endmacro
 
 ; Q4_K/Q5_K/Q6_K one-warp-per-row epilogue: gather four row results and
@@ -719,12 +758,23 @@ KERNEL k_gemv_q8_1w
 ;           gb_pack8 records [8 s8 q, f32 d, 4 zero bytes]
 ;           (d = maxabs(32)/127, ties away, clamped -127..127).
 ;   other: 4096 elements, writes f32[4096].
-KERNEL k_gb_silu_pack
+; GB_SILU_PACK_BODY tile=0 is ID3 (CTAID_X); tile=1 is ID27 with grid X*8,
+; token T=CTAID_X&7 and original CTA CTAID_X>>3.
+%macro GB_SILU_PACK_BODY 1
     SPECIAL             R0, SR_TID_X
     SPECIAL             R1, SR_CTAID_X
+%if %1
+    S_LOP3_I            R3, R1, 7, LOP3_AND, CTRL_ALU(6) ; token T
+    S_SHF_R_U32_I       R1, R1, 3, CTRL_ALU(6)           ; original CTA
+%endif
     PTR                 R4, 0
     PTR                 R6, 1
     PTR                 R8, 2
+%if %1
+    S_IMAD_WIDE_U32_I   R4, R3, 0x80000, R4, CTRL_ALU(6)
+    S_IMAD_WIDE_U32_I   R6, R3, 0x80000, R6, CTRL_ALU(6)
+    S_IMAD_WIDE_U32_I   R8, R3, 0x80000, R8, CTRL_ALU(6)
+%endif
     S_MOV_C0            R10, ARG(3), CTRL_ALU(1)
     S_IMAD_I            R2, R1, 128, R0, CTRL_ALU(6)
     ; Raw F32 pack modes 0/1; legacy 8/21/other types keep activation path.
@@ -836,10 +886,18 @@ KERNEL k_gb_silu_pack
     S_STG_E             R16, 0, R35, CTRL_ALU(6), PRED_P3
     S_STG_E             R16, 4, RZ, CTRL_ALU(6), PRED_P3
     FINISH
+%endmacro
+
+KERNEL k_gb_silu_pack
+    GB_SILU_PACK_BODY 0
+KERNEL k_gb_silu_pack_tile
+    GB_SILU_PACK_BODY 1
 %endif
 
 %ifdef GB_RESIDENT
 %include "combine.inc"
+%include "wide.inc"
+%include "tilenorm.inc"
 %endif
 KERNEL_ALIGN
 global gb_pack_end

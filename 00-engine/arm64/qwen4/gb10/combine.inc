@@ -3,15 +3,30 @@
 ; f32[8][2048] FFN, +0x170 rawinj f32[4], +0x178 weights f32[8] or NULL mixer,
 ; +0x180 shared f32[2048] or NULL, +0x188 shared_gate_dot f32[1] or NULL.
 %ifdef GB_RESIDENT
-KERNEL k_gb_combine
+; GB_COMBINE_BODY tile=0 is ID6 (CTAID_X); tile=1 is ID28 with grid X*8,
+; token T=CTAID_X&7 and original CTA CTAID_X>>3.
+%macro GB_COMBINE_BODY 1
     SPECIAL             R0, SR_TID_X
     SPECIAL             R1, SR_CTAID_X
+%if %1
+    S_LOP3_I            R61, R1, 7, LOP3_AND, CTRL_ALU(6) ; token T
+    S_SHF_R_U32_I       R1, R1, 3, CTRL_ALU(6)             ; original CTA
+%endif
     PTR                 R4, 0
     PTR                 R6, 1
     PTR                 R8, 2
     PTR                 R10, 3
     PTR                 R12, 4
     PTR                 R14, 5
+%if %1
+    ; Residual token stride 0x8000, arena pointers 0x80000. R10 stays
+    ; NULL for the mixer branch test and adjusts in the FFN branch only.
+    S_IMAD_WIDE_U32_I   R4, R61, 0x8000, R4, CTRL_ALU(6)
+    S_IMAD_WIDE_U32_I   R6, R61, 0x80000, R6, CTRL_ALU(6)
+    S_IMAD_WIDE_U32_I   R8, R61, 0x80000, R8, CTRL_ALU(6)
+    S_IMAD_WIDE_U32_I   R12, R61, 0x80000, R12, CTRL_ALU(6)
+    S_IMAD_WIDE_U32_I   R14, R61, 0x80000, R14, CTRL_ALU(6)
+%endif
 
     S_IMAD_I            R2, R1, 128, R0, CTRL_ALU(6)  ; i = cta*128+tid
     S_LOP3_I            R3, R2, 2047, LOP3_AND, CTRL_ALU(6) ; x = i & 2047
@@ -40,6 +55,9 @@ KERNEL k_gb_combine
     FINISH
 
 .Lcombine_ffn:
+%if %1
+    S_IMAD_WIDE_U32_I   R10, R61, 0x80000, R10, CTRL_ALU(6)
+%endif
     S_LDG_E             R18, R14, 0, CTRL_WR(3, 1)    ; *shared_gate_dot
     S_NOP               CTRL_WAIT(8, 6)
     GB_SIGMOID_EXP
@@ -78,4 +96,10 @@ KERNEL k_gb_combine
     S_FFMA_R            R58, R60, R33, R58, CTRL_ALU(6)
     S_STG_E             R4, 0, R58, CTRL_ALU(6)
     FINISH
+%endmacro
+
+KERNEL k_gb_combine
+    GB_COMBINE_BODY 0
+KERNEL k_gb_combine_tile
+    GB_COMBINE_BODY 1
 %endif

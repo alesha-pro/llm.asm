@@ -7,7 +7,7 @@
 #                                         (pack.asm wrapper, no GSQ_MMQ/
 #                                         GGML_COMMON)
 #   $(GB10_HEAD_BUILD)/gb_head_kernel.inc 15 default packed kernel images
-#                                         (26 with RESIDENT=1) + 33-slot ABI
+#                                         (32 with RESIDENT=1) + 33-slot ABI
 #                                         table via readelf
 #   $(GB10_HEAD_BUILD)/head.o             assembled gb_head()
 
@@ -32,9 +32,13 @@ GB10_PACK_SASS_DEFINES := -DSASS_SM120 -DQWEN4_GSQ
 ifeq ($(RESIDENT),1)
 GB10_PACK_SASS_DEFINES += -DGB_RESIDENT -DGB_MMVQ
 GB10_COMBINE_INC := $(GB10_HEAD_DIR)/combine.inc
+GB10_WIDE_INC := $(GB10_HEAD_DIR)/wide.inc
+GB10_TILENORM_INC := $(GB10_HEAD_DIR)/tilenorm.inc
 override GB10_HEAD_ASFLAGS += --defsym GB_RESIDENT=1
 else
 GB10_COMBINE_INC :=
+GB10_WIDE_INC :=
+GB10_TILENORM_INC :=
 endif
 
 ifneq (,$(findstring /,$(GB10_NASM)))
@@ -54,7 +58,7 @@ gb10-head: $(GB10_HEAD_OBJ)
 
 gb10-pack: $(GB10_HEAD_KERNELS)
 
-$(GB10_HEAD_KERNELS): $(GB10_PACK_ASM) $(GB10_COMBINE_INC) gb10-head-force | $(GB10_HEAD_BUILD)
+$(GB10_HEAD_KERNELS): $(GB10_PACK_ASM) $(GB10_COMBINE_INC) $(GB10_WIDE_INC) $(GB10_TILENORM_INC) gb10-head-force | $(GB10_HEAD_BUILD)
 	PATH="$(GB10_HEAD_PATH)" $(MAKE) -C "$(GB10_QWEN35_DIR)" \
 		BUILD="$(abspath $(GB10_HEAD_BUILD))" \
 		SASS_DEFINES="$(GB10_PACK_SASS_DEFINES)" GGML_COMMON= \

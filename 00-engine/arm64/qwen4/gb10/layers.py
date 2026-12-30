@@ -357,18 +357,55 @@ def emit_layers(main_info, make_descriptor, slot_name, TYPE_INFO):
     if len(attn_ranks) != ATTN_BLOCKS:
         raise ValueError("attention block count %d" % len(attn_ranks))
 
+    # One 8-byte tile record per plan node in .rodata.gb_tile:
+    # u16 BASE_ARENA arg-slot mask, u16 tile kernel ID, u32 tile grid.
+    # Zero tile ID/grid repeats the scalar node for each of eight tokens.
+    # Kernels 3/6 use tile kernels 27/28 at eight times the token grid.
+    # The ID8 HC down projection (K=8192, M=260, grid 65, 8704 row bytes)
+    # uses tile kernel 20 with grid 260; the ID8 HC up projection stays
+    # scalar. Kernels 12/13/23 have optional leading BF16 heads: slot 8
+    # holds the head CTA count (0 for output projections); kernels 15/19
+    # add seven extra token CTAs per head, and tile kernel 26 projection
+    # CTAs process one pair of positions, four pairs covering 8.
+    # ID31 GDN keeps its grid and collapses eight token nodes into one T=8
+    # node whose host patch sets the 0x80000-byte slice stride and token count.
+    def tile_schedule(kid, grid, args):
+        if kid in (3, 6):
+            tile_id = 27 if kid == 3 else 28
+            tile_grid = grid * 8
+        elif kid == 8 and grid == 65 and \
+                args[3] == pair(260, 8192) and args[4] == 8704:
+            tile_id, tile_grid = 20, 260
+        elif kid in (12, 13):
+            tile_id = 15 if kid == 12 else 19
+            tile_grid = grid + 7 * args[8]
+        elif kid == 23:
+            tile_id, tile_grid = 26, 4 * (grid + args[8])
+        elif kid == 31:
+            tile_id, tile_grid = 31, grid
+        else:
+            return 0, 0
+        if not 0 < tile_grid <= 0xffffffff:
+            raise ValueError("tile grid %d out of range for kernel %d" %
+                             (tile_grid, kid))
+        return tile_id, tile_grid
+
     lines = [".section .data", ".balign 16", "gb_layer_nodes:"]
     index = []
     relocs = []
+    tile_meta = []
     node_pos = 0
     for layer, nodes in enumerate(layers):
         index.append((node_pos * 144, len(nodes)))
         for n_idx, (kid, grid, args) in enumerate(nodes):
+            arena_mask = 0
             lines.append("    /* layer %d node %d */" % (layer, n_idx))
             padded = list(args) + [0] * (16 - len(args))
             for j, arg in enumerate(padded):
                 if isinstance(arg, Ptr):
                     value = arg.offset
+                    if arg.base == BASE_ARENA:
+                        arena_mask |= 1 << j
                     field = node_pos * 144 + j * 8
                     relocs.append((arg.base << 24) | field)
                 else:
@@ -376,6 +413,7 @@ def emit_layers(main_info, make_descriptor, slot_name, TYPE_INFO):
                 lines.append("    .quad 0x%016x" % value)
             lines.append("    .word %d, %d, %d, 1" %
                          (kid, grid, THREADS.get(kid, 128)))
+            tile_meta.append((arena_mask,) + tile_schedule(kid, grid, padded))
             node_pos += 1
     lines += ["gb_layer_nodes_end:", ".section .rodata", ".balign 8",
               "gb_layer_index:"]
@@ -384,5 +422,12 @@ def emit_layers(main_info, make_descriptor, slot_name, TYPE_INFO):
     lines.append("gb_layer_relocs:")
     for reloc in relocs:
         lines.append("    .word %d" % reloc)
-    lines += ["gb_layer_relocs_end:", ".text"]
+    lines += ["gb_layer_relocs_end:",
+              ".section .rodata.gb_tile,\"a\"",
+              ".balign 8",
+              "gb_tile_meta:"]
+    for arena_mask, tile_id, tile_grid in tile_meta:
+        lines.append("    .hword %d, %d" % (arena_mask, tile_id))
+        lines.append("    .word %d" % tile_grid)
+    lines += ["gb_tile_meta_end:", ".text"]
     return "\n".join(lines) + "\n"
