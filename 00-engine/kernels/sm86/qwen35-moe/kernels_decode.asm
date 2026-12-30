@@ -3255,11 +3255,11 @@ QK_NORM_ROPE_KV k_qk_rope_wide, 2
 ;     c0[0x198] u32 gqa_shift      (log2(nhead / nkv))
 ;     c0[0x19c] f32 scale          (1.0 / sqrt(hdim))
 ; ============================================================================
-%macro KV_LOAD4 5
+%macro KV_LOAD4 5-6 PRED_PT
 %if %5 == 4
-    S_LDG_E_128         %1, %2, %3, %4
+    S_LDG_E_128         %1, %2, %3, %4, %6
 %else
-    S_LDG_E_64          %1, %2, (%3 / 2), %4
+    S_LDG_E_64          %1, %2, (%3 / 2), %4, %6
 %endif
 %endmacro
 
@@ -3273,6 +3273,14 @@ QK_NORM_ROPE_KV k_qk_rope_wide, 2
 
 %macro ATTN_GATE_DECODE 3-4 0
 KERNEL %1
+    %assign _attn_pipe 0
+%ifmacro GB_GATHER4 3
+    %if %2 == 256 && %3 == 4 && %4 == 0
+        %ifndef Q4_BLOCKS
+            %assign _attn_pipe 1
+        %endif
+    %endif
+%endif
     S_S2R               R0, SR_TID_X, CTRL_WR(0, 1)
     S_S2R               R2, SR_CTAID_X, CTRL_WR(1, 1)   ; q_h
     S_S2R               R3, SR_CTAID_Y, CTRL_WR(2, 1)   ; b
@@ -3393,9 +3401,24 @@ KERNEL %1
 %else
     S_IMAD_WIDE_U32_I   R4, R18, 1, R4, CTRL_ALU(1)
     S_IMAD_WIDE_U32_I   R6, R18, 1, R6, CTRL_ALU(6)
+%if _attn_pipe
+    ; GB10 resident pipeline: stage the first K row in split registers
+    ; R48..R51 (low) and R20..R23 (high), then move R4 to the next row.
+    KV_LOAD4            R48, R4, 0, CTRL_WR_RD_WAIT(1, 0, 0, 1), %3
+    KV_LOAD4            R20, R4, 512, CTRL_WR_RD_WAIT(1, 0, 0, 1), %3
+    S_IMAD_WIDE_U32_R   R4, R15, R14, R4, CTRL_WAIT(1, 1)
+%endif
 
 %%kv_lp:
 %endif
+%if _attn_pipe
+    ; R8 is the current t; advance it now so P1 guards the next-row K
+    ; prefetch and branch. V[t] loads on bar 2 during the K dot + softmax.
+    S_IADD3_I           R8, R8, (4+28*%4), RZ, CTRL_ALU(PAD120(4, 1))
+    S_ISETP_U32_R       CMP_LE, P1, R8, R9, CTRL_ALU(1)
+    KV_LOAD4            R24, R6, 0, CTRL_WR_RD_WAIT(2, 0, 0, 1), %3
+    KV_LOAD4            R28, R6, 512, CTRL_WR_RD_WAIT(2, 0, 0, 2), %3
+%else
     KV_LOAD4            R16, R4, 0, CTRL_WR_RD_WAIT(1, 0, 0, 1), %3
 %if %2 == 256
     KV_LOAD4            R20, R4, 512, CTRL_WR_RD_WAIT(1, 0, 0, 1), %3
@@ -3409,6 +3432,7 @@ KERNEL %1
     S_IMAD_WIDE_U32_R   R6, R15, R14, R6, CTRL_ALU(1)
     S_IADD3_I           R8, R8, (4+28*%4), RZ, CTRL_ALU(PAD120(4, 1))
     S_ISETP_U32_R       CMP_LE, P1, R8, R9, CTRL_ALU(1)
+%endif
 
 %if %3 == 2
     KV_EXPAND4 R16, 2
@@ -3421,15 +3445,33 @@ KERNEL %1
 %endif
 %endif
     ; Wait bar 1 (mask=2, K[t]): compute dot(Q, K)
+%if _attn_pipe
+    S_FMUL_R            R16, R48, R32, CTRL_WAIT(2, 1)
+    S_FMUL_R            R17, R49, R33, CTRL_ALU(4)
+    S_FFMA_R            R16, R50, R34, R16, CTRL_ALU(1)
+    S_FFMA_R            R17, R51, R35, R17, CTRL_ALU(4)
+%else
     S_FMUL_R            R16, R16, R32, CTRL_WAIT(2, 1)
     S_FMUL_R            R17, R17, R33, CTRL_ALU(4)
     S_FFMA_R            R16, R18, R34, R16, CTRL_ALU(1)
     S_FFMA_R            R17, R19, R35, R17, CTRL_ALU(4)
+%endif
 %if %2 == 256
     S_FFMA_R            R16, R20, R36, R16, CTRL_ALU(1)
     S_FFMA_R            R17, R21, R37, R17, CTRL_ALU(4)
     S_FFMA_R            R16, R22, R38, R16, CTRL_ALU(1)
+%if _attn_pipe
+    S_FFMA_R            R17, R23, R39, R17, CTRL_ALU(1)
+%else
     S_FFMA_R            R17, R23, R39, R17, CTRL_ALU(4)
+%endif
+%endif
+%if _attn_pipe
+    ; Prefetch the next valid K row into the now-dead split K registers
+    ; while the shuffle, softmax and V update run. P1 guarantees the
+    ; next t <= max_t = start_pos + b; no load beyond the loop bound.
+    KV_LOAD4            R48, R4, 0, CTRL_WR_RD_WAIT(1, 0, 0, 1), %3, PRED_P1
+    KV_LOAD4            R20, R4, 512, CTRL_WR_RD_WAIT(1, 0, 0, 1), %3, PRED_P1
 %endif
     S_FADD_R            R16, R16, R17, CTRL_ALU(4)
     %assign _d 16
@@ -3473,6 +3515,11 @@ KERNEL %1
     S_FFMA_R            R47, R31, R19, R47, CTRL_ALU(4)
 %else
     S_NOP               CTRL_ALU(4)
+%endif
+%if _attn_pipe
+    ; Advance both pointers after all loop loads have read R4/R6 (RD bar 0).
+    S_IMAD_WIDE_U32_R   R4, R15, R14, R4, CTRL_WAIT(1, 1)
+    S_IMAD_WIDE_U32_R   R6, R15, R14, R6, CTRL_ALU(1)
 %endif
     S_BRA               %%kv_lp, PRED_P1, CTRL_ALU(5)
 
