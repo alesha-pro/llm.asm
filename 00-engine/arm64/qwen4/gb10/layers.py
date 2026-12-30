@@ -370,6 +370,9 @@ def emit_layers(main_info, make_descriptor, slot_name, TYPE_INFO):
     # holds the head CTA count (0 for output projections); kernels 15/19
     # add seven extra token CTAs per head, and tile kernel 26 projection
     # CTAs process one pair of positions, four pairs covering 8.
+    # ID14 Q6_K output projection (K=4096, M=2048, grid 512, row bytes 3360)
+    # tiles eight tokens as tile kernel 14 with grid 4096; the source arg4
+    # high word (reserved add_res field) must be zero.
     # ID31 GDN keeps its grid and collapses eight token nodes into one T=8
     # node whose host patch sets the 0x80000-byte slice stride and token count.
     # ID11 router, ID9 GDN norm and ID5 HC norm consuming residual R fold
@@ -388,6 +391,11 @@ def emit_layers(main_info, make_descriptor, slot_name, TYPE_INFO):
                 args[3] == pair(8192, 256) and args[4] == 272 and \
                 args[5] == arena(XN):
             tile_id, tile_grid = 8, 4096
+        elif kid == 14 and grid == 512 and \
+                args[3] == pair(2048, 4096):
+            if args[4] >> 32:
+                raise ValueError("ID14 tile arg4 high word must be zero")
+            tile_id, tile_grid = 14, 4096
         elif kid in (12, 13):
             tile_id = 15 if kid == 12 else 19
             tile_grid = grid + 7 * args[8]

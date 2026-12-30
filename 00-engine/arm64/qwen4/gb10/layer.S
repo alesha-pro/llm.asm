@@ -566,7 +566,16 @@ gb_tile_build:
     str     w10, [x22, #128]
     str     w11, [x22, #132]
     cmp     w10, #31
+    b.eq    .Ltb_id31
+    cmp     w10, #14
     b.ne    .Ltb_advance
+    mov     w12, #4096
+    cmp     w11, w12
+    b.ne    .Ltb_advance
+    mov     w12, #GB_TILE_TOKENS
+    str     w12, [x22, #36]             /* ID14 arg4 high: tile token count */
+    b       .Ltb_advance
+.Ltb_id31:
     GB_MOV32 w11, (GB_ARENA_SLICE >> 2)
     str     w11, [x22, #80]             /* arg10: slice stride in floats */
     mov     w11, #GB_TILE_TOKENS

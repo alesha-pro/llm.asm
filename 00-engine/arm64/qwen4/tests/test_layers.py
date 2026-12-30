@@ -35,8 +35,8 @@ ATTN_ID = 32
 NODE_BYTES = 144
 EXPECTED_LAYERS = 40
 EXPECTED_NODES = 995
-EXPECTED_RECORDS = 2570
-EXPECTED_PRUNED_RECORDS = 2518
+EXPECTED_RECORDS = 2507
+EXPECTED_PRUNED_RECORDS = 2455
 SCALE16 = f32(0.0625)
 PLE_BUF = 0x18000
 TILE_BYTES = 8
@@ -62,14 +62,16 @@ TILE_SHAPES = {
     (12, 3088, 16): (15, 3200),
     (13, 512, 0): (19, 512), (13, 2304, 256): (19, 4096),
     (13, 3088, 16): (19, 3200),
+    (14, 512, None): (14, 4096),
     (23, 512, 0): (26, 2048), (23, 2304, 256): (26, 10240),
     (23, 3088, 16): (26, 12416),
     (31, 1024, None): (31, 1024),
 }
 EXPECTED_TILES = {
-    (0, 0): 225,
+    (0, 0): 216,
     (1, 3072): 40,
     (8, 4096): 80,
+    (14, 4096): 9,
     (5, 32): 81, (9, 256): 30, (11, 8): 40,
     (15, 512): 7, (15, 3200): 6, (15, 4096): 1,
     (19, 512): 20, (19, 3200): 14, (19, 4096): 3,
@@ -79,8 +81,8 @@ EXPECTED_TILES = {
     (28, 512): 80,
     (31, 1024): 30,
 }
-EXPECTED_GROUPS = [300, 252, 251, 257, 251, 245, 260, 250, 249, 255]
-EXPECTED_PRUNED_GROUPS = [300, 252, 251, 257, 251, 245, 260, 250, 249, 203]
+EXPECTED_GROUPS = [293, 245, 244, 243, 244, 245, 246, 250, 249, 248]
+EXPECTED_PRUNED_GROUPS = [293, 245, 244, 243, 244, 245, 246, 250, 249, 196]
 assert all(count > 0 for count in EXPECTED_TILES.values())
 assert all(shape[0] > 0 and shape[1] > 0 for shape in TILE_SHAPES.values())
 
@@ -499,6 +501,9 @@ def check_tile_meta(layers, tiles, desc):
         assert (tile_id, tile_grid) == expected, (
             layer, node.kid, node.grid, head, tile_id, tile_grid, expected)
         counts[tile_id, tile_grid] = counts.get((tile_id, tile_grid), 0) + 1
+        if node.kid == 14:
+            assert node.args[4] == 3360, (layer, node.args[4])
+            assert node.args[4] >> 32 == 0, (layer, node.args[4])
         if node.kid in (12, 13, 14, 23) and node.grid == 512:
             assert node.args[8] == 0, (layer, node.kid)
             headless.append(node.kid)
@@ -666,6 +671,13 @@ def check(build_dir):
         expect_invalid("wrong tile grid", bad_grid)
         flat = [(layer, node) for layer, nodes in enumerate(layers)
                 for node in nodes]
+        at14 = next(index for index, (_, node) in enumerate(flat)
+                    if node.kid == 14)
+        bad_arg = dict(build_sections)
+        data = bytearray(build_sections[".data"])
+        struct.pack_into("<I", data, at14 * NODE_BYTES + 36, 1)
+        bad_arg[".data"] = bytes(data)
+        expect_invalid("nonzero ID14 arg4 high", bad_arg)
         for label, pick, shape in (
                 ("tiled arena ID5",
                  lambda node: node.kid == 5 and
@@ -675,7 +687,9 @@ def check(build_dir):
                  node.bases.get(0) == BASE_RESIDUAL, (0, 0)),
                 ("mutated ID8 up",
                  lambda node: node.kid == 8 and node.grid == 512,
-                 (8, 4095))):
+                 (8, 4095)),
+                ("mutated ID14", lambda node: node.kid == 14,
+                 (14, 4095))):
             at = next(index for index, (_, node) in enumerate(flat)
                       if pick(node))
             bad = dict(build_sections)

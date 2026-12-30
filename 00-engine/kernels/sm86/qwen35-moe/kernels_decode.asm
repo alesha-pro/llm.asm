@@ -1794,11 +1794,22 @@ KERNEL k_gemv_q6k_1w
     S_MOV_C0            R7, 0x164, CTRL_ALU(1)
     S_MOV_C0            R8, 0x168, CTRL_ALU(1)
     S_MOV_C0            R9, 0x16c, CTRL_ALU(1)
+%ifmacro GB_GATHER4 3
+    S_MOV_C0            R38, 0x184, CTRL_ALU(1)         ; tile token count (0 scalar, 8 tile)
+%endif
     S_MOV_I             R28, 1, CTRL_ALU(1)
     S_MOV_I             R29, F32_ZERO, CTRL_ALU(4)
 
+%ifmacro GB_GATHER4 3
+    S_ISETP_U32_I       CMP_EQ, P2, R38, 8, CTRL_ALU(6)
+%endif
     S_SHF_R_U32_I       R5, R0, 5, CTRL_WAIT(3, 1)
     S_LOP3_I            R0, R0, 31, LOP3_AND, CTRL_ALU(6)
+%ifmacro GB_GATHER4 3
+    S_MOV_I             R38, 0, CTRL_ALU(1), PRED_NP2
+    S_LOP3_I            R38, R1, 7, LOP3_AND, CTRL_ALU(6), PRED_P2
+    S_SHF_R_U32_I       R1, R1, 3, CTRL_ALU(6), PRED_P2
+%endif
     S_IMAD_I            R1, R1, 4, R5, CTRL_ALU(6)
     S_ISETP_U32_R       CMP_GE, P0, R1, R2, CTRL_YLD(13)
     S_EXIT              PRED_P0, CTRL_ALU(4)
@@ -1830,6 +1841,10 @@ KERNEL k_gemv_q6k_1w
     S_SHF_R_U32_I       R3, R3, 8, CTRL_ALU(1)
     S_MOV_I             R4, F32_MAGIC_B0, CTRL_ALU(1)
     S_MOV_I             R5, F32_MAGIC_B1, CTRL_ALU(6)
+%ifmacro GB_GATHER4 3
+    S_IMAD_I            R37, R38, 64, R37, CTRL_ALU(1)  ; token * 64 batch stride
+    S_IMAD_WIDE_U32_I   R8, R38, 0x80000, R8, CTRL_ALU(1) ; token * arena slice
+%endif
 
 .q6_1w_lp:
     S_LDG_E_U16         R16, R10, 0,   CTRL_WR_RD_WAIT(1, 0, 0, 1)
