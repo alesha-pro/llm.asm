@@ -25,6 +25,9 @@ extern silu_mul_avx2
 global cm_init, cm_check_isa, cm_layer, cm_prof, cm_batch, cb_prof, cb_nue, cb_ue, cb_ucnt, cm_run_parallel
 global cb_gp_tab, cb_gp_xq, cb_gp_xd, cb_gp_y, cb_gp_launch_fn, cb_gp_join_fn
 global cb_gp_nue, cb_gp_ue, cb_gp_uoff, cb_gp_ucnt, cb_gp_ng
+%ifdef GFX1100
+global cb_gp_tok
+%endif
 
 %ifndef CM_T
 %define CM_T        8                   ; threads (caller + workers)
@@ -42,7 +45,11 @@ global cb_gp_nue, cb_gp_ue, cb_gp_uoff, cb_gp_ucnt, cb_gp_ng
 %define PF_T        512                 ; tokens per cm_batch call (as in qwen4_model.asm)
 %endif
 %ifndef GP_MIN_CNT
+%ifdef GFX1100
+%define GP_MIN_CNT  4                   ; RDNA3 16-token WMMA tile amortizes at >=4 hits/expert
+%else
 %define GP_MIN_CNT  1                   ; min hits per expert in half-chunk for GPU MoE offload
+%endif
 %endif
 %define CB_HX       16384               ; cm_batch slot strides
 %define CB_HY       8192
@@ -897,6 +904,26 @@ cb_work:
     add     rsi, [cb_hx]
     mov     rdi, rsp
     xor     ecx, ecx
+%ifdef GFX1100
+    cmp     qword [cb_gp_tab], 0
+    je      .p0x
+    cmp     qword [cb_gp_xd], 0             ; GFX1100 WMMA sets cb_gp_xd=0, cb_gp_xq=m_gp_x (KA_PUBLIC VRAM)
+    jne     .p0x
+    mov     r12, r14
+    shl     r12, 13                         ; tok * 8192
+    add     r12, [cb_gp_xq]
+.p0x_gp:
+    vmovntdqa ymm0, [rsi + rcx]
+    vmovntdqa ymm1, [rsi + rcx + 32]
+    vmovdqa [rdi + rcx], ymm0
+    vmovdqa [rdi + rcx + 32], ymm1
+    vmovntdq [r12 + rcx], ymm0
+    vmovntdq [r12 + rcx + 32], ymm1
+    add     ecx, 64
+    cmp     ecx, 8192
+    jb      .p0x_gp
+    jmp     .p0x_done
+%endif
 .p0x:
     vmovntdqa ymm0, [rsi + rcx]
     vmovntdqa ymm1, [rsi + rcx + 32]
@@ -905,6 +932,9 @@ cb_work:
     add     ecx, 64
     cmp     ecx, 8192
     jb      .p0x
+%ifdef GFX1100
+.p0x_done:
+%endif
     vmovntdqa ymm0, [rsi + 8192]
     vmovntdqa ymm1, [rsi + 8448]
     mov     rax, r14
@@ -927,6 +957,14 @@ cb_work:
     call    q8k_quant
     jmp     .p0
 .p0d:
+%ifdef GFX1100
+    cmp     qword [cb_gp_tab], 0
+    je      .p0d_nosf
+    cmp     qword [cb_gp_xd], 0
+    jne     .p0d_nosf
+    sfence                                  ; drain Phase 0 vmovntdq WC stores before cb_sync
+.p0d_nosf:
+%endif
     lea     rdi, [cb_bar + 256]
     call    cb_sync
     ; ---- thread 0: counting sort + partition CPU vs GPU experts
@@ -1031,6 +1069,10 @@ cb_work:
     mov     ebp, [cb_gp_ng]
     test    ebp, ebp
     jz      .p05_skip
+%ifdef GFX1100
+    cmp     qword [cb_gp_xd], 0             ; GFX1100 WMMA streamed FP32 x into KA_PUBLIC m_gp_x (sfenced at .p0d)
+    je      .p05_launch
+%endif
 .p05:
     mov     eax, 1
     lock xadd [cb_next + 320], eax
@@ -1066,6 +1108,9 @@ cb_work:
     sfence
     lea     rdi, [cb_bar + 384]
     call    cb_sync
+%ifdef GFX1100
+.p05_launch:
+%endif
     ; thread 0 launches GPU MoE asynchronously while threads 1..7 immediately start phase 1!
     cmp     dword [rsp + 8400], 0
     jne     .p05_skip

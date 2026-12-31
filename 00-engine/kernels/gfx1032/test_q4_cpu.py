@@ -301,6 +301,85 @@ def test_cpu_moe(bin_path, weights):
                 f"cm_batch moe-gp mismatch ({os.path.basename(bin_path)}, t={t}): cos={cos:.6f} rel={rel:.3e}"
             )
 
+        # 4. GFX1100 FP32 m_gp_x streaming (cb_gp_xd=0) + GP_MIN_CNT=4 threshold boundary check
+        if os.path.basename(bin_path).endswith("_gfx1100"):
+            rng_gp = np.random.default_rng(999)
+            n_tok = 9
+            xs = rng_gp.normal(0.0, 0.5, size=(n_tok, D_IN)).astype(np.float32)
+            # Hit counts across 9 tokens for VRAM-cached even experts (0, 2, 4, 6):
+            #   expert 0: 6 hits (>= 4 -> GPU)
+            #   expert 2: 4 hits (== 4 -> GPU, exact threshold)
+            #   expert 4: 3 hits (<  4 -> CPU, exact below-threshold)
+            #   expert 6: 1 hit  (<  4 -> CPU)
+            # Odd experts (1, 3, 5, 7) are NOT in cb_gp_tab -> always CPU even with >= 4 hits.
+            e0_toks = {0, 1, 2, 3, 4, 5}
+            e2_toks = {0, 2, 4, 6}
+            e4_toks = {1, 3, 5}
+            e6_toks = {8}
+            all_ids = []
+            all_wts = []
+            for t in range(n_tok):
+                picks = []
+                if t in e0_toks:
+                    picks.append(0)
+                if t in e2_toks:
+                    picks.append(2)
+                if t in e4_toks:
+                    picks.append(4)
+                if t in e6_toks:
+                    picks.append(6)
+                odd_pool = [1, 3, 5, 7, 1, 3, 5, 7]
+                while len(picks) < 8:
+                    picks.append(odd_pool[len(picks)])
+                all_ids.append(np.array(picks, dtype=np.uint32))
+                seen = set()
+                w = np.zeros(8, dtype=np.float32)
+                for idx, e in enumerate(picks):
+                    if e not in seen:
+                        seen.add(e)
+                        w[idx] = float(rng_gp.uniform(0.05, 0.25))
+                w /= w.sum()
+                all_wts.append(w)
+            with open(in_p, "wb") as f:
+                f.write(gate_b)
+                f.write(up_b)
+                f.write(down_b)
+                for t in range(n_tok):
+                    f.write(pack_slot(xs[t], all_ids[t], all_wts[t]))
+            xq_p = os.path.join(td, "moe_xq.bin")
+            r = subprocess.run([bin_path, "moe-f32gp", in_p, str(n_tok), out_p, xq_p],
+                               capture_output=True, timeout=30)
+            assert r.returncode == 0, (bin_path, "moe-f32gp", r.returncode, r.stderr)
+            raw = open(out_p, "rb").read()
+            assert len(raw) == n_tok * 8192 + 4
+            gp_mask = struct.unpack_from("<I", raw, n_tok * 8192)[0]
+            expected_mask = (1 << 0) | (1 << 2)
+            assert gp_mask == expected_mask, (
+                f"GFX1100 GP_MIN_CNT=4 mask mismatch: got {gp_mask:#x}, expected {expected_mask:#x}"
+            )
+            xq_raw = open(xq_p, "rb").read()
+            assert xq_raw == xs.astype(np.float32).tobytes(), (
+                "GFX1100 Phase 0 m_gp_x stream (cb_gp_xd=0) not bit-exact at cb_gp_xq + tok*8192"
+            )
+            for t in range(n_tok):
+                got = np.frombuffer(raw[t * 8192:(t + 1) * 8192], dtype=np.float32).astype(np.float64)
+                ref = np.zeros(D_IN, dtype=np.float64)
+                x64 = xs[t].astype(np.float64)
+                for k in range(8):
+                    e = int(all_ids[t][k])
+                    if e in (0, 2):
+                        ref += float(all_wts[t][k]) * float((e + 1) * 10000)
+                    else:
+                        g = gate_f[e] @ x64
+                        u = up_f[e] @ x64
+                        ref += float(all_wts[t][k]) * (down_f[e] @ (q4.silu(g) * u))
+                cos = np.dot(got, ref) / (np.linalg.norm(got) * np.linalg.norm(ref) + 1e-12)
+                rel = np.linalg.norm(got - ref) / (np.linalg.norm(ref) + 1e-12)
+                assert cos > 0.999 and rel < 0.03, (
+                    f"cm_batch moe-f32gp mismatch ({os.path.basename(bin_path)}, t={t}): cos={cos:.6f} rel={rel:.3e}"
+                )
+            print(f"[PASS] cpu_moe ({os.path.basename(bin_path)}): GFX1100 cb_gp_xd=0 m_gp_x stream bit-exact (73728 B) + GP_MIN_CNT=4 (e0=6,e2=4 GPU; e4=3,e6=1 CPU)")
+
     print(f"[PASS] cpu_moe ({os.path.basename(bin_path)}): cm_layer (masks 0x00/0xAA/0xFE/0xFF) + cm_batch (n=1..9,16,17 + cb_gp_* offload) match qwen4_ref")
 
 

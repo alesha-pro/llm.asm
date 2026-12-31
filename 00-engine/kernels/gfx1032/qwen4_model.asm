@@ -34,7 +34,7 @@ extern sys_openat_ro, sys_fstat, sys_mmap_file, sys_close, sys_mmap_anon
 extern init_rope_freqs, compute_rope_cs
 extern sample_temp
 extern cm_init, cm_check_isa, cm_layer, cm_batch, cm_prof, cb_prof, cb_nue, cb_ue, cb_ucnt, cm_run_parallel, kfd_csig, kfd_enqueue_barrier, kfd_now_ns, kfd_free_bo, kfd_last_handle
-extern cb_gp_tab, cb_gp_xq, cb_gp_xd, cb_gp_y, cb_gp_launch_fn, cb_gp_join_fn, cb_gp_nue, cb_gp_ue, cb_gp_uoff, cb_gp_ucnt, cb_gp_ng
+extern cb_gp_tab, cb_gp_xq, cb_gp_xd, cb_gp_y, cb_gp_launch_fn, cb_gp_join_fn, cb_gp_nue, cb_gp_ue, cb_gp_uoff, cb_gp_ucnt, cb_gp_ng, cb_gp_tok
 
 global g_ctx, g_gmod, g_gpu, kv_fp16, pp_serial
 global gpu_model_init, gpu_forward, gpu_prefill_batch, gpu_dma_copy, gpu_reset_state, gpu_save_state, gpu_restore_state, q4_index
@@ -232,6 +232,8 @@ rk_start:
 %include "wmma/hcup_wmma_kernel.inc"
 %include "wmma/gemm_f16_wmma_kernel.inc"
 %include "wmma/gemm_bf16_wmma_kernel.inc"
+%include "wmma/gemm_iq4xs_moe_wmma_kernel.inc"
+%include "wmma/gemm_q4k_moe512_wmma_kernel.inc"
 %endif
 rk_end:
 
@@ -261,9 +263,7 @@ msg_pfmis:   db "[qwen4] prefill staging: tokens baked different layer graphs", 
 msg_miss:    db "[qwen4] missing or unexpected tensor: ", 0
 msg_novram:  db "[qwen4] out of VRAM for the dense weights (the model needs about 2.5 GiB free)", 10, 0
 msg_badgguf: db "[qwen4] not a GGUF v3 file this loader can read (truncated, or a type or size out of range)", 10, 0
-%ifndef GFX1100
 msg_gp_oom:  db "[qwen4] note: GPU MoE offload disabled (insufficient VRAM/BAR; keeping hcache + CPU MoE)", 10, 0
-%endif
 msg_ple:     db "[qwen4] PLE table file: ", 0
 msg_load:    db "[qwen4] uploading experts, layer ", 0
 msg_cr:      db 13, 0
@@ -442,6 +442,14 @@ m_gp_y:     resq 1                      ; KA_HOST   f32[GP_MAX_PAIRS][2048]
 pf_gp_tab:  resq 1                      ; L_TAB VA for active pf_gpu_moe_go
 m_pf_xq:    resq 1                      ; KA_VRAM   int8[PF_W][8192] (512 KiB)
 m_pf_xd:    resq 1                      ; KA_VRAM   f32[PF_W][512]   (128 KiB)
+%else
+%define GP_MAX_GROUPS 512               ; >= 256 partial + (2048-256)/16 = 368 max groups
+m_gp_x:     resq 1                      ; KA_PUBLIC f32[PF_T/2][2048] (2 MiB VRAM, L2-cached across 32 WGs)
+m_gp_h:     resq 1                      ; KA_VRAM   f32[GP_MAX_PAIRS][512]
+m_gp_y:     resq 1                      ; KA_HOST   f32[GP_MAX_PAIRS][2048]
+m_gp_dgu:   resq 1                      ; KA_PUBLIC 128B GU descriptors [GP_MAX_GROUPS] (64 KiB VRAM)
+m_gp_ddn:   resq 1                      ; KA_PUBLIC 16B DN descriptors [GP_MAX_GROUPS] (8 KiB VRAM)
+pf_gp_tab:  resq 1                      ; L_TAB VA for active pf_gpu_moe_go
 %endif
 pf_sv:      resq 5                      ; decode m_slot, m_P, m_xfer, m_hx, m_hy
 pf_n:       resq 1
@@ -3419,6 +3427,44 @@ gpu_model_init:
 .gp_done:
     add     rsp, 8
     pop     rcx
+%else
+    ; RDNA3 (GFX1100) WMMA GPU MoE offload buffers (2.07 MiB KA_PUBLIC + 4 MiB KA_VRAM + 16 MiB KA_HOST)
+    push    rcx
+    sub     rsp, 8
+    mov     qword [m_gp_h], 0
+    mov     edi, (PF_T / 2) * 8192
+    mov     esi, KA_PUBLIC
+    call    valloc
+    js      .gp_oom
+    mov     [m_gp_x], rax
+    mov     edi, GP_MAX_PAIRS * 2048
+    mov     esi, KA_VRAM
+    call    valloc
+    js      .gp_oom
+    mov     [m_gp_h], rax
+    mov     edi, GP_MAX_PAIRS * 8192
+    mov     esi, KA_HOST
+    call    valloc
+    js      .gp_oom
+    mov     [m_gp_y], rax
+    mov     edi, GP_MAX_GROUPS * 128
+    mov     esi, KA_PUBLIC
+    call    valloc
+    js      .gp_oom
+    mov     [m_gp_dgu], rax
+    mov     edi, GP_MAX_GROUPS * 16
+    mov     esi, KA_PUBLIC
+    call    valloc
+    js      .gp_oom
+    mov     [m_gp_ddn], rax
+    jmp     .gp_done
+.gp_oom:
+    mov     qword [m_gp_h], 0           ; disable GPU MoE offload cleanly, keep hcache + CPU MoE
+    lea     rdi, [msg_gp_oom]
+    call    kfd_eputs
+.gp_done:
+    add     rsp, 8
+    pop     rcx
 %endif
     jmp     .expv
 .nohc:
@@ -6018,6 +6064,133 @@ pf_gpu_moe_go:
 
 pf_gpu_moe_join:
     jmp     pf_join
+%else
+; pf_gpu_moe_go() [GFX1100]: builds 16-token WMMA group descriptors from #669's
+; cb_gp_ue/uoff/ucnt/tok arrays and launches 2 single-dispatch RDNA3 WMMA kernels
+; (gemm_iq4xs_moe_wmma fused Gate|Up+SwiGLU, then gemm_q4k_moe512_wmma Down)
+; asynchronously while CPU threads compute the remaining cold experts.
+pf_gpu_moe_go:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 24                         ; [rsp]=W_gu, [rsp+8]=W_dn
+    mov     r12, [pf_gp_tab]
+    mov     ebp, [cb_gp_nue]
+    xor     r15d, r15d                      ; ngrp = 0
+    xor     r13d, r13d                      ; expert index i = 0..cb_gp_nue-1
+.exp:
+    cmp     r13d, ebp
+    jae     .emit
+    lea     rax, [cb_gp_ue]
+    mov     eax, [rax + r13 * 4]
+    mov     rcx, [r12 + rax * 8]            ; W_gu
+    mov     [rsp], rcx
+    mov     rcx, [r12 + 2048 + rax * 8]     ; W_dn
+    mov     [rsp + 8], rcx
+    lea     rax, [cb_gp_uoff]
+    mov     ebx, [rax + r13 * 4]            ; g (first GPU pair)
+    lea     rax, [cb_gp_ucnt]
+    mov     r14d, [rax + r13 * 4]           ; rem
+.grp:
+    test    r14d, r14d
+    jz      .enext
+    cmp     r15d, GP_MAX_GROUPS
+    jae     .emit
+    mov     ecx, 16
+    cmp     r14d, ecx
+    cmovb   ecx, r14d                       ; cnt = min(rem, 16)
+    ; Write 128-byte GU descriptor at m_gp_dgu + ngrp * 128
+    mov     rdi, r15
+    shl     rdi, 7
+    add     rdi, [m_gp_dgu]
+    mov     rax, [rsp]
+    mov     [rdi + 0], rax                  ; W_gu
+    mov     [rdi + 8], ecx                  ; count
+    mov     [rdi + 12], ebx                 ; g0
+    ; Fill tok[0..15] from cb_gp_tok[g0 + min(j, cnt-1)]
+    lea     r8, [cb_gp_tok]
+    xor     edx, edx
+    mov     r9d, ebx
+    lea     r10d, [rbx + rcx - 1]           ; last valid pair index
+.ftok:
+    mov     eax, [r8 + r9 * 4]
+    mov     [rdi + 16 + rdx * 4], eax
+    cmp     r9d, r10d
+    jae     .ftok_clamp
+    inc     r9d
+.ftok_clamp:
+    inc     edx
+    cmp     edx, 16
+    jb      .ftok
+    ; Write 16-byte DN descriptor at m_gp_ddn + ngrp * 16
+    mov     rdi, r15
+    shl     rdi, 4
+    add     rdi, [m_gp_ddn]
+    mov     rax, [rsp + 8]
+    mov     [rdi + 0], rax                  ; W_dn
+    mov     [rdi + 8], ecx                  ; count
+    mov     [rdi + 12], ebx                 ; g0
+    inc     r15d
+    add     ebx, ecx
+    sub     r14d, ecx
+    jmp     .grp
+.enext:
+    inc     r13d
+    jmp     .exp
+.emit:
+    test    r15d, r15d
+    jz      .done
+    sfence
+    mov     qword [m_pk0], PF_STG0
+    mov     qword [m_npk], PF_STG0
+    ; Dispatch 1: Gate|Up + fused SwiGLU (grid = ngrp * 32 * 64, wg = 64, lds = 1280)
+    KD      rdi, gemm_iq4xs_moe_wmma
+    mov     esi, r15d
+    shl     esi, 11                         ; ngrp * 32 * 64
+    mov     edx, 64
+    mov     ecx, 1280
+    call    pk_add
+    mov     rdx, [m_gp_dgu]
+    mov     [rax + 0], rdx
+    mov     rdx, [m_gp_x]
+    mov     [rax + 8], rdx
+    mov     rdx, [m_gp_h]
+    mov     [rax + 16], rdx
+    mov     dword [rax + 24], 2048          ; K
+    mov     dword [rax + 28], 1024          ; N
+    ; Dispatch 2: Down projection (grid = ngrp * 64 * 64, wg = 64, lds = 1344)
+    KD      rdi, gemm_q4k_moe512_wmma
+    mov     esi, r15d
+    shl     esi, 12                         ; ngrp * 64 * 64
+    mov     edx, 64
+    mov     ecx, 1344
+    call    pk_add
+    mov     rdx, [m_gp_ddn]
+    mov     [rax + 0], rdx
+    mov     rdx, [m_gp_h]
+    mov     [rax + 8], rdx
+    mov     rdx, [m_gp_y]
+    mov     [rax + 16], rdx
+    mov     dword [rax + 24], 512           ; K
+    mov     dword [rax + 28], 2048          ; N
+    call    pf_go
+    mov     qword [m_pk0], DEC_PKTS
+    mov     qword [m_npk], DEC_PKTS
+.done:
+    add     rsp, 24
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+pf_gpu_moe_join:
+    jmp     pf_join
 %endif
 
 ; pf_cpu_pend(): the pending CPU expert layer for its tokens
@@ -6048,6 +6221,35 @@ pf_cpu_pend:
     mov     [cb_gp_xq], r8
     mov     r8, [m_gp_xd]
     mov     [cb_gp_xd], r8
+    mov     r8, [m_gp_y]
+    mov     [cb_gp_y], r8
+    lea     r8, [pf_gpu_moe_go]
+    mov     [cb_gp_launch_fn], r8
+    lea     r8, [pf_gpu_moe_join]
+    mov     [cb_gp_join_fn], r8
+.nogp:
+%else
+    mov     qword [cb_gp_tab], 0
+    cmp     qword [hc_on], 0
+    je      .nogp
+    cmp     qword [hc_warmed], 0
+    je      .nogp
+    cmp     qword [m_gp_h], 0
+    je      .nogp
+    cmp     qword [m_npk], DEC_PKTS
+    jne     .nogp
+    mov     rcx, [pf_pr1]
+    sub     rcx, [pf_pr0]
+    cmp     rcx, PF_T / 2                   ; m_gp_* holds GP_MAX_PAIRS = (PF_T / 2) * 8
+    ja      .nogp
+    imul    edx, eax, L_SIZE
+    lea     rcx, [m_lw]
+    mov     r8, [rcx + rdx + L_TAB]
+    mov     [cb_gp_tab], r8
+    mov     [pf_gp_tab], r8
+    mov     r8, [m_gp_x]
+    mov     [cb_gp_xq], r8                  ; KA_PUBLIC FP32 m_gp_x (streamed in Phase 0)
+    mov     qword [cb_gp_xd], 0             ; 0 => GFX1100 FP32 WMMA path (no int8 Phase 0.5)
     mov     r8, [m_gp_y]
     mov     [cb_gp_y], r8
     lea     r8, [pf_gpu_moe_go]

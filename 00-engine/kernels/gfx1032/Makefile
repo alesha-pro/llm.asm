@@ -138,14 +138,23 @@ $(BUILD)/test_q4_cpu.o: test_q4_cpu.asm | $(BUILD)
 $(BUILD)/cpu_moe_t4.o: cpu_moe.asm cpu_q8_kernels.inc | $(BUILD)
 	$(NASM) $(ENGFLAGS) -DCM_T=4 -o $@ $<
 
+$(BUILD)/cpu_moe_gfx1100.o: cpu_moe.asm cpu_q8_kernels.inc | $(BUILD)
+	$(NASM) $(ENGFLAGS) -DGFX1100 -o $@ $<
+
+$(BUILD)/test_q4_cpu_gfx1100.o: test_q4_cpu.asm | $(BUILD)
+	$(NASM) $(ENGFLAGS) -DGFX1100 -o $@ $<
+
 $(BUILD)/test_q4_cpu: $(BUILD)/test_q4_cpu.o $(BUILD)/cpu_moe.o $(Q4_CPU_OBJS)
 	$(LD) $(LDFLAGS) -o $@ $^
 
 $(BUILD)/test_q4_cpu_t4: $(BUILD)/test_q4_cpu.o $(BUILD)/cpu_moe_t4.o $(Q4_CPU_OBJS)
 	$(LD) $(LDFLAGS) -o $@ $^
 
-test-cpu: $(BUILD)/test_q4_cpu $(BUILD)/test_q4_cpu_t4
-	python3 test_q4_cpu.py $(BUILD)/test_q4_cpu $(BUILD)/test_q4_cpu_t4
+$(BUILD)/test_q4_cpu_gfx1100: $(BUILD)/test_q4_cpu_gfx1100.o $(BUILD)/cpu_moe_gfx1100.o $(Q4_CPU_OBJS)
+	$(LD) $(LDFLAGS) -o $@ $^
+
+test-cpu: $(BUILD)/test_q4_cpu $(BUILD)/test_q4_cpu_t4 $(BUILD)/test_q4_cpu_gfx1100
+	python3 test_q4_cpu.py $(BUILD)/test_q4_cpu $(BUILD)/test_q4_cpu_t4 $(BUILD)/test_q4_cpu_gfx1100
 
 $(BUILD)/kquant_host.o: kquant_host.asm | $(BUILD)
 	$(NASM) $(ENGFLAGS) -o $@ $<

@@ -25,6 +25,9 @@ default rel
 extern q4_index, cm_init, cm_layer, cm_batch
 extern cb_gp_tab, cb_gp_xq, cb_gp_xd, cb_gp_y, cb_gp_launch_fn, cb_gp_join_fn
 extern cb_gp_nue, cb_gp_ue, cb_gp_uoff, cb_gp_ucnt, cb_gp_ng
+%ifdef GFX1100
+extern cb_gp_tok
+%endif
 extern hc_pick, hc_learn, hc_repart, hc_slot, hc_exp, hc_va, hc_score, hc_Cl, hc_Ntot, hc_qn, m_expv, m_hx, m_lw
 extern sys_openat_ro, sys_fstat, sys_mmap_file, sys_mmap_anon, sys_close, sys_exit_group
 
@@ -45,6 +48,12 @@ t_gp_tab:   resq 256
 t_gp_lcnt:  resd 1
 t_gp_jcnt:  resd 1
 t_gp_xdok:  resd 1
+%ifdef GFX1100
+t_gp_mask:  resd 1
+t_gp_cntok: resd 1
+t_gp_tokok: resd 1
+t_gp_n:     resq 1
+%endif
 
 section .text
 
@@ -94,6 +103,57 @@ mock_gp_launch:
 mock_gp_join:
     inc     dword [t_gp_jcnt]
     ret
+
+%ifdef GFX1100
+; Mock GPU MoE launch for GFX1100 FP32 WMMA path (cb_gp_xd == 0):
+; checks GP_MIN_CNT >= 4 on every offloaded expert, validates cb_gp_tok[g] < n,
+; records offloaded expert bitmask in t_gp_mask, and writes f32(e + 1) to cb_gp_y[g].
+mock_gp_f32_launch:
+    inc     dword [t_gp_lcnt]
+    mov     dword [t_gp_cntok], 1
+    mov     dword [t_gp_tokok], 1
+    mov     dword [t_gp_mask], 0
+    xor     r8d, r8d                        ; expert index i = 0..cb_gp_nue-1
+.el:
+    cmp     r8d, [cb_gp_nue]
+    jae     .done
+    lea     rax, [cb_gp_ue]
+    mov     r9d, [rax + r8 * 4]             ; expert id e
+    bts     [t_gp_mask], r9d
+    lea     eax, [r9d + 1]
+    imul    eax, eax, 10000
+    cvtsi2ss xmm0, eax                      ; f32((e + 1) * 10000) (comparable to synthetic CPU MoE norm)
+    lea     rax, [cb_gp_uoff]
+    mov     r10d, [rax + r8 * 4]            ; first pair g
+    lea     rax, [cb_gp_ucnt]
+    mov     r11d, [rax + r8 * 4]            ; count
+    cmp     r11d, 4                         ; GFX1100 GP_MIN_CNT == 4
+    jae     .pl
+    mov     dword [t_gp_cntok], 0
+.pl:
+    test    r11d, r11d
+    jz      .enxt
+    lea     rax, [cb_gp_tok]
+    mov     eax, [rax + r10 * 4]
+    cmp     rax, [t_gp_n]
+    jb      .tok_ok
+    mov     dword [t_gp_tokok], 0
+.tok_ok:
+    mov     rdi, r10
+    shl     rdi, 13
+    add     rdi, [cb_gp_y]
+    movd    eax, xmm0
+    mov     ecx, 2048
+    rep     stosd
+    inc     r10d
+    dec     r11d
+    jmp     .pl
+.enxt:
+    inc     r8d
+    jmp     .el
+.done:
+    ret
+%endif
 
 ; parse_u(rdi = cstr) -> rax
 parse_u:
@@ -216,13 +276,17 @@ _start:
     je      .do_hcache
     cmp     cl, 'm'
     jne     .usage
-    movzx   ecx, byte [rax + 4]             ; 'l' in moe-layer, 'b' in moe-batch, 'g' in moe-gp
+    movzx   ecx, byte [rax + 4]             ; 'l' in moe-layer, 'b' in moe-batch, 'g' in moe-gp, 'f' in moe-f32gp
     cmp     cl, 'l'
     je      .do_moe_layer
     cmp     cl, 'b'
     je      .do_moe_batch
     cmp     cl, 'g'
     je      .do_moe_gp
+%ifdef GFX1100
+    cmp     cl, 'f'
+    je      .do_moe_f32gp
+%endif
 .usage:
     mov     edi, 1
     call    sys_exit_group
@@ -360,6 +424,7 @@ _start:
     xor     edi, edi
     call    sys_exit_group
 
+
 .do_moe_gp:
     mov     rdi, [r13 + 16]                 ; in_bin
     call    map_ro
@@ -440,6 +505,106 @@ _start:
     js      .fail3
     xor     edi, edi
     call    sys_exit_group
+
+%ifdef GFX1100
+.do_moe_f32gp:
+    cmp     r12, 6
+    jb      .usage
+    mov     rdi, [r13 + 16]                 ; in_bin
+    call    map_ro
+    test    rax, rax
+    js      .fail3
+    mov     r14, rax
+    mov     [t_desc], r14
+    lea     rax, [r14 + GATE_BYTES]
+    mov     [t_desc + 8], rax
+    lea     rax, [r14 + GATE_BYTES + UP_BYTES]
+    mov     [t_desc + 16], rax
+    mov     rdi, [r13 + 24]                 ; n_tokens
+    call    parse_u
+    mov     rbx, rax
+    mov     [t_gp_n], rbx
+    call    cm_init
+    test    rax, rax
+    js      .fail3
+    ; Mark even experts (0, 2, 4, 6) as VRAM-cached in t_gp_tab
+    lea     rdi, [t_gp_tab]
+    mov     qword [rdi + 0 * 8], 1
+    mov     qword [rdi + 2 * 8], 1
+    mov     qword [rdi + 4 * 8], 1
+    mov     qword [rdi + 6 * 8], 1
+    mov     [cb_gp_tab], rdi
+    ; Allocate mock m_gp_x (n * 8192 B), pre-filled with 0xA5 sentinel; set cb_gp_xd = 0
+    mov     rdi, rbx
+    shl     rdi, 13                         ; n * 8192
+    add     rdi, 4096
+    call    sys_mmap_anon
+    test    rax, rax
+    js      .fail3
+    mov     rbp, rax                        ; rbp = mock m_gp_x
+    mov     rdi, rbp
+    mov     al, 0xA5
+    mov     rcx, rbx
+    shl     rcx, 13
+    rep     stosb
+    mov     [cb_gp_xq], rbp
+    mov     qword [cb_gp_xd], 0             ; triggers GFX1100 Phase 0 FP32 stream + Phase 0.5 skip
+    mov     rdi, rbx
+    shl     rdi, 16                         ; n * 8 * 8192
+    add     rdi, 4096
+    call    sys_mmap_anon
+    test    rax, rax
+    js      .fail3
+    mov     [cb_gp_y], rax
+    lea     rax, [mock_gp_f32_launch]
+    mov     [cb_gp_launch_fn], rax
+    lea     rax, [mock_gp_join]
+    mov     [cb_gp_join_fn], rax
+    mov     dword [t_gp_lcnt], 0
+    mov     dword [t_gp_jcnt], 0
+    mov     rdi, rbx
+    shl     rdi, 13
+    add     rdi, 4096
+    call    sys_mmap_anon
+    test    rax, rax
+    js      .fail3
+    mov     r15, rax                        ; out_buf
+    lea     rdi, [r14 + IN_OFF]
+    mov     rsi, r15
+    lea     rdx, [t_desc]
+    mov     ecx, ebx
+    call    cm_batch
+    mov     qword [cb_gp_tab], 0
+    cmp     dword [t_gp_lcnt], 1
+    jne     .fail3
+    cmp     dword [t_gp_jcnt], 1
+    jne     .fail3
+    cmp     dword [t_gp_cntok], 1
+    jne     .fail3
+    cmp     dword [t_gp_tokok], 1
+    jne     .fail3
+    ; Append t_gp_mask u32 after n * 8192 output bytes
+    mov     rax, rbx
+    shl     rax, 13
+    mov     edx, [t_gp_mask]
+    mov     [r15 + rax], edx
+    mov     rdi, [r13 + 32]                 ; out_bin
+    mov     rsi, r15
+    lea     rdx, [rax + 4]
+    call    write_file
+    test    rax, rax
+    js      .fail3
+    ; Dump streamed m_gp_x (n * 8192 bytes)
+    mov     rdi, [r13 + 40]                 ; xq_dump_bin
+    mov     rsi, rbp
+    mov     rdx, rbx
+    shl     rdx, 13
+    call    write_file
+    test    rax, rax
+    js      .fail3
+    xor     edi, edi
+    call    sys_exit_group
+%endif
 
 .do_hcache:
     cmp     r12, 3

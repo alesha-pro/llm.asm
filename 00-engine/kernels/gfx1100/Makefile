@@ -10,7 +10,7 @@ BUILD     := build
 NASMFLAGS := -Werror -f elf64 -I.
 LDFLAGS   := -static -nostdlib --gc-sections -s -z noexecstack
 
-.PHONY: all clean test-hello test-gemv test-gemv-k test-wmma-dense bench-bw verify-isa
+.PHONY: all clean test-hello test-gemv test-gemv-k test-wmma-dense test-wmma-moe bench-bw verify-isa
 
 # Full engine: the sm86/dense host (CLI, GGUF loader, tokenizer, sampler) with
 # the shared gfx1032 gpu_model.asm compiled for the selected ISA.
@@ -49,7 +49,7 @@ Q4_OBJS := $(BUILD)/kfd_q4.o $(BUILD)/qwen4_model.o $(BUILD)/cpu_moe.o $(BUILD)/
            $(BUILD)/tokenizer.o $(BUILD)/pretok.o $(BUILD)/math.o
 Q4_DEFS ?=
 
-all: $(BUILD)/asm-llm-qwen4 $(BUILD)/test_wmma_dense
+all: $(BUILD)/asm-llm-qwen4 $(BUILD)/test_wmma_dense $(BUILD)/test_wmma_moe
 
 $(BUILD)/test_wmma_dense.o: $(GFX1100)/test_wmma_dense.asm $(GFX1032)/kfd_consts.inc $(ISA_DEPS) $(WMMA_K) | $(BUILD)
 	$(NASM) $(NASMFLAGS) $(HOSTFLAGS) -o $@ $<
@@ -60,6 +60,15 @@ $(BUILD)/test_wmma_dense: $(BUILD)/kfd_q4.o $(BUILD)/test_wmma_dense.o $(BUILD)/
 test-wmma-dense: $(BUILD)/test_wmma_dense
 	$(BUILD)/test_wmma_dense $(TEST_ARGS)
 
+$(BUILD)/test_wmma_moe.o: $(GFX1100)/test_wmma_moe.asm $(GFX1032)/kfd_consts.inc $(ISA_DEPS) $(WMMA_K) | $(BUILD)
+	$(NASM) $(NASMFLAGS) $(HOSTFLAGS) -o $@ $<
+
+$(BUILD)/test_wmma_moe: $(BUILD)/kfd_q4.o $(BUILD)/test_wmma_moe.o $(BUILD)/math.o
+	$(LD) $(LDFLAGS) -o $@ $^
+
+test-wmma-moe: $(BUILD)/test_wmma_moe
+	$(BUILD)/test_wmma_moe $(TEST_ARGS)
+
 $(BUILD)/kfd_q4.o: $(GFX1032)/kfd.asm $(GFX1032)/kfd_consts.inc $(KFD_DEPS) | $(BUILD)
 	$(NASM) $(NASMFLAGS) $(HOSTFLAGS) -DQWEN4 -o $@ $<
 
@@ -67,7 +76,7 @@ $(BUILD)/qwen4_model.o: $(GFX1032)/qwen4_model.asm $(wildcard $(GFX1032)/*.inc) 
 	$(NASM) $(ENGFLAGS) $(HOSTFLAGS) -DQWEN4 $(Q4_DEFS) -o $@ $<
 
 $(BUILD)/cpu_moe.o: $(GFX1032)/cpu_moe.asm $(GFX1032)/cpu_q8_kernels.inc | $(BUILD)
-	$(NASM) $(ENGFLAGS) -I$(GFX1032)/ -o $@ $<
+	$(NASM) $(ENGFLAGS) -I$(GFX1032)/ $(GFXFLAGS) $(Q4_DEFS) -o $@ $<
 
 $(BUILD)/main_q4.o: $(DENSE)/main.asm $(DENSE)/prompt_file.inc $(DENSE)/serve_abi.inc | $(BUILD)
 	$(NASM) $(ENGFLAGS) -DRDNA2 $(GFXFLAGS) -DQWEN4 -o $@ $<

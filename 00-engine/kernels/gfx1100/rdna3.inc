@@ -294,6 +294,7 @@
 %define VOP3_BFE_U32            0x210
 %define VOP3_LSHL_ADD_U32       0x246
 %define VOP3_LSHL_OR_B32        0x256
+%define VOP3_MIN_U32            0x113
 %define VOP3_MED3_F32           0x21F
 %define VOP3_MED3_I32           0x220
 %define VOP3_READLANE_B32       0x360
