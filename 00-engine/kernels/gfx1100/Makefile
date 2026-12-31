@@ -10,7 +10,7 @@ BUILD     := build
 NASMFLAGS := -Werror -f elf64 -I.
 LDFLAGS   := -static -nostdlib --gc-sections -s -z noexecstack
 
-.PHONY: all clean test-hello test-gemv test-gemv-k bench-bw verify-isa
+.PHONY: all clean test-hello test-gemv test-gemv-k test-wmma-dense bench-bw verify-isa
 
 # Full engine: the sm86/dense host (CLI, GGUF loader, tokenizer, sampler) with
 # the shared gfx1032 gpu_model.asm compiled for the selected ISA.
@@ -42,18 +42,28 @@ all: $(BUILD)/test_hello $(BUILD)/test_bw $(BUILD)/test_gemv $(BUILD)/test_gemv_
 ifeq ($(MCPU),gfx1100)
 # Every kernel that qwen4_model.asm includes, excluding RDNA2-only DP4A kernels (%ifndef GFX1100)
 Q4_RDNA2_ONLY := gemv_iq4xs_q8_mt_kernel gemv_q4k_512_q8_mt_kernel q8k_512_quant_kernel q8_32_quant_kernel gemv_q8_dp4a_mt_kernel gemv_q8_512_dp4a_mt_kernel gemv_q5k_dp4a_mt_kernel
-Q4_REFS := $(filter-out $(Q4_RDNA2_ONLY),$(shell sed -n 's/^%include "\(.*_kernel\)\.inc"$$/\1/p' $(GFX1032)/qwen4_model.asm))
+Q4_REFS := $(filter-out $(Q4_RDNA2_ONLY) wmma/%,$(shell sed -n 's/^%include "\(.*_kernel\)\.inc"$$/\1/p' $(GFX1032)/qwen4_model.asm))
+WMMA_K  := $(wildcard $(GFX1100)/wmma/*_kernel.inc)
 Q4_OBJS := $(BUILD)/kfd_q4.o $(BUILD)/qwen4_model.o $(BUILD)/cpu_moe.o $(BUILD)/kquant_host.o $(BUILD)/main_q4.o \
            $(BUILD)/gguf_loader_q4.o $(BUILD)/tokenizer_gguf.o $(BUILD)/sampling.o $(BUILD)/syscalls.o \
            $(BUILD)/tokenizer.o $(BUILD)/pretok.o $(BUILD)/math.o
 Q4_DEFS ?=
 
-all: $(BUILD)/asm-llm-qwen4
+all: $(BUILD)/asm-llm-qwen4 $(BUILD)/test_wmma_dense
+
+$(BUILD)/test_wmma_dense.o: $(GFX1100)/test_wmma_dense.asm $(GFX1032)/kfd_consts.inc $(ISA_DEPS) $(WMMA_K) | $(BUILD)
+	$(NASM) $(NASMFLAGS) $(HOSTFLAGS) -o $@ $<
+
+$(BUILD)/test_wmma_dense: $(BUILD)/kfd_q4.o $(BUILD)/test_wmma_dense.o $(BUILD)/kquant_host.o $(BUILD)/math.o
+	$(LD) $(LDFLAGS) -o $@ $^
+
+test-wmma-dense: $(BUILD)/test_wmma_dense
+	$(BUILD)/test_wmma_dense $(TEST_ARGS)
 
 $(BUILD)/kfd_q4.o: $(GFX1032)/kfd.asm $(GFX1032)/kfd_consts.inc $(KFD_DEPS) | $(BUILD)
 	$(NASM) $(NASMFLAGS) $(HOSTFLAGS) -DQWEN4 -o $@ $<
 
-$(BUILD)/qwen4_model.o: $(GFX1032)/qwen4_model.asm $(wildcard $(GFX1032)/*.inc) $(ISA_DEPS) $(KQUANTS) | $(BUILD)
+$(BUILD)/qwen4_model.o: $(GFX1032)/qwen4_model.asm $(wildcard $(GFX1032)/*.inc) $(ISA_DEPS) $(KQUANTS) $(WMMA_K) | $(BUILD)
 	$(NASM) $(ENGFLAGS) $(HOSTFLAGS) -DQWEN4 $(Q4_DEFS) -o $@ $<
 
 $(BUILD)/cpu_moe.o: $(GFX1032)/cpu_moe.asm $(GFX1032)/cpu_q8_kernels.inc | $(BUILD)
@@ -114,6 +124,10 @@ test-hello: $(BUILD)/test_hello
 
 verify-isa:
 	KDIR=$(GFX1100) INC_DIR=$(GFX1032) MCPU=$(MCPU) MACROS=$(ISA) SHARED_REFS="$(Q4_REFS)" $(GFX1032)/verify_isa.sh
+ifeq ($(MCPU),gfx1100)
+	KDIR=$(GFX1100)/wmma MCPU=$(MCPU) MACROS=../$(ISA) $(GFX1032)/verify_isa.sh
+	python3 $(GFX1100)/test_qwen4_wmma.py
+endif
 
 clean:
 	rm -rf $(BUILD)/* 2>/dev/null || true

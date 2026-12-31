@@ -41,6 +41,7 @@
 %define SOPP_CBRANCH_VCCNZ 0x24
 %define SOPP_CBRANCH_EXECZ      0x25
 %define SOPP_BARRIER       0x3D
+%define SOPP_WAITCNT_DEPCTR 0x08
 %define SOPP_WAITCNT       0x09
 %define SOPP_CODE_END      0x1F
 
@@ -248,6 +249,7 @@
 %define VOP2_MIN_F32            0x0F
 %define VOP2_SUBREV_NC_U32      0x27
 %define VOP2_ADD_CO_CI_U32      0x20
+%define VOP2_CVT_PK_RTZ_F16_F32 0x2F
 
 ; V_VOP2 op, vdst, src0, vsrc1
 %macro V_VOP2 4
@@ -292,9 +294,13 @@
 %define VOP3_BFE_U32            0x210
 %define VOP3_LSHL_ADD_U32       0x246
 %define VOP3_LSHL_OR_B32        0x256
+%define VOP3_MED3_F32           0x21F
 %define VOP3_MED3_I32           0x220
 %define VOP3_READLANE_B32       0x360
+%define VOP3_PACK_B32_F16       0x311
 %define VOP3_MBCNT_LO_U32_B32   0x31F
+%define VOP3_MUL_LO_U32         0x32C
+%define VOP3_CVT_PK_RTZ_F16_F32 0x12F
 
 ; V_CMP_E64 op, sdst, src0, src1 - VOPC in VOP3 form, result to an SGPR
 ; src2 is unused and ignored by the hardware; it is set to inline 0 (0x80) as
@@ -310,6 +316,27 @@
 %macro V_VOP3 7
     dd 0xD4000000 | ((%1) << 16) | ((%6) << 8) | (%2)
     dd (%3) | ((%4) << 9) | ((%5) << 18) | ((%7) << 27)
+%endmacro
+
+; --------------------------------------------------------------- VOP3P -----
+; RDNA3 packed / WMMA (Matrix Core) instructions (base 0xCC000000).
+; Verified byte-for-byte against `llvm-mc -mcpu=gfx1100`.
+%define VOP3P_PK_FMA_F16            0x0E
+%define VOP3P_PK_ADD_F16            0x0F
+%define VOP3P_PK_MUL_F16            0x10
+%define VOP3P_WMMA_F32_16X16X16_F16  0x40
+%define VOP3P_WMMA_F32_16X16X16_BF16 0x41
+%define VOP3P_WMMA_I32_16X16X16_IU8  0x44
+
+; V_VOP3P op(7-bit), vdst, src0, src1, src2, mods_hi(bits 15:8), mods_lo(bits 31:27)
+%macro V_VOP3P 7
+    dd 0xCC000000 | ((%1) << 16) | ((%6) << 8) | (%2)
+    dd (%3) | ((%4) << 9) | ((%5) << 18) | ((%7) << 27)
+%endmacro
+
+; V_WMMA_F32_16X16X16_F16 vdst, vsrc0, vsrc1, vsrc2 (all VGPR bases of 8-reg groups)
+%macro V_WMMA_F32_16X16X16_F16 4
+    V_VOP3P VOP3P_WMMA_F32_16X16X16_F16, %1, V(%2), V(%3), V(%4), 0x40, 0x03
 %endmacro
 
 ; ------------------------------------------------------- FLAT / GLOBAL -----
@@ -368,13 +395,21 @@
     dd ((%4) << 16) | ((%3) << 8) | (%2)
 %endmacro
 
-; The same with GLC set (bit 14 on GFX11, bit 16 on GFX10)
+; The same with GLC set (bit 14 on GFX11, bit 16 on GFX10), or GLC+DLC (bits 14:13)
 %macro G_LOADX_GLC 5
     dd 0xDC000000 | ((%1) << 18) | (2 << 16) | (1 << 14) | ((%5) & 0x1FFF)
     dd ((%2) << 24) | ((%4) << 16) | (%3)
 %endmacro
+%macro G_LOADX_GLC_DLC 5
+    dd 0xDC000000 | ((%1) << 18) | (2 << 16) | (3 << 13) | ((%5) & 0x1FFF)
+    dd ((%2) << 24) | ((%4) << 16) | (%3)
+%endmacro
 %macro G_STOREX_GLC 5
     dd 0xDC000000 | ((%1) << 18) | (2 << 16) | (1 << 14) | ((%5) & 0x1FFF)
+    dd ((%4) << 16) | ((%3) << 8) | (%2)
+%endmacro
+%macro G_STOREX_GLC_DLC 5
+    dd 0xDC000000 | ((%1) << 18) | (2 << 16) | (3 << 13) | ((%5) & 0x1FFF)
     dd ((%4) << 16) | ((%3) << 8) | (%2)
 %endmacro
 ; G_ATOMIC_GLC op, vdst, vaddr, vdata, saddr(even sgpr pair), imm_offset

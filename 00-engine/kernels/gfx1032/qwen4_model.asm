@@ -226,6 +226,13 @@ rk_start:
 %include "moe_topk_mt_kernel.inc"
 %include "moe_router_topk_kernel.inc"
 %include "plegate_kernel.inc"
+%ifdef GFX1100
+%include "wmma/gemm_q8_wmma_kernel.inc"
+%include "wmma/gemm_q5k_wmma_kernel.inc"
+%include "wmma/hcup_wmma_kernel.inc"
+%include "wmma/gemm_f16_wmma_kernel.inc"
+%include "wmma/gemm_bf16_wmma_kernel.inc"
+%endif
 rk_end:
 
 msg_q4:      db "[qwen4] ", 0
@@ -441,6 +448,9 @@ pf_n:       resq 1
 pf_totn:    resq 1                      ; total tokens in gpu_prefill_batch call
 m_wslot:    resq 1                      ; work block of the token being baked, - PT_BYTES
 pf_wk:      resq 1                      ; VRAM [PF_W][WK_BYTES]
+%ifdef GFX1100
+pf_sk:      resq 1                      ; VRAM: 4 KiB counters + 2 MiB WMMA Split-K partials
+%endif
 pf_collect: resq 1                      ; staging: big Q8_0 / Q5_K GEMVs become markers
 pf_mknpk:   resq 1                      ; m_npk at the last marker (NOBAR skips it)
 pf_cpos:    resq 1                      ; chain position while staging
@@ -2922,6 +2932,12 @@ gpu_model_init:
     mov     esi, KA_VRAM
     call    vbytes
     mov     [pf_tokb], rax
+%ifdef GFX1100
+    mov     edi, (2 << 20) + 4096           ; 4 KiB tile counters + 2 MiB Split-K partial tiles
+    mov     esi, KA_VRAM
+    call    vbytes
+    mov     [pf_sk], rax
+%endif
     mov     edi, PF_T * 4096
     mov     esi, KA_HOST
     call    valloc
@@ -3611,6 +3627,15 @@ gpu_model_init:
     mov     r8, [pf_wk]
     mov     r9d, (PF_W * WK_BYTES) / 4
     call    pk_ew
+%ifdef GFX1100
+    mov     edi, EW_ZERO                    ; clear WMMA Split-K tile completion counters
+    xor     esi, esi
+    xor     edx, edx
+    xor     ecx, ecx
+    mov     r8, [pf_sk]
+    mov     r9d, 1024
+    call    pk_ew
+%endif
     call    q4_run
     test    rax, rax
     mov     ecx, -37
@@ -6534,6 +6559,188 @@ pf_gemm:
     sub     r13, [rbx + 32]                 ; p1 stride
     mov     rbp, [rsi + 40]
     sub     rbp, [rbx + 40]                 ; p2 stride
+%ifdef GFX1100
+    ; RDNA3 Matrix Core (WMMA) single-dispatch path when pf_nb > 4:
+    ;   - Q8_0 / F16 / BF16: 64x64 8-wave software-pipelined WMMA + fused deterministic Split-K
+    ;   - Q5_K:              64x64 8-wave K=256-coalesced software-pipelined WMMA
+    ;   - HCUP:              64x32 8-wave ping-pong software-pipelined 4-stream Q6_K WMMA
+    mov     rax, [pf_nb]
+    cmp     rax, 4
+    jbe     .mt4
+    mov     edx, [rbx]
+    cmp     edx, GGML_Q8_0
+    jne     .chk_q5k
+    test    dword [rbx + 8], 127            ; K % 128 == 0 required for K=128-coalesced Q8_0 WMMA
+    jz      .wmma_go
+    jmp     .mt4
+.chk_q5k:
+    cmp     edx, GGML_Q5_K
+    jne     .chk_hcup
+    test    dword [rbx + 8], 255            ; K % 256 == 0 required for K=256-coalesced Q5_K WMMA
+    jz      .wmma_go
+    jmp     .mt4
+.chk_hcup:
+    cmp     edx, PF_HCUP
+    je      .wmma_go
+    cmp     edx, GGML_F16
+    je      .chk_k32
+    cmp     edx, GGML_BF16
+    jne     .mt4
+.chk_k32:
+    test    dword [rbx + 8], 31             ; K % 32 == 0 required for F16/BF16 WMMA
+    jnz     .mt4
+.wmma_go:
+    call    pf_room
+    ; compute m_shift = ceil(log2(ceil(pf_nb / 64))) -> 0 for <=64, 1 for 65..128, etc.
+    mov     rax, [pf_nb]
+    add     rax, 63
+    shr     rax, 6                          ; tiles_m >= 1
+    xor     r14d, r14d                      ; m_shift
+    mov     ecx, 1
+.wm_sh:
+    cmp     rcx, rax
+    jae     .wm_shd
+    shl     ecx, 1
+    inc     r14d
+    jmp     .wm_sh
+.wm_shd:
+    mov     eax, [rbx]
+    cmp     eax, PF_HCUP
+    je      .wm_hcup
+    cmp     eax, GGML_Q5_K
+    je      .wm_q5k
+    ; Unified 64x64 Split-K path for GGML_Q8_0 (K=128 outer, lds=23552), GGML_F16/BF16 (K=32, lds=10240)
+    mov     r8d, [rbx + 4]                  ; N
+    add     r8d, 63
+    shr     r8d, 6                          ; n_tiles
+    mov     ecx, r14d
+    shl     r8d, cl                         ; base_wgs = n_tiles << m_shift
+    mov     r9d, [rbx + 8]                  ; K
+    shr     r9d, 5                          ; k_iters = K / 32 (F16/BF16)
+    mov     edx, 16                         ; min k_iters before halving -> >= 8 K=32 iters/split (F16 S=8!)
+    cmp     eax, GGML_Q8_0
+    jne     .wm_sk_init
+    shr     r9d, 2                          ; Q8_0 outer step is K=128 (K / 128)
+    mov     edx, 2                          ; >= 1 K=128 outer iter/split (= 4 K=32 blocks)
+.wm_sk_init:
+    xor     r15d, r15d                      ; sk_shift
+.wm_sk:
+    cmp     r8d, 64                         ; next doubling must fit <= 128 WGs (2 MiB scratch)
+    ja      .wm_skd
+    cmp     r8d, 60                         ; once >= 60 WGs, only double when >= 16 iters (2048x4096 S=4)
+    jb      .wm_sk_c60
+    cmp     r9d, 16
+    jb      .wm_skd
+.wm_sk_c60:
+    cmp     r9d, edx                        ; keep >= min iters/split after halving
+    jb      .wm_skd
+    cmp     r8d, 32                         ; at >= 32 WGs, only split if >= 8 iters (skip 2048x512 S=2)
+    jb      .wm_sk_ok
+    cmp     r9d, 8
+    jb      .wm_skd
+.wm_sk_ok:
+    test    r9d, 1                          ; iters must divide evenly by 2
+    jnz     .wm_skd
+    shl     r8d, 1
+    shr     r9d, 1
+    inc     r15d
+    jmp     .wm_sk
+.wm_skd:
+    KD      rdi, gemm_q8_wmma
+    mov     ecx, 23552
+    cmp     eax, GGML_F16
+    jne     .wm_n16
+    KD      rdi, gemm_f16_wmma
+    mov     ecx, 10240
+.wm_n16:
+    cmp     eax, GGML_BF16
+    jne     .wm_nbf
+    KD      rdi, gemm_bf16_wmma
+    mov     ecx, 10240
+.wm_nbf:
+    mov     esi, r8d
+    shl     esi, 8                          ; grid = total_wgs * 256
+    mov     edx, 256
+    call    pk_add
+    mov     rcx, [rbx + 16]
+    mov     [rax + 0], rcx                  ; W0
+    mov     rcx, [rbx + 24]
+    mov     [rax + 8], rcx                  ; x
+    mov     rcx, [rbx + 32]
+    mov     [rax + 16], rcx                 ; y
+    mov     rcx, [pf_sk]
+    mov     [rax + 24], rcx                 ; scratch
+    mov     ecx, [rbx + 8]
+    mov     [rax + 32], ecx                 ; K
+    mov     ecx, [rbx + 4]
+    mov     [rax + 36], ecx                 ; N
+    mov     rcx, [pf_nb]
+    mov     [rax + 40], ecx                 ; ntok
+    mov     [rax + 44], r12d                ; x_stride
+    mov     [rax + 48], r13d                ; y_stride
+    mov     ecx, r15d
+    shl     ecx, 8
+    or      ecx, r14d
+    mov     [rax + 52], ecx                 ; m_shift | (sk_shift << 8)
+    jmp     .d
+.wm_q5k:
+    ; GGML_Q5_K -> gemm_q5k_wmma (64x64, 8-wave K=256-coalesced, lds=24832, wg=256)
+    KD      rdi, gemm_q5k_wmma
+    mov     esi, [rbx + 4]                  ; N
+    add     esi, 63
+    shr     esi, 6
+    mov     ecx, r14d
+    shl     esi, cl
+    shl     esi, 8                          ; * 256 work-items
+    mov     edx, 256
+    mov     ecx, 24832
+    call    pk_add
+    mov     rcx, [rbx + 16]
+    mov     [rax + 0], rcx                  ; W0 (contiguous [Q|QH|S|D])
+    mov     rcx, [rbx + 24]
+    mov     [rax + 8], rcx                  ; x
+    mov     rcx, [rbx + 32]
+    mov     [rax + 16], rcx                 ; y
+    mov     ecx, [rbx + 8]
+    mov     [rax + 24], ecx                 ; K
+    mov     ecx, [rbx + 4]
+    mov     [rax + 28], ecx                 ; N
+    mov     rcx, [pf_nb]
+    mov     [rax + 32], ecx                 ; ntok
+    mov     [rax + 36], r14d                ; m_shift
+    mov     [rax + 40], r12d                ; x_stride
+    mov     [rax + 44], r13d                ; y_stride
+    jmp     .d
+.wm_hcup:
+    ; PF_HCUP -> hcup_wmma (64x32, 8-wave ping-pong pipelined, lds=40960, wg=256, N=2048 -> 64 N-tiles)
+    KD      rdi, hcup_wmma
+    mov     esi, 64
+    mov     ecx, r14d
+    shl     esi, cl
+    shl     esi, 8                          ; * 256 work-items
+    mov     edx, 256
+    mov     ecx, 40960
+    call    pk_add
+    mov     rcx, [rbx + 16]
+    mov     [rax + 0], rcx                  ; U
+    mov     rcx, [rbx + 24]
+    mov     [rax + 8], rcx                  ; li
+    mov     rcx, [rbx + 32]
+    mov     [rax + 16], rcx                 ; xn
+    mov     rcx, [rbx + 40]
+    mov     [rax + 24], rcx                 ; out
+    mov     ecx, [f_quarter]
+    mov     [rax + 32], ecx                 ; s_in
+    mov     [rax + 36], ecx                 ; s_out
+    mov     [rax + 40], r12d                ; li_stride
+    mov     [rax + 44], r13d                ; xn_stride
+    mov     [rax + 48], ebp                 ; out_stride
+    mov     rcx, [pf_nb]
+    mov     [rax + 52], ecx                 ; ntok
+    mov     [rax + 56], r14d                ; m_shift
+    jmp     .d
+.mt4:
+%endif
 %ifndef GFX1100
     ; Fast path (gfx1032 only): Q8_0 (K=512 or K>=1024) or Q5_K (K>=1024) -> q8_32_quant + NT=8 DP4A
     mov     eax, [rbx]
