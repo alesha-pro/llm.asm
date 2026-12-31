@@ -496,9 +496,25 @@ graph_init:
 %endmacro
     SHAPE [embed],[dim],[vocab],1
     SHAPE [lm_head],[dim],[vocab],1
-%ifdef GSQ_MMQ
+%ifdef Q4_SLOT_MTP
+%define CHECK_MTP_SHAPES
+    cmp byte [slot_mtp_on],0
+    je .mtp_checked
+    cmp qword [dim],2048
+    jne bad_shape
+    cmp qword [hc_lr],256
+    jne bad_shape
+    cmp qword [ple_table_base],0
+    je bad_shape
+    mov rax,[lm_head]
+    cmp dword [rax+tensor.type],14
+    jne bad_shape
+%elifdef GSQ_MMQ
+%define CHECK_MTP_SHAPES
     cmp byte [gsq_mtp],0
     je .mtp_checked
+%endif
+%ifdef CHECK_MTP_SHAPES
     cmp byte [mtp_ready],1
     jne bad_shape
     SHAPE [mtp_enorm_t],[dim],1,1,1
@@ -6831,6 +6847,11 @@ emit_one_layer:
     ; QSA Sparse Lightning Indexer (SM86): always update raw/pooled K caches;
     ; run sparse top-512 selection only when pos0 + B >= 2052 (n_pool_real > 512).
     mov byte [q4_step_sparse],0
+%ifdef Q4_SLOT_MTP
+    ; Admission caps the entire context below the first sparse selection.
+    cmp byte [slot_mtp_on],0
+    jne .fa_no_idx
+%endif
     cmp byte [q4_has_indexer],0
     je .fa_no_idx
     cmp qword [r13+IDX_KK],0

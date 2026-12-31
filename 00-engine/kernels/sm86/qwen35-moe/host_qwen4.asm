@@ -60,6 +60,11 @@ q4_mtp_hcu:     db 'blk.40.nextn.hc_head_up.weight',0
 %ifndef MTP_K
 %define MTP_K 1
 %endif
+%ifdef Q4_SLOT_MTP
+%if MTP_K != 1
+%fatal "Q4_SLOT_MTP requires MTP_K=1"
+%endif
+%endif
 %if MTP_K < 1 || MTP_K > 3
 %error "MTP supports 1..3 proposals (four verify/restore slots)"
 %endif
@@ -455,6 +460,10 @@ qwen4_init_meta:
     jmp .check_nextn
 .legacy_indexer:
 %endif
+%ifdef Q4_SLOT_MTP
+    cmp byte [slot_mtp_on],0
+    jne .check_nextn
+%endif
     cmp qword [q4_idx_topk],0
     jne .no_mtp
 .check_nextn:
@@ -767,6 +776,12 @@ qwen4_alloc:
     ; MTP (blk.40) scratch + exact zero-replay rollback snapshots
     cmp byte [mtp_ready],0
     je .no_mtp_alloc
+%ifdef Q4_SLOT_MTP
+    call allocate_mtp
+    jmp .no_mtp_alloc
+allocate_mtp:
+    push r12
+%endif
     xor r12d,r12d
     ; s_mtp_eh: [MTP_CHUNK * 4, 2 * dim] f32
     mov [s_mtp_eh],r12
@@ -853,7 +868,13 @@ qwen4_alloc:
     add rax,128*1024
     mov [mtp_rst_pools+24],rax
     mov byte [mtp_graphs_ready],0
+%ifdef Q4_SLOT_MTP
+    pop r12
+    ret
+qwen4_alloc.no_mtp_alloc:
+%else
 .no_mtp_alloc:
+%endif
 %ifndef SASS_SM120
     ; Allocate QSA Sparse Lightning Indexer caches & shared scratch when present
     mov qword [q4_idx_state_bytes],0
@@ -2575,6 +2596,12 @@ build_mtp_verify_graph:
     xor r8d,r8d
     mov r9,[snorm]
     call emit_hc_read
+%ifdef Q4_SLOT_MTP
+    cmp byte [slot_mtp_on],0
+    je .solo
+    call slot_mtp_pack
+.solo:
+%endif
     mov rdi,[lm_head]
     mov rsi,[snorm]
     mov rdx,[logits]
@@ -2732,6 +2759,14 @@ mtp_decode_step_and_head:
     pop rdi
 
 .mtp_need_round:
+%ifdef Q4_SLOT_MTP
+    cmp byte [slot_mtp_on],0
+    je .ordinary
+    mov eax,[slot_current]
+    cmp qword [slot_left+rax*8],1
+    je .mtp_single_fb
+.ordinary:
+%endif
     ; Fallback to single-token decode if mtp_has_R == 0 or near max_seq
     cmp byte [mtp_has_R],0
     je .mtp_single_fb
@@ -2747,7 +2782,14 @@ mtp_decode_step_and_head:
     cmp rax,DECODE_LONG_POSITION
     jae .mtp_single_fb
 .mtp_round:
-
+%ifdef Q4_SLOT_MTP
+    call .stage
+    mov rdi,[mtp_verify_pool]
+    mov rsi,[mtp_verify_cnt]
+    call run_static_pool
+    jmp .finalize
+.stage:
+%endif
 %ifdef PAGED_MTP
     call kv_cover_verify
 %endif
@@ -2844,9 +2886,26 @@ mtp_decode_step_and_head:
 %endrep
 %endif
     call compute_rope_angles
+%ifdef Q4_SLOT_MTP
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbp
+    pop rbx
+    ret
+.finalize:
+    push rbx
+    push rbp
+    push r12
+    push r13
+    push r14
+    push r15
+%else
     mov rdi,[mtp_verify_pool]
     mov rsi,[mtp_verify_cnt]
     call run_static_pool
+%endif
 
     ; 5. Compare verified predictions p[0..K] against drafts d[1..K]
     mov rdx,[state_va]
@@ -2857,6 +2916,15 @@ mtp_decode_step_and_head:
     xor ebx,ebx                     ; n_acc = 0
     cmp r12d,[mtp_vtoks+4]
     jne .mtp_acc_done
+%ifdef Q4_SLOT_MTP
+    cmp byte [slot_mtp_on],0
+    je .accept
+    mov edi,[slot_current]
+    mov eax,r12d
+    call slot_is_stop
+    jz .mtp_acc_done
+.accept:
+%endif
     mov ebx,1
 %if MTP_K >= 2
     cmp r13d,[mtp_vtoks+8]
@@ -2869,6 +2937,9 @@ mtp_decode_step_and_head:
     mov ebx,3
 %endif
 .mtp_acc_done:
+%ifdef Q4_SLOT_MTP
+    call slot_mtp_trace
+%endif
     inc qword [mtp_draft_rounds]
     add [mtp_draft_acc],rbx
 
@@ -2883,7 +2954,11 @@ mtp_decode_step_and_head:
     mov rdi,[mtp_rst_pools+rbx*8]
     mov rsi,[mtp_rst_cnts+rbx*8]
     call run_static_pool
-%ifdef GSQ_MMQ
+%ifdef Q4_SLOT_MTP
+    cmp byte [slot_mtp_on],0
+    je .draft_caught_up
+%endif
+%ifdef CHECK_MTP_SHAPES
     ; On a full accept the final proposed input was never fed to block 40.
     ; Complete its KV row with the verified predecessor before advancing.
     cmp ebx,MTP_K

@@ -453,7 +453,7 @@ make test-batch-head
 Build with `-DQ4_MIXED`. A trusted parent drives two private histories by
 default. On SM86/89 choose `--slots 2`, `4`, `8` or `16` at startup.
 SM120 and builds with `-DQ4_BATCH_HEAD` accept only two slots.
-Slot mode disables MTP and defaults to greedy decoding. For seeded
+Slot mode defaults to greedy decoding with MTP off. For seeded
 top-2 draws on the token stream, see [Slot sampling](#slot-sampling).
 
 Choose the smallest width that can hold the active requests. Extra slots
@@ -554,6 +554,30 @@ On a sampling worker, opcode 6 uses the same default seed as BEGIN (1):
 the CLI `--seed` value or a fresh seed from `getrandom` if you omit it.
 Opcode 6 has no seed field. It never reuses a seed override from
 BEGIN_SEEDED (4), even when you reuse the same slot.
+
+### Multi-slot MTP
+
+Build with `-DQ4_MIXED -DQ4_SLOT_MTP`. Run a Qwen4 worker with
+`--slot-stream --slots 2 --slot-mtp --kv-fp16 --max-seq 1024 --temp 0`
+and the main and PLE shards. Omit `--no-mtp`. The wire format is unchanged.
+
+Use 2, 4, 8 or 16 slots. The worker takes an even run of consecutive
+eligible decode rows. Each proposes one token. A single verification
+submission runs the private causal trunks in order, then the Q6_K head
+projects each pair of inputs and each pair of drafts. A match queues the
+next prediction for that slot. A miss or suppressed token restores its
+one-row state. Each STEP still returns at most one ID per slot. A lone
+decoder or a peer with a queued token uses the private graph. With
+`--slot-trace`, the `chain` field gives the largest joint verification width and
+`Q4_SLOT_MTP` reports each decision.
+
+This path requires SM86, the 40-layer trunk with block 40, width 2048,
+HC rank 256, a Q6_K head and IMMA. Use at most 2051 positions, below
+the first sparse index selection. KV, recurrence, PLE, residuals,
+snapshots, staging and graph pools are private. The optional
+`-DPAGED_KV` build also requires `-DPAGED_MTP` to cover both rows.
+HTTP, block tables, async and wide graphs are outside this mode.
+Run `make test-slots` for the linked graph and scheduler fixture.
 
 ### Slot sampling
 

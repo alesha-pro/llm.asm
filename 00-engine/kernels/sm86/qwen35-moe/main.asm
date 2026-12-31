@@ -33,6 +33,34 @@ default rel
 %fatal "Q4_SLOT_SAMPLE requires Q4_MIXED"
 %endif
 %endif
+%ifdef Q4_SLOT_MTP
+%ifndef Q4_MIXED
+%fatal "Q4_SLOT_MTP requires Q4_MIXED"
+%endif
+%ifdef SASS_SM120
+%fatal "Q4_SLOT_MTP cannot use SASS_SM120"
+%endif
+%ifdef Q4_BLOCKS
+%fatal "Q4_SLOT_MTP cannot use Q4_BLOCKS"
+%endif
+%ifdef Q4_BATCH_WIDE
+%fatal "Q4_SLOT_MTP cannot use Q4_BATCH_WIDE"
+%endif
+%ifdef Q4_BATCH_HEAD
+%fatal "Q4_SLOT_MTP cannot use Q4_BATCH_HEAD"
+%endif
+%ifdef Q4_SLOT_ASYNC
+%fatal "Q4_SLOT_MTP cannot use Q4_SLOT_ASYNC"
+%endif
+%ifdef QWEN4_GSQ
+%fatal "Q4_SLOT_MTP cannot use QWEN4_GSQ"
+%endif
+%ifdef PAGED_KV
+%ifndef PAGED_MTP
+%fatal "Q4_SLOT_MTP with PAGED_KV requires PAGED_MTP for both verify rows"
+%endif
+%endif
+%endif
 %include "p20_flags.inc"
 %include "nvrm_consts.inc"
 %ifdef Q4_RADIX_CREDIT
@@ -214,6 +242,9 @@ usage: db 'qwen35 -m MODEL --gpu N [-p TEXT | --chat | --token ID | --input-ids 
     db '  [--temp T] [--top-k K] [--top-p P] [--seed N] [--repeat-penalty R]',10
 %ifdef Q4_MIXED
     db '  [--slot-stream [--slots N] [--slot-trace]]',10
+%ifdef Q4_SLOT_MTP
+    db '  [--slot-mtp] (--slot-stream --slots 2|4|8|16 --kv-fp16 --temp 0 --max-seq <=2051)',10
+%endif
 %ifdef Q4_SLOT_SAMPLE
     db '  Slot sampling: --slot-stream --temp T --top-k 2 [--top-p 1] [--seed N]',10
 %endif
@@ -308,6 +339,9 @@ _start:
     OPTION ple_gguf_opt,.ple_gguf
     OPTION no_mtp_opt,.no_mtp
 %ifdef Q4_MIXED
+%ifdef Q4_SLOT_MTP
+    OPTION slot_mtp_opt,.slot_mtp
+%endif
     OPTION slots_opt,.slots
     OPTION slot_count_opt,.slot_count
     OPTION slot_trace_opt,.slot_trace
@@ -460,9 +494,18 @@ _start:
     mov byte [slots_on],2
     jmp .no_mtp
 %endif
+%ifdef Q4_SLOT_MTP
+.slot_mtp:
+    mov byte [slot_mtp_on],1
+    jmp .options
+%endif
 .slots:
     mov byte [slots_on],1
+%ifdef Q4_SLOT_MTP
+    jmp .options
+%else
     jmp .no_mtp
+%endif
 .slot_count:
     call next_option
     call number
@@ -566,6 +609,15 @@ _start:
 %endif
 %ifdef Q4_SLOT_SAMPLE
 .graph:
+%endif
+%ifdef Q4_SLOT_MTP
+    cmp byte [slot_mtp_on],0
+    je .ordinary
+    imul edi,[slot_count],2*2048*4
+    xor esi,esi
+    call alloc_checked
+    mov [slot_mtp_inputs],rax
+.ordinary:
 %endif
     call graph_alloc
 %ifdef Q4_MIXED

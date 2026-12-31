@@ -62,6 +62,28 @@ slot_set_count:
     ret
 
 slot_check_options:
+%ifdef Q4_SLOT_MTP
+    cmp byte [slot_mtp_on],0
+    jne .require_mtp
+    cmp byte [slots_on],0
+    je .ordinary
+    mov byte [mtp_disabled],1
+    jmp .ordinary
+.require_mtp:
+    cmp byte [slots_on],1
+    jne usage_error
+    cmp byte [mtp_disabled],0
+    jne usage_error
+    cmp dword [temperature],0
+    jne usage_error
+    cmp byte [kv_half],1
+    jne usage_error
+    cmp byte [use_imma],1
+    jne usage_error
+    cmp qword [max_seq],2051
+    ja usage_error
+.ordinary:
+%endif
     cmp byte [slots_on],0
     jne .default
     cmp byte [slot_trace],0
@@ -127,6 +149,15 @@ slot_select:
 slot_state_base equ slot_offset
 %endif
     SLOT_FIELD state_ptrs,1024
+%ifdef Q4_SLOT_MTP
+    cmp byte [slot_mtp_on],0
+    je .ordinary
+    SLOT_FIELD token_ids_va,8
+    SLOT_FIELD sR,8
+    SLOT_FIELD mtp_has_R,1
+    SLOT_FIELD mtp_pos,(mtp_verify_sparse+1-mtp_pos)
+.ordinary:
+%endif
 %ifdef PAGED_KV
     SLOT_FIELD kv_backed,8
 %endif
@@ -196,6 +227,20 @@ slot_loop:
     call alloc_checked
     mov [s_ple_emb],rax
 %endif
+%ifdef Q4_SLOT_MTP
+    cmp byte [slot_mtp_on],0
+    je .ordinary
+    imul eax,[slot_current],CHUNK*4
+    add rax,[ctrl]
+    add rax,0x6000
+    mov [token_ids_va],rax
+    imul rdi,[hc_dim],CHUNK*4
+    xor esi,esi
+    call alloc_checked
+    mov [sR],rax
+    call allocate_mtp
+.ordinary:
+%endif
     call allocate_history
     mov rdi,[hc_dim]
     imul rdi,36
@@ -214,6 +259,12 @@ slot_loop:
     call build_decode_graph
     jmp .allocate
 .scheduler:
+%ifdef Q4_SLOT_MTP
+    cmp byte [slot_mtp_on],0
+    je .no_mtp
+    call slot_mtp_bake
+.no_mtp:
+%endif
 %ifdef Q4_BLOCKS
     ; Allocate before publishing readiness. BEGIN never calls the driver.
     mov edi,[max_seq]
@@ -728,6 +779,13 @@ slot_step:
     je .prefill
 %ifndef SASS_SM120
     mov byte [pair_hold],0
+%ifdef Q4_SLOT_MTP
+    cmp byte [slot_mtp_on],0
+    je .ordinary
+    call slot_mtp_decode
+    jmp .next
+.ordinary:
+%endif
 %ifdef Q4_SLOT_SAMPLE
     ; A linked peer would overwrite the shared logits before the host draw.
     cmp dword [temperature],0
@@ -858,6 +916,10 @@ slot_emit:
 .ready:
 %endif
     mov edi,[slot_current]
+%ifdef Q4_SLOT_MTP
+    call slot_is_stop
+    jz .retire
+%else
     cmp eax,[tok_end]
     je .retire
     mov ecx,[slot_nstop+rdi*4]
@@ -872,6 +934,7 @@ slot_emit:
     je .retire
     test ecx,ecx
     jnz .stop
+%endif
 .send:
     mov [slot_token+rdi*4],eax
 %ifdef Q4_HTTP
@@ -1116,3 +1179,7 @@ slot_step_done:
     mov edx,slot_message.length
     call sys_write_all
     jmp slot_done
+
+%ifdef Q4_SLOT_MTP
+%include "slot_mtp.inc"
+%endif
