@@ -2,7 +2,7 @@
 """Write a synthetic GGUF with a real model's header: the same metadata,
 tensor names, shapes and quant types, and a byte-level tokenizer with the
 model's special tokens at their real IDs. The tensor data is zero (a sparse
-file), so the file costs no disk space and a model never has to be
+file) but for a few tensors of the Llama ones, so the file costs no disk space and a model never has to be
 downloaded. A GPU engine linked against trace_nvrm.asm launches the same
 kernels with the same shapes for it as for the real file.
 
@@ -10,12 +10,18 @@ usage: synth_gguf.py MODEL OUT.gguf [--layers N]
   MODEL  qwen3-4b      Qwen3-4B Q4_K_M (llama-quantize's type mix)
          qwen3-0.6b    Qwen3-0.6B Q8_0
          qwen2.5-3b    Qwen2.5-3B Q4_K_M (q, k and v biases, no q / k norm)
+         llama-3-8b    Llama-3-8B Q4_K_M. Layer 4's attn_q and attn_k hold data,
+                       and its attn_output and attn_v their rows in the kernels'
+                       order: the even rows of a head, then the odd ones
+         llama-3.2-3b  Llama-3.2-3B Q4_K_M: with rope_freqs.weight; the same data
          qwen35-0.8b   Qwen3.5-0.8B Q8_0 (hybrid: 3 DeltaNet + 1 attention layer)
          qwen35-4b     Qwen3.5-4B Q4_K_M (Unsloth's type mix); layer 1 has a norm
                        between ffn_gate and ffn_up, so gate and up are apart
   --layers N  keep the first N layers (the default is the model's count)
 """
 import argparse
+import math
+import random
 import struct
 
 F32, Q8_0, Q4_K, Q5_K, Q6_K = 0, 8, 12, 13, 14
@@ -128,6 +134,72 @@ def qwen2(c, layers, mix):
     return meta, t, 151643, QWEN_SPECIAL[:22], tok
 
 
+LLAMA_SPECIAL = ["<|begin_of_text|>", "<|end_of_text|>", "<|reserved_special_token_0|>",
+                 "<|reserved_special_token_1|>", "<|finetune_right_pad_id|>",
+                 "<|reserved_special_token_2|>", "<|start_header_id|>", "<|end_header_id|>",
+                 "<|eom_id|>", "<|eot_id|>", "<|python_tag|>"]
+LLAMA_SPECIAL += ["<|reserved_special_token_%d|>" % i for i in range(3, 248)]
+
+
+def rope_factors(c, hd):
+    """rope_freqs.weight as llama.cpp's converter writes it (rope_type llama3:
+    low_freq_factor 1, high_freq_factor 4, 8192 original positions)"""
+    out = []
+    for i in range(0, hd, 2):
+        wavelen = 2 * math.pi * 500000.0 ** (i / hd)
+        if wavelen < 8192 / 4:
+            out.append(1.0)
+        elif wavelen > 8192:
+            out.append(c["rope_factor"])
+        else:
+            smooth = (8192 / wavelen - 1) / (4 - 1)
+            out.append(1 / ((1 - smooth) / c["rope_factor"] + smooth))
+    return out
+
+
+def halves(b, row, hd):
+    """The rows of row bytes in b, each group of hd: the even ones, then the odd"""
+    return b"".join(b[g + i * row:g + (i + 1) * row] for g in range(0, len(b), hd * row)
+                    for i in (*range(0, hd, 2), *range(1, hd, 2)))
+
+
+def llama(c, layers, mix):
+    d, ff, hq, hkv, hd = c["dim"], c["ff"], c["heads"], c["kv_heads"], 128
+    t, data = [], {}
+    if not c.get("tied"):
+        t += [("output.weight", (d, c["vocab"]), mix("embd", 0))]
+    t += [("output_norm.weight", (d,), F32)]
+    if "rope_factor" in c:
+        t += [("rope_freqs.weight", (hd // 2,), F32)]
+        data["rope_freqs.weight"] = struct.pack("<%df" % (hd // 2), *rope_factors(c, hd))
+    t += [("token_embd.weight", (d, c["vocab"]), mix("embd", 0) if c.get("tied") else Q4_K)]
+    for i in range(layers):
+        p = "blk.%d." % i
+        t += [(p + "attn_k.weight", (d, hkv * hd), mix("k", i)),
+              (p + "attn_norm.weight", (d,), F32),
+              (p + "attn_output.weight", (hq * hd, d), mix("o", i)),
+              (p + "attn_q.weight", (d, hq * hd), mix("q", i)),
+              (p + "attn_v.weight", (d, hkv * hd), mix("v", i)),
+              (p + "ffn_down.weight", (ff, d), mix("down", i)),
+              (p + "ffn_gate.weight", (d, ff), mix("gate", i)),
+              (p + "ffn_norm.weight", (d,), F32),
+              (p + "ffn_up.weight", (d, ff), mix("up", i))]
+    row = tensor_bytes((d,), Q4_K)
+    for a, b, rows in (("q", "output", hq * hd), ("k", "v", hkv * hd)):
+        x = random.Random(a).randbytes(rows * row)
+        data["blk.4.attn_%s.weight" % a], data["blk.4.attn_%s.weight" % b] = x, halves(x, row, hd)
+    meta = {"general.architecture": "llama", "general.name": c["name"] + " (synthetic)",
+            "llama.block_count": layers, "llama.context_length": c["ctx"],
+            "llama.embedding_length": d, "llama.feed_forward_length": ff,
+            "llama.attention.head_count": hq, "llama.attention.head_count_kv": hkv,
+            "llama.rope.freq_base": 500000.0, "llama.attention.layer_norm_rms_epsilon": 1e-5,
+            "llama.attention.key_length": hd, "llama.attention.value_length": hd,
+            "llama.rope.dimension_count": hd, "llama.vocab_size": c["vocab"]}
+    tok = {"tokenizer.ggml.pre": "llama-bpe", "tokenizer.ggml.eos_token_id": 128009,
+           "tokenizer.ggml.bos_token_id": 128000}
+    return meta, t, 128000, LLAMA_SPECIAL, tok, data
+
+
 def qwen35(c, layers, mix):
     d, ff, hq, hkv, hd = c["dim"], c["ff"], c["heads"], c["kv_heads"], 256
     inner, groups, rank, state = c.get("inner", 2048), 16, c.get("rank", 16), 128
@@ -215,6 +287,11 @@ MODELS = {
                                vocab=151936, layers=28), lambda n: lambda role, i: Q8_0),
     "qwen2.5-3b": (qwen2, dict(name="Qwen2.5-3B-Instruct", dim=2048, ff=11008, heads=16, kv_heads=2,
                                vocab=151936, layers=36), q4_k_m),
+    "llama-3-8b": (llama, dict(name="Llama-3-8B-Instruct", dim=4096, ff=14336, heads=32, kv_heads=8,
+                               vocab=128256, layers=32, ctx=8192), q4_k_m),
+    "llama-3.2-3b": (llama, dict(name="Llama-3.2-3B-Instruct", dim=3072, ff=8192, heads=24, kv_heads=8,
+                                 vocab=128256, layers=28, ctx=131072, tied=True, rope_factor=32.0),
+                     q4_k_m),
     "qwen35-0.8b": (qwen35, dict(name="Qwen3.5-0.8B", dim=1024, ff=3584, heads=8, kv_heads=2,
                                  vocab=248320, layers=24), None),
     "qwen35-4b": (qwen35, dict(name="Qwen3.5-4B", dim=2560, ff=9216, heads=16, kv_heads=4,
@@ -255,7 +332,8 @@ def tensor_bytes(shape, ty):
 def build(model, layers=None):
     arch, c, mixf = MODELS[model]
     n = layers or c["layers"]
-    meta, tensors, first_special, special, tok = arch(c, n, mixf(c["layers"]) if mixf else None)
+    meta, tensors, first_special, special, tok, *data = arch(c, n, mixf(c["layers"]) if mixf else None)
+    data = data[0] if data else {}
     tokens, types = vocab(c["vocab"], first_special, special)
     meta.update({"tokenizer.ggml.model": "gpt2", "tokenizer.ggml.tokens": tokens,
                  "tokenizer.ggml.token_type": types, "tokenizer.ggml.merges": MERGES})
@@ -264,13 +342,16 @@ def build(model, layers=None):
     head = bytearray(b"GGUF" + struct.pack("<IQQ", 3, len(tensors), len(meta)))
     for k, v in meta.items():
         head += kv(k, v)
-    off = 0
+    off, blobs = 0, []
     for name, shape, ty in tensors:
         head += gstr(name) + struct.pack("<I", len(shape)) + struct.pack("<%dQ" % len(shape), *shape)
         head += struct.pack("<IQ", ty, off)
+        if name in data:
+            assert len(data[name]) == tensor_bytes(shape, ty), name
+            blobs.append((off, data[name]))
         off += -(-tensor_bytes(shape, ty) // ALIGN) * ALIGN
     head += bytes(-len(head) % ALIGN)
-    return bytes(head), off, len(tensors)
+    return bytes(head), off, len(tensors), blobs
 
 
 def main():
@@ -279,12 +360,15 @@ def main():
     ap.add_argument("out")
     ap.add_argument("--layers", type=int)
     a = ap.parse_args()
-    head, data, nt = build(a.model, a.layers)
+    head, data, nt, blobs = build(a.model, a.layers)
     with open(a.out, "wb") as f:
         f.write(head)
         f.truncate(len(head) + data)
-    print("%s: %s, %d tensors, %d header bytes, %d data bytes (zero, sparse)"
-          % (a.out, a.model, nt, len(head), data))
+        for off, b in blobs:
+            f.seek(len(head) + off)
+            f.write(b)
+    print("%s: %s, %d tensors, %d header bytes, %d data bytes (%s, sparse)"
+          % (a.out, a.model, nt, len(head), data, "zero but for %d tensors" % len(blobs) if blobs else "zero"))
 
 
 if __name__ == "__main__":

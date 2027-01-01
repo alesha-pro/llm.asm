@@ -243,7 +243,9 @@
 %define TR_NEXT         60              ; u32 hash chain (index + 1)
 %define TR_VA0          64              ; u64 its VA as uploaded, when TR_VA is a
                                         ;   derived copy (pack_derive); else 0
-%define TR_SIZE         72
+%define TR_PHD          72              ; u32 perm pairs: the rows of a group (the
+                                        ;   head dim); 0: the file's row order
+%define TR_SIZE         80
 
 %define KQ_FX_BYTES     (256 * 128 * 64 * 4)    ; stream-K partial tiles (<= 256 CTAs)
 
