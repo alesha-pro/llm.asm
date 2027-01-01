@@ -496,8 +496,8 @@ graph_init:
 %endmacro
     SHAPE [embed],[dim],[vocab],1
     SHAPE [lm_head],[dim],[vocab],1
-%ifdef GSQ_MMQ
-    cmp byte [gsq_mtp],0
+%ifdef INDEXED_MTP
+    cmp byte [mtp_requested],0
     je .mtp_checked
     cmp byte [mtp_ready],1
     jne bad_shape
@@ -6100,7 +6100,7 @@ emit_one_layer:
     cmp byte [mtp_verify_snap],0
     je .dn_conv_normal
 %ifdef GSQ_MMQ
-    cmp byte [gsq_mtp],0
+    cmp byte [mtp_requested],0
     jne .dn_gates                  ; precompute gates with R16's rounding
 %endif
     call qwen4_emit_gdn_snap
@@ -6836,6 +6836,10 @@ emit_one_layer:
     cmp qword [r13+IDX_KK],0
     je .fa_no_idx
     call qwen4_emit_idx_k
+%ifdef MTP_KV_BRIDGE
+    cmp byte [mtp_kv_only],0
+    jne .next_layer
+%endif
     mov eax,[position]
     add eax,[batch]
     cmp eax,2052
@@ -6858,6 +6862,10 @@ emit_one_layer:
     lea rdi,[q4_idx_sparse_err]
     jmp fatal
 .fa_no_idx:
+%ifdef MTP_KV_BRIDGE
+    cmp byte [mtp_kv_only],0
+    jne .next_layer
+%endif
 %endif
 
     ; 4-Warp FlashDecoding (decode) OR 4-Query Shared-KV Prefill (batch >= 16, hdim == 256)
@@ -7302,7 +7310,7 @@ emit_one_layer:
     jne .full_ffn
     cmp byte [mtp_disabled],0
     jne .crop_ffn
-    cmp byte [gsq_mtp],0
+    cmp byte [mtp_requested],0
     je .full_ffn
     cmp byte [mtp_verify_snap],0
     jne .full_ffn
@@ -9152,7 +9160,7 @@ emit_one_layer:
 
 .next_layer:
 %ifdef GSQ_MMQ
-    cmp byte [gsq_mtp],0
+    cmp byte [mtp_requested],0
     je .ffn_done
     cmp byte [mtp_verify_snap],0
     jne .ffn_done

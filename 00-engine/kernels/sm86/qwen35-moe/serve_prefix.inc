@@ -89,6 +89,9 @@ prefix_prefill:
     mov dword [mtp_q_tail],0
     mov qword [mtp_draft_rounds],0
     mov qword [mtp_draft_acc],0
+%ifdef ADAPTIVE_MTP
+    call mtp_policy_reset
+%endif
 .restore:
     mov ebx,1
     call prefix_transfer

@@ -63,6 +63,18 @@ q4_mtp_hcu:     db 'blk.40.nextn.hc_head_up.weight',0
 %if MTP_K < 1 || MTP_K > 3
 %error "MTP supports 1..3 proposals (four verify/restore slots)"
 %endif
+%ifdef INDEXED_MTP
+%ifndef GSQ_MMQ
+%if MTP_K != 1
+%error "UD indexed MTP requires K=1"
+%endif
+%endif
+%endif
+%ifdef ADAPTIVE_MTP
+%if MTP_K != 1
+%error "ADAPTIVE_MTP selects between zero and one proposal"
+%endif
+%endif
 ; SM120 runs the block-40 bridge in 512-token chunks on flash prefill (measured);
 ; SM86 keeps 64, not measured there.
 %ifdef SASS_SM120
@@ -81,7 +93,7 @@ q4_mtp_hcu:     db 'blk.40.nextn.hc_head_up.weight',0
 %else
 %define HC_PREFER_4W 0
 %endif
-%ifdef GSQ_MMQ
+%ifdef INDEXED_MTP
 %define MTP_VERIFY_QMDS 8192        ; per-row MMVQ, bounded by qmd_host
 %define MTP_DRAFT_QMDS 128
 %else
@@ -92,8 +104,11 @@ q4_mtp_hcu:     db 'blk.40.nextn.hc_head_up.weight',0
 section .bss
 alignb 8
 mtp_disabled:   resb 1
+%ifdef INDEXED_MTP
 %ifdef GSQ_MMQ
-gsq_mtp:        resb 1             ; explicit opt-in, including in test adapters
+gsq_mtp:                            ; EFI bridge sets this before graph_init
+%endif
+mtp_requested:  resb 1
 %endif
 mtp_ready:      resb 1
 mtp_verify_snap: resb 1
@@ -117,6 +132,18 @@ mtp_vtoks:      resd 4
 ple_prev_snap:  resd 8
 mtp_draft_rounds: resq 1
 mtp_draft_acc:  resq 1
+%ifdef ADAPTIVE_MTP
+mtp_skipped:    resq 1
+mtp_end_checks: resq 1
+mtp_window:     resw 1             ; newest verified result in bit 0
+mtp_hits:       resb 1
+mtp_warmup:     resb 1
+mtp_pause:      resb 1
+%ifdef MTP_KV_BRIDGE
+mtp_kv_only:    resb 1
+%endif
+alignb 8
+%endif
 s_mtp_eh:       resq 1
 s_mtp_R_last:   resq 1
 s_mtp_R_next:   resq 1
@@ -244,7 +271,7 @@ qwen4_init_meta:
     cmp byte [gsq_iq],0
     je .standard
 %ifdef GSQ_MMQ
-    cmp byte [gsq_mtp],0
+    cmp byte [mtp_requested],0
     jne .standard
 %endif
     ; Keep the compact, trunk-only IQ upload unless explicitly requested.
@@ -431,8 +458,8 @@ qwen4_init_meta:
     cmp byte [mtp_disabled],0
     jne .no_mtp
 %ifndef SASS_SM120
-%ifdef GSQ_MMQ
-    cmp byte [gsq_mtp],0
+%ifdef INDEXED_MTP
+    cmp byte [mtp_requested],0
     je .legacy_indexer
     cmp qword [mtp_n_layers],1
     jne bad_shape
@@ -959,7 +986,7 @@ qwen4_emit_idx_k:
     xor r9d,r9d
     call emit_fast_gemv
 
-%ifdef GSQ_MMQ
+%ifdef INDEXED_MTP
     cmp byte [mtp_verify_snap],0
     jne .idx_k_rows
 %endif
@@ -979,7 +1006,7 @@ qwen4_emit_idx_k:
     mov dword [grid_y],1
     mov dword [grid_z],1
     OP_EX k_idx_store_and_pool_b1,1,32,48,512
-%ifdef GSQ_MMQ
+%ifdef INDEXED_MTP
     ; The first completed pool is position-dependent, even before sparse
     ; attention. Use one ordered B=1 store per row and dynamic positions in
     ; the unused state_va[0x40..0x4f] (token_ids_va starts at +0x100).
@@ -1127,7 +1154,7 @@ qwen4_emit_idx_sel:
     mov dword [k_regs],48
     mov dword [k_prefetch],4096
 
-%ifdef GSQ_MMQ
+%ifdef INDEXED_MTP
     cmp byte [mtp_verify_snap],0
     jne .idx_topk_radix
 %endif
@@ -1157,7 +1184,7 @@ qwen4_emit_idx_sel:
 
 .idx_topk_radix:
     mov eax,[batch]
-%ifdef GSQ_MMQ
+%ifdef INDEXED_MTP
     ; Preserve the decode CUB signed-zero rule for each independent row.
     cmp byte [mtp_verify_snap],0
     je .radix_mode
@@ -1220,6 +1247,9 @@ qwen4_clear_state:
     mov dword [mtp_q_tail],0
     mov qword [mtp_draft_rounds],0
     mov qword [mtp_draft_acc],0
+%ifdef ADAPTIVE_MTP
+    call mtp_policy_reset
+%endif
     mov rax,[hc_dim]
     imul rax,36
     mov rdi,[stage]
@@ -1943,7 +1973,7 @@ qwen4_emit_gdn_snap:
     add rax,rcx
     mov [args+0x20],rax
 %ifdef GSQ_MMQ
-    cmp byte [gsq_mtp],0
+    cmp byte [mtp_requested],0
     je .legacy_delta
     ARG64_AT 0x28,[r14+8]
     mov rax,[sout]
@@ -2268,10 +2298,25 @@ mtp_run_block40:
     pop rbx
     ret
 
+%ifdef ADAPTIVE_MTP
+mtp_policy_reset:
+    mov qword [mtp_skipped],0
+    mov qword [mtp_end_checks],0
+mtp_policy_restart:
+    mov word [mtp_window],0
+    mov byte [mtp_hits],0
+    mov byte [mtp_warmup],16
+    mov byte [mtp_pause],0
+    ret
+%endif
+
 ; ============================================================================
 ; Sync/rollback any unconsumed speculative queue before forward() or mismatched decode.
 ; ============================================================================
 mtp_sync_before_forward:
+%ifdef ADAPTIVE_MTP
+    call mtp_policy_restart
+%endif
     mov eax,[mtp_q_head]
     cmp eax,[mtp_q_tail]
     jae .sync_done
@@ -2435,7 +2480,8 @@ build_mtp_draft_graphs:
 .bmd_sp_set:
 %endif
 
-    ; Helper inline: bake draft0 (R_in = s_mtp_R_last) then draft1 (R_in = sR)
+    ; K=1 leaves draft1 free for a paused step. The accept graph
+    ; commits row 1 and feeds the accepted token with row 0's snapshot.
     xor ebx,ebx
 .bmd_lp:
     mov rax,[mtp_draft_pool0]
@@ -2443,13 +2489,32 @@ build_mtp_draft_graphs:
     test ebx,ebx
     jz .bmd_sel
     mov rax,[mtp_draft_pool1]
+%ifdef MTP_KV_BRIDGE
+    cmp ebx,1
+    je .bmd_sel
+    mov rax,[mtp_rst_pools+8]
+    mov rdx,[s_mtp_R_snap]
+%else
     mov rdx,[sR]
+%endif
 .bmd_sel:
     push rax
     push rdx
     mov [target_pool],rax
     mov qword [pending],0
     mov qword [batch],1
+%ifdef MTP_KV_BRIDGE
+    mov [mtp_kv_only],bl
+    cmp ebx,2
+    jne .embed
+    mov rsi,[hc_dim]
+    shl rsi,2
+    add rsi,[sR]
+    mov rdi,[s_mtp_R_last]
+    mov edx,[hc_dim]
+    call emit_vram_copy
+.embed:
+%endif
     mov rdi,[token_ids_va]
     call emit_embed
     mov rdi,[sx]
@@ -2498,6 +2563,11 @@ build_mtp_draft_graphs:
     mov [position],rax
     call emit_one_layer
     pop qword [position]
+%ifdef MTP_KV_BRIDGE
+    mov byte [mtp_kv_only],0
+    test ebx,ebx
+    jnz .bake
+%endif
     mov qword [batch],1
     mov rdi,[sR]
     mov rsi,[mtp_hcn_t]
@@ -2516,10 +2586,20 @@ build_mtp_draft_graphs:
     mov rdi,[state_va]
     add rdi,0x20
     call emit_argmax_at
+%ifdef MTP_KV_BRIDGE
+.bake:
+%endif
     pop rdi                         ; pool VA
     cmp qword [pending],MTP_DRAFT_QMDS
     ja bad_shape
     call bake_static_pool
+%ifdef MTP_KV_BRIDGE
+    cmp ebx,2
+    jne .draft
+    mov [mtp_rst_cnts+8],rax
+    jmp .done
+.draft:
+%endif
     test ebx,ebx
     jnz .bmd_st1
     mov [mtp_draft_cnt0],rax
@@ -2528,8 +2608,13 @@ build_mtp_draft_graphs:
     mov [mtp_draft_cnt1],rax
 .bmd_nxt:
     inc ebx
+%ifdef MTP_KV_BRIDGE
+    jmp .bmd_lp
+.done:
+%else
     cmp ebx,2
     jb .bmd_lp
+%endif
 
     mov rax,[qmd_pool]
     mov [target_pool],rax
@@ -2621,10 +2706,13 @@ build_mtp_graphs:
     mov rax,[mtp_rst_pools+rbx*8]
     mov [target_pool],rax
     mov qword [pending],0
+%ifndef MTP_KV_BRIDGE
     cmp ebx,MTP_K
     jae .bmg_rst_all
+%endif
     mov edi,ebx
     call mtp_emit_restore_snap
+%ifndef MTP_KV_BRIDGE
     jmp .bmg_rst_bake
 .bmg_rst_all:
     mov rsi,[hc_dim]
@@ -2635,12 +2723,15 @@ build_mtp_graphs:
     mov edx,[hc_dim]
     call emit_vram_copy
 .bmg_rst_bake:
+%endif
     mov rdi,[mtp_rst_pools+rbx*8]
     call bake_static_pool
     mov [mtp_rst_cnts+rbx*8],rax
+%ifndef MTP_KV_BRIDGE
     inc ebx
     cmp ebx,MTP_K+1
     jb .bmg_rst
+%endif
 
     ; 3. Bake mtp_draft_pool0 & mtp_draft_pool1
     call build_mtp_draft_graphs
@@ -2739,6 +2830,18 @@ mtp_decode_step_and_head:
     add rax,MTP_K+2
     cmp rax,[max_seq]
     ja .mtp_single_fb
+%ifdef INDEXED_MTP
+    ; The first sparse row is position 2051. Keep the preceding row dense.
+    cmp byte [q4_has_indexer],0
+    je .check_long
+    mov rax,[position]
+    cmp rax,2051
+    jae .check_long
+    add rax,MTP_K
+    cmp rax,2051
+    jae .mtp_single_fb
+.check_long:
+%endif
     ; One verify batch cannot mix the two attention kernels.
     mov rax,[position]
     cmp rax,DECODE_LONG_POSITION
@@ -2747,6 +2850,14 @@ mtp_decode_step_and_head:
     cmp rax,DECODE_LONG_POSITION
     jae .mtp_single_fb
 .mtp_round:
+%ifdef ADAPTIVE_MTP
+    cmp byte [mtp_pause],0
+    je .propose
+    dec byte [mtp_pause]
+    inc qword [mtp_skipped]
+    jmp .mtp_single_fb
+.propose:
+%endif
 
 %ifdef PAGED_MTP
     call kv_cover_verify
@@ -2766,6 +2877,19 @@ mtp_decode_step_and_head:
     xor edx,edx
     call mtp_run_static_draft
     mov [mtp_vtoks+4],eax           ; d1
+%ifdef ADAPTIVE_MTP
+    ; Nothing after an end token is consumable. The trunk still decides
+    ; whether to stop. Drafting already inserted the block-40 KV pair.
+    cmp eax,[tok_end]
+    jne .verify
+    inc qword [mtp_end_checks]
+    call mtp_policy_restart
+    mov byte [mtp_has_R],0
+    mov edi,[mtp_vtoks]
+    call .mtp_single_fb
+    jmp .return
+.verify:
+%endif
 %if MTP_K >= 2
     mov edi,eax
     mov rsi,[mtp_pos]
@@ -2835,7 +2959,7 @@ mtp_decode_step_and_head:
     mov eax,[position]
     mov [rdx+4],eax
     mov dword [rdx+8],MTP_K+1
-%ifdef GSQ_MMQ
+%ifdef INDEXED_MTP
 %assign row 1
 %rep MTP_K
     inc eax
@@ -2871,6 +2995,25 @@ mtp_decode_step_and_head:
 .mtp_acc_done:
     inc qword [mtp_draft_rounds]
     add [mtp_draft_acc],rbx
+%ifdef ADAPTIVE_MTP
+    ; Evict the oldest bit and insert this verified result. Paused
+    ; tokens do not count as rejected proposals.
+    shl word [mtp_window],1
+    sbb byte [mtp_hits],0
+    or [mtp_window],bl
+    add [mtp_hits],bl
+    cmp byte [mtp_warmup],0
+    je .window_ready
+    dec byte [mtp_warmup]
+    jnz .observed
+.window_ready:
+    test byte [mtp_window],7
+    jnz .observed
+    cmp byte [mtp_hits],4
+    jae .observed
+    mov byte [mtp_pause],4
+.observed:
+%endif
 
     ; 6. Finalize GPU state at slot n_acc (0..K) via pre-baked mtp_rst_pools[n_acc]!
     cmp ebx,MTP_K
@@ -2880,10 +3023,21 @@ mtp_decode_step_and_head:
     mov eax,[ple_prev_snap+rbx*8+4]
     mov [ple_prev+4],eax
 .mtp_rst_go:
+%ifdef MTP_KV_BRIDGE
+    ; mtp_pos + 1 is verify row 0. Reuse its position and RoPE.
+    test ebx,ebx
+    jz .restore
+    mov rdx,[token_ids_va]
+    mov [rdx],r12d
+    mov rdx,[state_va]
+    mov dword [rdx+8],1
+.restore:
+%endif
     mov rdi,[mtp_rst_pools+rbx*8]
     mov rsi,[mtp_rst_cnts+rbx*8]
     call run_static_pool
-%ifdef GSQ_MMQ
+%ifdef INDEXED_MTP
+%ifndef MTP_KV_BRIDGE
     ; On a full accept the final proposed input was never fed to block 40.
     ; Complete its KV row with the verified predecessor before advancing.
     cmp ebx,MTP_K
@@ -2897,6 +3051,7 @@ mtp_decode_step_and_head:
     xor r8d,r8d
     call mtp_run_block40
 .draft_caught_up:
+%endif
 %endif
 
     ; 7. Advance mtp_pos by 1 + n_acc and populate verified lookahead queue!
@@ -2915,6 +3070,9 @@ mtp_decode_step_and_head:
     mov rax,[s_mtp_R_last]
     mov [head_in],rax
     mov eax,r12d                    ; return p0!
+%ifdef ADAPTIVE_MTP
+.return:
+%endif
     pop r15
     pop r14
     pop r13
@@ -2928,11 +3086,21 @@ mtp_decode_step_and_head:
     push rbx
     push r12
     mov ebx,edi                     ; save tok_0
+%ifdef MTP_KV_BRIDGE
+    cmp byte [mtp_has_R],0
+    je .single
+    mov rsi,[mtp_pos]
+    mov edx,1
+    call mtp_run_static_draft
+    mov edi,ebx
+.single:
+%endif
     call decode_step_and_head.single
     mov r12d,eax                    ; save next_tok
     mov [mtp_vtoks],ebx
     mov rax,[qmd_pool]
     mov [target_pool],rax
+%ifndef MTP_KV_BRIDGE
     cmp byte [mtp_has_R],0
     je .fb_first
     mov rdi,[s_mtp_R_next]
@@ -2955,6 +3123,7 @@ mtp_decode_step_and_head:
     call emit_vram_copy
     call flush_graph
     jmp .fb_done
+%endif
 .fb_first:
     mov rdi,[s_mtp_R_last]
     mov rsi,[sR]

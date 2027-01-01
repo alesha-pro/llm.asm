@@ -13,6 +13,10 @@ stats_linear: db ', DeltaNet layers = ',0
 stats_full: db ', KV layers = ',0
 stats_bytes: db ', cache bytes reserved = ',0
 stats_mtp: db ', mtp_acc = ',0
+%ifdef ADAPTIVE_MTP
+stats_skipped: db ', mtp_skipped = ',0
+stats_end: db ', mtp_end_checks = ',0
+%endif
 stats_slash: db ' / ',0
 capacity_msg: db 'Context capacity reached',10,0
 section .data
@@ -318,6 +322,16 @@ chat_loop:
     call sys_write_str
     mov rdi,[mtp_draft_rounds]
     call sys_print_u64
+%ifdef ADAPTIVE_MTP
+    mov edi,stats_skipped
+    call sys_write_str
+    mov rdi,[mtp_skipped]
+    call sys_print_u64
+    mov edi,stats_end
+    call sys_write_str
+    mov rdi,[mtp_end_checks]
+    call sys_print_u64
+%endif
 .stats_nl:
     lea rdi,[newline]
     call sys_write_str

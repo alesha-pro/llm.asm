@@ -135,3 +135,15 @@
 %else
 %define DECODE_LONG_POSITION 1024
 %endif
+%ifdef GSQ_MMQ
+%define INDEXED_MTP 1
+%elifdef INDEXED_MTP
+%ifdef SASS_SM120
+%error "INDEXED_MTP requires the SM86 indexer"
+%endif
+%endif
+%ifdef ADAPTIVE_MTP
+%ifdef INDEXED_MTP
+%define MTP_KV_BRIDGE 1
+%endif
+%endif
