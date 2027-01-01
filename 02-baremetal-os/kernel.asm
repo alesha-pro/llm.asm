@@ -74,6 +74,12 @@ extern usb2ps2_init
 extern serial_putc
 extern vga_clear
 extern fb_init
+%ifndef FBFONT
+%define FBFONT 0
+%endif
+%if FBFONT
+extern fb_modules
+%endif
 extern vga_set_color
 ; optional features (make TLOG=1 / NET=1); with both off none of their hooks below exist
 %ifndef TLOG
@@ -277,7 +283,14 @@ kernel_main:
     test    eax, eax
     jz      .err_no_module
 
+%if FBFONT
+    mov     rdi, r12
+    call    fb_modules                  ; loads a font module; rax = the model's mb_module_t
+    test    rax, rax
+    jz      .err_no_module
+%else
     mov     eax, [r12 + MBI_MODS_ADDR]  ; ptr to first mb_module_t
+%endif
     mov     r13d, [rax + MB_MOD_START]  ; r13 = mod_start
     mov     r14d, [rax + MB_MOD_END]    ; r14 = mod_end
 .have_module:

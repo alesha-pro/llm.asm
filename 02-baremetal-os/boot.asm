@@ -15,6 +15,9 @@
 ; ============================================================================
 
 %include "os_constants.inc"
+%ifndef FBFONT
+%define FBFONT 0
+%endif
 %include "isa.inc"
 %include "uefi_handoff.inc"
 
@@ -55,8 +58,12 @@ section .multiboot align=8
     dd MB_HEADER_FLAGS
     dd MB_HEADER_CHECKSUM
     dd 0, 0, 0, 0, 0            ; address fields (unused: flags bit 16 clear, ELF used)
+%if FBFONT
+    dd 0, 1024, 768, 32         ; FBFONT=1: ask for a linear framebuffer, on BIOS too
+%else
     dd MB_VIDEO_EGA_TEXT        ; mode_type: EGA text on BIOS, GOP framebuffer on UEFI
     dd VGA_COLS, VGA_ROWS, 0    ; width, height, depth
+%endif
 
 ; UEFI kernel header (see uefi_handoff.inc). Ignored by Multiboot loaders;
 ; BOOTX64.EFI scans the first 8 KiB of the image for it to find uefi_entry64.

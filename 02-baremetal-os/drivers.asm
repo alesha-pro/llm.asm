@@ -51,6 +51,14 @@ extern console_wake
 extern fb_draw_cell
 extern fb_redraw
 extern g_fb_on
+%ifndef FBFONT
+%define FBFONT 0
+%endif
+%if FBFONT
+extern g_font_on
+extern fb_cp
+extern font_width
+%endif
 %ifndef NET
 %define NET 0
 %endif
@@ -150,6 +158,12 @@ vga_clear:
     mov     rdi, [rel g_vga_base]
     mov     ecx, (VGA_COLS * VGA_ROWS) / 2
     rep     stosd
+%if FBFONT
+    lea     rdi, [rel fb_cp]
+    xor     eax, eax
+    mov     ecx, VGA_COLS * VGA_ROWS
+    rep     stosd
+%endif
     cmp     byte [rel g_fb_on], 0
     je      vga_update_cursor
     jmp     fb_redraw
@@ -203,6 +217,15 @@ vga_scroll:
     or      eax, edx
     mov     ecx, VGA_COLS / 2
     rep     stosd
+%if FBFONT
+    lea     rdi, [rel fb_cp]
+    lea     rsi, [rdi + VGA_COLS * 4]
+    mov     ecx, (VGA_ROWS - 1) * VGA_COLS
+    rep     movsd
+    xor     eax, eax
+    mov     ecx, VGA_COLS
+    rep     stosd
+%endif
     mov     dword [rel vga_row], VGA_ROWS - 1
     cmp     byte [rel g_fb_on], 0
     je      .no_fb
@@ -254,6 +277,10 @@ vga_word_wrap:
     movzx   edx, word [rsi + r8*2]
     cmp     dl, ' '
     je      .start_new_word
+%if FBFONT
+    call    .is_wide_r8
+    je      .start_new_word
+%endif
 
     ; Walk back to the first character of the word in progress.
     mov     ecx, r8d
@@ -263,7 +290,17 @@ vga_word_wrap:
     dec     ecx
     movzx   edx, word [rsi + rcx*2]
     cmp     dl, ' '
+%if FBFONT
+    je      .found_start
+    push    r8
+    mov     r8d, ecx
+    call    .is_wide_r8
+    pop     r8
+%endif
     jne     .find_start
+%if FBFONT
+.found_start:
+%endif
     inc     ecx                         ; first column of the word
 
     ; Copy the word out of video memory and blank it on the current row.
@@ -272,6 +309,17 @@ vga_word_wrap:
 .copy:
     movzx   edx, word [rsi + rcx*2]
     mov     [rdi + rbx], dl
+%if FBFONT
+    push    rdi
+    lea     rdx, [rcx + rax]
+    lea     rdi, [rel fb_cp]
+    lea     rdi, [rdi + rdx*4]
+    mov     edx, [rdi]
+    mov     dword [rdi], 0
+    lea     rdi, [rel vga_wrap_cp]
+    mov     [rdi + rbx*4], edx
+    pop     rdi
+%endif
     mov     dl, ' '
     mov     dh, [rel vga_attr]
     mov     [rsi + rcx*2], dx
@@ -290,14 +338,57 @@ vga_word_wrap:
 .reemit:
     cmp     ecx, ebx
     jae     .done
+%if !FBFONT
     movzx   eax, byte [rdi + rcx]
+%endif
     push    rcx
     push    rdi
+%if FBFONT
+    lea     rax, [rel vga_wrap_cp]
+    mov     edx, [rax + rcx*4]
+    movzx   eax, byte [rdi + rcx]
+    test    edx, edx
+    jz      .reemit_byte
+    mov     eax, 1
+    call    vga_emit_cp
+    jmp     .reemitted
+.reemit_byte:
+%endif
     call    vga_emit_ascii
+%if FBFONT
+.reemitted:
+%endif
     pop     rdi
     pop     rcx
     inc     ecx
     jmp     .reemit
+
+%if FBFONT
+.is_wide_r8:                            ; ZF set if column r8 of this row is half of a wide character
+    push    rax
+    push    rdx
+    mov     eax, [rel vga_row]
+    imul    eax, eax, VGA_COLS
+    add     eax, r8d
+    lea     rdx, [rel fb_cp]
+    mov     eax, [rdx + rax*4]
+    test    eax, eax
+    js      .wide_yes                   ; right half
+    jz      .wide_no
+    mov     edx, eax
+    call    font_width
+    cmp     eax, 2
+    jmp     .wide_out
+.wide_yes:
+    xor     eax, eax
+    jmp     .wide_out
+.wide_no:
+    or      eax, 1
+.wide_out:
+    pop     rdx
+    pop     rax
+    ret
+%endif
 
 .start_new_word:
     ; Previous cell is a space, so the incoming glyph begins a new word.
@@ -345,10 +436,15 @@ vga_emit_ascii:
     mov     ecx, [rel vga_row]
     imul    ecx, ecx, VGA_COLS
     add     ecx, [rel vga_col]
+%if FBFONT
+    xor     edx, edx
+    call    vga_put_cell
+%else
     mov     ah, [rel vga_attr]
     mov     rdx, [rel g_vga_base]
     mov     [rdx + rcx*2], ax
     call    vga_cell_touched
+%endif
 
     mov     eax, [rel vga_col]
     inc     eax
@@ -378,11 +474,24 @@ vga_emit_ascii:
     mov     ecx, [rel vga_row]
     imul    ecx, ecx, VGA_COLS
     add     ecx, eax
+%if FBFONT
+    lea     rdx, [rel fb_cp]
+    cmp     dword [rdx + rcx*4], 0
+    jns     .bs_one
+    test    eax, eax                    ; right half of a wide character: erase both
+    jz      .bs_one
+    dec     dword [rel vga_col]
+.bs_one:
+    mov     al, ' '
+    xor     edx, edx
+    call    vga_put_cell
+%else
     mov     ah, [rel vga_attr]
     mov     al, ' '
     mov     rdx, [rel g_vga_base]
     mov     [rdx + rcx*2], ax
     call    vga_cell_touched
+%endif
     ret
 
 .tab:
@@ -406,6 +515,92 @@ vga_emit_ascii:
     mov     [rel vga_row], eax
 .ret:
     ret
+
+%if FBFONT
+; Internal: store byte al with code point edx (0 = none) in cell ecx and draw it. If the
+; cell held half of a wide character, the other half is blanked. Preserves rcx.
+vga_put_cell:
+    push    rsi
+    push    rdi
+    mov     ah, [rel vga_attr]
+    mov     rdi, [rel g_vga_base]
+    lea     rsi, [rel fb_cp]
+    push    rax
+    mov     eax, [rsi + rcx*4]
+    test    eax, eax
+    jz      .store
+    js      .was_right
+    push    rdx
+    mov     edx, eax
+    call    font_width
+    pop     rdx
+    cmp     eax, 2
+    jne     .store
+    push    rcx
+    inc     ecx
+    jmp     .blank
+.was_right:
+    push    rcx
+    dec     ecx
+.blank:
+    mov     dword [rsi + rcx*4], 0
+    mov     al, ' '
+    mov     ah, [rel vga_attr]
+    mov     [rdi + rcx*2], ax
+    call    vga_cell_touched
+    pop     rcx
+.store:
+    pop     rax
+    mov     [rsi + rcx*4], edx
+    mov     [rdi + rcx*2], ax
+    call    vga_cell_touched
+    pop     rdi
+    pop     rsi
+    ret
+
+; Internal: emit code point edx, which the loaded font draws in eax (1 or 2) cells.
+vga_emit_cp:
+    push    rbx
+    mov     ebx, eax
+    cmp     ebx, 2
+    je      .wide
+    cmp     dword [rel vga_col], VGA_COLS - 2
+    jne     .place
+    call    vga_word_wrap
+    jmp     .place
+.wide:
+    cmp     dword [rel vga_col], VGA_COLS - 3   ; both halves inside the usable columns
+    jbe     .place
+    push    rdx
+    call    vga_next_line
+    pop     rdx
+.place:
+    mov     ecx, [rel vga_row]
+    imul    ecx, ecx, VGA_COLS
+    add     ecx, [rel vga_col]
+    mov     al, '?'                     ; the byte only has to be "not a space"
+    call    vga_put_cell
+    cmp     ebx, 2
+    jne     .advance
+    inc     ecx
+    push    rdx
+    or      edx, 0x80000000
+    mov     al, '?'
+    call    vga_put_cell
+    pop     rdx
+.advance:
+    mov     eax, [rel vga_col]
+    add     eax, ebx
+    cmp     eax, VGA_COLS - 1
+    jb      .store
+    call    vga_next_line
+    jmp     .out
+.store:
+    mov     [rel vga_col], eax
+.out:
+    pop     rbx
+    ret
+%endif
 
 ; Internal: redraw cell ecx on the framebuffer console (no-op in VGA text mode)
 vga_cell_touched:
@@ -469,6 +664,16 @@ vga_putc_utf8:
     jnz     .ret
 
     ; Complete Unicode codepoint in edx!
+%if FBFONT
+    cmp     byte [rel g_font_on], 0
+    je      .no_font
+    cmp     edx, 0xA0                   ; C1 controls and overlong ASCII: not for the font
+    jb      .no_font
+    call    font_width
+    test    eax, eax
+    jnz     vga_emit_cp
+.no_font:
+%endif
     ; Map Cyrillic U+0410..U+044F -> single ASCII translit char
     cmp     edx, 0x0401                 ; 'Ё'
     je      .emit_E
@@ -1952,6 +2157,10 @@ utf8_rem:       resd 1
 ps2_pending_cp: resd 1
 vga_attr:       resb 1
 vga_wrap_buf:   resb VGA_COLS
+%if FBFONT
+alignb 4
+vga_wrap_cp:    resd VGA_COLS
+%endif
 ps2_shift:      resb 1
 ps2_altgr:      resb 1
 ps2_dead_key:   resb 1
