@@ -63,7 +63,10 @@
 %define FB_GRID_W           (VGA_COLS * 8)  ; 640 px at scale 1
 %define FB_GRID_H           (VGA_ROWS * 16) ; 400 px at scale 1
 %define FB_MAX_SCALE        2               ; bounds full-redraw cost on 4K panels
-%define FB_MAP_LIMIT        0x100000000     ; boot.asm identity-maps 0..4 GiB
+%define FB_MAP_LIMIT        0x100000000     ; up to here the identity map is used as is
+%define FB_PML4_SLOT        5               ; window for a framebuffer above it (3 = xHCI, 4 = NICs)
+%define FB_WINDOW           (FB_PML4_SLOT << 39)
+%define FB_PDE_FLAGS        0x1083          ; P | RW | PS | PAT -> PAT entry 4 (write-combining)
 %define FB_BLANK_CELL       0x0720          ; space on black: a cleared framebuffer
 
 ; VGA Color Attributes (bg<<4 | fg)
@@ -91,6 +94,7 @@
 %define PIT_CMD             0x43
 %define PIT_PORT_B          0x61
 %define PIT_FREQ_HZ         1193182
+%define PIT_STALL_CYCLES    0x40000000      ; ~0.4 s at 2.6 GHz; the longest real wait is 42 ms
 
 ; --- Local APIC MMIO ---
 %define APIC_DEFAULT_BASE   0xFEE00000

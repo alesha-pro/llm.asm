@@ -1298,6 +1298,10 @@ completion_tab:
 
 ; Internal: wait for exact N PIT ticks (1..65535 in edi) using PIT Channel 2
 pit_wait_ticks:
+    cmp     byte [rel g_pit_dead], 0
+    jne     .off
+    push    rdx
+    push    r8
     mov     ecx, edi
     ; Gate CH2 ON (bit 0 = 1), Speaker OFF (bit 1 = 0)
     in      al, PIT_PORT_B
@@ -1314,17 +1318,36 @@ pit_wait_ticks:
     mov     al, ch
     out     PIT_CH2_DATA, al
 
-    ; Poll OUT2 (bit 5 of port 0x61) until high
+    ; Poll OUT2 (bit 5 of port 0x61) until high. Firmware can leave the 8254
+    ; clock gated off (common on recent Intel laptops); OUT2 then never rises.
+    rdtsc
+    shl     rdx, 32
+    or      rax, rdx
+    mov     r8, rax
 .wait:
     in      al, PIT_PORT_B
     test    al, 0x20
-    jz      .wait
+    jnz     .fired
+    rdtsc
+    shl     rdx, 32
+    or      rax, rdx
+    sub     rax, r8
+    cmp     rax, PIT_STALL_CYCLES
+    jb      .wait
+    mov     byte [rel g_pit_dead], 1
+.fired:
+    pop     r8
+    pop     rdx
+.off:
     ret
 
 ; void pit_delay_us(uint64 us in rdi)
 ; Accurate microsecond delay using PIT Channel 2 (supports arbitrary durations).
+; Without a working PIT it counts TSC cycles instead.
 pit_delay_us:
     push    rbx
+    cmp     byte [rel g_pit_dead], 0
+    jne     .by_tsc
     ; Total PIT ticks = us * 1193182 / 1000000
     mov     rax, rdi
     mov     rcx, PIT_FREQ_HZ
@@ -1350,6 +1373,23 @@ pit_delay_us:
 .done:
     pop     rbx
     ret
+.by_tsc:
+    mov     rax, rdi
+    mul     qword [rel g_tsc_mhz]
+    mov     rbx, rax                    ; cycles to wait
+    rdtsc
+    shl     rdx, 32
+    or      rax, rdx
+    mov     rcx, rax
+.spin:
+    pause
+    rdtsc
+    shl     rdx, 32
+    or      rax, rdx
+    sub     rax, rcx
+    cmp     rax, rbx
+    jb      .spin
+    jmp     .done
 
 ; void timer_init(void)
 ; Calibrates RDTSC frequency against PIT Channel 2 using a 20 ms window
@@ -1364,6 +1404,8 @@ timer_init:
     ; Warm up PIT channel 2 briefly (1 ms)
     mov     edi, 1193
     call    pit_wait_ticks
+    cmp     byte [rel g_pit_dead], 0
+    jne     .no_pit
 
     ; Take three independent 20 ms measurements.
     ; The first sample can be heavily inflated during
@@ -1398,9 +1440,14 @@ timer_init:
     mov     rcx, 23864
     div     rcx
 
-    ; Sanity floor (>= 100 MHz)
+    ; Sanity floor (>= 100 MHz): below it OUT2 is stuck high, not counting
     cmp     rax, 100000000
     jae     .hz_ok
+.no_pit:
+    mov     byte [rel g_pit_dead], 1
+    call    tsc_hz_cpuid
+    test    rax, rax
+    jnz     .hz_ok
     mov     rax, 2000000000
 .hz_ok:
     mov     [rel g_tsc_hz], rax
@@ -1434,6 +1481,44 @@ timer_init:
     shl     rdx, 32
     or      rax, rdx
     sub     rax, r12
+    ret
+
+; uint64 tsc_hz_cpuid(void) -> rax = TSC frequency the CPU reports, 0 if none
+; Leaf 0x15 (crystal Hz * EBX / EAX), else the base MHz in leaf 0x16.
+tsc_hz_cpuid:
+    push    rbx
+    xor     eax, eax
+    cpuid
+    mov     r8d, eax                    ; highest leaf
+    cmp     r8d, 0x15
+    jb      .none
+    mov     eax, 0x15
+    xor     ecx, ecx
+    cpuid
+    test    eax, eax
+    jz      .base_mhz
+    test    ebx, ebx
+    jz      .base_mhz
+    test    ecx, ecx
+    jz      .base_mhz
+    mov     r9d, eax
+    mov     eax, ecx
+    mul     rbx
+    div     r9
+    jmp     .ret
+.base_mhz:
+    cmp     r8d, 0x16
+    jb      .none
+    mov     eax, 0x16
+    xor     ecx, ecx
+    cpuid
+    movzx   eax, ax
+    imul    rax, rax, 1000000
+    jmp     .ret
+.none:
+    xor     eax, eax
+.ret:
+    pop     rbx
     ret
 
 ; uint64 timer_ns(void) -> rax = nanoseconds since boot (_start)
@@ -1485,7 +1570,7 @@ qemu_shutdown:
 ; void machine_reboot(void) — never returns
 ;
 ; Every wait is iteration- and/or TSC-capped. Do not call pit_delay_us here:
-; pit_wait_ticks polls port 0x61 bit 5 with no timeout. Do not `out` to the
+; a dead PIT makes its first wait take PIT_STALL_CYCLES. Do not `out` to the
 ; 8042 if its input buffer is still full — that I/O can stall the CPU forever.
 ; ============================================================================
 machine_reboot:
@@ -1944,6 +2029,7 @@ section .bss
 alignb 8
 g_tsc_hz:       resq 1
 g_tsc_mhz:      resq 1
+g_pit_dead:     resq 1                  ; byte flag: the PIT does not count, use the TSC
 g_vga_base:     resq 1                  ; VGA_MEM (set in boot.asm) or fbcon shadow
 vga_row:        resd 1
 vga_col:        resd 1

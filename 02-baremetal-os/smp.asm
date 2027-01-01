@@ -31,6 +31,7 @@ extern pml4_table
 extern gdt64_ptr
 extern idt64_ptr
 extern enable_avx_fpu
+extern pat_init
 extern cpu_pm_init_core
 extern pit_delay_us
 extern timer_ns
@@ -608,6 +609,7 @@ ap_entry64:
 
     ; Enable SSE / AVX / AVX2 / FMA / MXCSR identically to BSP!
     call    enable_avx_fpu
+    call    pat_init
     call    cpu_pm_init_core            ; apply /turbo policy if already requested
 
 %ifdef KVM_IDLE

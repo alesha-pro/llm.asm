@@ -16,6 +16,7 @@
 extern g_mb_magic
 extern g_mb_info
 extern g_vga_base
+extern pml4_table
 
 global fb_init
 global fb_draw_cell
@@ -63,7 +64,8 @@ fb_init:
     cmp     r10d, eax
     jb      .done
 
-    ; Framebuffer must sit inside the 0..4 GiB identity map built in boot.asm
+    ; Below 4 GiB the identity map from boot.asm covers it. Firmware with 64-bit
+    ; BARs (most laptops since about 2020) puts it higher: map a window for it.
     mov     rdi, [rsi + MBI_FB_ADDR]
     test    rdi, rdi
     jz      .done
@@ -74,7 +76,11 @@ fb_init:
     jc      .done
     mov     rdx, FB_MAP_LIMIT
     cmp     rax, rdx
-    ja      .done
+    jbe     .mapped
+    call    fb_map_high
+    test    rdi, rdi
+    jz      .done
+.mapped:
 
     ; scale = min(width / 640, height / 400), clamped to 1..FB_MAX_SCALE
     xor     edx, edx
@@ -166,6 +172,50 @@ fb_init:
     pop     rbx
     ret
 
+; Internal: map rbx bytes of framebuffer at physical address rdi through the
+; window at PML4[FB_PML4_SLOT], write-combining, 2 MiB pages, at most 1 GiB.
+; Returns the virtual address in rdi, 0 if it cannot be mapped.
+; Clobbers rax, rcx, rdx.
+fb_map_high:
+    push    r8
+    push    r9
+    lea     rax, [rdi + rbx]
+    shr     rax, 52                     ; beyond any x86-64 physical address
+    jnz     .fail
+    mov     r8d, edi
+    and     r8d, 0x1FFFFF               ; offset inside the first 2 MiB page
+    lea     rcx, [r8 + rbx + 0x1FFFFF]
+    shr     rcx, 21                     ; number of pages
+    cmp     rcx, 512
+    ja      .fail
+    mov     r9, rdi
+    sub     r9, r8
+    or      r9, FB_PDE_FLAGS
+    lea     rdx, [rel fb_pd]
+    xor     eax, eax
+.pde:
+    mov     [rdx + rax * 8], r9
+    add     r9, 0x200000
+    inc     eax
+    cmp     eax, ecx
+    jb      .pde
+    or      rdx, 0x03
+    mov     [rel fb_pdpt], rdx
+    lea     rdx, [rel fb_pdpt]
+    or      rdx, 0x03
+    mov     [rel pml4_table + FB_PML4_SLOT * 8], rdx
+    mov     rax, cr3
+    mov     cr3, rax                    ; flush the TLB
+    mov     rdi, FB_WINDOW
+    add     rdi, r8
+    jmp     .ret
+.fail:
+    xor     edi, edi
+.ret:
+    pop     r9
+    pop     r8
+    ret
+
 ; void fb_draw_cell(uint32 index in ecx)
 ; Draws one 80x25 shadow cell. Preserves every general-purpose register.
 fb_draw_cell:
@@ -254,6 +304,7 @@ fb_draw_cell:
     jnz     .line
     dec     r10d
     jnz     .row
+    sfence                              ; the window is write-combining
 
     pop     r15
     pop     r14
@@ -308,7 +359,9 @@ fb_font:
 %include "font8x8.inc"
 
 section .bss
-alignb 16
+alignb 4096
+fb_pdpt:        resb 4096                   ; window for a framebuffer above 4 GiB
+fb_pd:          resb 4096
 fb_shadow:      resw VGA_COLS * VGA_ROWS    ; cells as the console wrote them
 fb_drawn:       resw VGA_COLS * VGA_ROWS    ; cells as currently painted
 fb_palette:     resd 16
