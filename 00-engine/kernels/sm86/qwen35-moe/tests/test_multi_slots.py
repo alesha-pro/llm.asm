@@ -1,4 +1,5 @@
 """Drive the NASM slot fixture through full, sparse and refilled batches."""
+from pathlib import Path
 import struct
 import subprocess
 import sys
@@ -130,7 +131,64 @@ def errors(exe):
                                           0xffffffff, 0x8000)
 
 
+def slot_mtp(build):
+    exe = build / 'slot-wide'
+    flags = '-DQ4_MIXED -DQ4_HTTP -DQ4_SLOT_MTP'
+    subprocess.run(['make', '-s', '-W', 'tests/slot_wide.asm', 'BUILD=' + str(build),
+                    'SASS_DEFINES=' + flags,
+                    str(exe)], check=True)
+    engine = build / 'qwen35'
+    for bad in (['--slots', '4'], ['--no-mtp'], ['--slot-http'], ['--temp', '1'],
+                ['--max-seq', '2052'], ['--kv-fp32']):
+        r = subprocess.run([engine, '--slot-stream', '--slot-mtp', '--max-seq', '1024',
+                            '-m', '/missing', *bad], capture_output=True, timeout=5)
+        assert r.returncode == 1 and b'--slot-mtp' in r.stdout, (bad, r)
+    for extra, reason in [('-DMTP_K=2', b'requires MTP_K=1'),
+                          ('-DPAGED_KV', b'requires PAGED_MTP')]:
+        r = subprocess.run(['make', '-s', 'BUILD=' + str(build),
+                            'SASS_DEFINES=' + flags + ' ' + extra, str(build / 'main.o')],
+                           capture_output=True, timeout=30)
+        assert r.returncode and reason in r.stderr, r.stderr
+    init = struct.pack('<4I', 3, 2 << 8, 0, 0)
+    step = header(2, 0)
+    for commands, expected in [
+            (step * 5, [{0: 101, 1: 109}, {0: 102, 1: 110}, {0: 103, 1: 111},
+                        {1: 112}, {1: 113}]),
+            (step + header(3, 0) + step * 2, [{0: 101, 1: 109}, {}, {1: 110}, {1: 111}])]:
+        result = subprocess.run([exe], input=init + commands, capture_output=True, timeout=15)
+        assert result.returncode == 0, (result.returncode, result.stdout, result.stderr)
+        packets = iter(struct.iter_unpack('<II', result.stdout))
+        assert next(packets) == (0xffffffff, 3)
+        for turn, want in enumerate(expected):
+            got = {}
+            for i, token in packets:
+                if i == 0xffffffff:
+                    assert token == (3 if turn == 0 or 0 in want else 2)
+                    break
+                assert i not in got
+                got[i] = token
+            else:
+                raise AssertionError('missing mask')
+            assert got == want, (got, want)
+        assert not list(packets)
+        assert b'decode=02 chain=02' in result.stderr
+        assert b'Q4_SLOT_MTP slot=0 accept=1' in result.stderr
+        assert b'Q4_SLOT_MTP slot=1 accept=0' in result.stderr
+    # Both drafts match. A stop on slot 1's next proposal must roll that row back.
+    tx = struct.pack('<4I', 3, 2 << 8, 0, 1) + step * 3
+    r = subprocess.run([exe], input=tx, capture_output=True, timeout=15, check=True)
+    frames = list(struct.iter_unpack('<II', r.stdout))
+    assert [v for i, v in frames if i == 1] == [109, 110]
+    assert [v for i, v in frames if i == 0] == [101, 102, 103]
+    assert frames[-1] == (0xffffffff, 1)
+    assert b'Q4_SLOT_MTP slot=1 accept=1' in r.stderr
+    assert b'Q4_SLOT_MTP slot=1 accept=0' in r.stderr
+    print('Slot MTP: paired heads, mixed acceptance, queue, EOS, cancellation and guards passed')
+
+
 if __name__ == '__main__':
     for count in (2, 4, 8, 16):
         exercise(sys.argv[1], count)
     errors(sys.argv[1])
+    if Path(sys.argv[1]).name == 'slot-fixture':
+        slot_mtp(Path(sys.argv[1]).parent / 'mtp')
