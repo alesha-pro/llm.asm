@@ -22,6 +22,7 @@ The Intel NIC serves plaintext HTTP on TCP port `8080`. Use an isolated, trusted
 | `GET /health`, `OPTIONS` | Public liveness JSON or an empty options response. |
 | `GET /v1/models`, `POST /v1/chat/completions` | Require `Authorization: Bearer <token>`. `POST /v1/chat/completions` also requires `Content-Type: application/json`. Cross-origin CORS headers are omitted by default (`NASMFLAGS=-DCORS_ALLOW_ANY` enables wildcard CORS opt-in while keeping bearer auth required). An authenticated chat request consumes inference time and resets the shared conversation cache. |
 | `GET /apps/<name>`, `GET /preview` | Require the same header. Writable HTML is served with a sandbox and a policy that blocks scripts, network resources, and form submission. |
+| `GET /log`, `POST /cmd` | Present only in loader builds made with `NASMFLAGS=-DHTTP_CONSOLE`, and require the same header. `GET /log` returns the console log. `POST /cmd` types its body at the console as one line, with the local console's authority: in such a build every token holder can run console commands, including `/httptools on`. Use it only on a test machine. |
 
 Remote inference starts with tools disabled. At the local console, `/httptools on` allows remote requests to use the current `/tools` setting. Requests with a custom system message always run with tools disabled. Use `/httptools off` to withdraw permission. `/reset` also clears the remote permission. Enabling it grants every token holder access to the same model-driven tools, including changes to RAM applications and the editable web preview.
 
