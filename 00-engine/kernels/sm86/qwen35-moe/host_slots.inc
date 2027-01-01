@@ -23,6 +23,8 @@ slot_current: resd 1
 slot_live: resd 1
 slot_req: resd 3
 slot_out: resd 2
+slot_mask: resd 1
+slot_rounds: resd 1
 slot_arena: resq 1
 slot_rows: resb SLOT_MAX*work_size
 %ifdef Q4_DECODE_FIRST
@@ -240,6 +242,7 @@ slot_loop:
     jmp slot_done
 
 slot_read:
+    mov dword [slot_rounds],1
     mov edi,slot_req
     mov esi,12
     call abi_read_exact
@@ -256,6 +259,8 @@ slot_read:
     je slot_ready
     cmp dword [slot_req],6
     je slot_policy_begin
+    cmp dword [slot_req],7
+    je slot_advance
     cmp dword [slot_req+8],0
     jne slot_discard
     mov edi,[slot_req+4]
@@ -509,23 +514,38 @@ slot_roots: resq SLOT_MAX
 slot_tails: resq SLOT_MAX
 %endif
 section .text
-; A one-round grant leaves parked requests admitted, including their KV.
+; A grant leaves parked requests admitted, including their KV.
+slot_advance:
+    cmp byte [slots_on],1
+    jne slot_discard
+    mov esi,8
+    jmp slot_ready.read
 slot_ready:
+    mov esi,4
+.read:
     cmp dword [slot_req+4],0
     jne slot_discard
-    cmp dword [slot_req+8],4
+    cmp [slot_req+8],esi
     jne slot_discard
-    mov edi,slot_req+8
-    mov esi,4
+    mov edi,slot_mask
     call abi_read_exact
     cmp eax,1
     jne usage_error
-    mov eax,[slot_req+8]
+    mov eax,[slot_rounds]
+    dec eax
+    cmp eax,16
+    jae slot_reject
+    mov eax,[slot_mask]
     mov ecx,[slot_count]
     shr eax,cl
     jnz slot_reject
-    cmp dword [slot_req+8],0
+    cmp dword [slot_mask],0
     je slot_done
+    cmp dword [slot_req],7
+    jne slot_step
+    mov eax,[slot_mask]
+    test eax,[slot_live]
+    jz slot_done
 slot_step:
     mov dword [slot_prefills],0
     mov dword [slot_decodes],0
@@ -537,9 +557,9 @@ slot_step:
     test ecx,ecx
     jz .plan
     dec ecx
-    cmp dword [slot_req],5
-    jne .restore_turn
-    bt [slot_req+8],ecx
+    cmp dword [slot_req],2
+    je .restore_turn
+    bt [slot_mask],ecx
     jnc .plan
 .restore_turn:
     mov [rdi+arena.cursor],ecx
@@ -560,10 +580,10 @@ slot_step:
     call sb_plan
     cmp rax,SLOT_MAX
     ja usage_error
-    cmp dword [slot_req],5
-    jne .all
+    cmp dword [slot_req],2
+    je .all
     ; Compact before budgeting or inspecting the next row for a link.
-    mov r8d,[slot_req+8]
+    mov r8d,[slot_mask]
     mov esi,slot_rows
     mov edi,esi
     mov edx,eax
@@ -896,6 +916,7 @@ slot_emit:
     jz .retire
     ret
 .retire:
+    mov dword [slot_rounds],1       ; finish the round before admitting a replacement
 slot_release:
 %ifdef Q4_BUDGET
     lea eax,[rdi+1]
@@ -1099,7 +1120,7 @@ slot_message: db 'Q4_SLOTS completed slots='
 section .text
 slot_step_done:
     cmp byte [slot_trace],0
-    je slot_done
+    je .finish
 %macro SLOT_DIGITS 2
     mov eax,[%1]
     mov cl,10
@@ -1115,4 +1136,7 @@ slot_step_done:
     mov esi,slot_message
     mov edx,slot_message.length
     call sys_write_all
+.finish:
+    dec dword [slot_rounds]
+    jnz slot_step
     jmp slot_done

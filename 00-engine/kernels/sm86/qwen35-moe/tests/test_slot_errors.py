@@ -83,3 +83,27 @@ rx += pair(15, 66) + pair(0, 65) + done(0x8001) + done(1) + done(0x8001)
 rx += pair(0, 65) + pair(15, 67) + done(0x8001)
 check(tx, rx)
 print('Readiness mask: pause, resume, disjoint rows, cancel and reuse passed')
+
+
+def advance(mask, rounds):
+    return cmd(7, 0, struct.pack('<II', mask, rounds))
+
+
+# Park a two-chunk prompt. A limit or suppressed stop returns control
+# after the whole round, leaving the other request available to resume.
+tx = cmd(1, 0, b'A' * 513) + policy(15, 3, [], b'B')
+rx = done(1) + done(0x8001)
+for bad in (advance(1, 0), advance(1, 17), advance(1 << 16, 3),
+            cmd(7, 1, bytes(8)), cmd(7, 0, bytes(7)), cmd(7, 0, bytes(9))):
+    tx += bad
+    rx += pair(0xfffffffe, struct.unpack_from('<I', bad, 4)[0]) + done(0x8001)
+tx += advance(0, 4) + advance(2, 2) + advance(0x8000, 2)
+rx += done(0x8001) * 2 + pair(15, 66) * 2 + done(0x8001)
+tx += advance(0x8001, 16) + ready(1)
+rx += pair(15, 66) + done(1) + pair(0, 65) + done(1)
+tx += policy(15, 4, [67], b'C') + advance(0x8001, 4)
+rx += done(0x8001) + pair(0, 65) + done(1)
+tx += cmd(3, 0) + cmd(1, 15, b'D') + advance(0x8000, 16)
+rx += done(0) + done(0x8000) + pair(15, 68) * 16 + done(0)
+check(tx, rx)
+print('Bounded rounds: mask, partial prefill, early return, cancel and reuse passed')

@@ -618,6 +618,22 @@ the command. An ordinary STEP resumes all requests. This works with
 both slot protocols. Pausing retains the slot and its KV reservation;
 cancel a disconnected reader to return that capacity.
 
+### Advance several rounds per grant
+
+On `--slot-stream`, send five little-endian u32s:
+`7, 0, 8, ready_mask, rounds` (1–16 rounds).
+This repeats the masked STEP, including its
+prefill budget, without waiting for another command between rounds.
+If no selected slot is live, it returns immediately. Otherwise it stops
+after the first round in which any request finishes, or at the round
+limit. A prefill round can produce no tokens.
+
+Read (slot, token ID) pairs in order until **one** final live mask.
+A slot can appear more than once. For example, `7, 0, 8, 5, 4` lets
+slots 0 and 2 each emit up to four IDs. Use this when the reader can
+accept the whole grant. Cancellation, changes in readiness and new
+arrivals wait for the reply. Use STEP or opcode 5 for per-round control.
+
 ### Continuous batching across layers
 
 Run `make test-wide-plan` on Linux x86-64 to inspect the real scheduler's

@@ -33,6 +33,9 @@ start = begin(0, b"A") + begin(1, b"B") + step
 ready = ack(0) + ack(1, 1) + ack(3, 1) + token(0, b"A") + token(1, b"B") + ack(3)
 paired = b"!" + token(1, b"B") + b"!" + token(0, b"A") + ack(3)
 check("--slot-http", start + step, ready + paired)
+grant = struct.pack("<5I", 7, 0, 8, 3, 2)
+check("--slot-http", start + grant + step,
+      ready + struct.pack("<IIQ", 0x1105, 0, 0) + ack(3) + paired)
 check("--slot-http", start + step + cancel + begin(1, b"C", 2) + step * 3,
       ready + paired + ack(1) + ack(3, 1)
       + b"!" + token(0, b"A") + token(1, b"C") + ack(3)
@@ -48,6 +51,11 @@ def pair(slot, value):
 
 
 mask = pair(0xffffffff, 3)
+check("--slot-stream", struct.pack("<III", 1, 0, 1) + b"A"
+      + struct.pack("<III", 1, 1, 1) + b"B" + grant + cancel,
+      pair(0xffffffff, 0) + pair(0xffffffff, 1) + mask
+      + pair(0, 65) + pair(1, 66)
+      + b"!" + pair(1, 66) + b"!" + pair(0, 65) + mask + pair(0xffffffff, 1))
 check("--slot-stream", struct.pack("<III", 1, 0, 1) + b"A"
       + struct.pack("<III", 1, 1, 1) + b"B" + step * 2 + cancel,
       pair(0xffffffff, 0) + pair(0xffffffff, 1) + mask
