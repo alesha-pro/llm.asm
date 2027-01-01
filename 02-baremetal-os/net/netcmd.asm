@@ -32,6 +32,8 @@
 ;            was bad (nothing changed), 0 not ours
 ;   int  netcmd_check(void)
 ;            eax = 0 if the network is started, -1 (and a message) if not
+;   int  netcmd_up(void)
+;            eax = 1 if the network is started, 0 if not; says nothing, renews nothing
 ;   void netcmd_idle(void)
 ;            for the console's wait loop: when the network is started, answer what has
 ;            arrived (ARP, ping), so the machine is reachable while it sits at the prompt
@@ -44,6 +46,7 @@
 global netcmd
 global netcmd_opt
 global netcmd_check
+global netcmd_up
 global netcmd_idle
 global net_parse_ip
 global net_print
@@ -469,6 +472,11 @@ netcmd_check:
     ret
 .yes:
     xor     eax, eax
+    ret
+
+; netcmd_up: the started flag, for modules that must not print or renew the lease
+netcmd_up:
+    mov     eax, [rel g_up]
     ret
 
 ; netcmd_idle: net_poll when started, nothing otherwise. Keeps no state of its own.

@@ -56,6 +56,8 @@ extern g_fb_on
 %endif
 %if NET
 extern netcmd_idle
+extern logmirror_putc
+extern logmirror_flush
 %endif
 
 ; ============================================================================
@@ -560,6 +562,10 @@ console_putc:
     mov     bl, dil
     mov     al, bl
     call    serial_putc
+%if NET
+    movzx   edi, bl
+    call    logmirror_putc              ; /log: the same byte into the network ring
+%endif
     movzx   edi, bl
     call    vga_putc_utf8
     call    vga_update_cursor
@@ -582,6 +588,11 @@ console_write:
     push    rax
     call    serial_putc
     pop     rdi
+%if NET
+    push    rdi
+    call    logmirror_putc              ; /log: the same byte into the network ring
+    pop     rdi
+%endif
     call    vga_putc_utf8
     inc     rbx
     jmp     .lp
@@ -603,6 +614,11 @@ console_write_cstr:
     push    rax
     call    serial_putc
     pop     rdi
+%if NET
+    push    rdi
+    call    logmirror_putc              ; /log: the same byte into the network ring
+    pop     rdi
+%endif
     call    vga_putc_utf8
     inc     rbx
     jmp     .lp
@@ -872,6 +888,7 @@ console_readline:
 .idle:
 %if NET
     call    netcmd_idle                 ; keep answering ARP and ping at the prompt
+    call    logmirror_flush             ; /log: send what the console printed since
 %endif
 %ifdef KVM_IDLE
     call    console_idle
@@ -1060,6 +1077,14 @@ console_readline:
     call    serial_putc
     mov     al, 8
     call    serial_putc
+%if NET
+    mov     edi, 8                      ; /log sees the erase too: "\b \b"
+    call    logmirror_putc
+    mov     edi, ' '
+    call    logmirror_putc
+    mov     edi, 8
+    call    logmirror_putc
+%endif
     mov     dil, 8
     call    vga_putc_utf8
     call    vga_update_cursor
@@ -1755,6 +1780,14 @@ hist_replace_line:
     call    serial_putc
     mov     al, 8
     call    serial_putc
+%if NET
+    mov     edi, 8                      ; /log sees the erase too: "\b \b"
+    call    logmirror_putc
+    mov     edi, ' '
+    call    logmirror_putc
+    mov     edi, 8
+    call    logmirror_putc
+%endif
     mov     dil, 8
     call    vga_putc_utf8
     jmp     .erase

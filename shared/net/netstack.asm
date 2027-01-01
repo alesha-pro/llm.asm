@@ -27,6 +27,9 @@
 ;                 eax = 0 sent, -1 failed (no ARP answer, bad length, ring full).
 ;                 dst_ip 255.255.255.255 goes to the Ethernet broadcast address.
 ;                 Off-link destinations go through the gateway (-1 if there is none).
+;   int  net_arp_probe(uint32 dst_ip /*edi*/)
+;                 1 = a send to dst_ip will not wait (next hop cached), 0 = not yet (one ARP
+;                 request sent, ask again after polling), -1 = no route. Never waits.
 ;   int  net_udp_recv(void *buf /*rdi*/, uint32 max /*esi*/)
 ;                 eax = payload length copied, -1 if no datagram is waiting.
 ;                 Source in net_rx_src_ip / net_rx_src_port.
@@ -41,6 +44,7 @@ global net_announce
 global net_udp_bind
 global net_poll
 global net_udp_send
+global net_arp_probe
 global net_udp_recv
 global net_deadline
 global net_expired
@@ -484,6 +488,47 @@ net_udp_recv:
 ; ---------------------------------------------------------------------------
 ; net_udp_send
 ; ---------------------------------------------------------------------------
+; ---------------------------------------------------------------------------
+; net_arp_probe: can a datagram to edi be sent without waiting?
+;   eax = 1   the next hop's hardware address is cached (net_udp_send will not wait)
+;   eax = 0   not yet: one ARP request was sent; keep polling and ask again later
+;   eax = -1  no route (off-link and no gateway) or the request could not be sent
+; Never waits. For callers that run inside an input loop, where net_udp_send's
+; own resolution (up to eight 250 ms waits) would hold the console.
+; ---------------------------------------------------------------------------
+net_arp_probe:
+    push    rbx
+    cmp     edi, -1                     ; broadcast needs no resolution
+    je      .yes
+    mov     ebx, edi                    ; next hop: the address itself when on-link
+    mov     eax, edi
+    xor     eax, [rel g_ip]
+    and     eax, [rel g_mask]
+    jz      .hop
+    mov     ebx, [rel g_gw]
+    test    ebx, ebx
+    jz      .no                         ; off-link and no gateway
+.hop:
+    mov     edi, ebx
+    call    arp_lookup
+    test    rax, rax
+    jnz     .yes
+    mov     edi, ebx
+    call    arp_request
+    test    eax, eax
+    jnz     .no                         ; cannot even transmit
+    xor     eax, eax                    ; asked; the reply arrives through net_poll
+    pop     rbx
+    ret
+.yes:
+    mov     eax, 1
+    pop     rbx
+    ret
+.no:
+    mov     eax, -1
+    pop     rbx
+    ret
+
 net_udp_send:
     push    rbx
     push    rbp
