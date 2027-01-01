@@ -135,3 +135,13 @@
 %else
 %define DECODE_LONG_POSITION 1024
 %endif
+
+; Batched verification must use the same row order as a greedy step.
+; Both the trained draft and history lookup share this verifier.
+%ifdef GSQ_MMQ
+%define Q4_VERIFY_ROWS
+%elifdef SPEC_NGRAM
+%ifndef SASS_SM120
+%define Q4_VERIFY_ROWS
+%endif
+%endif
