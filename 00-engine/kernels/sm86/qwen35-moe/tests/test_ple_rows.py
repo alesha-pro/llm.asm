@@ -167,3 +167,5 @@ if __name__ == "__main__":
         g, norm = gate(code, key, state, v, w)
         assert not norm[-1].any() and np.isfinite(norm).all()
         assert np.array_equal(g[0], np.tile(v[0]*0.5, 4))
+    from test_resident_decode import build_and_check
+    build_and_check(path.parent / "resident")

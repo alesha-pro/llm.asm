@@ -135,3 +135,12 @@
 %else
 %define DECODE_LONG_POSITION 1024
 %endif
+
+; Raw GGUF Q8_0 HC slices use the SM86 single-warp FP32 reduction.
+%ifdef Q4_RESIDENT_DECODE
+%ifndef SASS_SM120
+%ifndef QWEN4_GSQ
+%define Q4_FUSE_HC_Q8
+%endif
+%endif
+%endif

@@ -242,6 +242,35 @@ row and a 16-byte aligned weight address. Single-token decode, batches of
 dispatch. Run `make test-q4-down-pair test-down-windows` to compare
 output bits and activation reads against the stock kernel on CPU.
 
+## Fuse Qwen4 hyper-connection projections on SM86
+
+Build with `SASS_DEFINES=-DQ4_RESIDENT_DECODE`. Run the usual CLI, for example:
+
+```sh
+make BUILD=build/resident SASS_DEFINES=-DQ4_RESIDENT_DECODE
+build/resident/qwen35 -m main.gguf --ple-gguf ple.gguf --gpu 0 \
+    --no-mtp --temp 0 --kv-fp16 --max-seq 1024 --prefill-chunk 128 \
+    --tokens --no-think -n 512 -p 'Implement an AVL tree in Python with tests.'
+```
+
+In the resident single-row graph, one kernel computes the 256 down
+rows and four injection rows. It applies SiLU only to the scaled down
+rows. Each warp stages four groups of 256 columns and preserves the
+FP32 dot product and reduction order. This replaces three launches
+with one per eligible attention or FFN mixer. The engine still submits
+one graph per decode step.
+
+The kernel requires two raw Q8_0 slices with 8192 columns, 8704 bytes
+per row, and four-byte aligned weights. Private slot graphs use the
+same dispatch. Other layouts, packed slot graphs, MTP verification,
+SM120 and GSQ builds keep their existing kernels.
+
+Add `-DQ4_BATCH_TRACE` to print the initial graph size on stderr for a
+`--tokens` prompt with MTP off. `hc_pairs` counts fused launches,
+`qmds` counts all launches, and `saved` counts the two removed launches
+per pair. Run `make test-wide-plan` for the host graphs and
+`make test-ple-rows` for the SASS comparison.
+
 ## Greedy pipe lookahead
 
 Build with `SASS_DEFINES=-DABI_AHEAD`. The engine can submit one more

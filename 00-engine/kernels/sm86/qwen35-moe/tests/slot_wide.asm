@@ -27,6 +27,7 @@ TENSOR emb_w,2048,248320,8,2176
 TENSOR head_w,2048,248320,14,1680
 TENSOR hdown,8192,256,8,8704
 TENSOR hinj,8192,4,8,8704
+TENSOR padded_hinj,8192,4,8,8720
 TENSOR hup,256,8192,14,210
 TENSOR mixup,256,8192,8,272
 TENSOR gdn_qkv,2048,8192,13,1408
@@ -248,6 +249,10 @@ check_slot_wide:
     add rdi,320
     dec ecx
     jnz .layer
+    cmp dword [options+8],28
+    jne .hc_ready
+    mov qword [layers+HC_AI],padded_hinj
+.hc_ready:
 %ifdef Q4_WIDE_MOE
     cmp dword [options+8],27
     jne .layout_ok

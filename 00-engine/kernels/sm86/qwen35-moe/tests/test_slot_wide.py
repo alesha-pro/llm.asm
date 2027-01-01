@@ -369,3 +369,6 @@ if __name__ == '__main__':
 
     from wide_paged import check_paged
     check_paged(binary, read_symbols)
+
+    from resident_chain import check as check_resident
+    check_resident(binary, read_symbols, record)

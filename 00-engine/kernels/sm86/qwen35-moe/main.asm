@@ -582,6 +582,16 @@ _start:
     je chat_loop
     cmp byte [token_mode],1
     je .numbers
+%ifdef Q4_FUSE_HC_Q8
+%ifdef Q4_BATCH_TRACE
+    cmp byte [show_ids],0
+    je .turn
+    cmp byte [mtp_ready],0
+    jne .turn
+    call report_resident_hc
+.turn:
+%endif
+%endif
     call run_turn
     jmp success
 .numbers:
@@ -653,6 +663,57 @@ fatal:
 %include "gguf_qwen35.asm"
 %include "host_device.asm"
 %include "host_graph.asm"
+%ifdef Q4_FUSE_HC_Q8
+%ifdef Q4_BATCH_TRACE
+; Count actual kernel entries in the initial host image, before prefill
+; reuses qmd_host. These are graph sizes, not completed token counts.
+extern write_cstr,write_u64
+section .rodata
+hc_pairs_msg: db 'Q4_RESIDENT hc_pairs=',0
+hc_qmds_msg:  db ' qmds=',0
+hc_saved_msg: db ' saved=',0
+section .text
+report_resident_hc:
+    mov rcx,[dec_tot_cnt]
+    test rcx,rcx
+    jz .done
+    cmp rcx,DECODE_QMDS
+    ja bad_shape
+    push rbx
+    xor ebx,ebx
+    mov eax,k_resident_hc_q8
+    sub eax,sass_begin
+    add rax,[program]
+    mov edx,qmd_host
+.next:
+    cmp [rdx+192],rax
+    jne .skip
+    inc ebx
+.skip:
+    add rdx,1024
+    dec ecx
+    jnz .next
+%macro HC_FIELD 2
+    mov edi,2
+    mov esi,%1
+    call write_cstr
+    mov edi,2
+    mov rsi,%2
+    call write_u64
+%endmacro
+    HC_FIELD hc_pairs_msg,rbx
+    HC_FIELD hc_qmds_msg,[dec_tot_cnt]
+    add ebx,ebx
+    HC_FIELD hc_saved_msg,rbx
+    mov edi,2
+    mov esi,newline
+    pop rbx
+    jmp write_cstr
+.done:
+    ret
+%endif
+%endif
+
 %include "host_tokenizer.asm"
 %include "host_chat.asm"
 %include "host_sampling.asm"

@@ -1521,6 +1521,44 @@ emit_hc_read:
 %endif
     mov qword [imma_input],0
     mov qword [decode_q_input],0
+%ifdef Q4_FUSE_HC_Q8
+    test r14,r14
+    jz .separate
+    mov rax,[target_pool]
+    cmp rax,[dec_pool]
+    jne .separate
+    cmp qword [batch],1
+    jne .separate
+    cmp qword [hc_dim],8192
+    jne .separate
+    cmp qword [hc_lr],256
+    jne .separate
+%macro HC_RAW_Q8 2
+    cmp dword [%1+tensor.type],8
+    jne .separate
+    cmp dword [%1+tensor.k],8192
+    jne .separate
+    cmp dword [%1+tensor.n],%2
+    jne .separate
+    cmp qword [%1+tensor.row],8704
+    jne .separate
+    cmp qword [%1+tensor.imma],0
+    jne .separate
+    test byte [%1+tensor.offset],3
+    jnz .separate
+%endmacro
+    HC_RAW_Q8 r12,256
+    HC_RAW_Q8 r14,4
+    WEIGHT_VA 0,r12
+    ARG64_AT 8,[sR_norm]
+    ARG64_AT 16,[s_hc_lo]
+    WEIGHT_VA 24,r14
+    ARG64_AT 32,[s_hc_inj]
+    extern k_resident_hc_q8
+    OP_EX k_resident_hc_q8,130,64,104,1024
+    jmp .resident_up
+.separate:
+%endif
     mov rdi,r12
     mov rsi,[sR_norm]
     mov rdx,[s_hc_lo]
@@ -1559,6 +1597,9 @@ emit_hc_read:
     OP_EX k_hc_down_silu,rsi,256,32,1024
 
     ; 5. s_hc_gate = s_hc_lo @ up_t.T  ([batch, 256] -> [batch, 8192])
+%ifdef Q4_FUSE_HC_Q8
+.resident_up:
+%endif
     mov qword [imma_input],0
     mov qword [decode_q_input],0
     mov rdi,r13

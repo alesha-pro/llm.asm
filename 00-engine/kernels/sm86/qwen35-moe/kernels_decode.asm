@@ -94,8 +94,9 @@ KERNEL k_embed_q8_fast
 %endmacro
 
 %assign Q8_PLANAR 0
-%macro EMIT_Q8_COMPUTE_BLK 2
-    ; %1 = W base reg (12 or 40), %2 = W wait mask (2 or 4)
+%macro EMIT_Q8_COMPUTE_BLK 2-5 R16,8,16
+    ; %1/%2 = W base register and wait mask. %3 = X base register.
+    ; %4/%5 = additional X waits (zero when loaded with W).
     ; Unconditional wait on d_f16 -> d_f32 ensures all lanes synchronize bar!
     S_F16_TO_F32_H0     R34, (%1 + 3), CTRL_WAIT(%2, 1)
 %if !Q8_PLANAR
@@ -118,13 +119,13 @@ KERNEL k_embed_q8_fast
     S_FADD_I            R26, R26, F32_NEG_MAGIC_B0_M128, CTRL_ALU(1)
     S_FADD_I            R27, R27, F32_NEG_MAGIC_B1_M128, CTRL_ALU(2)
 
-    ; Wait bar 3 (mask=8, x0..x3 in R16..19): dual-accum + interleave high 4 unpack!
-    S_FMUL_R            R35, R24, R16, CTRL_WAIT(8, 1)
-    S_FMUL_R            R44, R25, R17, CTRL_ALU(1)
+    ; First X half: dual accumulation interleaved with unpacking the high bytes.
+    S_FMUL_R            R35, R24, (%3+0), CTRL_WAIT(%4, 1)
+    S_FMUL_R            R44, R25, (%3+1), CTRL_ALU(1)
     S_SHF_R_U32_I       R33, R31, 16, CTRL_ALU(1)
     S_LOP3_3I           R24, R31, 0x00ff, R2, LOP3_AB_OR_C, CTRL_ALU(1)
-    S_FFMA_R            R35, R26, R18, R35, CTRL_ALU(1)
-    S_FFMA_R            R44, R27, R19, R44, CTRL_ALU(1)
+    S_FFMA_R            R35, R26, (%3+2), R35, CTRL_ALU(1)
+    S_FFMA_R            R44, R27, (%3+3), R44, CTRL_ALU(1)
     S_LOP3_3I           R25, R31, 0xff00, R4, LOP3_AB_OR_C, CTRL_ALU(1)
     S_LOP3_3I           R26, R33, 0x00ff, R2, LOP3_AB_OR_C, CTRL_ALU(1)
     S_LOP3_3I           R27, R33, 0xff00, R4, LOP3_AB_OR_C, CTRL_ALU(3)
@@ -133,11 +134,11 @@ KERNEL k_embed_q8_fast
     S_FADD_I            R26, R26, F32_NEG_MAGIC_B0_M128, CTRL_ALU(1)
     S_FADD_I            R27, R27, F32_NEG_MAGIC_B1_M128, CTRL_ALU(3)
 
-    ; Wait bar 4 (mask=16, x4..x7 in R20..23): finish 8-elem dot & scale by d!
-    S_FFMA_R            R35, R24, R20, R35, CTRL_WAIT(16, 1)
-    S_FFMA_R            R44, R25, R21, R44, CTRL_ALU(3)
-    S_FFMA_R            R35, R26, R22, R35, CTRL_ALU(1)
-    S_FFMA_R            R44, R27, R23, R44, CTRL_ALU(4)
+    ; Second X half: finish the 8-element dot and scale by d.
+    S_FFMA_R            R35, R24, (%3+4), R35, CTRL_WAIT(%5, 1)
+    S_FFMA_R            R44, R25, (%3+5), R44, CTRL_ALU(3)
+    S_FFMA_R            R35, R26, (%3+6), R35, CTRL_ALU(1)
+    S_FFMA_R            R44, R27, (%3+7), R44, CTRL_ALU(4)
     S_FADD_R            R35, R35, R44, CTRL_ALU(4)
     S_FFMA_R            R29, R35, R34, R29, CTRL_ALU(3)
 %endmacro
@@ -455,6 +456,101 @@ Q8_GEMV_1W k_gemv_q8_planar, 1
 Q8_GEMV_1W k_gemv_q8_dp4a, 2
 %assign Q8_PLANAR 0
 
+%ifdef Q4_FUSE_HC_Q8
+; One warp per HC row. R48..R95 hold four groups of 256 columns:
+; three packed words, a scale and eight FP32 activations per lane.
+; A group shares a write barrier (1..4); barrier 0 protects the pointers.
+%macro HC_PREFETCH 1
+    %assign %%w (48+12*%1)
+    %define %%ld CTRL_WR_RD_WAIT(1+%1,0,0,1)
+    S_LDG_E     %%w,    R6,  272*%1,   %%ld
+    S_LDG_E     %%w+1,  R6,  272*%1+4, %%ld
+    S_LDG_E     %%w+2,  R6,  272*%1+8, %%ld, PRED_NP4
+    S_LDG_E_U16 %%w+3,  R10, 272*%1,   %%ld
+    S_LDG_E_128 %%w+4,  R8,  1024*%1,  %%ld
+    S_LDG_E_128 %%w+8,  R8,  1024*%1+16, CTRL_WR_RD_WAIT(1+%1,0,0,2)
+%endmacro
+
+; c0[0x160]: down weights, normalized X, low output, inject weights,
+; inject output (five pointers). 130 CTAs of two warps, K=8192.
+KERNEL k_resident_hc_q8
+    S_S2R             R0, SR_TID_X, CTRL_WR(0,1)
+    S_S2R             R1, SR_CTAID_X, CTRL_WR(1,1)
+    S_MOV_C0          R6, 0x160, CTRL_ALU(1)
+    S_MOV_C0          R7, 0x164, CTRL_ALU(1)
+    S_MOV_C0          R8, 0x168, CTRL_ALU(1)
+    S_MOV_C0          R9, 0x16c, CTRL_ALU(1)
+    S_MOV_C0          R38, 0x170, CTRL_ALU(1)
+    S_MOV_C0          R39, 0x174, CTRL_ALU(1)
+    S_SHF_R_U32_I     R14, R0, 5, CTRL_WAIT(3,1)
+    S_LOP3_I          R0, R0, 31, LOP3_AND, ALU
+    S_IMAD_I          R1, R1, 2, R14, ALU
+    S_ISETP_U32_I     CMP_GE, P5, R1, 256, CTRL_YLD(13)
+    S_MOV_C0          R6, 0x178, CTRL_ALU(1), PRED_P5
+    S_MOV_C0          R7, 0x17c, CTRL_ALU(1), PRED_P5
+    S_MOV_C0          R38, 0x180, CTRL_ALU(1), PRED_P5
+    S_MOV_C0          R39, 0x184, CTRL_ALU(1), PRED_P5
+    S_LOP3_I          R1, R1, 255, LOP3_AND, ALU
+    S_IMAD_WIDE_U32_I R38, R1, 4, R38, CTRL_ALU(1)
+    S_IMAD_WIDE_U32_I R6, R1, 8704, R6, ALU
+    S_IMAD_WIDE_U32_I R8, R0, 32, R8, CTRL_ALU(1)
+    S_SHF_R_U32_I     R14, R0, 2, CTRL_ALU(1)
+    S_LOP3_I          R15, R0, 3, LOP3_AND, ALU
+    S_LOP3_I          R16, R14, 1, LOP3_AND, ALU
+    S_ISETP_U32_I     CMP_NE, P4, R16, 0, CTRL_ALU(1)
+    S_IMAD_I          R14, R14, Q8_0_BLOCK_BYTES, RZ, ALU
+    S_IMAD_WIDE_U32_I R10, R14, 1, R6, CTRL_ALU(1)
+    S_IMAD_I          R15, R15, 8, R14, ALU
+    S_IADD3_I         R15, R15, 2, RZ, ALU
+    S_LOP3_I          R15, R15, 0xfffffffc, LOP3_AND, ALU
+    S_IMAD_WIDE_U32_I R6, R15, 1, R6, ALU
+    S_MOV_I           R2, F32_MAGIC_B0, CTRL_ALU(1)
+    S_MOV_I           R4, F32_MAGIC_B1, CTRL_ALU(1)
+    S_MOV_I           R5, 0x80808080, CTRL_ALU(1)
+    S_MOV_I           R28, 1, CTRL_ALU(1)
+    S_MOV_I           R29, F32_ZERO, CTRL_ALU(1)
+    S_MOV_I           R3, 7, ALU
+    HC_PREFETCH 0
+    HC_PREFETCH 1
+    HC_PREFETCH 2
+    HC_PREFETCH 3
+
+    ; Seven refills, then drain without reading into a neighbouring row.
+.refill:
+    S_IMAD_WIDE_U32_I R6, R28, 1088, R6, CTRL_WAIT(1,1)
+    S_IMAD_WIDE_U32_I R10, R28, 1088, R10, CTRL_ALU(1)
+    S_IMAD_WIDE_U32_I R8, R28, 4096, R8, CTRL_ALU(1)
+    S_IADD3_I         R3, R3, -1, RZ, ALU
+    S_ISETP_U32_I     CMP_NE, P1, R3, 0, CTRL_ALU(1)
+%assign hc_stage 0
+%rep 4
+    EMIT_Q8_COMPUTE_BLK 48+12*hc_stage, 2<<hc_stage, 52+12*hc_stage, 0, 0
+    HC_PREFETCH hc_stage
+%assign hc_stage hc_stage+1
+%endrep
+    S_BRA .refill, PRED_P1, CTRL_ALU(5)
+%assign hc_stage 0
+%rep 4
+    EMIT_Q8_COMPUTE_BLK 48+12*hc_stage, 2<<hc_stage, 52+12*hc_stage, 0, 0
+%assign hc_stage hc_stage+1
+%endrep
+%undef hc_stage
+    S_ISETP_U32_I CMP_NE, P0, R0, 0, CTRL_YLD(13)
+    %assign _d 16
+    %rep 5
+        S_SHFL_BFLY R20, R29, _d, CTRL_WR(1,4)
+        S_FADD_R    R29, R29, R20, CTRL_WAIT(2,6)
+        %assign _d (_d >> 1)
+    %endrep
+    S_EXIT PRED_P0, CTRL_ALU(4)
+    S_BRA .store, PRED_P5, CTRL_ALU(5)
+    S_FMUL_I R29, R29, 0x3e800000, ALU
+    SIGMOID R29,R20
+    S_FMUL_R R29, R29, R20, ALU
+.store:
+    S_STG_E R38, 0, R29, ALU
+    FINISH
+%endif
 
 ; ============================================================================
 ; 3. k_gemv_q8_4w (4-Warp/Row Cooperative Zero-I2FP GGUF Q8_0 GEMV)
