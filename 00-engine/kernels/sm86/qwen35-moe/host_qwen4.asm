@@ -82,6 +82,11 @@ q4_mtp_hcu:     db 'blk.40.nextn.hc_head_up.weight',0
 %define HC_PREFER_4W 0
 %endif
 %ifdef GSQ_MMQ
+%define Q4_INDEXED_VERIFY 1
+%elifdef Q4_TREE_ATTN
+%define Q4_INDEXED_VERIFY 1
+%endif
+%ifdef Q4_INDEXED_VERIFY
 %define MTP_VERIFY_QMDS 8192        ; per-row MMVQ, bounded by qmd_host
 %define MTP_DRAFT_QMDS 128
 %else
@@ -426,6 +431,15 @@ qwen4_init_meta:
     jne bad_shape
 %endif
 .no_idx_meta:
+%ifdef Q4_TREE_ATTN
+    ; Keep all indexer layers (including the MTP head) for long contexts.
+    cmp byte [tree_mode],2
+    jne .keep_index
+    cmp qword [max_seq],Q4_SPARSE_START
+    jae .keep_index
+    mov qword [q4_idx_topk],0
+.keep_index:
+%endif
     ; Optional in-file MTP layer (blk.40.nextn.*)
     mov byte [mtp_ready],0
     cmp byte [mtp_disabled],0
@@ -454,6 +468,10 @@ qwen4_init_meta:
     jne bad_shape
     jmp .check_nextn
 .legacy_indexer:
+%endif
+%ifdef Q4_TREE_ATTN
+    cmp byte [tree_mode],2
+    je .check_nextn
 %endif
     cmp qword [q4_idx_topk],0
     jne .no_mtp
@@ -959,7 +977,7 @@ qwen4_emit_idx_k:
     xor r9d,r9d
     call emit_fast_gemv
 
-%ifdef GSQ_MMQ
+%ifdef Q4_INDEXED_VERIFY
     cmp byte [mtp_verify_snap],0
     jne .idx_k_rows
 %endif
@@ -978,8 +996,16 @@ qwen4_emit_idx_k:
     ARG32_AT 0x2c,[rope_freq+4]
     mov dword [grid_y],1
     mov dword [grid_z],1
+%ifdef Q4_TREE_ATTN
+    cmp byte [tree_live],0
+    je .linear_k
+    cmp byte [tree_live],TREE_RUN
+    je tree_store_span
+    jmp tree_store_index
+.linear_k:
+%endif
     OP_EX k_idx_store_and_pool_b1,1,32,48,512
-%ifdef GSQ_MMQ
+%ifdef Q4_INDEXED_VERIFY
     ; The first completed pool is position-dependent, even before sparse
     ; attention. Use one ordered B=1 store per row and dynamic positions in
     ; the unused state_va[0x40..0x4f] (token_ids_va starts at +0x100).
@@ -1127,7 +1153,7 @@ qwen4_emit_idx_sel:
     mov dword [k_regs],48
     mov dword [k_prefetch],4096
 
-%ifdef GSQ_MMQ
+%ifdef Q4_INDEXED_VERIFY
     cmp byte [mtp_verify_snap],0
     jne .idx_topk_radix
 %endif
@@ -1157,7 +1183,7 @@ qwen4_emit_idx_sel:
 
 .idx_topk_radix:
     mov eax,[batch]
-%ifdef GSQ_MMQ
+%ifdef Q4_INDEXED_VERIFY
     ; Preserve the decode CUB signed-zero rule for each independent row.
     cmp byte [mtp_verify_snap],0
     je .radix_mode
@@ -1334,6 +1360,13 @@ qwen4_ple_stage:
     xor r14d,r14d                   ; i = 0..batch-1
     lea r15,[ple_host_buf]
 .tok:
+%ifdef Q4_TREE_ATTN
+    cmp byte [tree_live],0
+    je .history
+    mov rax,[tree_history+r14*8]
+    mov [ple_prev],rax
+.history:
+%endif
     movsxd r8,dword [r12+r14*4]     ; ctx[0] = tok_i (signed 64-bit)
 %ifdef QWEN4_GSQ
     ; Gather the input embedding alongside the 16 PLE lookups. Expansion
@@ -1796,6 +1829,13 @@ emit_ple_block:
     mov r15,[hc_dim]
     imul r15,36                     ; hist_bytes = hc_dim * 9 * 4
 .ple_b:
+%ifdef Q4_TREE_ATTN
+    cmp byte [tree_live],0
+    je .ple_input
+    mov edi,0
+    call tree_load
+.ple_input:
+%endif
     mov r13,r12
     imul r13,r14
     mov rax,[sR]
@@ -1822,6 +1862,14 @@ emit_ple_block:
     add rsi,255
     shr rsi,8
     OP_EX k_ple_conv_add,rsi,256,48,1024
+%ifdef Q4_TREE_ATTN
+    cmp byte [tree_live],0
+    je .ple_snapshot
+    mov edi,0
+    call tree_save
+    jmp .ple_b_next
+.ple_snapshot:
+%endif
     lea rax,[r12+1]
     cmp rax,[batch]
     jae .ple_b_next
@@ -1867,6 +1915,13 @@ qwen4_emit_gdn_snap:
     push r15
     xor r12d,r12d
 .gdn_b:
+%ifdef Q4_TREE_ATTN
+    cmp byte [tree_live],0
+    je .gdn_input
+    mov edi,1
+    call tree_load
+.gdn_input:
+%endif
     ; 1. k_conv4_l2_fused for single token b = r12
     mov rax,[convwidth]
     imul rax,r12
@@ -1978,6 +2033,14 @@ qwen4_emit_gdn_snap:
     OP_EX k_delta128_fast,rsi,128,48,1024
 
 .save_state:
+%ifdef Q4_TREE_ATTN
+    cmp byte [tree_live],0
+    je .gdn_snapshot
+    mov edi,1
+    call tree_save
+    jmp .gdn_b_next
+.gdn_snapshot:
+%endif
     ; 3. Snapshot conv_state & ssm_state for b < batch - 1
     lea rax,[r12+1]
     cmp rax,[batch]
@@ -2125,8 +2188,26 @@ extern k_mtp_eh_q5k
 %endif
 %endif
 
+%ifdef Q4_TREE_ATTN
+section .bss
+tree_sync_only: resb 1           ; emitting a cache update, never a draft
+section .text
+; EBX = want_draft. On cache sync, the trunk already supplied the
+; residuals. Only a real proposal needs the output of this layer.
+tree_emit_mtp_layer:
+    cmp byte [tree_mode],2
+    jne emit_one_layer
+    test ebx,ebx
+    jnz emit_one_layer
+    mov byte [tree_sync_only],1
+    call emit_one_layer
+    mov byte [tree_sync_only],0
+    ret
+%endif
+
 ; RDI=R_in_va, RSI=tok_ids_host, EDX=n (1..MTP_CHUNK), RCX=kv_pos, R8D=want_draft (0/1).
-; Output: sR holds updated [n, 4*dim]; if want_draft!=0, returns EAX = drafted token ID.
+; With want_draft=0 only the cache is needed; sR is scratch.
+; With want_draft!=0 return the draft token ID in EAX.
 ; ============================================================================
 mtp_run_block40:
     push rbx
@@ -2227,7 +2308,11 @@ mtp_run_block40:
     mov rax,r12
     shl rax,4
     lea r14,[state_ptrs+rax]
+%ifdef Q4_TREE_ATTN
+    call tree_emit_mtp_layer
+%else
     call emit_one_layer
+%endif
 
     ; 7. Optional draft head + argmax -> [state_va + 0x20]
     test ebx,ebx
@@ -2741,6 +2826,15 @@ mtp_decode_step_and_head:
     ja .mtp_single_fb
     ; One verify batch cannot mix the two attention kernels.
     mov rax,[position]
+%ifdef Q4_TREE_ATTN
+    cmp byte [q4_has_indexer],0
+    je .dense_check
+    cmp rax,Q4_SPARSE_START-1
+    jae .mtp_round
+    cmp rax,Q4_SPARSE_START-1-MTP_K
+    jae .mtp_single_fb
+.dense_check:
+%endif
     cmp rax,DECODE_LONG_POSITION
     jae .mtp_round
     add rax,MTP_K
@@ -2835,7 +2929,7 @@ mtp_decode_step_and_head:
     mov eax,[position]
     mov [rdx+4],eax
     mov dword [rdx+8],MTP_K+1
-%ifdef GSQ_MMQ
+%ifdef Q4_INDEXED_VERIFY
 %assign row 1
 %rep MTP_K
     inc eax
@@ -2880,14 +2974,38 @@ mtp_decode_step_and_head:
     mov eax,[ple_prev_snap+rbx*8+4]
     mov [ple_prev+4],eax
 .mtp_rst_go:
+%ifdef Q4_TREE_ATTN
+    ; On full acceptance queue the residual save ahead of the cache
+    ; update. Both operations consume verified rows before sR is reused.
+    cmp byte [tree_mode],2
+    jne .restore
+    cmp byte [q4_has_indexer],0
+    je .restore
+    cmp ebx,MTP_K
+    jne .restore
+    mov rax,[qmd_pool]
+    mov [target_pool],rax
+    imul rsi,[hc_dim],4*MTP_K
+    add rsi,[sR]
+    mov rdi,[s_mtp_R_last]
+    mov edx,[hc_dim]
+    call emit_vram_copy
+    jmp .catch_up
+.restore:
+%endif
     mov rdi,[mtp_rst_pools+rbx*8]
     mov rsi,[mtp_rst_cnts+rbx*8]
     call run_static_pool
-%ifdef GSQ_MMQ
+%ifdef Q4_INDEXED_VERIFY
+%ifndef GSQ_MMQ
+    cmp byte [q4_has_indexer],0
+    je .draft_caught_up
+%endif
     ; On a full accept the final proposed input was never fed to block 40.
     ; Complete its KV row with the verified predecessor before advancing.
     cmp ebx,MTP_K
     jne .draft_caught_up
+.catch_up:
     imul rdi,[hc_dim],4*(MTP_K-1)
     add rdi,[s_mtp_R_snap]
     lea rsi,[mtp_vtoks+4*MTP_K]

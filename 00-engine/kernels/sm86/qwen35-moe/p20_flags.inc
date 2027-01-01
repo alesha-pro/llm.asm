@@ -128,6 +128,7 @@
 ; Shared by the Linux host (host_device.asm) and the M5 bare-metal device layer.
 ; Default threshold for split-K stripes.
 %define STRIPE_POSITION 512
+%define Q4_SPARSE_START ((512+1)*4)  ; more complete pools than top-k can keep
 ; Qwen4 uses the decode graph rebuild boundary for both single-token
 ; attention and MTP. A verify batch may not span this boundary.
 %ifdef SASS_SM120

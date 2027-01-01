@@ -374,6 +374,151 @@ consuming NEXT through END each time. Check the second READY for a full hit
 and compare every TOKEN frame with a stock cold run using identical MTP,
 context and prefill options.
 
+## Qwen4 tree verification on SM86
+
+Build the optional worker and pipe the engine's decimal prompt IDs to the
+history proposer. This example uses Qwen4-35B-A3B and its PLE sidecar.
+Set `--eos` to the model's `<|im_end|>` ID to omit the stop token.
+
+```sh
+make BUILD=build/tree SASS_DEFINES=-DQ4_TREE_ATTN
+build/tree/qwen35 -m "$MODEL" --tokenize -p 'Continue: 0, 1, 2, 3, 4,' |
+  python3 -B tree_budget.py -n 128 --eos 248046 --worker build/tree/qwen35 \
+    -m "$MODEL" --ple-gguf "$PLE" --gpu 0 --kv-fp16 --max-seq 2051
+```
+
+`tree_budget.py` proposes continuations from repeated suffixes and numeric
+sequences in the prompt and generated IDs. Set `--budget` to 1–15 unique
+nodes including the known root. Two wins at one rank select that proposal
+alone. Two misses trigger `--backoff` greedy steps (2–64, default 8), then a
+one-edge probe. When no path is available, the worker returns up to
+one backoff window of ordinary greedy steps per round trip. This supplies
+no feedback to the ranker or miss counter. Only target winners
+advance the output. A process can serve multiple requests via
+`generate(query, prompt, count, propose, ...)` in `tree_budget.py`.
+
+For long runs of repeated tokens, add `--native` before `--worker`.
+The worker scans the last 512 positions for two distinct successors.
+It ranks them by matching suffix length (up to 32 IDs), then recency.
+A fork needs two matching suffixes with at least five IDs between them
+and at least three in the primary. A chain needs five matching IDs.
+A 32-ID match stays linear.
+With fewer than six matches the worker guesses just one token per path.
+Longer matches can fill four rows including the known root. Striped
+attention only takes chains.
+
+A complete winning path to the last node keeps the live state. When
+the other child wins, its state is no longer live. The worker restores
+the checkpoint and verifies the root, child and that child's predicted
+successor together. Both edges must match again. This costs one extra
+batch; it counts as a batch, not a second fork or a second acceptance.
+A miss restores the checkpoint and backs off for eight greedy steps,
+or 32 on consecutive misses. Until the next hit, the worker requires
+four matches in the primary and shortens linear probes to one edge.
+No proposal leaves the miss counter alone. On the 40-layer
+model, four-row chains and sparse forks cache the trunk and four heads.
+Changing the fork edge or attention mode rebuilds the graph.
+The native policy uses a fixed output length. The client trims the output
+at `--eos` after receiving the whole reply.
+
+### Automatic Tree / MTP selection
+
+Use `--auto` instead of `--native` with `tree_budget.py`. It starts the
+same binary in `--tree-auto` mode. This requires a Qwen4 model with an
+in-file MTP head and greedy decoding. Size `--max-seq` for the prompt
+and output together. Indexed contexts of 2052 tokens or more need
+`--kv-fp16` and eight query heads per KV head. The worker reads the
+original indexer and weights without changing either file. Do not pass
+`--no-mtp`, `--tree-worker` or a custom budget or backoff.
+
+```sh
+build/tree/qwen35 -m "$MODEL" --tokenize -p 'Continue: 0, 1, 2, 0, 1, 2, 0, 1, 2,' |
+  python3 -B tree_budget.py --auto -n 1024 --worker build/tree/qwen35 \
+    --gpu 0 -m "$MODEL" --ple-gguf "$PLE" --kv-fp16 --max-seq 4096
+```
+
+Auto drains any verified MTP winners before checking the prompt and
+generated IDs for a repeating suffix. For a period p from 1 to 32, the
+last max(16, p) IDs must equal the same span p positions earlier. An
+eligible four-row chain uses the same attention as single-token decode.
+At position 1024 it switches to striped attention. On an indexed model
+the row at position 2051 completes pool 513 and starts sparse selection.
+If fewer than four rows remain before either change, the worker uses
+MTP until a whole chain fits. The next chain rebuilds the graph for
+that range. A hit advances the draft cache using the verified residuals.
+Cache updates project K and V and store the index keys without running
+the draft query, attention or feed-forward network. A fully accepted
+indexed MTP round saves its last residual in the same submission. The
+next proposal still runs the full draft layer and target verification.
+A miss restores the checkpoint and backs off to MTP. Other positions follow normal MTP
+decode, including its single-token boundary handling.
+
+Auto accepts only a fresh prompt (1) and a terminal continuation (7).
+The fifth counter counts steps through the MTP path, including single
+steps. Two extra u32s report draft rounds and accepted draft tokens.
+The original `--tree-worker` protocol retains its five counters.
+
+### Worker protocol
+
+Start `build/tree/qwen35 --tree-worker` with the same model and device flags.
+This mode uses greedy decoding, disables MTP, and requires Qwen4 with width
+2048 and 256-wide attention heads. The worker rejects GSQ MMQ weights
+because their last FFN only computes the final row. The same indexed
+KV requirements apply as for auto. The worker stores index keys and
+completed pools in the last leaf's path order. Probes write only beyond
+the committed prefix.
+
+Write little-endian u32 words
+`opcode, count, ids[count]` to stdin. Read u32 replies from stdout.
+
+| Opcode | Request | Reply |
+| --- | --- | --- |
+| 1 | Replace the checkpoint with a nonempty prompt | Next ID |
+| 2 | Score a path | Next ID after each input |
+| 3 | Commit a path | Next ID after each input |
+| 4 | Decode from the first ID, padding the request with zeros | One winner per step |
+| 5 | Score 1–15 nodes followed by one signed i32 parent per node | Next ID per node |
+| 6 | Check a path starting with the known winner | Consumed count and next ID |
+
+Opcode 7 is a terminal continuation. Immediately after opcode 1, send
+just `7, count`. The count includes the first winner already returned.
+Read the remaining `count - 1` IDs, then five u32 counters for batches,
+branched batches, accepted input rows, rejected batches and greedy steps.
+Send a new prompt to start another request.
+
+For opcodes 1 through 6, only 1 and 3 change the checkpoint. After
+the prompt, each request holds 1–64 IDs. The checkpoint plus the entire
+request must fit `--max-seq`. A parent of -1 starts at the checkpoint;
+other parents must index earlier nodes. This bounds depth at 14 and keeps
+all KV rows inside the allocation. Each node attends to the prefix, its
+ancestors, and itself. Siblings at equal depth use the same RoPE angles.
+
+On IQ4_XS Gate/Up layers, a complete path to the last physical leaf can
+reuse its state if each edge matches the target. From position 1024
+onward, chains of up to four rows can run together.
+
+In sparse attention, opcode 5 can also batch two paths sharing a stem.
+Send the first path (up to four nodes), then the second suffix (up to
+four nodes). Its first parent must be an earlier, non-final node of the
+first path. For example, parents `[-1, 0, 0, 2]` score both `0 → 1` and
+`0 → 2 → 3`. The two paths share layer projections and expert work. At
+each attention layer the second suffix overwrites the first past their
+common stem, including any index pool completed there. Put the preferred
+path last for reuse. Batches crossing an attention transition and other
+long trees use separate path replay from the checkpoint.
+
+Opcode 6 stops before the first rejected input. Send 3
+to retain the confirmed path. Close stdin between requests to exit. A
+malformed request terminates the process with a diagnostic on stderr.
+
+Run `make test-tree` without a GPU for the protocol, controller, RoPE, and
+attention checks. With a GPU, compare two 64-token native continuations,
+sibling probes, commits and resets to the same worker's serial decode:
+
+```sh
+PYTHONPATH=. python3 -B tests/test_tree_worker.py build/tree/qwen35 --gpu 0 --model "$MODEL" --ple "$PLE"
+```
+
 ## Demand-backed KV planes
 
 Build with `SASS_DEFINES=-DPAGED_KV` and run with `--no-mtp`. Reserve the
