@@ -161,11 +161,22 @@ wide_row: resd 1
 %include "wide_park.inc"
 section .text
 wide_init:
+%ifndef Q4_RAGGED_PREFILL
     cmp dword [slot_count],4
     jb .done
+%endif
     call body_supported
     test eax,eax
     jz .done
+%ifdef Q4_RAGGED_PREFILL
+    ; Split before the first position-dependent GDN operation.
+    cmp qword [layers+QKV],0
+    je .not_gdn
+    mov byte [ragged_enabled],1
+.not_gdn:
+    cmp dword [slot_count],4
+    jb .done
+%endif
     mov edi,[slot_count]
     imul edi,WIDE_ROW_QMDS
     add edi,WIDE_FIXED_QMDS

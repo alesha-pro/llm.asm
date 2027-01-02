@@ -50,6 +50,9 @@ slot_bytes: resb SLOT_MAX*TEXT_CAP
 slot_bytes_len: resd SLOT_MAX
 %endif
 section .text
+%ifdef Q4_RAGGED_PREFILL
+%include "ragged_prefill.inc"
+%endif
 slot_set_count:
     cmp eax,2
     jb usage_error
@@ -795,6 +798,8 @@ slot_step:
     mov edx,[rax+work.count]
 %ifdef Q4_RADIX
     call radix_prefill
+%elifdef Q4_RAGGED_PREFILL
+    call ragged_forward
 %else
     call forward
 %endif

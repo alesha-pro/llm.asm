@@ -674,6 +674,24 @@ requests needing more than 2,051 KV rows; the dense plan does not
 maintain a private sparse index for each row. The shared projection path requires
 the checked hybrid layer and tensor layouts. Layer counts come from GGUF.
 
+#### Pack short prefills across requests
+
+Add `-DQ4_RAGGED_PREFILL` to the wide build. The assembler rejects
+`PAGED_KV` and `Q4_BLOCKS` (including `Q4_RADIX`). In a STEP, consecutive
+ready prefill chunks of at least 16 tokens each can share embedding,
+broadcast, the first HC mixer and the first GDN QKV and Z projections. The worker packs whole chunks with no padding, up to
+256 tokens within the current prefill budget. Smaller chunks keep
+their original GEMV path. The shared prefix uses the wide model
+layout checks and works with two or more configured slots.
+
+A separate length record describes the packed rows to the GPU. Each
+request resumes before alpha/beta with its own activation slice and
+batch length. A first layer without GDN keeps the private path.
+Attention, recurrent state, PLE history, positions and head selection
+remain private. Add `-DQ4_BATCH_TRACE` to log
+`Q4_RAGGED_PREFILL packed HC + GDN QKV/Z` after each completed group.
+`make test-wide-plan` checks the submitted projections and slot views.
+
 #### Group IQ4_XS experts across live rows
 
 Add `-DQ4_MOE_WALK -DQ4_WIDE_MOE` to the wide build to group the top
