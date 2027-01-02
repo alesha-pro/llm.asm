@@ -123,6 +123,7 @@ test-audit:
 # same output in any CTA order. NumPy, no GPU; about two minutes.
 test-emu-audit: $(BUILD)/kernels_sm86.o
 	python3 -B -m unittest discover -s ../../../tools/sass-toolchain -p test_sm86_emu.py
+	python3 -B test_kq_imma_emu.py $(BUILD)/kernels_sm86.o
 	python3 -B audit_emu.py $(BUILD)/kernels_sm86.o
 
 # binary16 conversions of the SSE2 build against F16C (all inputs when the CPU
