@@ -20,6 +20,7 @@ kvwidth: dq 4
 kv_half: db 0
 mtp_ready: db 0
 q4_has_indexer: db 1
+vocab: dq 256
 sR: dq residual
 section .bss
 layers: resb 3*320

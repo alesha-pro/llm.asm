@@ -176,6 +176,44 @@ def credit(reference, tight, indexed, args):
     print('Live prefix admission, replay, cancellation, pinned path and cold parity passed')
 
 
+def branches(reference, tight, args):
+    def fork(dst, src=0, token=-1, limit=5):
+        return struct.pack('<6I', 11, dst, 12, src, token & 0xffffffff, limit)
+
+    # The child shares a full page and must copy a partially decoded tail.
+    # Independent 2-page leases could not both fit in the 3-page pool.
+    a = begin(0, b'x' * 281)
+    reject = 0xfffffffe
+    tx = a + step + fork(1) + step * 3 + fork(1) + fork(1) + fork(2)
+    tx += step * 2 + cancel(0) + step * 3 + begin(1, b'x' * 281)
+    tx += step * 17
+    raw, log = exchange(tight, tx, args)
+    rows = parse(raw)
+    assert rows[3] == ({reject: 1}, 1)
+    assert rows[7:10] == [({}, 3), ({reject: 1}, 3), ({reject: 2}, 3)]
+    assert events(log).count(b'fork') == 1 and b'cow' in events(log)
+    solo, _ = exchange(reference, a + step * 18, args)
+    ids = [r[0] for r, _ in parse(solo) if 0 in r]
+    assert len(ids) == 16
+    assert [r[0] for r, _ in rows if 0 in r] == ids[:5]
+    assert [r[1] for r, _ in rows if 1 in r] == ids[3:8] + ids
+
+    # Feed an alternative next token. The fixture applies the same
+    # recurrence to the extended prompt and the single decode input.
+    tx = a + step * 2 + fork(1, token=256) + fork(1, limit=0)
+    tx += fork(1, token=42) + step + fork(2, 1) + cancel(0)
+    tx += fork(2, 1, limit=2) + step * 4
+    raw, _ = exchange(tight, tx, args)
+    rows = parse(raw)
+    assert rows[4:6] == [({reject: 1}, 1)] * 2
+    solo, _ = exchange(reference, begin(0, b'x' * 281 + b'*') + step * 8, args)
+    ids = [r[0] for r, _ in parse(solo) if 0 in r]
+    assert [r[1] for r, _ in rows if 1 in r] == ids[:5]
+    assert [r[2] for r, _ in rows if 2 in r] == ids[1:3]
+    assert rows[-1][1] == 0
+    print('Decode fork: tight credits, independent tails, alternative token and nested fork passed')
+
+
 def http(reference, paged):
     # A one-token limit fits in the last page. A longer limit on the
     # same input must be rechecked, even on a tokenizer replay hit.
@@ -219,6 +257,7 @@ if __name__ == '__main__':
         eviction(sys.argv[2], args)
         http(sys.argv[1], sys.argv[2])
         pinned(sys.argv[4], args)
+        branches(sys.argv[1], sys.argv[4], args)
 
         # 16 outputs consume only 15 KV rows. The rejected BEGIN must
         # leave all nine credits available for an exact-limit retry.

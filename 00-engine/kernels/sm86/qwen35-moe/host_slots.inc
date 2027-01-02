@@ -126,6 +126,7 @@ slot_select:
 %ifdef Q4_BATCH_WIDE
 slot_state_base equ slot_offset
 %endif
+slot_state_offset equ slot_offset
     SLOT_FIELD state_ptrs,1024
 %ifdef PAGED_KV
     SLOT_FIELD kv_backed,8
@@ -134,6 +135,7 @@ slot_state_base equ slot_offset
 %ifdef Q4_SLOT_SAMPLE
     SLOT_FIELD rng_state,8
 %endif
+slot_ple_offset equ slot_offset
     SLOT_FIELD s_ple_hist,8
     SLOT_FIELD ple_prev,8
     SLOT_FIELD dec_pool,8
@@ -256,6 +258,10 @@ slot_read:
     je slot_ready
     cmp dword [slot_req],6
     je slot_policy_begin
+%ifdef Q4_RADIX
+    cmp dword [slot_req],11
+    je slot_fork
+%endif
     cmp dword [slot_req+8],0
     jne slot_discard
     mov edi,[slot_req+4]
