@@ -269,7 +269,17 @@ gg_open:
     je .ok
     lea rdi,[arch_moe]
     call gg_equal
+%ifdef QWEN4_GSQ
+    jne .try_qwen4
+    ; Qwen3.5 uses the indexed IQ kernels and codebooks, but has no
+    ; Qwen4 PLE, GSQ activation packing or speculative decode. SHAPE
+    ; admits IQ only for routed experts and checks the gate/up pair.
+    mov byte [gsq_iq],0
+    ret
+.try_qwen4:
+%else
     je .ok
+%endif
     lea rdi,[arch_qwen4]
     call gg_equal
     jne fail_gguf

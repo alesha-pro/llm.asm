@@ -1,4 +1,4 @@
-; Probe the actual indexed expert kernels on every layer of a GSQ trunk.
+; Probe the actual indexed expert kernels on every layer of a GSQ or Qwen3.5 IQ2 trunk.
 ; No attention, learned routing, PLE or language head is exercised here.
 %define _start engine_start
 %include "main.asm"
@@ -19,8 +19,6 @@ _start:
     mov rdi,[rsp+16]
     call gg_open
     call graph_init
-    cmp byte [is_qwen4],1
-    jne bad_shape
     cmp qword [nlayer],40
     jne bad_shape
     cmp qword [dim],2048
@@ -31,6 +29,31 @@ _start:
     jne bad_shape
     cmp qword [topk],8
     jne bad_shape
+    cmp byte [is_qwen4],1
+%ifdef GSQ_GROUP_TEST
+    jne bad_shape
+%elifdef GSQ_TEST_LAYOUTS
+    jne bad_shape
+%else
+    je .geometry
+    ; This probe feeds FP32 activations without PLE. Reject other
+    ; layouts before upload (the reference expects these IQ types).
+    lea rdx,[layers]
+    mov rcx,[nlayer]
+.iq2:
+    mov rax,[rdx+EG]
+    cmp dword [rax+tensor.type],16
+    jne bad_shape
+    mov rax,[rdx+EU]
+    cmp dword [rax+tensor.type],16
+    jne bad_shape
+    mov rax,[rdx+ED]
+    cmp dword [rax+tensor.type],22
+    jne bad_shape
+    add rdx,320
+    loop .iq2
+.geometry:
+%endif
     mov rdi,[rsp+24]
     call number
     cmp eax,64

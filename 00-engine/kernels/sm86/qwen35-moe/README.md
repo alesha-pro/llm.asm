@@ -53,6 +53,47 @@ Gated DeltaNet prefill keeps eight state columns per warp in registers. Convolut
 
 Decode reuses a persistent on-device graph with a single submission per token. Compatible Q8 projections, routed Q4_K Gate and Up, and the Q6_K output head consume per-block Q8 activations with signed DP4A. The router preserves lower expert IDs on ties.
 
+## Qwen3.5-35B-A3B with IQ2 routed experts (SM86 / SM89)
+
+Set `GGML_COMMON` to an absolute path to llama.cpp's `ggml/src/ggml-common.h`.
+The existing extractor embeds the fixed IQ codebooks at build time.
+For `qwen35moe`, both prefill and decode use the indexed FP32 activation
+path. The Qwen4 PLE and speculative paths remain separate. Leave
+`SASS_DEFINES` empty for this configuration.
+
+At Unsloth revision `bc014a17be43adabd7066b7a86075ff935c6a4e2`,
+[UD-IQ2_XXS](https://huggingface.co/unsloth/Qwen3.5-35B-A3B-GGUF/blob/bc014a17be43adabd7066b7a86075ff935c6a4e2/Qwen3.5-35B-A3B-UD-IQ2_XXS.gguf)
+is one 10,656,955,008-byte GGUF. All 40 layers use IQ2_XXS for routed
+Gate and Up (66 bytes per 256 weights) and IQ2_S for Down (82 bytes).
+The row strides are 528 and 164 bytes respectively. Model size alone
+does not establish peak VRAM.
+
+From this directory, set `LLAMA` to the llama.cpp checkout and `MODEL`
+to the IQ2_XXS GGUF. These checks run on a CPU.
+
+```sh
+export GGML_COMMON="$LLAMA/ggml/src/ggml-common.h"
+make -j4 all build/qwen35-trace build/gsq_probe test-gguf-ple
+python3 -B tests/test_model.py build/qwen35 --iq2
+python3 -B tests/test_iq2_trace.py build/qwen35-trace
+build/qwen35 -m "$MODEL" --inspect
+```
+
+For a hardware run, use the PCI-ordered GPU index. The optional reference
+test needs NumPy and a CPU build of libggml-base with exported dequantizers.
+It checks eight selected experts in every layer against GGML, with relative
+L2 limited to 1e-5 for both Gate/Up and Down. The synthetic logit test
+also exercises routing and the residual. Start at 8,192 tokens of FP16 KV.
+
+```sh
+GPU=0
+python3 -B tests/test_model.py build/qwen35 --iq2 --gpu "$GPU"
+OPENBLAS_NUM_THREADS=1 python3 -B tests/test_gsq.py build/gsq_probe \
+  "$MODEL" "$LLAMA/build/bin/libggml-base.so" --gpu "$GPU"
+build/qwen35 -m "$MODEL" --gpu "$GPU" --kv-fp16 --max-seq 8192 \
+  --no-think -p "Name the capital of Brazil." -n 24
+```
+
 ## Experimental Qwen4-35B-A3B GSQ-RCO (SM86)
 
 The opt-in build reads the original `qwen4exp` first split, not a Strata
