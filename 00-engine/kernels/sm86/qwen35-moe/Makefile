@@ -374,3 +374,14 @@ test-decode-checks: test-wide-plan
 test-wide-plan:
 	$(MAKE) BUILD=$(BUILD)/wide SASS_DEFINES="-DQ4_MIXED -DQ4_HTTP -DQ4_BATCH_WIDE" $(BUILD)/wide/slot-wide
 	python3 -B tests/test_slot_wide.py $(BUILD)/wide/slot-wide
+
+.PHONY: test-checkpoint-delta
+test-decode-checks: test-checkpoint-delta
+test-checkpoint-delta: $(BUILD)/checkpoint-delta
+	python3 -B tests/test_checkpoint_delta.py $<
+
+$(BUILD)/checkpoint-delta: checkpoint_delta.asm ../../../runtime/http-server/engine_abi.inc \
+		../../../runtime/http-server/engine_abi_io.inc ../../../baremetal/load/sha256.inc \
+		../../../baremetal/load/sha256_data.inc | $(BUILD)
+	$(ASM) -o $@.o $<
+	ld -static -nostdlib -z noexecstack $@.o -o $@
