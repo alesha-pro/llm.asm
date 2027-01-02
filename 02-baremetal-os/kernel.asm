@@ -3575,7 +3575,7 @@ msg_err_magic:  db "[FATAL] Invalid .asmbin magic (expected ASML)", 10, 0
 msg_err_oom:    db "[FATAL] Not enough free physical RAM (use -m 2G, or -m 4G for the 2B model)", 10, 0
 msg_err_model:  db "[FATAL] model_init failed (arena OOM, or bad header / not .asmbin v3)", 10, 0
 %else
-msg_err_oom:    db "[FATAL] Not enough free physical RAM (use -m 2G)", 10, 0
+msg_err_oom:    db "[FATAL] Not enough free physical RAM for the model and its KV cache (e.g. -m 2G for 0.6B, -m 4G for 1.7B)", 10, 0
 msg_err_model:  db "[FATAL] model_init failed (arena OOM or bad header)", 10, 0
 %endif
 
