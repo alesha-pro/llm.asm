@@ -693,6 +693,19 @@ scatter buffer. `make test-wide-plan` checks both variants, including
 mixed layouts and slot replacement. `make test-iq4-walk test-iq4-x4`
 compares emulated outputs with the single-row kernel.
 
+#### Batch the shared expert after routed Down
+
+Add `-DQ4_SHARED_DOWN` to the `Q4_WIDE_MOE` build to keep 3 to 16 live
+rows together through the shared expert and the residual write. With
+contiguous Q8_0 Gate, Up and Down and a shared width of 512, the graph submits
+three kernels per layer instead of three per row. Each row keeps its
+own FP32 activations, sigmoid scale and residual. Other shared layouts
+keep the per-row path.
+
+With `-DQ4_BATCH_TRACE`, `shared=1` means that at least one layer used
+the batched shared expert. Run `make test-wide-plan` on Linux to check
+the grids, row buffers and fallback dispatch.
+
 ### Batch the Qwen4 output head on SM86 and SM89
 
 With the two-row Q6_K kernel installed, add `-DQ4_BATCH_HEAD` to `-DQ4_MIXED` for greedy slot streams with a Q6_K

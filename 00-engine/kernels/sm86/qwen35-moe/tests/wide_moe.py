@@ -7,10 +7,11 @@ import subprocess
 
 def check_moe(directory, read_symbols, record):
     flags = '-DQ4_MIXED -DQ4_HTTP -DQ4_BATCH_WIDE -DQ4_MOE_WALK -DQ4_WIDE_MOE'
-    for x4 in (False, True):
-        build = Path(os.path.relpath(directory)) / ('moe-x4' if x4 else 'moe')
+    for tag, extra in [('moe', ''), ('moe-x4', ' -DQ4_MOE_X4'),
+                       ('shared-down', ' -DQ4_MOE_X4 -DQ4_SHARED_DOWN')]:
+        build = Path(os.path.relpath(directory)) / tag
         binary = build / 'slot-wide'
-        defines = flags + (' -DQ4_MOE_X4' if x4 else '')
+        defines = flags + extra
         subprocess.run(['make', '-s', f'BUILD={build}', f'SASS_DEFINES={defines}', binary],
                        check=True)
         symbols = read_symbols(binary)
@@ -18,11 +19,13 @@ def check_moe(directory, read_symbols, record):
                    if name.startswith('k_') and '.' not in name}
         for mask, mode in [(0x8092, 27), (0x8092, 26), (0xaaaa, 0), (0xffff, 18),
                            (0x8092, 6), (0x8090, 0), (0x8080, 0)]:
-            run(binary, symbols, kernels, record, x4, mask, mode)
+            run(binary, symbols, kernels, record, extra, mask, mode)
         print(defines, 'mixed layers, slot replacement and routed Down: OK', flush=True)
+        if '-DQ4_SHARED_DOWN' in extra:
+            print('Q8 shared expert: batched Gate/Up, scaled Down and HC write: OK', flush=True)
 
 
-def run(binary, symbols, kernels, record, x4, mask, mode):
+def run(binary, symbols, kernels, record, extra, mask, mode):
     order = [i for i in (*range(5, 16), *range(5)) if mask & (1 << i)]
     n = len(order)
     start = struct.pack('<4I', mask, 5 | (16 << 8), mode, 0)
@@ -56,7 +59,7 @@ def run(binary, symbols, kernels, record, x4, mask, mode):
             assert not any(name in ('k_q4_moe_group', 'k_q4_moe_iq4xs_walk')
                            for name, *_ in launches)
         else:
-            check_layers(launches, symbols, n, mode, x4)
+            check_layers(launches, symbols, n, mode, extra)
         for slot in reversed(order):
             token = 901 if tick and replace and slot == 15 else slot + 101 + tick
             assert next(replies) == (slot, token)
@@ -64,7 +67,9 @@ def run(binary, symbols, kernels, record, x4, mask, mode):
     assert next(replies, None) is None and not plans
 
 
-def check_layers(launches, symbols, n, mode, x4):
+def check_layers(launches, symbols, n, mode, extra):
+    x4 = '-DQ4_MOE_X4' in extra
+
     def buf(key):
         index = (symbols[key] - symbols['sx']) // 8
         assert 0 <= index < 26
@@ -111,6 +116,16 @@ def check_layers(launches, symbols, n, mode, x4):
             assert struct.unpack_from('<4Q5I', accum, 8) == (
                 buf('sup'), buf('sx'), buf('sids'), buf('sprob'),
                 2048, 512, 288 if mode == 18 else 352, 8, 0)
+        if grouped and '-DQ4_SHARED_DOWN' in extra and not (mode == 27 and layer == 5):
+            hidden = take('k_gemv_q8_swiglu_4w', n, (512, 128, 64))
+            assert struct.unpack_from('<2Q3I', hidden, 8) == (
+                buf('sx_norm'), buf('sgate'), 512, 2048, 2176)
+            shared = take('k_gemv_q8_planar', n, (512, 128, 64))
+            assert struct.unpack_from('<3Q4IQ', shared) == (
+                0x460000000, buf('sgate'), buf('sx'), 2048, 512, 544, 3, buf('ssroute'))
+            write = take('k_hc_write', n, (8, 256, 32))
+            assert struct.unpack_from('<3QI', write) == (residual, buf('sx'), inject, 2048)
+            continue
         for row in reversed(range(n)):
             if not grouped:
                 take('k_router_gemv2048')
