@@ -28,6 +28,23 @@ default rel
 %error Q4_HTTP requires Q4_MIXED
 %endif
 %endif
+%ifdef Q4_SLOT_TOPK
+%ifndef Q4_SLOT_SAMPLE
+%fatal "Q4_SLOT_TOPK requires Q4_SLOT_SAMPLE"
+%endif
+%ifdef SASS_SM120
+%fatal "Q4_SLOT_TOPK requires SM86"
+%endif
+%ifdef Q4_BATCH_HEAD
+%fatal "Q4_SLOT_TOPK needs private logits"
+%endif
+%ifdef Q4_BATCH_WIDE
+%fatal "Q4_SLOT_TOPK needs private logits"
+%endif
+%ifdef RESIDENT_TOP2
+%fatal "Q4_SLOT_TOPK uses its own draw"
+%endif
+%endif
 %ifdef Q4_SLOT_SAMPLE
 %ifndef Q4_MIXED
 %fatal "Q4_SLOT_SAMPLE requires Q4_MIXED"
@@ -215,7 +232,11 @@ usage: db 'qwen35 -m MODEL --gpu N [-p TEXT | --chat | --token ID | --input-ids 
 %ifdef Q4_MIXED
     db '  [--slot-stream [--slots N] [--slot-trace]]',10
 %ifdef Q4_SLOT_SAMPLE
+%ifdef Q4_SLOT_TOPK
+    db '  Slot sampling: --slot-stream --temp T [--top-k K] [--top-p P] [--seed N]',10
+%else
     db '  Slot sampling: --slot-stream --temp T --top-k 2 [--top-p 1] [--seed N]',10
+%endif
 %endif
 %endif
     db '  [--inspect | --upload | --tokenize | --detokenize | --dump-logits | --bench]',10,0

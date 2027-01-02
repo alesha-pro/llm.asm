@@ -608,6 +608,31 @@ Sampled rows run one at a time because they share the logits buffer.
 `--temp 0` keeps the greedy path and rejects operation 4.
 Run `make test-slot-sampling` for the CPU fixture and CLI checks.
 
+#### Per-request GPU sampling on SM86
+
+Add `-DQ4_SLOT_TOPK` to `-DQ4_MIXED -DQ4_SLOT_SAMPLE`. Start
+`--slot-stream` with a positive temperature. To override the CLI
+distribution for one request, send BEGIN_TOPK (10):
+
+```python
+payload = struct.pack("<IfIf", seed, temperature, k, p) + prompt
+frame = struct.pack("<III", 10, slot, len(payload)) + payload
+```
+
+Use a u32 seed and K, a positive finite FP32 temperature and FP32 P in
+[0, 1]. K=0 keeps the full vocabulary. BEGIN, BEGIN_SEEDED and opcode 6
+restore CLI defaults. HTTP stays greedy.
+
+Each slot keeps private logits (4 MiB) so sampled decode rows can link.
+For K=2..4, at least four logits, repeat penalty 1 and temperatures in
+[2^-12, 2^12], the GPU ranks finite logits, keeps the shortest prefix
+covering P of the top-K mass and draws with xorshift64*. Only the ID needs
+a host read for the result. The draw uses FP32 and 24 random bits. Within
+2^-16 of a mass boundary the device leaves its RNG untouched and requests
+one FP64 host draw. Other distributions use the host sampler throughout.
+Use `--slot-trace` to count completed `Q4_SLOT_TOPK draw` events.
+Run `make test-gpu-sample` for the assembled SM86 reductions and draws.
+
 ### Slot HTTP
 
 Add `-DQ4_HTTP` to enable a piece stream with per-request limits for

@@ -43,5 +43,13 @@ def check(kernels):
 if __name__ == "__main__":
     if sys.argv[1] == "--object":
         check(emu.Kernels.from_object(sys.argv[2], arch="SM86"))
+        from pathlib import Path
+        import subprocess
+        from test_slot_topk import check_slot_topk
+        build = Path(sys.argv[2]).parent / 'slot-topk'
+        obj = build / 'kernels.o'
+        subprocess.run(['make', '-s', 'BUILD=' + str(build),
+                        'SASS_DEFINES=-DQ4_SLOT_TOPK', str(obj)], check=True)
+        check_slot_topk(obj)
     else:
         check(load(sys.argv[1]))

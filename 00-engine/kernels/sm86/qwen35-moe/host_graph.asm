@@ -9313,7 +9313,32 @@ emit_head_argmax:
     jmp emit_argmax
 %endif
 
+%ifdef Q4_SLOT_TOPK
+extern k_top2_pairs,k_top2_save,k_top2_second,k_slot_draw
+emit_slot_topk:
+    mov dword [grid_y],1
+    mov dword [grid_z],1
+    ARG64_AT 0,[logits]
+    ; One row occupies at most 1 MiB of the 4 MiB logits allocation.
+    add rax,1<<20
+    mov [args+8],rax
+    ARG32_AT 16,[vocab]
+    ARG64_AT 24,[state_va]
+    OP_EX k_top2_pairs,256,128,32,1024
+    OP_EX k_top2_save,1,256,32,1024
+    OP_EX k_top2_second,256,128,32,1024
+    OP_EX k_slot_draw,1,256,40,1024
+    ret
+%endif
+
 emit_argmax:
+%ifdef Q4_SLOT_TOPK
+    cmp byte [slots_on],1
+    jne .ordinary
+    cmp dword [temperature],0
+    jne emit_slot_topk
+.ordinary:
+%endif
 %ifdef RESIDENT_TOP2
     cmp qword [resident_pairs],0
     jne emit_resident_top2

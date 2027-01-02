@@ -27,7 +27,7 @@ state_va: dq local_state
 dec_pool: dq pools
 delay: dq 0,2000000
 section .bss
-local_state: resb 16
+local_state: resb 256
 peer: resb 0x5010
 state_ptrs: resb 1024
 position: resq 1
@@ -120,6 +120,13 @@ _start:
     jmp slot_loop
 
 alloc_checked:
+%ifdef Q4_SLOT_TOPK
+    cmp edi,4<<20
+    jne .pool
+    mov eax,scores
+    ret
+.pool:
+%endif
 %ifdef TEST_RADIX
     cmp edi,3*4096
     je test_table
