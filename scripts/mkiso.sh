@@ -61,9 +61,18 @@ if [ "\$grub_platform" = "efi" ]; then
     insmod efi_gop
     set gfxpayload=keep
 fi
-serial --unit=0 --speed=115200 --word=8 --parity=no --stop=1
-terminal_input console serial
-terminal_output console serial
+# A serial console as well, when the machine has a COM1. Most laptops have
+# none, and then "serial" prints "serial port 'com0' isn't found" and the two
+# terminal commands fail too, three error lines before every boot. GRUB
+# detects a UART through its scratch register; do the same before asking.
+insmod iorw
+outb 0x3ff 0x5a
+inb -v com1_scratch 0x3ff
+if [ "\$com1_scratch" = "5a" -o "\$com1_scratch" = "0x5a" ]; then
+    serial --unit=0 --speed=115200 --word=8 --parity=no --stop=1
+    terminal_input console serial
+    terminal_output console serial
+fi
 set timeout=${TIMEOUT}
 set default=0
 
@@ -106,7 +115,7 @@ fi
 "$GRUB_MKSTANDALONE" \
     -O x86_64-efi \
     -o "$WORK_DIR/efi_tree/EFI/BOOT/BOOTX64.EFI" \
-    --modules="part_gpt part_msdos iso9660 fat multiboot normal serial terminal search search_fs_file configfile efi_gop" \
+    --modules="part_gpt part_msdos iso9660 fat multiboot normal serial terminal iorw test search search_fs_file configfile efi_gop" \
     "boot/grub/grub.cfg=$WORK_DIR/embed.cfg"
 
 # Create minimal FAT16 EFI System Partition image (zero root, zero mtools needed)
