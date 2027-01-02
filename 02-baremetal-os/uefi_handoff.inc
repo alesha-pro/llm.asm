@@ -9,7 +9,8 @@
 ;   uefi_entry64 in 64-bit long mode with RDI = handoff struct (< 4 GiB).
 ;
 ; The handoff region also contains a synthesized Multiboot-1-format info block
-; (cmdline + memory map converted from the final UEFI map) so that the
+; (cmdline, the GOP framebuffer, and the memory map converted from the final
+; UEFI map) so that the
 ; existing kernel code paths (parse_cmdline, mem_init, highmem_test) run
 ; unchanged. The MB1 module fields are NOT used: the model base/size are
 ; passed as full 64-bit values in the handoff struct.
