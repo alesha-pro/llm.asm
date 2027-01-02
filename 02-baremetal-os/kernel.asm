@@ -416,6 +416,29 @@ kernel_main:
     call    model_init
     test    rax, rax
     js      .err_model
+
+    ; model_init lowers ctx= to the model file's max_seq without a word; say so
+    mov     rax, [rel opt_ctx_len]
+    test    rax, rax
+    jz      .ctx_as_asked
+    cmp     rax, [rel g_ctx + CTX_MAX_SEQ]
+    jbe     .ctx_as_asked
+    mov     edi, 1
+    lea     rsi, [rel msg_ctx_clamp1]
+    call    write_cstr
+    mov     edi, 1
+    mov     rsi, [rel opt_ctx_len]
+    call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel msg_ctx_clamp2]
+    call    write_cstr
+    mov     edi, 1
+    mov     rsi, [rel g_ctx + CTX_MAX_SEQ]
+    call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel msg_ctx_clamp3]
+    call    write_cstr
+.ctx_as_asked:
 %ifdef QWEN35
     cmp     dword [rel opt_taps], 0
     je      .no_taps
@@ -3569,6 +3592,9 @@ msg_err_avx2:   db "[FATAL] CPU lacks SSE2/FXSR (not an x86-64 CPU?)", 10, 0
 msg_err_avx2:   db "[FATAL] CPU lacks AVX2+FMA+XSAVE (use QEMU -cpu host)", 10, 0
 %endif
 msg_err_mb:     db "[FATAL] Invalid Multiboot 1 magic", 10, 0
+msg_ctx_clamp1: db "[ctx] ctx=", 0
+msg_ctx_clamp2: db " is above this model file's limit of ", 0
+msg_ctx_clamp3: db " tokens: using the limit (export with --max-seq-len to raise it)", 10, 0
 msg_err_mod:    db "[FATAL] Missing .asmbin Multiboot module (pass -initrd model.asmbin)", 10, 0
 msg_err_magic:  db "[FATAL] Invalid .asmbin magic (expected ASML)", 10, 0
 %ifdef QWEN35

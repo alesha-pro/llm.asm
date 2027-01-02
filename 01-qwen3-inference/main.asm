@@ -372,6 +372,29 @@ _start:
     test    rax, rax
     js      .err_model
 
+    ; model_init lowers -c to the model file's max_seq without a word; say so
+    mov     rax, [rel opt_ctx_len]
+    test    rax, rax
+    jz      .ctx_as_asked
+    cmp     rax, [rel g_ctx + CTX_MAX_SEQ]
+    jbe     .ctx_as_asked
+    mov     edi, 2
+    lea     rsi, [rel msg_ctx_clamp1]
+    call    write_cstr
+    mov     edi, 2
+    mov     rsi, [rel opt_ctx_len]
+    call    write_u64
+    mov     edi, 2
+    lea     rsi, [rel msg_ctx_clamp2]
+    call    write_cstr
+    mov     edi, 2
+    mov     rsi, [rel g_ctx + CTX_MAX_SEQ]
+    call    write_u64
+    mov     edi, 2
+    lea     rsi, [rel msg_ctx_clamp3]
+    call    write_cstr
+.ctx_as_asked:
+
     ; Start thread pool
     mov     rdi, [rel opt_threads]
     call    tp_init
@@ -1217,6 +1240,9 @@ msg_chat_help:  db "Interactive Multi-Turn Chat (/clear, /think, /nothink, /quit
 msg_chat_prompt: db 10, "asm-llm> ", 0
 msg_chat_cleared: db "[chat] history cleared (ctx=0/", 0
 msg_ctx_full:   db "[chat] context full, resetting KV-cache", 10, 0
+msg_ctx_clamp1: db "warning: -c ", 0
+msg_ctx_clamp2: db " is above this model file's limit of ", 0
+msg_ctx_clamp3: db " tokens: using the limit (export with --max-seq-len to raise it)", 10, 0
 msg_think_on:   db "[mode] think=1", 10, 0
 msg_think_off:  db "[mode] think=0", 10, 0
 msg_err_option: db "error: unknown option: ", 0
