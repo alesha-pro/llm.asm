@@ -50,7 +50,8 @@ vectors:
 %if V!=8 && V!=10 && V!=11 && V!=12 && V!=13 && V!=14 && V!=17 && V!=21 && V!=29 && V!=30
     push byte 0
 %endif
-    push strict dword V
+    db 0x68                             ; push strict imm32 (NASM 2.16 and 3.0 compatible)
+    dd V
     jmp near exception
     align 16, db 0x90
 %assign V V+1
