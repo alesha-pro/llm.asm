@@ -261,6 +261,12 @@ slot_read:
     mov edi,[slot_req+4]
     cmp edi,[slot_count]
     jae slot_reject
+%ifdef Q4_RADIX
+    cmp dword [slot_req],8
+    je slot_suspend
+    cmp dword [slot_req],9
+    je slot_resume
+%endif
     cmp dword [slot_req],2
     je slot_step
     cmp dword [slot_req],3
@@ -560,10 +566,21 @@ slot_step:
     call sb_plan
     cmp rax,SLOT_MAX
     ja usage_error
+    ; Compact before budgeting or inspecting the next row for a link.
+%ifdef Q4_RADIX
+    mov r8d,-1
+    cmp dword [slot_req],5
+    cmove r8d,[slot_req+8]
+    mov ecx,[slot_suspended]
+    not ecx
+    and r8d,ecx
+    cmp r8d,-1
+    je .all
+%else
     cmp dword [slot_req],5
     jne .all
-    ; Compact before budgeting or inspecting the next row for a link.
     mov r8d,[slot_req+8]
+%endif
     mov esi,slot_rows
     mov edi,esi
     mov edx,eax
@@ -897,6 +914,9 @@ slot_emit:
     ret
 .retire:
 slot_release:
+%ifdef Q4_RADIX
+    btr [slot_suspended],edi
+%endif
 %ifdef Q4_BUDGET
     lea eax,[rdi+1]
     cmp [slot_owed],eax

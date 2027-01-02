@@ -34,10 +34,26 @@ allocated: resd 1
 blocks: resb Q4_POOL_BLOCKS*16384
 %ifdef Q4_RADIX
 snapshots: resb Q4_RADIX_NODES*208
+swap_area: resb Q4_POOL_BLOCKS*16384
 %endif
 
 section .text
+%ifdef Q4_RADIX
+gpu_dma_copy:
+    mov rcx,rdx
+    rep movsb
+    ret
+%endif
 gpu_alloc:
+%ifdef Q4_RADIX
+    cmp esi,1
+    jne .device
+    cmp rdi,Q4_POOL_BLOCKS*16384
+    ja fail_gpu
+    mov eax,swap_area
+    ret
+.device:
+%endif
     mov eax,[allocated]
     cmp eax,Q4_POOL_BLOCKS
     jae .snapshot
