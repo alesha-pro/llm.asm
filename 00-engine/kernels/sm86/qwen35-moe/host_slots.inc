@@ -44,6 +44,9 @@ slot_policy: resd 2
 slot_stops: resd SLOT_MAX*8
 slot_nstop: resd SLOT_MAX
 %define SLOT_IDS 65536
+%ifdef Q4_RADIX
+turn_id_capacity equ SLOT_IDS
+%endif
 slot_ids: resd SLOT_MAX*SLOT_IDS
 %ifdef SERVE_REPLAY
 slot_bytes: resb SLOT_MAX*TEXT_CAP
@@ -126,6 +129,7 @@ slot_select:
 %ifdef Q4_BATCH_WIDE
 slot_state_base equ slot_offset
 %endif
+slot_state_offset equ slot_offset
     SLOT_FIELD state_ptrs,1024
 %ifdef PAGED_KV
     SLOT_FIELD kv_backed,8
@@ -134,6 +138,7 @@ slot_state_base equ slot_offset
 %ifdef Q4_SLOT_SAMPLE
     SLOT_FIELD rng_state,8
 %endif
+slot_ple_offset equ slot_offset
     SLOT_FIELD s_ple_hist,8
     SLOT_FIELD ple_prev,8
     SLOT_FIELD dec_pool,8
@@ -256,6 +261,14 @@ slot_read:
     je slot_ready
     cmp dword [slot_req],6
     je slot_policy_begin
+%ifdef Q4_RADIX
+    cmp dword [slot_req],11
+    je slot_fork
+    cmp dword [slot_req],12
+    je slot_fork
+    cmp dword [slot_req],13
+    je slot_fork
+%endif
     cmp dword [slot_req+8],0
     jne slot_discard
     mov edi,[slot_req+4]
@@ -560,10 +573,17 @@ slot_step:
     call sb_plan
     cmp rax,SLOT_MAX
     ja usage_error
+    ; A checkpoint remains live but never advances, even on a full grant.
+    mov r8d,-1
     cmp dword [slot_req],5
-    jne .all
-    ; Compact before budgeting or inspecting the next row for a link.
-    mov r8d,[slot_req+8]
+    cmove r8d,[slot_req+8]
+%ifdef Q4_RADIX
+    mov ecx,[slot_saved]
+    not ecx
+    and r8d,ecx
+%endif
+    cmp r8d,-1
+    je .all
     mov esi,slot_rows
     mov edi,esi
     mov edx,eax
@@ -794,7 +814,24 @@ slot_step:
     mov [slot_idptr],rsi
     mov edx,[rax+work.count]
 %ifdef Q4_RADIX
+    bt [slot_suffix],edi
+    jnc .prompt
+    ; A resumed sequence must keep the decode kernels' arithmetic even
+    ; when its forced tokens fit in one scheduler prefill row.
+.replay:
+    push rsi
+    push rdx
+    mov edx,1
+    call forward
+    pop rdx
+    pop rsi
+    add rsi,4
+    dec edx
+    jnz .replay
+    jmp .commit
+.prompt:
     call radix_prefill
+.commit:
 %else
     call forward
 %endif
@@ -897,6 +934,10 @@ slot_emit:
     ret
 .retire:
 slot_release:
+%ifdef Q4_RADIX
+    btr [slot_saved],edi
+    btr [slot_suffix],edi
+%endif
 %ifdef Q4_BUDGET
     lea eax,[rdi+1]
     cmp [slot_owed],eax

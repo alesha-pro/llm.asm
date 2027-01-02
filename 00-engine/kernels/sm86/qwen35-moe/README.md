@@ -823,6 +823,42 @@ and commits the same scheduler row. Before appending to a shared partial
 block, it copies the block into a private mapping. Decode never publishes
 new edges.
 
+**Branch a live decode**
+
+With `Q4_RADIX` on the greedy `--slot-stream`, send six little-endian
+u32s `(11, destination, 12, source, input, limit)` after receiving a token
+from the source. The destination must be idle. Use 0xffffffff for input
+to continue from the source's last reply, or supply a non-EOS vocabulary
+ID to replace that reply in the branch. The parent already has the input:
+the child's first reply is the prediction **after** consuming it.
+The limit counts new replies, must be positive and must fit the remaining
+context. Only EOS and the new limit stop the child. No source stop IDs
+are inherited. HTTP and sampled streams reject this command.
+
+The worker clones the scheduler history and copies the recurrent state
+and PLE history. It retains the already processed KV pages, charging only
+the writable suffix, including a private credit for a partial tail.
+A later write splits the tail if it is still shared. Both slots appear
+in the normal live mask and either can be cancelled immediately. No
+decoded page is published to unrelated prompts in the prefix cache.
+
+**Save a session and extend it**
+
+Opcode 12 has the same layout as 11. It parks the destination instead
+of decoding it. Use input 0xffffffff and limit 1 to retain the pending
+reply without reserving a longer continuation. A saved slot stays live
+until cancelled, even if the source finishes. It never runs on STEP.
+
+Send `(13, destination, 8 + 4*N, source, input, limit)` followed by
+N-1 vocabulary IDs, with N >= 1. The first input may be 0xffffffff to
+consume the pending reply. The source may be live or saved. The new
+request consumes exactly these N inputs, then emits up to limit new
+tokens. Replay uses the same single-row operations as ordinary decode,
+so a longer suffix costs more time before the first reply. Neither the
+source nor the saved slot is advanced. Send CANCEL
+to free saved pages; this is an in-memory session, not a disk checkpoint.
+Run `make test-slot-radix` to check cancellation, branching and reuse.
+
 Check shared-tail copies, cancellation and refill without a GPU:
 
 ```sh
