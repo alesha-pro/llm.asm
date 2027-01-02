@@ -823,6 +823,41 @@ and commits the same scheduler row. Before appending to a shared partial
 block, it copies the block into a private mapping. Decode never publishes
 new edges.
 
+**Preempt a decoder to reclaim KV blocks**
+
+With `Q4_RADIX` and `--slot-stream`, a parent can retry a rejected BEGIN
+in a free slot by lending it another decoder's KV reservation. After a
+STEP reply, send the little-endian u32 frame `(8, slot, 0)` to suspend.
+The request must have finished prefill. The worker saves the mapped pages
+to GPU-accessible host memory, drops its references and returns the normal
+live mask. The slot stays live but neither STEP nor a readiness mask runs
+it. Its recurrent state, PLE and scheduler history stay in the slot.
+
+Send `(9, slot, 0)` to restore. This reserves all needed blocks privately,
+so a peer retaining a shared prefix can delay the restore. On rejection,
+let other requests finish or cancel one and retry. CANCEL also works on
+the suspended slot. The parent controls fairness and must eventually
+resume or cancel it. HTTP rejects these commands.
+
+To let the worker choose a donor, use opcode 14 with the same prompt
+bytes and generation limit as BEGIN (1). The worker tries normal admission
+first. If it lacks page credits, it picks the finished-prefill decoder
+with the fewest mapped pages whose release covers the entire shortfall.
+A full page still held by another live request cannot pay that debt.
+
+The donor stays in the live mask. New admissions wait outside the worker
+(they receive a rejection) until it can restore the donor privately.
+The worker retries the restore before acknowledging each command, including
+a borrower cancellation. Keep stepping the borrower or cancel it. A loan
+that needs more than one donor is rejected.
+
+Only one decoder can be suspended at a time. The first suspend allocates
+one reusable host buffer bounded by a context, the pool and 256 MiB.
+Oversized snapshots or host allocation failure reject the request to
+suspend without releasing pages. Transfers are synchronous and block the
+command pipe. Prefer the ready mask if no other request needs the memory.
+`make test-slot-radix` exercises a three-block pool and a failed restore.
+
 Check shared-tail copies, cancellation and refill without a GPU:
 
 ```sh

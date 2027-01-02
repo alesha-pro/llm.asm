@@ -176,6 +176,52 @@ def credit(reference, tight, indexed, args):
     print('Live prefix admission, replay, cancellation, pinned path and cold parity passed')
 
 
+def preempt(reference, tight, args):
+    def cmd(op, slot):
+        return struct.pack('<III', op, slot, 0)
+
+    a = begin(0, b'a' * 287)
+    b = begin(1, b'b' * 290)
+    reject = 0xfffffffe
+    # Three blocks cannot back both two-block reservations. Force the
+    # borrower to overwrite the actual pages before restoring slot zero.
+    tx = a + cmd(8, 0) + step * 4 + b + cmd(8, 0) + step + b + step * 3
+    tx += cmd(9, 0) + cmd(8, 1) + step * 14 + cmd(9, 0) + step * 13
+    raw, log = exchange(tight, tx, args)
+    rows = parse(raw)
+    assert rows[2] == ({reject: 0}, 1) and rows[7] == ({reject: 1}, 1), rows[:8]
+    assert rows[8:11] == [({}, 1), ({}, 1), ({}, 3)]
+    assert rows[14:16] == [({reject: 0}, 3), ({reject: 1}, 3)]
+    assert rows[-1][1] == 0
+    assert events(log).count(b'suspend') == events(log).count(b'resume') == 1
+    for slot, request in enumerate((a, b)):
+        baseline, _ = exchange(reference, request + step * 18, args)
+        want = [r[slot] for r, _ in parse(baseline) if slot in r]
+        assert len(want) == 16 and [r[slot] for r, _ in rows if slot in r] == want
+    tx = a + step * 2 + cmd(8, 0) + cancel(0) + cmd(9, 0) + b + step * 2
+    tx += cmd(8, 1) + cmd(9, 1) + cancel(1)
+    raw, _ = exchange(tight, tx, args)
+    assert parse(raw)[5:7] == [({}, 0), ({reject: 0}, 0)]
+    assert parse(raw)[-3:] == [({}, 2), ({}, 2), ({}, 0)]
+    auto = struct.pack('<I', 14) + b[4:]
+    tx = a + step * 4 + auto + step * 32
+    raw, log = exchange(tight, tx, args)
+    rows = parse(raw)
+    assert rows[6] == ({}, 3) and rows[-1] == ({}, 0)
+    assert events(log).count(b'suspend') == events(log).count(b'resume') == 1
+    for slot, request in enumerate((a, b)):
+        cold, _ = exchange(reference, request + step * 18, args)
+        assert [r[slot] for r, _ in rows if slot in r] == [
+            r[slot] for r, _ in parse(cold) if slot in r]
+    raw, log = exchange(tight, a + step * 4 + auto + cancel(1) + step, args)
+    assert 0 in parse(raw)[-1][0] and b'resume' in events(log)
+    oversized = struct.pack('<I', 14) + begin(1, b'x' * 900)[4:]
+    raw, log = exchange(tight, a + step * 4 + oversized + step, args)
+    assert parse(raw)[-2] == ({reject: 1}, 1) and b'suspend' not in events(log)
+    print('Automatic preemption: pressure, ID parity, cancellation, infeasible loan passed')
+    print('KV preemption: eviction, retry, cancellation and restored IDs passed')
+
+
 def http(reference, paged):
     # A one-token limit fits in the last page. A longer limit on the
     # same input must be rechecked, even on a tokenizer replay hit.
@@ -219,6 +265,7 @@ if __name__ == '__main__':
         eviction(sys.argv[2], args)
         http(sys.argv[1], sys.argv[2])
         pinned(sys.argv[4], args)
+        preempt(sys.argv[1], sys.argv[4], args)
 
         # 16 outputs consume only 15 KV rows. The rejected BEGIN must
         # leave all nine credits available for an exact-limit retry.

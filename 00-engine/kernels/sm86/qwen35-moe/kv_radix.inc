@@ -584,6 +584,9 @@ RADIX_TRACE hit
 RADIX_TRACE map
 RADIX_TRACE cow
 RADIX_TRACE evict
+RADIX_TRACE suspend
+RADIX_TRACE resume
+%include "slot_swap.inc"
 %ifdef Q4_RADIX_CREDIT
 RADIX_TRACE credit
 %endif
