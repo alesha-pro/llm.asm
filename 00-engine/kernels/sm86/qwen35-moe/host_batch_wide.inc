@@ -405,6 +405,10 @@ wide_msg: db 'Q4_BATCH_WIDE completed live='
 .live: db '00 width='
 .width: db '00 plan='
 .source: db 'B'
+%ifdef Q4_WIDE_INDEXED
+    db ' sparse='
+.sparse: db '0'
+%endif
 %ifdef Q4_WIDE_MOE
     db ' moe='
 .moe: db '0'
@@ -413,6 +417,13 @@ wide_msg: db 'Q4_BATCH_WIDE completed live='
 .length equ $-wide_msg
 section .text
 wide_trace:
+%ifdef Q4_WIDE_INDEXED
+    mov eax,[wide_mask]
+    test eax,[wide_sparse]
+    setnz al
+    add al,'0'
+    mov [wide_msg.sparse],al
+%endif
     mov eax,[wide_live]
     mov dl,10
     div dl

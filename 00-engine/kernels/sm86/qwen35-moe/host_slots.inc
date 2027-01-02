@@ -142,7 +142,13 @@ slot_state_base equ slot_offset
     SLOT_FIELD dec_last_fwd_v3,256
     SLOT_FIELD dec_last_tot_v3,256
 %endif
+%ifdef Q4_WIDE_INDEXED
+    ; A one-token prefill tail unlinks the head. Rebuilding another
+    ; slot at a sparse transition must not mark this one linked.
+    SLOT_FIELD dec_long,4           ; long, sparse, ready, linked
+%else
     SLOT_FIELD dec_long,3
+%endif
 .done:
     ret
 
@@ -441,12 +447,21 @@ slot_begin:
     mov rdx,[processed]
     mov rax,[slot_quota]
 %elifdef Q4_BATCH_WIDE
-    ; The dense plan has no per-slot sparse index. The final output
-    ; is never fed back, so at most rcx-1 KV rows will be read.
+    ; The final output is never fed back. At most rcx-1 KV rows are read.
     cmp byte [q4_has_indexer],0
     je .dense_ready
     cmp rcx,2052
+%ifdef Q4_WIDE_INDEXED
+    jbe .dense_ready
+    cmp byte [kv_half],1
+    jne slot_reject
+    cmp qword [hdim],256
+    jne slot_reject
+    cmp qword [gqa_shift],3
+    jne slot_reject
+%else
     ja slot_reject
+%endif
 .dense_ready:
 %endif
     mov edi,[slot_current]

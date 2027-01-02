@@ -6746,6 +6746,12 @@ emit_one_layer:
     call emit_fast_gemv
 
 .fa_qk_rope:
+%ifdef Q4_WIDE_INDEXED
+    cmp qword [r13+IDX_KK],0
+    je .fa_qk_row
+    BODY_SPLIT attn
+.fa_qk_row:
+%endif
 %ifdef SASS_SM120
 %ifndef NO_D8_QKNORM_IN_ATTN
 %ifndef NO_D2_INLINE_Q8
@@ -6813,6 +6819,10 @@ emit_one_layer:
 %ifdef Q4_BATCH_WIDE
     cmp byte [body_baking],0
     je .fa_serial_qk
+%ifdef Q4_WIDE_INDEXED
+    cmp qword [batch],1
+    je .fa_serial_qk
+%endif
     mov dword [args+0x6c],1          ; independent decode rows use the B=1 RMS order
     call wide_attn_plan
     OP_EX k_qk_rope_wide,rsi,128,50,1024
@@ -6836,6 +6846,16 @@ emit_one_layer:
     cmp qword [r13+IDX_KK],0
     je .fa_no_idx
     call qwen4_emit_idx_k
+%ifdef Q4_WIDE_INDEXED
+    ; Earlier queued rows have advanced the host position already.
+    ; The slot's private graph records the geometry of this submission.
+    cmp byte [body_baking],0
+    je .fa_idx_position
+    cmp byte [dec_sparse],0
+    je .fa_no_idx
+    jmp .fa_sparse_geom_ok
+.fa_idx_position:
+%endif
     mov eax,[position]
     add eax,[batch]
     cmp eax,2052
@@ -6881,6 +6901,10 @@ emit_one_layer:
 %ifdef Q4_BATCH_WIDE
     cmp byte [body_baking],0
     je .fa_serial_attention
+%ifdef Q4_WIDE_INDEXED
+    cmp qword [batch],1
+    je .fa_serial_attention
+%endif
     call wide_attn_emit
     jmp .fa_wo
 .fa_serial_attention:
@@ -7268,6 +7292,12 @@ emit_one_layer:
     call launch_ex
 
 .fa_wo:
+%ifdef Q4_WIDE_INDEXED
+    cmp qword [batch],1
+    jne .fa_project
+    BODY_JOIN attn,.fa_qk_row
+.fa_project:
+%endif
 
     ; WO + fused residual add directly into sx (or HC write for Qwen4)!
     mov rdi,[r13+WO]
@@ -9373,6 +9403,16 @@ build_decode_graph:
     cmp qword [position],2051
     setae byte [dec_sparse]
 .bdg_sparse_set:
+%ifdef Q4_WIDE_INDEXED
+%ifdef Q4_BATCH_TRACE
+    mov eax,[slot_current]
+    btr [wide_sparse],eax
+    cmp byte [dec_sparse],0
+    je .dense
+    bts [wide_sparse],eax
+.dense:
+%endif
+%endif
 %endif
     mov rax,[dec_pool]
     mov [target_pool],rax

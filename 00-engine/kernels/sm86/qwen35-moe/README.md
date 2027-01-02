@@ -674,6 +674,22 @@ requests needing more than 2,051 KV rows; the dense plan does not
 maintain a private sparse index for each row. The shared projection path requires
 the checked hybrid layer and tensor layouts. Layer counts come from GGUF.
 
+#### Indexed attention beyond 2,051 KV rows
+
+Add `-DQ4_WIDE_INDEXED` to the wide build. The assembler rejects
+`PAGED_KV` and `Q4_BLOCKS` (including `Q4_RADIX`). Use contiguous FP16 KV,
+256-wide heads and eight query heads per KV head. Each slot keeps its
+own raw keys (including the unfinished four-token group) and pooled
+keys. Each additional slot needs 256 bytes per raw or padded pool row
+per indexed layer. The score and selection buffers are shared.
+
+QKV and output projections still run across requests. Indexed layers
+update the private cache even on short steps and select the top 512
+pools for a row starting at 2,052 KV rows. The other rows keep their
+own attention lengths. With `-DQ4_BATCH_TRACE`, `sparse=1` marks a
+completed wide graph with sparse attention. `make test-wide-plan`
+checks the boundary, cache addresses, cancellation and replacement.
+
 #### Group IQ4_XS experts across live rows
 
 Add `-DQ4_MOE_WALK -DQ4_WIDE_MOE` to the wide build to group the top

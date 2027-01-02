@@ -6,6 +6,11 @@ body_baking: resb 1
 body_group: resb 1
 %endif
 body_stripes: resb SLOT_MAX
+%ifdef Q4_WIDE_INDEXED
+%ifdef Q4_BATCH_TRACE
+wide_sparse: resd 1
+%endif
+%endif
 body_q5: resd 1
 body_q8: resd 1
 body_q6: resd 1
@@ -210,6 +215,9 @@ body_moe_supported:
     BODY_OFFSET %2,sqkv,qwidth
     %2 [sqkv],rax               ; Q and gate
     %2 [snorm],rax
+%ifdef Q4_WIDE_INDEXED
+    BODY_OFFSET %2,sx_norm,dim
+%endif
     BODY_OFFSET %2,sk,kvwidth
     %2 [sv],rax
 %else

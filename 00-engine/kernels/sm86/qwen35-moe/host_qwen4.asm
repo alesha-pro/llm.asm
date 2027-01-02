@@ -924,6 +924,17 @@ qwen4_alloc:
     jmp .idx_off_lp
 .idx_off_done:
     mov rdi,r12
+%ifdef Q4_WIDE_INDEXED
+    ; Slot zero follows the shared scratch. Other slots repeat just the
+    ; persistent raw and pooled planes, with the same per-layer offsets.
+    cmp byte [slots_on],0
+    je .idx_alloc
+    mov eax,[slot_count]
+    dec eax
+    imul rax,[q4_idx_state_bytes]
+    add rdi,rax
+.idx_alloc:
+%endif
     xor esi,esi
     call alloc_checked
     add [s_idx_k],rax
@@ -954,6 +965,16 @@ qwen4_alloc:
     ret
 
 %ifndef SASS_SM120
+%macro IDX_CACHE 3
+%ifdef Q4_WIDE_INDEXED
+    mov %2,[slot_current]
+    imul %1,[q4_idx_state_bytes]
+    add %1,[%3+r12*8]
+%else
+    mov %1,[%3+r12*8]
+%endif
+%endmacro
+
 ; Emit QSA indexer K projection + FP16 raw store + 4-token pool/norm/RoPE.
 ; Runs on every full-attention layer with IDX_KK != 0 (all n_kv).
 ; Expects R12 = layer idx, R13 = layers[r12], [sx_norm] = post-HC attention input.
@@ -975,9 +996,9 @@ qwen4_emit_idx_k:
 .idx_k_rows:
     ; B == 1: fused raw store + conditional pool/norm/RoPE when (pos & 3) == 3
     ARG64_AT 0x00,[s_idx_k]
-    mov rax,[idx_raw_va+r12*8]
+    IDX_CACHE rax,eax,idx_raw_va
     mov [args+0x08],rax
-    mov rax,[idx_pool_va+r12*8]
+    IDX_CACHE rax,eax,idx_pool_va
     mov [args+0x10],rax
     WEIGHT_VA 0x18,[r13+IDX_KN]
     ARG64_AT 0x20,[state_va]
@@ -1007,7 +1028,7 @@ qwen4_emit_idx_k:
 .idx_k_batch:
     ; B > 1: store raw FP16 for all B tokens, then pool newly completed 4-token blocks
     ARG64_AT 0x00,[s_idx_k]
-    mov rax,[idx_raw_va+r12*8]
+    IDX_CACHE rax,eax,idx_raw_va
     mov [args+0x08],rax
     ARG64_AT 0x10,[state_va]
     mov eax,[batch]
@@ -1023,9 +1044,9 @@ qwen4_emit_idx_k:
     sub ecx,eax                     ; n_new   = p_end - p_first
     jle .idx_k_done
     mov [args+0x18],eax             ; p_first (save before WEIGHT_VA clobbers rax)
-    mov rdx,[idx_raw_va+r12*8]
+    IDX_CACHE rdx,edx,idx_raw_va
     mov [args+0x00],rdx
-    mov rdx,[idx_pool_va+r12*8]
+    IDX_CACHE rdx,edx,idx_pool_va
     mov [args+0x08],rdx
     WEIGHT_VA 0x10,[r13+IDX_KN]
     ARG32_AT 0x1c,[epsilon]
@@ -1064,7 +1085,7 @@ qwen4_emit_idx_sel:
     cmp qword [batch],8
     jae .idx_sel_tile
     ARG64_AT 0x00,[s_idx_q]
-    mov rax,[idx_pool_va+r12*8]
+    IDX_CACHE rax,eax,idx_pool_va
     mov [args+0x08],rax
     ARG64_AT 0x10,[s_idx_scores]
     ARG64_AT 0x18,[state_va]
@@ -1096,7 +1117,7 @@ qwen4_emit_idx_sel:
     add ecx,[batch]
     shr ecx,2                       ; n_pool_real
     ARG64_AT 0x00,[s_idx_q]
-    mov rax,[idx_pool_va+r12*8]
+    IDX_CACHE rax,eax,idx_pool_va
     mov [args+0x08],rax
     ARG64_AT 0x10,[s_idx_scores]
     ARG32_AT 0x18,[position]

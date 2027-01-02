@@ -1,6 +1,11 @@
 ; Bake and submit real slot graphs with host memory in place of BAR
 ; mappings. Only driver allocation, submission and the fence are wrapped.
 %ifdef Q4_WIDE_MOE
+%define TEST_REPLACE
+%elifdef Q4_WIDE_INDEXED
+%define TEST_REPLACE
+%endif
+%ifdef TEST_REPLACE
 %include "../../../runtime/scheduler/scheduler_abi.inc"
 %define sb_release replace_after_release
 %endif
@@ -23,6 +28,11 @@ align 16
     dq %5, (%1-$$)*0x100000, (%3)*(%5)*(%8), %6
 %endif
 %endmacro
+%ifdef Q4_WIDE_INDEXED
+TENSOR idx_k,2048,128,8,2176
+TENSOR idx_q,2048,512,8,2176
+idx_lengths: dd 2049,2050,2051,4095,8191,11,17,35,51,101,103,105,107,109,111,4096
+%endif
 TENSOR emb_w,2048,248320,8,2176
 TENSOR head_w,2048,248320,14,1680
 TENSOR hdown,8192,256,8,8704
@@ -69,7 +79,7 @@ test_states: resb SLOT_MAX*256
 replacement: resb 256
 test_ple: resb SLOT_MAX*8192
 test_rope: resb SLOT_MAX*1024
-test_prompt: resd 2048
+test_prompt: resd 8448
 options: resd 4
 record_count: resd 1
 record_live: resd 1
@@ -123,7 +133,12 @@ check_slot_wide:
     movzx eax,byte [options+5]
     call slot_set_count
     mov dword [prefill_limit],512
+%ifdef Q4_WIDE_INDEXED
+    mov qword [max_seq],8448
+    mov byte [q4_has_indexer],1
+%else
     mov qword [max_seq],2048
+%endif
     mov qword [nlayer],40
     mov qword [nlinear],30
     mov qword [dim],2048
@@ -234,6 +249,12 @@ check_slot_wide:
     mov qword [rdi+SO],out_w
     jmp .next
 .attention:
+%ifdef Q4_WIDE_INDEXED
+    mov qword [rdi+IDX_KK],idx_k
+    mov qword [rdi+IDX_KQ],idx_q
+    mov qword [rdi+IDX_KN],f32_w
+    mov qword [rdi+IDX_QN],f32_w
+%endif
     mov qword [rdi+WQ],att_q
     mov qword [rdi+WK],att_k
     mov qword [rdi+WV],att_v
@@ -257,9 +278,12 @@ check_slot_wide:
     mov qword [layers+4*320+EU],offset_up
 .layout_ok:
 %endif
-    mov edi,SLOT_MAX*128
+%ifdef Q4_WIDE_INDEXED
+    call qwen4_alloc
+%endif
+    mov edx,[max_seq]
+    mov edi,SLOT_MAX*8448/16
     mov esi,[slot_count]
-    mov edx,2048
     mov ecx,1
     xor r8d,r8d
     call sb_create
@@ -318,6 +342,22 @@ check_slot_wide:
     call test_shared_tail
     jmp .admit
 %endif
+%ifdef Q4_WIDE_INDEXED
+    mov eax,[idx_lengths+rbx*4]
+    cmp dword [options+8],28
+    jne .admit
+    test ebx,ebx
+    jnz .admit
+    ; Finish a sparse prompt with a one-token tail. Slot 1 will
+    ; bake its private graph before slot 0 resumes alone.
+    mov qword [position],4096
+    call build_decode_graph
+    mov esi,test_prompt
+    mov edx,1
+    call forward
+    call .history_ready
+    jmp .skip
+%else
     lea eax,[rbx+10]
     test ebx,1
     jz .short
@@ -334,6 +374,7 @@ check_slot_wide:
     mov [position],rax
     call .history_ready
     jmp .skip
+%endif
 .admit:
     call .admit_slot
 .skip:
@@ -369,7 +410,7 @@ check_slot_wide:
     loop .buffers
     ret
 
-%ifdef Q4_WIDE_MOE
+%ifdef TEST_REPLACE
 replace_after_release:
     cmp dword [options+8],26
     jne sb_release
@@ -402,6 +443,22 @@ __wrap_gpu_alloc:
     xor eax,eax
     cmp edi,8192*40
     je .oom
+%elifdef Q4_WIDE_INDEXED
+    test esi,8
+    jnz .graph
+    mov rax,0x500000000
+    cmp qword [q4_idx_state_bytes],0
+    je .scratch
+    ; All ten indexed layers need raw and pooled FP16 keys per slot.
+    %assign IDX_SCRATCH (CHUNK*4*(128+512+2176+512)+(CHUNK/8)*4*(4096*2+1))
+    imul edx,[slot_count],10*(8448+2176)*256
+    add edx,IDX_SCRATCH
+    cmp rdi,rdx
+    jne usage_error
+    mov rax,0x600000000-IDX_SCRATCH
+.scratch:
+    ret
+.graph:
 %endif
     mov eax,[slot_count]
     shl eax,19
