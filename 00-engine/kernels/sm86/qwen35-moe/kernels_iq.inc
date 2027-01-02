@@ -2297,6 +2297,10 @@ KERNEL k_gsq_xs_planar
 %endif
 
 %macro IQ_DOT 2
+    %assign %%gb_read 0
+    %ifmacro GB_IQ_HEADER 1
+        %assign %%gb_read (!%2 && (%1 = 16 || %1 = 17 || %1 = 18 || %1 = 22))
+    %endif
     %if %1 = 21
         ; IQ3_S: eight values per lane, two adjacent low grid indices.
         ; Keep the five scale/index/sign addresses live until barrier 1.
@@ -2348,6 +2352,8 @@ KERNEL k_gsq_xs_planar
             S_FMUL_R R24,R24,R25,CTRL_ALU(6)
             S_NOP CTRL_WAIT(5,1)
         %endif
+    %elif %%gb_read
+        GB_IQ_HEADER %1
     %else
     LOAD R40,R6,0,S_LDG_E_128
     %if !%2

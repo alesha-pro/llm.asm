@@ -110,6 +110,8 @@ jobs:
 
       - name: Check Linux worker counts and bit-exact results
         run: make -C 01-qwen3-inference/arm64 THREADS=1 test-threads
+      - name: Check GB10 IQ launch guards offline
+        run: make -C 00-engine TARGET=nvidia-gb10 test-cpu
 
   arm64-baremetal:
     name: Phase 2 ARMv8-A bare-metal token parity (Cortex-A72, QEMU)
