@@ -439,6 +439,10 @@ encode_text:
     ret
 ; Decode one token to stdout. Vocabulary symbols use the GPT byte mapping.
 decode_token_piece:
+%ifdef SERVE_RING
+    mov r10d,merge_buf
+decode_token_into:                      ; R10 = writable ABI_MAX_PIECE bytes
+%endif
     mov rax,[vstrings+rdi*8]
     lea rsi,[rax+8]
     mov rdx,[rax]
@@ -453,11 +457,19 @@ decode_token_piece:
     cmp eax,511
     ja bad_vocab
     mov al,[reverse_bytes+rax]
+%ifdef SERVE_RING
+    mov [r10+rbx],al
+%else
     mov [merge_buf+rbx],al
+%endif
     inc ebx
     jmp .loop
 .done:
+%ifdef SERVE_RING
+    mov rsi,r10
+%else
     lea rsi,[merge_buf]
+%endif
     mov rdx,rbx
     ret
 write_token:
