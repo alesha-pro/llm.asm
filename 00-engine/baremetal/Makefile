@@ -24,7 +24,7 @@ USB_OUT ?= build/llm-asm-$(TARGET)-usb.img
 NVIDIA ?= build/open-gpu-kernel-modules-610.43.02
 NVPROBE := build/nvprobe
 
-.PHONY: all qwen35-efi iso usb-img media boot verify test-net clean fuzz fuzz-replay nvprobe nvprobe-audit bmnet bmnet-test netprobe netprobe-test bmload test-bmload bmload-test bmb-media bmb-blobs-test bmb bmb-audit bmb-audit-all bmb-sim-m1 bmb-sim-m2 ehsim ehsim-test m3blob m3sim m3hw m3hw-audit m5blob m5sim m5sim-test m5hw m5hw-audit nv23-m1 nv23-m1-audit nv23-m1-native-test nv23-m1-sim nv23-m2 nv23-m2-audit nv23-m2-native-test nv23-m2-sim
+.PHONY: all qwen35-efi iso usb-img media boot verify test-net clean fuzz fuzz-replay nvprobe nvprobe-audit bmnet bmnet-test netprobe netprobe-test bmload test-bmload bmload-test bmb-media bmb-blobs-test bmb bmb-audit bmb-audit-all bmb-sim-m1 bmb-sim-m2 ehsim ehsim-test m3blob m3sim m3hw m3hw-audit m5blob m5sim m5sim-test m5hw m5hw-audit nv23-m1 nv23-m1-audit nv23-m1-native-test nv23-m1-sim nv23-m2 nv23-m2-audit nv23-m2-native-test nv23-m2-sim nv23-m3 nv23-m3-audit nv23-m3-native-test nv23-m3-sim
 
 NET_DEPS := $(wildcard hal/*.inc drivers/net_*/*.inc drivers/usb_xhci/*.inc net/*.inc)
 
@@ -824,3 +824,61 @@ nv23-m2-native-test: build/libnv23_m2_test.so tests/test_nv23_m2.py
 
 nv23-m2-sim:
 	python3 tests/nv23_m2_sim_suite.py --jobs $(NV23_SIM_JOBS)
+
+# AMD Navi 23 bare-metal M3: SDMA v5.2 + GFX10.3 MEC/HQD + hello/gemv_q8
+NV23_M3_DEFS ?=
+NV23_M3_TAG ?=
+NV23_M3_FW ?= 1
+NV23_M3_OUT := build/nv23-m3$(NV23_M3_TAG)
+NV23_M3_SRC := drivers/amd_navi23/navi23_m3.asm $(wildcard drivers/amd_navi23/*.inc) efi_header.inc hal/gpu_ops.inc ../kernels/gfx1032/rdna2.inc ../kernels/gfx1032/hello_kernel.inc ../kernels/gfx1032/gemv_q8_kernel.inc
+
+.PHONY: build/nv23-m3/optical/nv23_fw.flag.force
+build/nv23-m3/optical/nv23_fw.flag: build/nv23-m3/optical/nv23_fw.flag.force
+	mkdir -p $(@D)
+	@printf '%s\n' '$(NV23_M3_FW)' > $@.tmp
+	@cmp -s $@ $@.tmp 2>/dev/null && rm -f $@.tmp || mv -f $@.tmp $@
+
+# Stage \NV23\{SOS,TA,SMC,RLC,MEC,SDMA}.BIN on the hardware ESP (make nv23-m3).
+# CI passes NV23_M3_FW=0 for nogpu-iso so tests run without proprietary blobs.
+NV23_M3_ESP_FW := $(if $(filter 1,$(NV23_M3_FW)),$(NV23_FW_FILES),)
+build/nv23-m3/optical/esp.img: build/nv23-m3/BOOTX64.EFI build/nv23-m3/optical/nv23_fw.flag $(NV23_M3_ESP_FW)
+	mkdir -p $(@D)
+	rm -f $@
+	truncate -s 4M $@
+	mkfs.fat -F 12 -n LLMASM $@ >/dev/null
+	mmd -i $@ ::/EFI ::/EFI/BOOT
+	mcopy -i $@ $< ::/EFI/BOOT/
+	@if [ "$(NV23_M3_FW)" = "1" ]; then \
+	  mmd -i $@ ::/NV23 && \
+	  mcopy -i $@ build/nv23_fw_sos.bin ::/NV23/SOS.BIN && \
+	  mcopy -i $@ build/nv23_fw_ta.bin ::/NV23/TA.BIN && \
+	  mcopy -i $@ build/nv23_fw_smc.bin ::/NV23/SMC.BIN && \
+	  mcopy -i $@ build/nv23_fw_rlc.bin ::/NV23/RLC.BIN && \
+	  mcopy -i $@ build/nv23_fw_mec.bin ::/NV23/MEC.BIN && \
+	  mcopy -i $@ build/nv23_fw_sdma.bin ::/NV23/SDMA.BIN; \
+	fi
+
+nv23-m3: $(NV23_M3_OUT)/boot.iso $(NV23_M3_OUT)/boot.img
+
+.PHONY: $(NV23_M3_OUT)/nasm.flags.force
+$(NV23_M3_OUT)/nasm.flags: $(NV23_M3_OUT)/nasm.flags.force
+	mkdir -p $(NV23_M3_OUT)
+	@printf '%s\n' '$(NV23_M3_DEFS)' > $@.tmp
+	@cmp -s $@ $@.tmp 2>/dev/null && rm -f $@.tmp || mv -f $@.tmp $@
+
+$(NV23_M3_OUT)/BOOTX64.EFI: $(NV23_M3_SRC) $(NV23_M3_OUT)/nasm.flags
+	mkdir -p $(@D)
+	nasm -Wall -Werror -w-unknown-warning $(EFI_RELOC_FLAGS) $(NV23_M3_DEFS) -f bin $< -o $@
+
+nv23-m3-audit: build/nv23-m3/BOOTX64.EFI
+	python3 tests/nv23_m3_audit.py build/nv23-m3/BOOTX64.EFI
+
+build/libnv23_m3_test.so: tests/native_nv23_m3.asm drivers/amd_navi23/navi23_regs.inc drivers/amd_navi23/navi23_m2_regs.inc drivers/amd_navi23/navi23_m3_regs.inc drivers/amd_navi23/navi23_sdma.inc drivers/amd_navi23/navi23_mec.inc | build
+	nasm -Wall -Werror -f elf64 -I. $< -o build/native_nv23_m3.o
+	ld -shared -Bsymbolic -z noexecstack -o $@ build/native_nv23_m3.o
+
+nv23-m3-native-test: build/libnv23_m3_test.so tests/test_nv23_m3.py
+	python3 tests/test_nv23_m3.py build/libnv23_m3_test.so
+
+nv23-m3-sim:
+	python3 tests/nv23_m3_sim_suite.py --jobs $(NV23_SIM_JOBS)
