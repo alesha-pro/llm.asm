@@ -7,6 +7,9 @@
 %define Q35_PLE_VA 0x0000333300000000   ; PLE table loaded in pieces is mapped here, contiguous
 %define Q35_ARENA_PAGES (40 * 256)      ; 40 MiB including BSS, see qwen35/bm_qwen35.ld
 %define Q35_ARENA_END (0x400000 + Q35_ARENA_PAGES * 4096)
+%ifdef QWEN35_ENGINE
+%define NET_DNS 1                       ; net/dns.inc
+%endif
 
 ; rax = firmware function, remaining arguments in SysV order.
 efi_call:
@@ -609,6 +612,9 @@ check_model:
 %include "net/eth_arp.inc"
 %include "net/ipv4_icmp.inc"
 %include "net/udp_dhcp.inc"
+%ifdef NET_DNS
+%include "net/dns.inc"
+%endif
 %include "net/tcp.inc"
 %define HTTP_HAS_FB 1
 %include "net/http_openai.inc"
