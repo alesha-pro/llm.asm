@@ -135,3 +135,11 @@
 %else
 %define DECODE_LONG_POSITION 1024
 %endif
+%ifdef GSQ_MMQ
+%define INDEXED_MTP 1
+%define mtp_requested gsq_mtp       ; keep the EFI adapter symbol
+%elifdef INDEXED_MTP
+%ifdef SASS_SM120
+%error "INDEXED_MTP requires the SM86 indexer"
+%endif
+%endif

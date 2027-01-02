@@ -242,6 +242,26 @@ row and a 16-byte aligned weight address. Single-token decode, batches of
 dispatch. Run `make test-q4-down-pair test-down-windows` to compare
 output bits and activation reads against the stock kernel on CPU.
 
+## Indexed MTP on SM86
+
+For Qwen4-35B-A3B UD-IQ4_XS with PLE, build without `GGML_COMMON`.
+The in-file NextN head proposes one token (K=1). Use
+`--mtp --kv-fp16 --temp 0 --ple-gguf PLE.gguf` for CLI or chat. Omitting `--mtp` keeps
+indexed models on trunk-only decode. The serving ABI rejects this option.
+Both `--slot-stream` and `--slot-http` disable MTP regardless of the slot
+count (`--slots N`), so adding `--mtp` reports `Unsupported model geometry or tensor`.
+
+```sh
+make BUILD=fixed SASS_DEFINES=-DINDEXED_MTP all
+make BUILD=fixed SASS_DEFINES=-DINDEXED_MTP test-mtp MODEL=MAIN.gguf PLE=PLE.gguf GPU=0
+```
+
+The GPU check compares token IDs with `--no-mtp`. A 2,050-ID prefix forces
+decode through the first sparse row (position 2051); a 4,096-ID prefix
+starts in sparse attention. If a verify round would start at 2050,
+the decoder runs that row alone to avoid mixing dense and sparse
+attention in one batch.
+
 ## Greedy pipe lookahead
 
 Build with `SASS_DEFINES=-DABI_AHEAD`. The engine can submit one more

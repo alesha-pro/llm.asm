@@ -63,6 +63,13 @@ q4_mtp_hcu:     db 'blk.40.nextn.hc_head_up.weight',0
 %if MTP_K < 1 || MTP_K > 3
 %error "MTP supports 1..3 proposals (four verify/restore slots)"
 %endif
+%ifdef INDEXED_MTP
+%ifndef GSQ_MMQ
+%if MTP_K != 1
+%error "UD indexed MTP requires K=1"
+%endif
+%endif
+%endif
 ; SM120 runs the block-40 bridge in 512-token chunks on flash prefill (measured);
 ; SM86 keeps 64, not measured there.
 %ifdef SASS_SM120
@@ -81,7 +88,7 @@ q4_mtp_hcu:     db 'blk.40.nextn.hc_head_up.weight',0
 %else
 %define HC_PREFER_4W 0
 %endif
-%ifdef GSQ_MMQ
+%ifdef INDEXED_MTP
 %define MTP_VERIFY_QMDS 8192        ; per-row MMVQ, bounded by qmd_host
 %define MTP_DRAFT_QMDS 128
 %else
@@ -92,8 +99,8 @@ q4_mtp_hcu:     db 'blk.40.nextn.hc_head_up.weight',0
 section .bss
 alignb 8
 mtp_disabled:   resb 1
-%ifdef GSQ_MMQ
-gsq_mtp:        resb 1             ; explicit opt-in, including in test adapters
+%ifdef INDEXED_MTP
+mtp_requested:  resb 1
 %endif
 mtp_ready:      resb 1
 mtp_verify_snap: resb 1
@@ -244,7 +251,7 @@ qwen4_init_meta:
     cmp byte [gsq_iq],0
     je .standard
 %ifdef GSQ_MMQ
-    cmp byte [gsq_mtp],0
+    cmp byte [mtp_requested],0
     jne .standard
 %endif
     ; Keep the compact, trunk-only IQ upload unless explicitly requested.
@@ -431,8 +438,8 @@ qwen4_init_meta:
     cmp byte [mtp_disabled],0
     jne .no_mtp
 %ifndef SASS_SM120
-%ifdef GSQ_MMQ
-    cmp byte [gsq_mtp],0
+%ifdef INDEXED_MTP
+    cmp byte [mtp_requested],0
     je .legacy_indexer
     cmp qword [mtp_n_layers],1
     jne bad_shape
@@ -959,7 +966,7 @@ qwen4_emit_idx_k:
     xor r9d,r9d
     call emit_fast_gemv
 
-%ifdef GSQ_MMQ
+%ifdef INDEXED_MTP
     cmp byte [mtp_verify_snap],0
     jne .idx_k_rows
 %endif
@@ -979,7 +986,7 @@ qwen4_emit_idx_k:
     mov dword [grid_y],1
     mov dword [grid_z],1
     OP_EX k_idx_store_and_pool_b1,1,32,48,512
-%ifdef GSQ_MMQ
+%ifdef INDEXED_MTP
     ; The first completed pool is position-dependent, even before sparse
     ; attention. Use one ordered B=1 store per row and dynamic positions in
     ; the unused state_va[0x40..0x4f] (token_ids_va starts at +0x100).
@@ -1127,7 +1134,7 @@ qwen4_emit_idx_sel:
     mov dword [k_regs],48
     mov dword [k_prefetch],4096
 
-%ifdef GSQ_MMQ
+%ifdef INDEXED_MTP
     cmp byte [mtp_verify_snap],0
     jne .idx_topk_radix
 %endif
@@ -1157,7 +1164,7 @@ qwen4_emit_idx_sel:
 
 .idx_topk_radix:
     mov eax,[batch]
-%ifdef GSQ_MMQ
+%ifdef INDEXED_MTP
     ; Preserve the decode CUB signed-zero rule for each independent row.
     cmp byte [mtp_verify_snap],0
     je .radix_mode
@@ -1943,7 +1950,7 @@ qwen4_emit_gdn_snap:
     add rax,rcx
     mov [args+0x20],rax
 %ifdef GSQ_MMQ
-    cmp byte [gsq_mtp],0
+    cmp byte [mtp_requested],0
     je .legacy_delta
     ARG64_AT 0x28,[r14+8]
     mov rax,[sout]
@@ -2739,6 +2746,20 @@ mtp_decode_step_and_head:
     add rax,MTP_K+2
     cmp rax,[max_seq]
     ja .mtp_single_fb
+%ifdef INDEXED_MTP
+%ifndef GSQ_MMQ
+    ; The first sparse row is position 2051. Keep the preceding row dense.
+    cmp byte [q4_has_indexer],0
+    je .check_long
+    mov rax,[position]
+    cmp rax,2051
+    jae .check_long
+    add rax,MTP_K
+    cmp rax,2051
+    jae .mtp_single_fb
+.check_long:
+%endif
+%endif
     ; One verify batch cannot mix the two attention kernels.
     mov rax,[position]
     cmp rax,DECODE_LONG_POSITION
@@ -2835,7 +2856,7 @@ mtp_decode_step_and_head:
     mov eax,[position]
     mov [rdx+4],eax
     mov dword [rdx+8],MTP_K+1
-%ifdef GSQ_MMQ
+%ifdef INDEXED_MTP
 %assign row 1
 %rep MTP_K
     inc eax
@@ -2883,7 +2904,7 @@ mtp_decode_step_and_head:
     mov rdi,[mtp_rst_pools+rbx*8]
     mov rsi,[mtp_rst_cnts+rbx*8]
     call run_static_pool
-%ifdef GSQ_MMQ
+%ifdef INDEXED_MTP
     ; On a full accept the final proposed input was never fed to block 40.
     ; Complete its KV row with the verified predecessor before advancing.
     cmp ebx,MTP_K

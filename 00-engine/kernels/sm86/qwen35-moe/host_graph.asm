@@ -496,8 +496,8 @@ graph_init:
 %endmacro
     SHAPE [embed],[dim],[vocab],1
     SHAPE [lm_head],[dim],[vocab],1
-%ifdef GSQ_MMQ
-    cmp byte [gsq_mtp],0
+%ifdef INDEXED_MTP
+    cmp byte [mtp_requested],0
     je .mtp_checked
     cmp byte [mtp_ready],1
     jne bad_shape
@@ -6100,7 +6100,7 @@ emit_one_layer:
     cmp byte [mtp_verify_snap],0
     je .dn_conv_normal
 %ifdef GSQ_MMQ
-    cmp byte [gsq_mtp],0
+    cmp byte [mtp_requested],0
     jne .dn_gates                  ; precompute gates with R16's rounding
 %endif
     call qwen4_emit_gdn_snap
@@ -7302,7 +7302,7 @@ emit_one_layer:
     jne .full_ffn
     cmp byte [mtp_disabled],0
     jne .crop_ffn
-    cmp byte [gsq_mtp],0
+    cmp byte [mtp_requested],0
     je .full_ffn
     cmp byte [mtp_verify_snap],0
     jne .full_ffn
@@ -9152,7 +9152,7 @@ emit_one_layer:
 
 .next_layer:
 %ifdef GSQ_MMQ
-    cmp byte [gsq_mtp],0
+    cmp byte [mtp_requested],0
     je .ffn_done
     cmp byte [mtp_verify_snap],0
     jne .ffn_done

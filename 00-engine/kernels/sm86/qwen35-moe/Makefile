@@ -13,7 +13,7 @@ endif
 endif
 ifneq ($(GGML_COMMON),)
 ASM += -DQWEN4_GSQ
-$(BUILD)/main.o: $(BUILD)/iq.bin
+$(BUILD)/main.o test-indexed-mtp: $(BUILD)/iq.bin
 $(BUILD)/iq.bin: tests/iq_tables.py $(GGML_COMMON) $(BUILD)/sass.flags | $(BUILD)
 	python3 -B $< "$(GGML_COMMON)" $@ $(if $(findstring -DGSQ_MMQ,$(SASS_DEFINES)),--xs)
 endif
@@ -79,7 +79,7 @@ endif
 endif
 SCHED := ../../../runtime/scheduler
 $(BUILD)/main.o: $(SCHED)/scheduler_abi.inc
-$(BUILD)/qwen35 $(BUILD)/qwen35-trace: $(BUILD)/scheduler.o
+$(BUILD)/qwen35 $(BUILD)/qwen35-trace test-indexed-mtp: $(BUILD)/scheduler.o
 $(BUILD)/scheduler.o: $(SCHED)/scheduler.asm $(wildcard $(SCHED)/*.inc) | $(BUILD)
 	nasm -Werror -f elf64 -I$(SCHED)/ -o $@ $<
 endif
@@ -284,6 +284,16 @@ test-kv-cover: tests/test_kv_cover.asm kv_cover.inc | $(BUILD)
 test-decode-checks: test-kv-cover test-slot-replay test-slot-prompt test-kv-blocks
 	python3 -m py_compile tests/check_d*_decode.py
 
+ifeq (,$(filter -DSASS_SM120 -DGSQ_MMQ,$(SASS_DEFINES)))
+test-decode-checks: test-indexed-mtp
+.PHONY: test-indexed-mtp
+test-indexed-mtp: $(filter-out $(BUILD)/main.o,$(OBJS))
+	$(ASM) -DINDEXED_MTP -o $(BUILD)/indexed-mtp.o main.asm
+	$(ASM) -DINDEXED_MTP -o $(BUILD)/test_mtp_steps.o tests/test_mtp_steps.asm
+	ld -static -nostdlib -z noexecstack -e test_start -o $(BUILD)/test_mtp_steps $(BUILD)/test_mtp_steps.o $(filter %.o,$^)
+	$(BUILD)/test_mtp_steps
+endif
+
 .PHONY: test-prefill-ref
 test-prefill-ref:
 	python3 -m py_compile tests/check_p2*_prefill.py tests/sim_moe_hmma_sm120.py tests/test_delta_wy.py
@@ -324,7 +334,7 @@ test-pdl: $(BUILD)/libpdl_test.so tests/test_pdl_bake.py
 GPU ?= 0
 .PHONY: test-mtp test-long-prefill test-max-seq-hint
 test-mtp: $(BUILD)/qwen35
-	python3 tests/test_mtp.py $(BUILD)/qwen35 "$(MODEL)" "$(PLE)" --gpu $(GPU) $(if $(filter -DGSQ_MMQ,$(SASS_DEFINES)),--gsq)
+	python3 tests/test_mtp.py $(BUILD)/qwen35 "$(MODEL)" "$(PLE)" --gpu $(GPU) $(if $(filter -DGSQ_MMQ -DINDEXED_MTP,$(SASS_DEFINES)),--indexed)
 test-long-prefill: $(BUILD)/qwen35
 	python3 tests/test_long_prefill.py $(BUILD)/qwen35 "$(MODEL)" --gpu $(GPU) $(if $(PLE),--ple-gguf "$(PLE)")
 test-max-seq-hint: $(BUILD)/qwen35
