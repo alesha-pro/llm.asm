@@ -1,4 +1,5 @@
-"""CPU tests. Set NVDISASM to a CUDA 12+ executable for independent decode.
+"""CPU tests. Set NVDISASM to a CUDA 12+ executable for independent decode, and
+NVDISASM_SM120 to one that accepts -b SM120 for the Blackwell forms.
 For the Kepler forms, set NVDISASM_SM37 and PTXAS_SM37 to CUDA 11.4's nvdisasm
 and ptxas, and for the Maxwell forms NVDISASM_SM50 and PTXAS_SM50."""
 import os
@@ -10,7 +11,7 @@ import sys
 import tempfile
 import unittest
 
-from codec import Control, assemble, instructions
+from codec import Control, assemble, decode, encode, instructions
 from hazards import audit
 from images import Image, read_image
 from isa import FORMS, SPECIAL
@@ -174,20 +175,26 @@ class CodecTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             assemble("@P0 BAR.SYNC.DEFER_BLOCKING 0x0", arch="SM70")
 
-    @unittest.skipUnless(os.environ.get("NVDISASM"), "set NVDISASM for CUDA differential")
+    @unittest.skipUnless(os.environ.get("NVDISASM") or os.environ.get("NVDISASM_SM120"),
+                         "set NVDISASM or NVDISASM_SM120 for CUDA differential")
     def test_nvidia_every_form(self):
         # Encode all forms with distinct legal operands. NVIDIA must decode each
         # and its operand text must independently reproduce every instruction bit.
         values = dict(D="R16", A="R24", B="R32", C="R40", P="P1", Q="P2", S="SR_TID.Z",
                       I="0x35", F="-3.5", H="0x2104", L="0xea", N="0x4", O="0x40",
-                      K="0x160", J="0x8", T="start")
-        for arch in ("SM70","SM86","SM89"):
+                      K="0x160", J="0x8", T="start", X="UR9", U="UR8", V="UR4",
+                      G="R20", E="0x40", M="1.5", W="-1024", Y="start")
+        nvdisasm = dict.fromkeys(("SM70","SM86","SM89"), os.environ.get("NVDISASM"))
+        nvdisasm["SM120"] = os.environ.get("NVDISASM_SM120")
+        for arch, executable in nvdisasm.items():
+            if not executable:
+                continue
             with self.subTest(arch=arch):
                 ops = [f.name + " " + f.template.format(**values)
                        for forms in FORMS.values() for f in forms if arch in f.arches]
                 code = assemble("start: " + "\n".join(ops), arch=arch)
                 image = Image(Path("forms.bin"), code, [(0,"forms")], True)
-                differential(image, arch, os.environ["NVDISASM"])
+                differential(image, arch, executable)
 
     def test_volta_sm70_architecture_gate(self):
         # ptxas 12.9 sm_70 Volta Tensor Core HMMA.884 + NVLink strong system ops.
@@ -210,6 +217,50 @@ class CodecTests(unittest.TestCase):
             assemble("F2I.TRUNC.NTZ R19, R30", arch="SM86")
         with self.assertRaises(ValueError):
             assemble("IMMA.16832.S8.S8 R16, R8.ROW, R4.COL, RZ", arch="SM70")
+
+    def test_blackwell_sm120_machine_words(self):
+        # Words from the SM120 packs, operand text from CUDA 13.5 nvdisasm -b SM120.
+        for op, lo, hi in [
+            ("LDC R2, c[0x0][0x160]", 0x00005800ff027b82, 0x800),
+            ("UMOV UR8, 0x0", 0x0000000000087882, 0),
+            ("BRA 0x230", 0xfffffffc00fc7947, 0x383ffff),
+            ("IADD3 R3, PT, PT, R3, 0x400, RZ", 0x0000040003037810, 0x7ffe0ff),
+            ("VIMNMX.S32 R52, R52, -0x7f, !PT", 0xffffff8134347848, 0x7fe0100),
+            ("I2IP.S8.S32.SAT R4, R5, R4, RZ", 0x0000000405047239, 0x14ff),
+            ("HADD2 R0, R0, -1024, -1024", 0xe400e40000007430, 0),
+            ("LDG.E.128 R20, desc[URZ][R8.64+0x10]", 0x000010ff08147981, 0xc1e1d00),
+            ("LDG.E.EF.LTC256B.128 R16, desc[UR8][R6.64]", 0x0000000806107981, 0xc0e1d30),
+            ("LDG.E.EF.EFL2.LTC256B.256 R44, R40, desc[URZ][R6.64+0x400]",
+             0xfe0020ff0628797e, 0x8001f2c),
+            ("STG.E.EL.128 desc[UR4][R40.64+0x1000], R52", 0x0010003428007986, 0xc201d04),
+            ("@P0 ATOMG.E.INC.STRONG.GPU PT, R85, desc[URZ][R76.64], R84",
+             0x800000544c5509a8, 0x99ef1ff),
+        ]:
+            with self.subTest(op=op):
+                pc = 0x230 if op.startswith("BRA") else 0
+                word = encode(op, pc, {}, Control(), "SM120")
+                self.assertEqual(word, lo | hi << 64 | Control().word())
+                text = decode(word, pc, "SM120").text("SM120").partition(" | ")[0]
+                self.assertEqual(encode(text, pc, {}, Control(), "SM120"), word)
+
+    def test_blackwell_sm120_branches(self):
+        # The split offset field: forward, backward and past its low 8 bits.
+        for source in ("BRA end\n" + "NOP\n"*n + "end: EXIT" for n in (0, 62, 63, 64, 5000)):
+            code = assemble(source, arch="SM120")
+            branch = next(instructions(code, arch="SM120"))
+            self.assertEqual(branch.branch_target(), len(code) - 16)
+        self.assertEqual(decode(encode("BRA 0x0", 0x20000, {}, Control(), "SM120"),
+                                0x20000, "SM120").branch_target(), 0)
+
+    def test_blackwell_sm120_architecture_gate(self):
+        for op in ("MOV R2, c[0x0][0x160]", "LDG.E R4, [R2.64]", "IMNMX R4, R4, 0x7f, PT"):
+            with self.subTest(op=op), self.assertRaises(ValueError):
+                assemble(op, arch="SM120")
+        for op in ("LDC R2, c[0x0][0x160]", "LDG.E R4, desc[URZ][R2.64]", "PREEXIT"):
+            with self.subTest(op=op), self.assertRaisesRegex(ValueError, "not available|unknown"):
+                assemble(op, arch="SM86")
+        with self.assertRaisesRegex(ValueError, "unaligned offset"):
+            assemble("LDG.E.EF.EFL2.LTC256B.256 R20, R16, desc[URZ][R6.64+0x10]", arch="SM120")
 
     def test_arch_mismatch_error_message(self):
         # Mnemonics defined only on another architecture report a targeted arch error.
@@ -595,6 +646,18 @@ class AuditTests(unittest.TestCase):
         self.assertIn("xu-barrier-reuse", findings("FRND.F64 R8, R4 | wr=0\nDFMA R10, R4, R6, R12 | wr=0", arch="SM70"))
         self.assertIn("xu-barrier-reuse", findings("DADD R8, R4, -R6 | wr=0\nF2F.F32.F64 R10, R12 | wr=0", arch="SM70"))
         self.assertIn("scoreboard-RAW", findings("IADD3 R8, P1, R2, R4, R6 | wr=0\nIADD3.X R10, R2, R4, R6, P1, !PT", arch="SM70"))
+
+    def test_blackwell_sm120_hazards(self):
+        self.assertIn("scoreboard-RAW", findings("LDC R2, c[0x0][0x160] | wr=0\nMOV R4, R2", arch="SM120"))
+        self.assertIn("untracked-result", findings("LDC R2, c[0x0][0x160]", arch="SM120"))
+        self.assertIn("scoreboard-WAR", findings(
+            "STG.E.128 desc[URZ][R4.64], R8 | rd=1\nMOV R11, RZ", arch="SM120"))
+        wide = "LDG.E.EF.EFL2.LTC256B.256 R20, R16, desc[URZ][R6.64] | wr=0\n"
+        for half in ("R19", "R23"):
+            with self.subTest(half=half):
+                self.assertIn("scoreboard-RAW", findings(wide + f"MOV R4, {half}", arch="SM120"))
+        self.assertIn("register-bundle", findings(
+            "LDG.E.EF.EFL2.LTC256B.256 R22, R16, desc[URZ][R6.64] | wr=0", arch="SM120"))
 
     def test_volta_sm70_pr_mask_hazards(self):
         # P2R/P2R.B1 read and R2P (B0/B1) write the P0..P6 bits selected by the low 7 bits of the immediate mask.

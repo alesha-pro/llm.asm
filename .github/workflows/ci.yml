@@ -127,7 +127,7 @@ jobs:
   engine:
     name: 00-engine (Linux x86-64)
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
       - name: Install toolchain
@@ -212,6 +212,9 @@ jobs:
       - name: Run GB202 engine HAL QEMU/OVMF test (ehsim)
         working-directory: 00-engine/baremetal
         run: make ehsim-test
+      # Last: it rebuilds kernels_sm86.o for SM120, and earlier steps need the SM86 build.
+      - name: Verify SM120 (RTX 50xx) kernel encodings
+        run: make -C 00-engine TARGET=nvidia-gb20x TARGET_BIN=bin/nvidia-gb20x verify-sass
 
   nv23-sim:
     name: AMD Navi 23 bare-metal M1 and M2 audit and QEMU/OVMF sim suite
