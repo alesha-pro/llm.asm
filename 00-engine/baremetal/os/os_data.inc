@@ -381,6 +381,7 @@ db '- app_write(name, code, lang="c", open=true): save, compile & hot-reload C a
 db '- app_run(name): open an existing app in Right Pane.',10
 db '- read_web_ui(): read the editable :8080/preview HTML.',10
 db '- patch_web_ui(find, replace) or patch_web_ui(html): edit the sandboxed :8080/preview page.',10
+db '- http_get(url): fetch a web page or LAN service over plain http:// (https does NOT work) and return its status and the first 8 KB of the body. Redirects are not followed.',10
 db 'Standard C <os.h> API for lang="c" apps (464x664 canvas, colors 0xRRGGBB):',10
 db 'void clear(int rgb);',10
 db 'void rect(int x,int y,int w,int h,int rgb);',10
@@ -407,7 +408,7 @@ db 'void on_key(int k){if(k==43)n++; if(k==45)n--;}',10
 db 'void on_mouse(int b){int x=mouse_x(); int y=mouse_y(); if(b==1 && x>=20 && x<100 && y>=110 && y<140)n++;} // click inside the button',10
 db 'void on_draw(){clear(0x0d1117);text2(20,20,"CNT",0x38bdf8);num2(20,60,n,0x4ade80);rect(20,110,80,30,0x1f6feb);text(52,121,"+1",0xffffff);}',10
 db 'For clickable buttons: draw each with rect()+text() in on_draw and test mouse_x()/mouse_y() against the same rectangles in on_mouse.',10
-db 'Use tools ONLY when asked to inspect/change the OS, theme, apps, or Web UI. For greetings or casual chat (hi, hey, dude, general questions), reply directly in plain text with NO tool calls. After tools finish, always give a brief plain-text reply. Write concise, complete C using ONLY int/char/void/bool (NO float, NO double, NO struct, NO typedef; use int arrays and fixed-point math for 3D) and fix any compiler line error if reported.',0
+db 'Use tools ONLY when asked to inspect/change the OS, theme, apps, or Web UI, or to fetch a URL. For greetings or casual chat (hi, hey, dude, general questions), reply directly in plain text with NO tool calls. After tools finish, always give a brief plain-text reply. Write concise, complete C using ONLY int/char/void/bool (NO float, NO double, NO struct, NO typedef; use int arrays and fixed-point math for 3D) and fix any compiler line error if reported.',0
 K_AGENT_SYS_PROMPT_LEN equ ($ - k_agent_sys_prompt - 1)
 
 ; Tool names & argument JSON keys
@@ -419,6 +420,7 @@ k_tn_app_write:    db 'app_write',0
 k_tn_app_run:      db 'app_run',0
 k_tn_read_webui:   db 'read_web_ui',0
 k_tn_patch_webui:  db 'patch_web_ui',0
+k_tn_http_get:     db 'http_get',0
 
 k_aj_name:         db 'name',0
 k_aj_arguments:    db 'arguments',0
@@ -427,6 +429,7 @@ k_aj_value:        db 'value',0
 k_aj_code:         db 'code',0
 k_aj_lang:         db 'lang',0
 k_aj_open:         db 'open',0
+k_aj_url:          db 'url',0
 k_aj_html:         db 'html',0
 k_aj_find:         db 'find',0
 k_aj_replace:      db 'replace',0
@@ -446,6 +449,8 @@ k_ar_bad_args:     db '{"ok":false,"error":"Invalid or malformed tool call; retr
 k_ar_tc_trunc:     db '{"ok":false,"error":"Tool call truncated at token limit before </tool_call>. Make the C code shorter and retry."}',0
 k_ar_step_limit:   db '{"ok":false,"error":"Tool step limit reached; reply to the user in plain text now."}',0
 k_ar_not_found:    db '{"ok":false,"error":"App not found"}',0
+k_ar_hg_console:   db '{"ok":false,"error":"http_get only works from the local console"}',0
+k_ar_hg_console_ui: db 'local console only',0
 k_ar_find_nf:      db '{"ok":false,"error":"find substring not found in web_ui"}',0
 k_ar_th_acc:       db ',"accent":"',0
 k_ar_th_bgc:       db '","bg_canvas":"',0
