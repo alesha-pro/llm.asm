@@ -190,7 +190,7 @@ greater than one. In single-session builds `/new` is an alias for `/clear`.
 | `/seed [N]`, `/max [N]` | RNG seed (default 42) and max new tokens per reply. Every reply reseeds the RNG from `/seed`, so the same seed and prompt give the same reply, and two replies in a row do not continue one random sequence. |
 | `/system [text\|clear]` | System prompt, added when a conversation starts (empty history, e.g. after `/clear`). A context-full reset puts it back; a `ctx_shift` that drops old turns drops the system turn with the first one. Qwen3 builds only. |
 | `/stats`, `/ctx` | Context usage, sampling settings, system prompt, and the last reply's prefill/decode speed (`/ctx`: context usage only) |
-| `/clock` | Print TSC MHz vs effective frequency from APERF/MPERF (`0` / `n/a` when APERF does not increment, e.g. QEMU TCG) |
+| `/clock` | Print TSC MHz vs effective frequency from APERF/MPERF (`0` / `n/a` when APERF does not increment, e.g. QEMU TCG). Also, read-only: the HWP request the core runs under, the package power limits PL1/PL2 in watts, and which limit the CPU has logged since boot (thermal, PL1, PL2, PROCHOT, turbo-max). |
 | `/turbo on`, `/turbo off` | Apply or park the performance policy (EIST/HWP or `PERF_CTL`). Turbo is on at boot. Bare `/turbo` prints the current clock. |
 | `/keymap` | Show the current local keyboard layout |
 | `/keymap fr` | Select French AZERTY |
