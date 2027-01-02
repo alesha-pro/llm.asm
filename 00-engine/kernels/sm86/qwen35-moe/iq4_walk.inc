@@ -50,6 +50,10 @@ KERNEL k_q4_moe_group
     S_MOV_I             R12, 0, ALU                    ; earlier matches
     S_MOV_R             R13, R0, ALU
     S_MOV_I             R19, 0xffffffff, ALU
+%ifdef Q4_EXPERT_DOWN
+    S_LOP3_I            R22, R3, 0xffffffe0, LOP3_AND, ALU
+    S_IADD3_I           R23, R22, 32, RZ, ALU
+%endif
     S_IMIN_U32_R        R10, R10, R9, CTRL_WAIT(1, 6)
 .scan:
     ADDR                R14, R4, R13, 4
@@ -70,15 +74,31 @@ KERNEL k_q4_moe_group
     S_ISETP_U32_R       CMP_LT, P0, R18, R8, CTRL_YLD(13)
     S_IADD3_R           R11, R11, R16, RZ, CTRL_WAIT(1, 1)
     S_IADD3_R           R12, R12, R17, RZ, CTRL_WAIT(2, 6)
+%ifdef Q4_EXPERT_DOWN
+    ; The ballot for this route's own 32-slot tile also gives its
+    ; local stable rank. Other rounds only contribute to Gate/Up.
+    S_ISETP_U32_R       CMP_EQ, P5, R18, R23, CTRL_YLD(13)
+    S_IADD3_R           R24, R16, R17, R22, ALU, PRED_P5
+%endif
     S_BRA               .scan, PRED_P0, CTRL_ALU(5)
 
     S_IADD3_R           R13, R11, R12, RZ, ALU
     S_LOP3_I            R14, R12, 4-1, LOP3_AND, ALU
+%ifdef Q4_EXPERT_DOWN
+    ADDR                R20, R6, R24, 2
+    S_IMAD_I            R25, R10, 256, R3, ALU
+%endif
     ADDR                R6, R6, R13, 8
     S_IMAD_I            R14, R10, 4, R14, ALU
     S_MOV_R             R15, R3, ALU
     S_ISETP_U32_I       CMP_EQ, P0, R0, 0, CTRL_YLD(13)
     S_STG_E_64          R6, 0, R14, ALU, PRED_P0
+%ifdef Q4_EXPERT_DOWN
+    ; The 4 KiB histogram has room for both streams at decode widths.
+    S_ISETP_U32_I       CMP_GE, P6, R8, 129, CTRL_YLD(13)
+    S_EXIT              PRED_P6, ALU
+    S_STG_E_U16         R20, 2048, R25, ALU, PRED_P0
+%endif
     FINISH
 
 ; SHFL.IDX PT, Rd, Ra, Rb, 0x1f (lane selector in a register)
@@ -430,3 +450,174 @@ KERNEL k_q4_moe_iq4xs_walk
 %undef GU_THIRD
 %unmacro S_SHFL_IDX_R 4-5
 %unmacro IQ4_WALK_REDUCE_PAIR 4
+
+%ifdef Q4_EXPERT_DOWN
+; Each record is (slot:u8, expert:u8). Each warp fetches eight in
+; one transaction. P2 changes only at expert boundaries.
+%macro DOWN_FIRST 2
+    S_IMAD_WIDE_U32_I R6, R59, 2048*2*%1, R54, CTRL_WAIT(1, 6)
+    S_IMAD_WIDE_U32_I R10, R44, 1, R6, CTRL_ALU(1)
+%if %1 == 176
+    S_IMAD_WIDE_U32_I R42, R45, 4, R6, CTRL_ALU(1)
+%endif
+    S_LDG_E_128       R12, R6, 0, CTRL_WR(1, 5), %2
+    S_LDG_E           R30, R10, (%1-128), CTRL_WR(1, 1), %2
+%if %1 == 176
+    S_LDG_E           R31, R42, 16, CTRL_WR(1, 1), %2
+%endif
+%endmacro
+
+; Preserve the packed blocks. Both stock stages rewrite header
+; fields and Q5_K also rewrites its low and high bits.
+%macro DOWN_DOT 5
+    S_MOV_R           R38, %2, CTRL_WAIT(%4, 1)
+    S_MOV_R           R39, (%2+1), CTRL_ALU(1)
+    S_MOV_R           R40, (%2+2), CTRL_ALU(1)
+    S_MOV_R           R41, (%2+3), CTRL_ALU(1)
+%if %1 == 176
+    S_MOV_R           R3, %3, CTRL_ALU(1)
+    S_MOV_R           R28, (%3+1), CTRL_ALU(4)
+    EMIT_Q5K_COMPUTE_STAGE 38, 3, 28, 0, %5
+%else
+    EMIT_Q4K_COMPUTE_STAGE 38, %3, 0, %5
+%endif
+%endmacro
+
+%macro EXPERT_DOWN 2
+KERNEL %1
+    ; All four warps vote over the same sorted 32-route tile. Count
+    ; disjoint adjacent pairs: at least four reusable rows are needed
+    ; to amortize the cross-warp exchange. Tail lanes never vote.
+    S_S2R             R0, SR_TID_X, CTRL_WR(0, 1)
+    S_S2R             R1, SR_CTAID_X, CTRL_WR(1, 1)
+    S_S2R             R44, SR_CTAID_Y, CTRL_WR(2, 1)
+    PTR               R6, 8
+    S_MOV_C0          R5, 0x19c, ALU
+    S_LOP3_I          R4, R0, 31, LOP3_AND, CTRL_WAIT(7, 6)
+    S_IMAD_I          R3, R44, 32, R4, ALU
+    ADDR              R6, R6, R3, 2
+    S_LDG_E_U8        R8, R6, 2049, CTRL_WR(0, 1)
+    S_SHF_R_U32_I     R3, R3, 3, ALU
+    S_ISETP_U32_R     CMP_LT, P1, R3, R5, CTRL_YLD(13)
+    S_SHFL_BFLY       R9, R8, 1, CTRL_WR_RD_WAIT(1, 2, 1, 4)
+    S_ISETP_U32_R     CMP_EQ, P0, R8, R9, CTRL_WAIT_YLD(6, 13)
+    S_VOTE_ANY        R10, P2, P0, CTRL_YLD(13)
+    S_VOTE_ANY        R11, P2, P1, CTRL_YLD(13)
+    S_LOP3_R          R10, R10, R11, LOP3_AND, ALU
+    S_POPC            R10, R10, CTRL_WR(0, 5)
+    S_ISETP_U32_I     CMP_GE, P0, R10, 8, CTRL_WAIT_YLD(1, 13)
+    S_BRA             .reuse, PRED_P0, CTRL_ALU(5)
+
+    ; Same grid, four adjacent columns for one token per CTA.
+    S_LOP3_I          R4, R1, 3, LOP3_AND, ALU
+    S_SHF_R_U32_I     R1, R1, 2, ALU
+    S_IMAD_I          R44, R44, 4, R4, ALU
+    S_ISETP_U32_R     CMP_GE, P0, R44, R5, CTRL_YLD(13)
+    S_EXIT            PRED_P0, ALU
+%if %2 == 144
+    ROUTED_DOWN_4 1
+%else
+    ROUTED_DOWN_5 1
+%endif
+    S_EXIT            PRED_PT, ALU
+.reuse:
+    S_S2R             R0, SR_TID_X, CTRL_WR(0, 1)
+    S_S2R             R1, SR_CTAID_X, CTRL_WR(1, 1)
+    S_S2R             R3, SR_CTAID_Y, CTRL_WR(2, 1)
+    S_MOV_C0          R5, 0x19c, CTRL_ALU(1)
+    PTR               R6, 8
+    S_SHF_R_U32_I     R37, R0, 5, CTRL_WAIT(7, 1)
+    S_LOP3_I          R0, R0, 31, LOP3_AND, ALU
+    S_IMAD_I          R37, R3, 4, R37, ALU
+    S_ISETP_U32_R     CMP_GE, P6, R37, R5, CTRL_YLD(13)
+    S_BRA             .join, PRED_P6, CTRL_ALU(5)
+    ADDR              R6, R6, R37, 16
+    S_LDG_E_128       R64, R6, 2048, CTRL_WR(5, 1)
+    PTR               R54, 0
+    PTR               R56, 1
+    S_MOV_I           R2, F32_MAGIC_B0, CTRL_ALU(1)
+    S_MOV_I           R4, F32_MAGIC_B1, CTRL_ALU(1)
+%if %2 == 144
+    S_MOV_I           R42, F32_MAGIC_B0H, CTRL_ALU(1)
+    S_MOV_I           R43, F32_MAGIC_B1H, CTRL_ALU(1)
+%endif
+    S_MOV_I           R47, 8, CTRL_ALU(1)
+    S_ISETP_U32_I     CMP_GE, P4, R0, 16, CTRL_ALU(1)
+    S_LOP3_I          R5, R0, 8, LOP3_AND, CTRL_ALU(1)
+    S_LOP3_I          R45, R0, 7, LOP3_AND, CTRL_ALU(1)
+    S_SHF_R_U32_I     R3, R0, 3, CTRL_ALU(1)
+    S_SHL_I           R44, R0, 2, CTRL_ALU(1)
+    S_ISETP_U32_I     CMP_NE, P5, R5, 0, CTRL_ALU(1)
+    ADDR              R54, R54, R1, 2*%2
+    S_IMAD_I          R3, R3, 16, R45, ALU
+    ADDR              R56, R56, R3, 16
+    S_PRMT_I          R59, R64, 0x4441, RZ, CTRL_WAIT(32, 1)
+    S_LOP3_I          R60, R64, 255, LOP3_AND, ALU
+    ADDR              R8, R56, R60, 2048
+    DOWN_FIRST        %2, PRED_PT
+    S_ISETP_U32_I     CMP_LT, P2, R59, 256, CTRL_YLD(13)
+.job:
+    S_LDG_E_128       R16, R8, 0, CTRL_WR(3, 1)
+    S_LDG_E_128       R20, R8, 128, CTRL_WR(4, 1)
+    S_LDG_E_128       R48, R6, %2, CTRL_WR_RD_WAIT(2, 0, 0, 1), PRED_P2
+    S_LDG_E           R52, R10, (2*%2-128), CTRL_WR_RD_WAIT(2, 0, 0, 1), PRED_P2
+%if %2 == 176
+    S_LDG_E           R53, R42, (%2+16), CTRL_WR_RD_WAIT(2, 0, 0, 1), PRED_P2
+%endif
+    S_LOP3_I          R5, R60, 31, LOP3_AND, CTRL_ALU(1)
+    ; Replicate the last job so the eighth prefetch is always masked.
+    S_PRMT_I          R64, R64, 0x5432, R65, CTRL_ALU(1)
+    S_PRMT_I          R65, R65, 0x5432, R66, CTRL_ALU(1)
+    S_PRMT_I          R66, R66, 0x5432, R67, CTRL_ALU(1)
+    S_PRMT_I          R67, R67, 0x3232, RZ, CTRL_ALU(1)
+    S_IMAD_I          R5, R5, 128, R44, CTRL_ALU(1)
+    S_PRMT_I          R62, R64, 0x4441, RZ, CTRL_ALU(1)
+    S_LOP3_I          R60, R64, 255, LOP3_AND, CTRL_ALU(1)
+    S_IADD3_I         R47, R47, -1, RZ, ALU
+    S_ISETP_U32_R     CMP_NE, P2, R59, R62, CTRL_ALU(1)
+    S_ISETP_U32_I     CMP_NE, P1, R47, 0, CTRL_ALU(1)
+    S_MOV_R           R59, R62, CTRL_ALU(1)
+    DOWN_DOT          %2, 12, 30, 2, 1
+    S_LDG_E_128       R16, R8, 1024, CTRL_WR_RD_WAIT(3, 0, 0, 1)
+    S_LDG_E_128       R20, R8, 1152, CTRL_WR_RD_WAIT(4, 0, 0, 2)
+    DOWN_FIRST        %2, PRED_P2
+    ADDR              R8, R56, R60, 2048
+    DOWN_DOT          %2, 48, 52, 4, 0
+    S_STS             R5, 0, R29, CTRL_RD(0, 2)
+    S_BRA             .job, PRED_P1, CTRL_WAIT(1, 5)
+.join:
+    S_BAR_SYNC        CTRL_WAIT(2, 6)
+    S_EXIT            PRED_P6, ALU
+    PTR               R6, 4
+    ADDR              R6, R6, R37, 32
+    S_LDG_E_128       R8, R6, 0, CTRL_WR(0, 1)
+    S_LDG_E_128       R12, R6, 16, CTRL_WR(0, 1)
+    S_LOP3_I          R5, R37, 3, LOP3_AND, ALU
+    S_IMAD_I          R5, R5, 1024, R44, ALU
+    %assign %%r 0
+    %rep 8
+        S_LDS         (R16+%%r), R5, (%%r*128), CTRL_WR(1, 1)
+        %assign %%r %%r+1
+    %endrep
+    S_MOV_I           R28, F32_ZERO, CTRL_ALU(4)
+    S_NOP             CTRL_WAIT(3, 1)
+    %assign %%r 0
+    %rep 8
+        S_FFMA_R      R28, (R16+%%r), (R8+%%r), R28, CTRL_ALU(4)
+        %assign %%r %%r+1
+    %endrep
+    REDUCE            R28, R20, S_FADD_R
+    S_ISETP_U32_I     CMP_NE, P0, R0, 0, CTRL_YLD(13)
+    S_EXIT            PRED_P0, ALU
+    PTR               R6, 2
+    S_IMAD_I          R3, R37, 2048, R1, ALU
+    ADDR              R6, R6, R3, 4
+    S_STG_E           R6, 0, R28, ALU
+    FINISH
+%endmacro
+EXPERT_DOWN k_expert_down_q4, 144
+EXPERT_DOWN k_expert_down_q5, 176
+%unmacro EXPERT_DOWN 2
+%unmacro DOWN_DOT 5
+%unmacro DOWN_FIRST 2
+%endif

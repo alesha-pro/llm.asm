@@ -1,3 +1,16 @@
+%ifdef Q4_EXPERT_DOWN
+%ifndef Q4_WIDE_MOE
+    %fatal "Q4_EXPERT_DOWN requires Q4_WIDE_MOE"
+%endif
+%ifndef Q4_SHARED_DOWN
+    %define Q4_SHARED_DOWN
+%endif
+%endif
+%ifdef Q4_SHARED_DOWN
+%ifndef Q4_WIDE_MOE
+    %fatal "Q4_SHARED_DOWN requires Q4_WIDE_MOE"
+%endif
+%endif
 %ifdef Q4_WIDE_MOE
 %ifndef Q4_BATCH_WIDE
     %fatal "Q4_WIDE_MOE requires Q4_BATCH_WIDE"

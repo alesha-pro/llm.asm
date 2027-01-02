@@ -1324,9 +1324,12 @@ KERNEL k_moe_gate_up_swiglu_q4k
 ;    c0[0x198] u32 add_res        (0=store, 1=add directly into y_va!)
 ; ============================================================================
 KERNEL k_moe_down_q5k_accum
+%macro ROUTED_DOWN_5 1
+%if !%1
     S_S2R               R0, SR_TID_X, CTRL_WR(0, 1)
     S_S2R               R1, SR_CTAID_X, CTRL_WR(1, 1)   ; cta_x
     S_S2R               R44, SR_CTAID_Y, CTRL_WR(2, 1)  ; tok (0..batch-1)
+%endif
     S_MOV_C0            R40, 0x194, CTRL_ALU(1)         ; topk
     S_MOV_C0            R45, 0x190, CTRL_ALU(1)         ; row_stride
     S_MOV_C0            R47, 0x188, CTRL_ALU(1)         ; N
@@ -1512,6 +1515,8 @@ KERNEL k_moe_down_q5k_accum
     S_FADD_R            R37, R37, R20, CTRL_WAIT(2, 6)
 .q5_store:
     S_STG_E             R6, 0, R37, CTRL_ALU(6)
+%endmacro
+    ROUTED_DOWN_5 0
     FINISH
 
 ; ============================================================================
@@ -1603,7 +1608,12 @@ KERNEL k_moe_down_q5k_accum
 %endif
 
 KERNEL k_moe_down_q4k_accum
+%macro ROUTED_DOWN_4 1
+%if %1
+    %define DOWN_XY_READY
+%endif
 %include "q4_down_setup.inc"
+%undef DOWN_XY_READY
     ; Fast 2-stage pipelined path for K == 512 (Qwen3.6-35B-A3B: 2 superblocks/expert)!
     S_ISETP_U32_I       CMP_EQ, P0, R58, 512, CTRL_YLD(13)
     S_BRA               .q4dn_gen, PRED_NP0, CTRL_ALU(5)
@@ -1718,6 +1728,8 @@ KERNEL k_moe_down_q4k_accum
     S_FADD_R            R37, R37, R20, CTRL_WAIT(2, 6)
 .q4_store:
     S_STG_E             R6, 0, R37, CTRL_ALU(6)
+%endmacro
+    ROUTED_DOWN_4 0
     FINISH
 
 %ifdef Q4_DOWN_PAIR

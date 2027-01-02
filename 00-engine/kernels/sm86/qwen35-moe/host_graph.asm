@@ -8671,6 +8671,31 @@ emit_one_layer:
     cmp byte [is_qwen4],0
     je .moe_down_res_ok
     mov dword [args+0x38],0         ; Qwen4: write routed output cleanly to sx
+%ifdef Q4_EXPERT_DOWN
+    cmp byte [body_group],0
+    je .regular_down
+    cmp qword [ffwidth],512
+    jne .regular_down
+    extern k_expert_down_q4,k_expert_down_q5
+    ARG64_AT 0x40,[s_exp_cnt]
+    mov ecx,[batch]
+    mov [args+0x3c],ecx
+    add ecx,3
+    shr ecx,2
+    mov [grid_y],ecx
+    mov dword [grid_z],1
+    mov rdx,[r13+ED]
+    mov edi,k_expert_down_q4
+    mov eax,k_expert_down_q5
+    cmp dword [rdx+tensor.type],13
+    cmove edi,eax
+%ifdef Q4_BATCH_TRACE
+    mov byte [wide_msg.down],'1'
+%endif
+    OP_EX edi,2048,128,72,4096
+    jmp .moe_shared
+.regular_down:
+%endif
 %ifdef Q4_DOWN_WINDOWS
     ; At B13 the second window has only one token on its second pass.
     mov rax,[batch]
@@ -8920,6 +8945,35 @@ emit_one_layer:
 %ifdef Q4_WIDE_MOE
     cmp byte [body_group],0
     je .shared_start
+%ifdef Q4_SHARED_DOWN
+    cmp qword [sharedwidth],512
+    jne .split_shared
+    mov rax,[r13+SG]
+    mov rbx,[r13+SU]
+    mov rdx,[r13+SD]
+    cmp dword [rax+tensor.type],8
+    jne .split_shared
+    cmp dword [rbx+tensor.type],8
+    jne .split_shared
+    cmp dword [rdx+tensor.type],8
+    jne .split_shared
+    ; Gate and Up share one stride in the packed descriptor.
+    cmp qword [rax+tensor.row],2176
+    jne .split_shared
+    cmp qword [rbx+tensor.row],2176
+    jne .split_shared
+    cmp qword [rdx+tensor.row],544
+    jne .split_shared
+    mov qword [decode_q_input],0
+%ifdef Q4_BATCH_TRACE
+    mov byte [wide_msg.shared],'1'
+%endif
+%ifdef PROFILE_QMD
+    mov dword [profile_group],0x80000000
+%endif
+    jmp .shared_q8
+.split_shared:
+%endif
     BODY_SPLIT shared
 .moe_one_shared:
     mov qword [decode_q_input],0
@@ -8950,6 +9004,9 @@ emit_one_layer:
     jne .sh_legacy_gu
     test dword [dim],255
     jnz .sh_legacy_gu
+%ifdef Q4_SHARED_DOWN
+.shared_q8:
+%endif
     mov r8,[weights]
     mov r9,[rax+tensor.offset]
     add r9,r8
@@ -9142,7 +9199,12 @@ emit_one_layer:
     mov ecx,3                       ; flags = add_res | mul_sigmoid(ssroute)!
     mov r8,[ssroute]
     xor r9d,r9d                     ; K=512 -> 1-warp/row 2-stage pipelined!
+%ifdef Q4_SHARED_DOWN
+    ; Scaled Down needs the original FP32 input and per-row sigmoid.
+    call emit_fast_gemv.normal
+%else
     call emit_fast_gemv
+%endif
     cmp byte [is_qwen4],0
     je .next_layer
     mov rdi,[sR]
@@ -9178,7 +9240,14 @@ emit_one_layer:
 %ifdef Q4_WIDE_MOE
     cmp byte [body_group],0
     je .one_ffn
+%ifdef Q4_SHARED_DOWN
+    cmp qword [batch],1
+    jne .shared_done
+%endif
     BODY_JOIN shared,.moe_one_shared
+%ifdef Q4_SHARED_DOWN
+.shared_done:
+%endif
     mov byte [body_group],0
     jmp .wide_ffn_done
 .one_ffn:

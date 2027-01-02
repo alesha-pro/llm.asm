@@ -195,3 +195,6 @@ if __name__ == '__main__':
     schedule(kernels, mem, ids, mem.buf(ids), np.arange(15*256, dtype='<f4'))
     if packed:
         print('FP32x4 transpose and packed walk: OK')
+    else:
+        from expert_down import suite
+        suite(Path(sys.argv[1]).parent)

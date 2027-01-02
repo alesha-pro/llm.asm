@@ -49,6 +49,9 @@ TENSOR offset_up,2048,512,23,1088,0,0x20000008,256
 TENSOR padded_up,2048,512,23,1104,0,0,256
 TENSOR padded_down,512,2048,13,368,0,0,256
 TENSOR padded_route,2048,256,0,8208
+%ifdef Q4_SHARED_DOWN
+TENSOR padded_shared,512,2048,8,560,0x460000000
+%endif
 TENSOR down_w,512,2048,13,352,0,0,256
 TENSOR down4_w,512,2048,12,288,0,0,256
 TENSOR gate4_w,2048,512,12,1152,0,0,256
@@ -255,6 +258,9 @@ check_slot_wide:
     mov qword [layers+2*320+ED],padded_down
     mov qword [layers+3*320+ROUTER],padded_route
     mov qword [layers+4*320+EU],offset_up
+%ifdef Q4_SHARED_DOWN
+    mov qword [layers+5*320+SD],padded_shared
+%endif
 .layout_ok:
 %endif
     mov edi,SLOT_MAX*128

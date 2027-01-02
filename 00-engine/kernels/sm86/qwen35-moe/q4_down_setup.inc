@@ -1,7 +1,9 @@
 ; Common routed Q4_K setup: stage IDs and probabilities and form the token/lane X address.
+%ifndef DOWN_XY_READY
     S_S2R               R0, SR_TID_X, CTRL_WR(0, 1)
     S_S2R               R1, SR_CTAID_X, CTRL_WR(1, 1)   ; cta_x
     S_S2R               R44, SR_CTAID_Y, CTRL_WR(2, 1)  ; tok (0..batch-1)
+%endif
     S_MOV_C0            R40, 0x194, CTRL_ALU(1)         ; topk
     S_MOV_C0            R45, 0x190, CTRL_ALU(1)         ; row_stride
     S_MOV_C0            R47, 0x188, CTRL_ALU(1)         ; N

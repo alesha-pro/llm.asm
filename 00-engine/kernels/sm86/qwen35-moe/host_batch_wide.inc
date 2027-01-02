@@ -408,6 +408,14 @@ wide_msg: db 'Q4_BATCH_WIDE completed live='
 %ifdef Q4_WIDE_MOE
     db ' moe='
 .moe: db '0'
+%ifdef Q4_EXPERT_DOWN
+    db ' down='
+.down: db '0'
+%endif
+%ifdef Q4_SHARED_DOWN
+    db ' shared='
+.shared: db '0'
+%endif
 %endif
     db 10
 .length equ $-wide_msg
