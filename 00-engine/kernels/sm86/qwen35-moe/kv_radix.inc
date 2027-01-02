@@ -71,6 +71,15 @@ radix_init:
     imul rdi,[nlinear]
     imul rax,[hc_dim],40
     add rdi,rax
+%ifdef Q4_WIDE_INDEXED
+    cmp byte [q4_has_indexer],0
+    je .size_ready
+    mov rax,[nlayer]
+    sub rax,[nlinear]
+    imul rax,(CHUNK + CHUNK/4)*256
+    add rdi,rax
+.size_ready:
+%endif
     xor esi,esi
     call gpu_alloc
     test rax,rax

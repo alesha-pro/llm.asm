@@ -1,6 +1,10 @@
 section .bss
 alignb 1024
+%ifdef Q4_WIDE_INDEXED
+copy_pool: resb NORMAL_QMDS*1024
+%else
 copy_pool: resb 1024
+%endif
 test_tables: resb SLOT_MAX*40*4096
 shared_tail: resq 2
 
@@ -16,8 +20,7 @@ test_block_alloc:
     shl rax,23
     ret
 
-; Two prompts end one token before a page boundary, at 255 and 1279.
-test_shared_tail:
+test_setup_table:
     call kv_setup
     mov rax,[kv_table+rbx*8]
     add rax,3*4096
@@ -33,9 +36,63 @@ test_shared_tail:
     cmp qword [qmd_pool],0
     jne .ready
     mov qword [qmd_pool],copy_pool
-    mov edi,32
+    mov edi,256
     call kv_reserve_pool
+%ifdef Q4_WIDE_INDEXED
+    mov qword [gqa_shift],2
+    mov edi,2052
+%ifdef Q4_RADIX
+    call radix_admit
+%else
+    call kv_try_cover
+%endif
+    jnc usage_error
+    mov qword [gqa_shift],3
+%endif
 .ready:
+    ret
+
+%ifdef Q4_WIDE_INDEXED
+test_indexed_pages:
+    mov qword [position],0
+    push rax
+    lea edi,[rax+15]
+%ifdef Q4_RADIX
+    call radix_admit
+    jc usage_error
+    mov rdi,[rsp]
+    cmp edi,2051
+    jne .private
+    ; Slots 2 and 15 share the edge that completes page 7 and starts
+    ; page 8. The second prefill restores the first slot's checkpoint.
+    mov edi,2044
+    call radix_cover
+    mov qword [position],2044
+    mov qword [slot_cursor],slot_rows
+    mov dword [slot_rows+work.pos],2044
+    mov dword [slot_rows+work.count],7
+    mov qword [token_ids_va],test_prompt
+    mov esi,test_prompt
+    mov [slot_idptr],rsi
+    mov edx,7
+    push rbx
+    call radix_prefill
+    pop rbx
+    cmp qword [position],2051
+    jne usage_error
+    jmp .done
+.private:
+    call radix_cover
+%else
+    call kv_try_cover
+    jc usage_error
+%endif
+.done:
+    pop rax
+    ret
+%else
+; Two prompts end one token before a page boundary, at 255 and 1279.
+test_shared_tail:
     mov r15d,ebx
     and r15d,1
     imul edi,r15d,1024
@@ -83,3 +140,4 @@ test_capture_pages:
     loop .row
     pop rdi
     ret
+%endif

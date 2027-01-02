@@ -669,10 +669,31 @@ entire submission before any slot can be reused.
 KV is contiguous by default. Add `Q4_BLOCKS` for paged KV. Use
 `Q4_RADIX_ASYNC` with `Q4_BLOCKS` for shared tails and asynchronous
 completion. Wide plans do not support `GSQ_MMQ`. Leave
-`Q4_BATCH_TRACE` off for timings. With an indexed model, BEGIN rejects
-requests needing more than 2,051 KV rows; the dense plan does not
-maintain a private sparse index for each row. The shared projection path requires
+`Q4_BATCH_TRACE` off for timings. Without `Q4_WIDE_INDEXED`, BEGIN rejects
+indexed requests needing more than 2,051 KV rows. The shared projection path requires
 the checked hybrid layer and tensor layouts. Layer counts come from GGUF.
+
+#### Indexed attention beyond 2,051 KV rows
+
+Add `-DQ4_WIDE_INDEXED` to the wide build for contiguous or block-backed
+slot KV. Use FP16 KV, 256-wide heads and eight query heads per KV head.
+The separate `PAGED_KV` allocator is unsupported. Each slot keeps its
+own raw keys (including the unfinished four-token group) and pooled
+keys. Each additional slot needs 256 bytes per raw or padded pool row
+per indexed layer. The score and selection buffers are shared.
+
+QKV and output projections still run across requests. Indexed layers
+update the private cache even on short steps and select the top 512
+pools for a row starting at 2,052 KV rows. The other rows keep their
+own attention lengths. With `-DQ4_BATCH_TRACE`, `sparse=1` marks a
+completed wide graph with sparse attention. `make test-wide-plan`
+checks the boundary, cache addresses, cancellation and replacement.
+
+With `Q4_BLOCKS`, sparse attention translates selected tokens and the
+unfinished group through each layer's K and V tables. With `Q4_RADIX`,
+each cached chunk also saves its raw index keys and newly completed
+pools. A hit restores them into the requesting slot. Budget an extra
+`(CHUNK + CHUNK/4) * 256` bytes per indexed layer per checkpoint.
 
 #### Group IQ4_XS experts across live rows
 
@@ -729,8 +750,8 @@ Dense QSA prefill resolves each logical K/V row through its plane table,
 including tail rows whose physical blocks may differ within one tile.
 Masked lanes use a valid table entry and skip the data load. Vector,
 striped, flash and SIMT attention also follow the tables. Indexed models
-reject requests needing 2,052 or more KV rows before admission: sparse
-QSA requires contiguous planes.
+need `Q4_BATCH_WIDE` and `Q4_WIDE_INDEXED` in slot mode for 2,052 or more
+KV rows.
 
 After the last fence a finished or canceled request drops its references.
 The last reference releases the block. Only `Q4_RADIX` shares blocks.
@@ -779,7 +800,7 @@ On Linux x86-64, `make test-wide-plan` checks both contiguous and paged
 submissions. To compare paged kernels with flat KV in the SASS emulator:
 
 ```sh
-flags="-DQ4_MIXED -DQ4_HTTP -DQ4_BATCH_WIDE -DQ4_BLOCKS -DQ4_RADIX"
+flags="-DQ4_MIXED -DQ4_HTTP -DQ4_BATCH_WIDE -DQ4_BLOCKS -DQ4_RADIX -DQ4_WIDE_INDEXED"
 make BUILD=build/flat SASS_DEFINES="" build/flat/kernels.o
 make BUILD=build/wide-paged SASS_DEFINES="$flags" build/wide-paged/kernels.o
 python3 -B tests/test_blocks.py build/flat build/wide-paged

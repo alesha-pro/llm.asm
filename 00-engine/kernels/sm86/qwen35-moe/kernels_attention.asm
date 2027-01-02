@@ -592,11 +592,10 @@ FLASH256 k_flash256_half
 %endmacro
 
 %ifdef Q4_BLOCKS
-; Resolve a dense QSA logical row through a per-layer K or V table.
+; Resolve a logical row after pool selection or tail reversal.
 ; A padded lane must not fetch an unleased page, even for a masked LDG.
-; Only the dense QSA families are reachable: kv_try_cover refuses
-; indexed sequences before sparse dispatch. In dense single-warp QSA,
-; registers 218:219 are free for the K/V offsets instead of a pool list.
+; R12/R13 keep head + lane offsets separate from the sparse pool pointer
+; in 218:219 for single-warp prefill and multi-warp decode.
 ; %1 result pair, %2 row (clobbered), %3 table, %4 head + lane in
 ; half elements, %5 scratch pair, %6 invalid predicate. R7 = row stride.
 %macro QSA_BLOCK_ADDR 6
@@ -620,7 +619,7 @@ FLASH256 k_flash256_half
         QSA_KV_ROW_SPARSE R14, P4, 201
     %endif
 %ifdef Q4_BLOCKS
-    QSA_BLOCK_ADDR R14, R14, 208, 218, 202, PRED_NP4
+    QSA_BLOCK_ADDR R14, R14, 208, R12, 202, PRED_NP4
 %else
     S_IMAD_R R14, R14, R7, RZ, CTRL_ALU(6)
     S_IMAD_WIDE_U32_I R14, R14, 2, 208, CTRL_ALU(6)
@@ -632,7 +631,7 @@ FLASH256 k_flash256_half
         QSA_KV_ROW_SPARSE R16, P5, 201
     %endif
 %ifdef Q4_BLOCKS
-    QSA_BLOCK_ADDR R16, R16, 208, 218, 202, PRED_NP5
+    QSA_BLOCK_ADDR R16, R16, 208, R12, 202, PRED_NP5
 %else
     S_IMAD_R R16, R16, R7, RZ, CTRL_ALU(6)
     S_IMAD_WIDE_U32_I R16, R16, 2, 208, CTRL_ALU(6)
@@ -687,7 +686,7 @@ FLASH256 k_flash256_half
             QSA_KV_ROW_SPARSE (80+2*_i), P4, 201
         %endif
 %ifdef Q4_BLOCKS
-        QSA_BLOCK_ADDR (80+2*_i), (80+2*_i), 210, 219, 202, PRED_NP4
+        QSA_BLOCK_ADDR (80+2*_i), (80+2*_i), 210, R13, 202, PRED_NP4
 %else
         S_IMAD_R (80+2*_i), (80+2*_i), R7, RZ, CTRL_ALU(6)
         S_IMAD_WIDE_U32_I (80+2*_i), (80+2*_i), 2, 210, CTRL_ALU(6)
@@ -817,7 +816,7 @@ KERNEL %1
     ; Immutable K_base (208:209) = k_cache + (kh*256 + R5)*2
     S_IMAD_I R32, R8, 256, R5, CTRL_ALU(6)
 %ifdef Q4_BLOCKS
-    S_MOV_R 218, R32, CTRL_ALU(6)
+    S_MOV_R R12, R32, CTRL_ALU(6)
 %else
     S_IMAD_WIDE_U32_I 208, R32, 2, 208, CTRL_ALU(6)
 %endif
@@ -826,7 +825,7 @@ KERNEL %1
     S_IMAD_I R33, R33, 8, R3, CTRL_ALU(6)
     S_IMAD_I R33, R8, 256, R33, CTRL_ALU(6)
 %ifdef Q4_BLOCKS
-    S_MOV_R 219, R33, CTRL_ALU(6)
+    S_MOV_R R13, R33, CTRL_ALU(6)
 %else
     S_IMAD_WIDE_U32_I 210, R33, 2, 210, CTRL_ALU(6)
 %endif
@@ -1872,12 +1871,20 @@ KERNEL %1
 
     ; Immutable K_base (208:209) = k_cache + (kh*256 + R5)*2
     S_IMAD_I R32, R1, 256, R5, CTRL_ALU(6)
+%ifdef Q4_BLOCKS
+    S_MOV_R R12, R32, CTRL_ALU(6)
+%else
     S_IMAD_WIDE_U32_I 208, R32, 2, 208, CTRL_ALU(6)
+%endif
     ; Immutable V_base (210:211) = v_cache + (kh*256 + v_col_base + (lane&7)*8)*2
     S_LOP3_I R33, R0, 7, LOP3_AND, CTRL_ALU(6)
     S_IMAD_I R33, R33, 8, R3, CTRL_ALU(6)
     S_IMAD_I R33, R1, 256, R33, CTRL_ALU(6)
+%ifdef Q4_BLOCKS
+    S_MOV_R R13, R33, CTRL_ALU(6)
+%else
     S_IMAD_WIDE_U32_I 210, R33, 2, 210, CTRL_ALU(6)
+%endif
 
     ; Per-warp SMEM staging offsets (warp * 2048)
     S_SHL_I R32, R2, 11, CTRL_ALU(1)
@@ -2046,10 +2053,15 @@ KERNEL %1
     S_ISUB_R 201, R35, 201, CTRL_ALU(6)
 .dec_qk_addr:
 %endif
+%ifdef Q4_BLOCKS
+    QSA_BLOCK_ADDR R14, 201, 208, R12, 204, PRED_NP4
+    QSA_BLOCK_ADDR R16, 202, 208, R12, 204, PRED_NP5
+%else
     S_IMAD_R R14, 201, R7, RZ, CTRL_ALU(6)
     S_IMAD_WIDE_U32_I R14, R14, 2, 208, CTRL_ALU(6)
     S_IMAD_R R16, 202, R7, RZ, CTRL_ALU(6)
     S_IMAD_WIDE_U32_I R16, R16, 2, 208, CTRL_ALU(6)
+%endif
     %assign _i 0
     %rep 8
         S_MOV_I (48+_i), 0, CTRL_ALU(1)
@@ -2180,8 +2192,12 @@ KERNEL %1
             %endif
 .dec_v_addr_%[_i]:
         %endif
+%ifdef Q4_BLOCKS
+        QSA_BLOCK_ADDR (80+2*_i), 201, 210, R13, 204, PRED_NP4
+%else
         S_IMAD_R (80+2*_i), 201, R7, RZ, CTRL_ALU(6)
         S_IMAD_WIDE_U32_I (80+2*_i), (80+2*_i), 2, 210, CTRL_ALU(6)
+%endif
         S_MOV_I (64+4*_i), 0, CTRL_ALU(1)
         S_MOV_I (65+4*_i), 0, CTRL_ALU(1)
         S_MOV_I (66+4*_i), 0, CTRL_ALU(1)

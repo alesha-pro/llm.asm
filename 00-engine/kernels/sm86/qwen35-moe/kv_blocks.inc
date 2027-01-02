@@ -133,12 +133,23 @@ kv_blocks_cover:
     ret
 
 %macro KV_CHECK_INDEXED 1
-    ; Indexed attention becomes sparse at 2052 rows. Neither sparse
-    ; kernel follows block tables. Reject before mutating any lease.
+    ; Check the maximum row before reserving pages or sharing an edge.
     cmp byte [q4_has_indexer],0
     je %%dense
     cmp rdi,2052
+%ifdef Q4_WIDE_INDEXED
+    jb %%dense
+    cmp byte [slots_on],0
+    je %1
+    cmp byte [kv_half],1
+    jne %1
+    cmp qword [hdim],256
+    jne %1
+    cmp qword [gqa_shift],3
+    jne %1
+%else
     jae %1
+%endif
 %%dense:
 %endmacro
 

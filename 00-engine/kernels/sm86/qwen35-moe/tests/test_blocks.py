@@ -159,10 +159,72 @@ def prefill(base, new, pos, batch, kind, dtype):
     print(pos, batch, kind, dtype, 'bit exact')
 
 
+def sparse(base, new, length, chunk, prefill=False):
+    """Compare one output slice with independent flat KV at a nonzero KV head."""
+    m = Memory()
+    rng = np.random.default_rng(length)
+
+    def put(a):
+        addr = m.alloc(a.nbytes)
+        m.put(addr, a)
+        return addr
+
+    batch = 9 if prefill else 1
+    pos = length - batch
+    state = put(np.array([0, pos, batch], '<u4'))
+    table = m.alloc(4096)
+    flat = []
+    pages = (length + 255) // 256
+    for offset in (0, 2048):
+        plane = rng.standard_normal((pages, 256, 512), dtype=np.float32).astype('<f2')
+        flat.append(put(plane))
+        for i in rng.permutation(pages):
+            m.write(table + offset + 8*int(i), struct.pack('<Q', put(plane[i])))
+    q = put(rng.standard_normal((batch, 4096), dtype=np.float32))
+    gate = put(rng.standard_normal((batch, 8192), dtype=np.float32))
+    # Include a distant pool and the last complete one, plus the descending
+    # unpooled tail. A pool ordinal is not a token or a physical block ID.
+    n = pos//4 if prefill else length//4
+    selected = rng.choice(n-1, 511, replace=False).tolist() + [n-1]
+    if prefill:
+        pools = put(np.array(sorted(selected), '<u4'))
+        mask = put(np.full(512, 255, '<u4'))
+        count = put(np.array([512], '<u4'))
+        extra = struct.pack('<4I4Q', batch, 4096, 512, pos, 0, pools, mask, count)
+    else:
+        extra = struct.pack('<QQ', 0, put(np.array(selected, '<u4')))
+
+    def run(prog, k, v):
+        out = put(np.full((batch, 16, 256), np.nan, '<f4'))
+        args = struct.pack('<6Q3If', q, k, v, gate, out, state, 16, 2, 3, 0.0625) + extra
+        if prefill:
+            name = 'k_flash256_qsa_sparse' + ('_gqa8' if chunk is None else '')
+            if chunk is None:
+                prog.launch(name, (2, 2, 1), 128, args, m, 8704, [(1, 0, 0)], 232-4)
+            else:
+                prog.launch(name, (16, 2, 4), 32, args, m, 2048, [(8, 0, chunk)], 232-4)
+        else:
+            prog.launch('k_flash256_dec_gqa8_sparse', (2, 1, 4), 128, args, m,
+                        8192, [(1, 0, chunk)], 224-4)
+        data = m.get(out, '<f4', batch*4096).reshape(batch, 16, 256)
+        result = data[:8, 8:16] if prefill else data[:, 8:]
+        if chunk is not None:
+            result = result[:, :1 if prefill else 8, chunk*64:chunk*64+64]
+        assert np.isfinite(result).all() and result.any()
+        return result.tobytes()
+
+    assert run(base, *flat) == run(new, table, table + 2048), (length, chunk)
+    print('sparse', 'prefill' if prefill else 'decode', length, chunk, 'bit exact')
+
+
 if __name__ == '__main__':
     b, p = [Kernels.from_object(Path(x) / 'kernels.o') for x in sys.argv[1:]]
     if 'k_qk_rope_wide' in p.syms:
         wide(b, p)
+        for chunk, length in enumerate((2052, 4097, 8194, 16383)):
+            sparse(b, p, length, chunk)
+        for chunk in (2, None):
+            sparse(b, p, 4111, chunk, prefill=True)
     for pos in [255, 256, 513]:
         check(b,p,pos,pos>=512)
 
