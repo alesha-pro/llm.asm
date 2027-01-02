@@ -1068,17 +1068,24 @@ graph_alloc:
     ; Chunkwise WY DeltaNet workspace: log2 g [CHUNK x Hv] f32, then Hv x CHUNK/32
     ; chunk records (17.9 MB at Hv = 32). A failed allocation leaves delta_ws = 0
     ; and the layers on k_delta128_prefill(_c2).
-    ; On non-SM120 builds, default-enable on Ada (SM89: 0xC9C0 / GPU_TARGET_AD10X)
-    ; until verified on real Ampere (SM86) hardware (-DDELTA_WY_SM86 opts in).
+    ; On non-SM120 builds, default-enable on Ampere (SM86: 0xC7C0) and Ada (SM89: 0xC9C0).
+    ; The gate still guards bare-metal builds without GPU_TARGET_AD10X/GPU_TARGET_GA10X
+    ; and the headless tools/trace mock (where GPU_COMPUTE_CLASS stays 0); -DDELTA_WY_SM86
+    ; remains an explicit override for those builds.
 %ifndef SASS_SM120
 %ifndef DELTA_WY_SM86
 %ifdef BAREMETAL_BRIDGE
 %ifndef GPU_TARGET_AD10X
+%ifndef GPU_TARGET_GA10X
     jmp .no_delta_ws
 %endif
+%endif
 %else
+    cmp dword [g_gpu+GPU_COMPUTE_CLASS],AMPERE_COMPUTE_B
+    je .delta_ws_ok
     cmp dword [g_gpu+GPU_COMPUTE_CLASS],ADA_COMPUTE_A
     jne .no_delta_ws
+.delta_ws_ok:
 %endif
 %endif
 %endif
