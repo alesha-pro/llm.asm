@@ -144,7 +144,9 @@ token_budget:
     ret
 
 parameters:
+%ifndef Q4_HTTP
     mov dword [temperature], 0x3f800000
+%endif
     mov dword [streaming], 0
     mov dword [include_usage], 0
     mov qword [stop_count], 0
@@ -165,6 +167,7 @@ parameters:
     cmp eax, MAX_GEN
     ja .bad
     mov [max_tokens], eax
+%ifndef Q4_HTTP
     getkey nodes,k_temperature
     test rax, rax
     jz .stream
@@ -173,6 +176,7 @@ parameters:
     call read_temperature
     jc .bad
     movss [temperature], xmm0
+%endif
 .stream:
     getkey nodes,k_stream
     test rax, rax
@@ -621,6 +625,13 @@ read_temperature:
     sub r8d, r10d
     jmp .digits
 .extra:
+%ifdef Q4_HTTP
+    ; Don't round 1.000...001 down to a valid top_p at the boundary.
+    test eax, eax
+    jz .discard
+    or r11d, 2
+.discard:
+%endif
     inc r8d
     jmp .shift
 .dot:
@@ -656,10 +667,18 @@ read_temperature:
     pxor xmm0, xmm0
     test rdx, rdx
     jz .ok
+%ifdef Q4_HTTP
+    test r11d, 1
+%else
     test r11d, r11d
+%endif
     jnz .bad
     cmp r8d, -64
+%ifdef Q4_HTTP
+    jl .bad
+%else
     jl .ok
+%endif
     cmp r8d, 1
     jg .bad
     cvtsi2sd xmm0, rdx
@@ -673,10 +692,24 @@ read_temperature:
     inc r8d
     jnz .div
 .range:
+%ifdef Q4_HTTP
+    ucomisd xmm0, xmm1                ; Q4 temperature or top_p bound
+    ja .bad
+    jb .round
+    test r11d, 2
+    jnz .bad
+.round:
+    cvtsd2ss xmm0, xmm0
+    movd eax, xmm0
+    test eax, eax
+    jz .bad                            ; nonzero value rounded to zero
+.ok:
+%else
     ucomisd xmm0, [two]
     ja .bad
 .ok:
     cvtsd2ss xmm0, xmm0
+%endif
     clc
     ret
 .bad:

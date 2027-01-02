@@ -235,6 +235,8 @@ http_error:
 .request:
     cmp ebp, 400
     jne .standard
+    cmp dword [q4_sampling], 0
+    jne .standard
     put '{"error":{"message":"Invalid or unsupported request. Use /v1/completions with a nonempty prompt, temperature 0.","type":"invalid_request_error","code":400}}'
     jmp small_response
 .standard:

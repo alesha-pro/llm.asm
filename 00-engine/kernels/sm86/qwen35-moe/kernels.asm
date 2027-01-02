@@ -1493,7 +1493,9 @@ KERNEL k_gemm_q4k_hmma_sm86
 KERNEL k_profile_marker
     FINISH
 %endif
-%ifdef RESIDENT_TOP2
+%ifdef Q4_SLOT_TOPK
+%include "resident_top2.inc"
+%elifdef RESIDENT_TOP2
 %include "resident_top2.inc"
 %endif
 %ifdef GSQ_MMQ

@@ -24,6 +24,9 @@ def bad_cli(*args):
 
 bad_cli("--host", "0.0.0.0")
 bad_cli("--q4-slots")
+bad_cli("--q4-sampling", "--q4-sampling")
+bad_cli("--engine-arg", "--slot-http-sampling")
+bad_cli("--q4-sampling", "--engine-arg", "--slot-http")
 bad_cli("--q4-flow-control", "--q4-flow-control")
 bad_cli("--q4-max-overtakes")
 bad_cli("--q4-max-overtakes", "1", "--q4-max-overtakes", "2")
@@ -50,6 +53,7 @@ with launch(cmd) as port:
                    dict(stream=True, stop=["s"] * 5), dict(stream=True, stop="x" * 257),
                    dict(stream=True, stream_options={"unknown": True}),
                    dict(temperature=0.1), dict(stop=["Z"]), dict(top_p=1),
+                   dict(top_k=2), dict(seed=0),
                    dict(max_tokens=2049), dict(prompt="x" * 60000)):
         assert "error" in request(port, TEXT, {"prompt": "a", **fields}, 400)
     request(port, TEXT, b'{"prompt":"a","prompt":"b"}', 400)
@@ -135,6 +139,41 @@ with launch(cmd) as port, ExitStack() as stack:
 
 # The byte fixtures need a peer that can emit more than one repeated byte.
 byte_peer = Path(__file__).resolve().with_name("test_q4_peer.py")
+with launch([*cmd[:2], str(byte_peer), *cmd[3:], "--q4-sampling"]) as port, ExitStack() as stack:
+    for key, values in {
+        "top_k": [0, -1, 5, 2.5, 2**32 + 2, "3", None, True],
+        "top_p": [-0.1, 1.00000001, 3, "1", None, False],
+        "temperature": [-1, 2.1, "1", None, True],
+        "seed": [-1, 2**32, 2**64, 1.0, "2", None, False],
+    }.items():
+        for value in values:
+            request(port, TEXT, {"prompt": "a", key: value}, 400)
+        request(port, TEXT, ('{"prompt":"a","%s":1,"%s":1}' % (key, key)).encode(), 400)
+    for bad in (b'"temperature":1e-100', b'"top_p":1e200', b'"unknown":1',
+                b'"temperature":2.00000000000000001', b'"top_p":1.00000000000000001'):
+        request(port, TEXT, b'{"prompt":"a",' + bad + b'}', 400)
+
+    def text(**fields):
+        body = {"prompt": "Z", "max_tokens": 1, **fields}
+        return request(port, TEXT, body)["choices"][0]["text"]
+
+    assert text(seed=0) == "Z:0:1.0:2:1.0;"
+    assert text(seed=2**32-1, temperature=.5, top_k=4, top_p=.75) == "Z:4294967295:0.5:4:0.75;"
+    assert text(temperature=2, top_k=1, top_p=0).endswith(":2.0:1:0.0;")
+    assert text(temperature=0, seed=1) == text() == "Z"
+    options = dict(temperature=.25, top_k=3, top_p=.5, seed=42)
+    request(port, TEXT, dict(prompt="x" * 4096, max_tokens=1, **options), 400)
+    client, response = stream(stack, port, "abort", 1024, **options)
+    assert event(response)["choices"][0]["text"] == "abort:42:0.25:3:0.5;"
+    client.sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+    response.close()
+    client.close()
+    wait_metric(port, "q4_cancels_total")
+    assert text(**options) == "Z:42:0.25:3:0.5;"
+    assert text() == "Z"
+    print("Slot HTTP sampling validation, wire values, SSE cancel and greedy reset passed")
+
+
 with launch([*cmd[:2], str(byte_peer), *cmd[3:]]) as port, ExitStack() as stack:
     _, split = stream(stack, port, "split", 10, stop=["STOP", "END"],
                       stream_options={"include_usage": True})

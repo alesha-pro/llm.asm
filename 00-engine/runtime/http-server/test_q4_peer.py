@@ -4,7 +4,9 @@ import struct
 import sys
 import time
 
-assert sys.argv[1:3] == ["--slot-http", "--no-think"]
+sampling = sys.argv[1] == "--slot-http-sampling"
+assert sampling or sys.argv[1] == "--slot-http"
+assert sys.argv[2] == "--no-think"
 args = sys.argv[3:]
 trace = None
 if args[:1] == ["--trace-grants"]:
@@ -40,10 +42,14 @@ while True:
     assert slot < slots
     if not live or op in (2, 5):
         starts = 0
-    if op == 1:
+    if op in (1, 11):
         starts += 1
         assert starts <= slots, "admission starved active decoders"
         limit, = struct.unpack("<I", reader.read(4))
+        if op == 11:
+            assert sampling and size > 20
+            seed, temp, k, p = struct.unpack("<IfIf", reader.read(16))
+            size -= 20
         prompt = reader.read(size)
         assert slot not in live and len(prompt) == size and size > 0
         accepted = size + limit <= 4096
@@ -63,7 +69,10 @@ while True:
                 pieces[slot] = iter([b'X\xe2', b'\x82'])
             if prompt == b"pressure":
                 pieces[slot] = (f"{n:04d}".encode() + bytes(4092) for n in range(limit, 0, -1))
-            live[slot] = (prompt[:1], limit)
+            piece = prompt[:1]
+            if op == 11:
+                piece = f"{prompt.decode()}:{seed}:{temp}:{k}:{p};".encode()
+            live[slot] = (piece, limit)
     elif op in (2, 5):
         if trace is None:
             assert (op, slot, size) == (2, 0, 0)

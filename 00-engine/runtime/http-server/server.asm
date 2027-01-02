@@ -70,6 +70,8 @@ endstruc
 section .rodata
 %ifdef Q4_HTTP
 %define Q4_MAX_SLOTS 16
+opt_q4_sampling: db '--q4-sampling',0
+q4_sample_option: db '--slot-http-sampling',0
 opt_flow_control: db '--q4-flow-control',0
 opt_overtakes: db '--q4-max-overtakes',0
 opt_q4_slots: db '--q4-slots',0
@@ -77,7 +79,7 @@ q4_slots_opt: db '--slots',0
 q4_stream_opt: db '--slot-stream',0
 q4_option: db '--slot-http',0
 q4_no_think: db '--no-think',0
-usage: db 'Usage: q4-server --engine PATH --model ID [--q4-slots 2|4|8|16] [--q4-flow-control] [--q4-max-overtakes 1..47] [--engine-arg ARG]... [--port 0..65535]',10
+usage: db 'Usage: q4-server --engine PATH --model ID [--q4-slots 2|4|8|16] [--q4-sampling] [--q4-flow-control] [--q4-max-overtakes 1..47] [--engine-arg ARG]... [--port 0..65535]',10
 %else
 usage: db 'Usage: asm-llm-server (--mock | --engine PATH) [--model ID] [--template chatml|llama3|qwen3] [--host IPv4] [--port 0..65535]',10
 %endif
@@ -162,6 +164,7 @@ _start:
 %endmacro
     option opt_mock,.mock
 %ifdef Q4_HTTP
+    option opt_q4_sampling,.sampling
     option opt_flow_control,.flow_control
 %endif
     cmp r12, 2
@@ -180,6 +183,11 @@ _start:
     option opt_queue_timeout,.queue_timeout
     jmp bad_cli
 %ifdef Q4_HTTP
+.sampling:
+    cmp dword [q4_sampling], 0
+    jne bad_cli
+    mov dword [q4_sampling], 1
+    jmp .flag
 .flow_control:
     cmp dword [q4_flow_control], 0
     jne bad_cli
@@ -235,6 +243,14 @@ _start:
     je bad_cli
     mov rdi, rbp
     mov esi, q4_stream_opt
+    call streq
+    je bad_cli
+    mov rdi, rbp
+    mov esi, q4_option
+    call streq
+    je bad_cli
+    mov rdi, rbp
+    mov esi, q4_sample_option
     call streq
     je bad_cli
 %endif
@@ -496,6 +512,10 @@ strlen:
 .ret:
     ret
 unsigned:
+%ifdef Q4_HTTP
+    mov r11d, 0x7fffffff
+.limited:
+%endif
     xor eax, eax
     test rsi, rsi
     jz .bad
@@ -506,7 +526,11 @@ unsigned:
     ja .bad
     imul rax, 10
     add rax, rcx
+%ifdef Q4_HTTP
+    cmp rax, r11
+%else
     cmp rax, 0x7fffffff
+%endif
     ja .bad
     inc rdi
     dec rsi

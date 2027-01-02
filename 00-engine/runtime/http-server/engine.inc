@@ -22,7 +22,11 @@ current_id: resq 1
 rx_count: resq 1
 tx_offset: resq 1
 tx_size: resq 1
+%ifdef Q4_HTTP
+ipc_tx: resb 12+4+16+ABI_MAX_PROMPT
+%else
 ipc_tx: resb ABI_HEADER+8+ABI_MAX_PROMPT
+%endif
 ipc_rx: resb ABI_HEADER+ABI_MAX_PIECE
 section .rodata
 shutdown_action: dq shutdown_signal,0x04000000,sigreturn,0
@@ -129,7 +133,12 @@ engine_child:
     mov rdi, [engine_path]
     mov [child_argv], rdi
 %ifdef Q4_HTTP
-    mov qword [child_argv+8], q4_option
+    mov eax, q4_option
+    cmp dword [q4_sampling], 0
+    je .protocol
+    mov eax, q4_sample_option
+.protocol:
+    mov [child_argv+8], rax
     mov qword [child_argv+16], q4_no_think
 %else
     mov qword [child_argv+8], opt_model

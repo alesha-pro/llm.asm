@@ -65,7 +65,8 @@
 %endmacro
 
 ; 256 CTAs of 128 threads. (logits, pairs, vocab)
-KERNEL k_top2_pairs
+%macro TOP2_PAIRS 2
+KERNEL %1
     S_S2R R0,SR_TID_X,CTRL_WR(0,1)
     S_S2R R1,SR_CTAID_X,CTRL_WR(1,1)
     S_MOV_C0 R4,0x160,CTRL_ALU(1)
@@ -77,6 +78,10 @@ KERNEL k_top2_pairs
     S_MOV_I R19,-1,CTRL_ALU(1)
     TOP2_EMPTY
     S_IMAD_I R17,R1,128,R0,CTRL_WAIT(3,6)
+%if %2
+    LOAD R28,R6,4100
+    LOAD R29,R6,4108
+%endif
 .loop:
     S_ISETP_U32_R CMP_LT,P3,R17,R8,CTRL_YLD(13)
     S_IMAD_WIDE_U32_I R10,R17,4,R4,CTRL_ALU(6)
@@ -86,6 +91,12 @@ KERNEL k_top2_pairs
     S_MOV_I R9,0x80000000,CTRL_ALU(1)
     S_MOV_I R9,-1,CTRL_ALU(6),PRED_P0
     S_LOP3_R R16,R16,R9,LOP3_XOR,CTRL_ALU(6)
+%if %2
+    S_ISETP_U32_R CMP_EQ,P0,R17,R28,CTRL_YLD(13)
+    S_ISETP_U32_R CMP_EQ,P1,R17,R29,CTRL_YLD(13)
+    S_MOV_I R16,0,ALU,PRED_P0
+    S_MOV_I R16,0,ALU,PRED_P1
+%endif
     TOP2_MERGE
     S_IADD3_I R17,R17,32768,RZ,CTRL_ALU(6)
     S_LOP3_I R9,R17,0xffffffe0,LOP3_AND,CTRL_ALU(6)
@@ -95,6 +106,12 @@ KERNEL k_top2_pairs
     S_IMAD_WIDE_U32_I R10,R1,16,R6,CTRL_ALU(6)
     S_STG_E_128 R10,0,R12,CTRL_ALU(6)
     FINISH
+
+%endmacro
+TOP2_PAIRS k_top2_pairs,0
+%ifdef Q4_SLOT_TOPK
+TOP2_PAIRS k_top2_second,1
+%endif
 
 ; xorshift64* state in R24:R25 (low:high). Right shifts cross the word boundary.
 %macro TOP2_XOR_RIGHT 1
@@ -113,6 +130,25 @@ KERNEL k_top2_pairs
     S_LOP3_R %1,%1,R9,LOP3_XOR,CTRL_ALU(6)
 %endmacro
 
+%macro TOP2_RANDOM 0
+    TOP2_XOR_RIGHT 12
+    S_SHL_I R20,R24,25,CTRL_ALU(1)
+    S_SHF_R_U32_I R21,R24,7,CTRL_ALU(1)
+    S_SHL_I R22,R25,25,CTRL_ALU(6)
+    S_LOP3_R R21,R21,R22,LOP3_XOR,CTRL_ALU(1)
+    S_LOP3_R R24,R24,R20,LOP3_XOR,CTRL_ALU(6)
+    S_LOP3_R R25,R25,R21,LOP3_XOR,CTRL_ALU(6)
+    TOP2_XOR_RIGHT 27
+    S_IMAD_WIDE_U32_I R26,R24,0x4f6cdd1d,RZ,CTRL_ALU(8)
+    S_IMAD_I R27,R25,0x4f6cdd1d,R27,CTRL_ALU(6)
+    S_IMAD_I R27,R24,0x2545f491,R27,CTRL_ALU(6)
+    ; Use the leading 24 uniform bits. Near the FP64 decision boundary
+    ; (within 2^-17 of 1), return -1 without advancing the device RNG.
+    S_SHF_R_U32_I R27,R27,8,CTRL_ALU(6)
+    S_I2F_S32 R28,R27,CTRL_WR(0,4)
+%endmacro
+
+%ifdef RESIDENT_TOP2
 ; One CTA of 256 threads. (pairs, output ID, inverse temperature)
 KERNEL k_top2_draw
     S_S2R R0,SR_TID_X,CTRL_WR(0,1)
@@ -132,21 +168,7 @@ KERNEL k_top2_draw
     S_FMUL_R R14,R14,R8,CTRL_ALU(6)
     S_FMUL_I R14,R14,0x3fb8aa3b,CTRL_ALU(6) ; log2(e)
     S_MUFU MUFU_EX2,R16,R14,CTRL_WR_WAIT(1,1,4)
-    TOP2_XOR_RIGHT 12
-    S_SHL_I R20,R24,25,CTRL_ALU(1)
-    S_SHF_R_U32_I R21,R24,7,CTRL_ALU(1)
-    S_SHL_I R22,R25,25,CTRL_ALU(6)
-    S_LOP3_R R21,R21,R22,LOP3_XOR,CTRL_ALU(1)
-    S_LOP3_R R24,R24,R20,LOP3_XOR,CTRL_ALU(6)
-    S_LOP3_R R25,R25,R21,LOP3_XOR,CTRL_ALU(6)
-    TOP2_XOR_RIGHT 27
-    S_IMAD_WIDE_U32_I R26,R24,0x4f6cdd1d,RZ,CTRL_ALU(8)
-    S_IMAD_I R27,R25,0x4f6cdd1d,R27,CTRL_ALU(6)
-    S_IMAD_I R27,R24,0x2545f491,R27,CTRL_ALU(6)
-    ; Use the leading 24 uniform bits. Near the FP64 decision boundary
-    ; (within 2^-17 of 1), return -1 without advancing the device RNG.
-    S_SHF_R_U32_I R27,R27,8,CTRL_ALU(6)
-    S_I2F_S32 R28,R27,CTRL_WR(0,4)
+    TOP2_RANDOM
     S_FADD_I R16,R16,0x3f800000,CTRL_WAIT(2,6)
     S_FMUL_I R28,R28,0x33800000,CTRL_WAIT(1,6)
     S_FMUL_R R28,R28,R16,CTRL_ALU(6)
@@ -159,3 +181,79 @@ KERNEL k_top2_draw
     S_STG_E_64 R4,4096,R24,CTRL_ALU(6),PRED_P2
     S_STG_E R6,0,R29,CTRL_ALU(6)
     FINISH
+%endif
+
+%ifdef Q4_SLOT_TOPK
+; The second sweep excludes the first two IDs. Both reductions use
+; the same key order, including signed zero and ties across CTAs.
+%macro SLOT_REDUCE 0
+    SPECIAL R0,SR_TID_X
+    PTR R4,1
+    S_IMAD_WIDE_U32_I R10,R0,16,R4,ALU
+    LOAD R12,R10,0,S_LDG_E_128
+    TOP2_CTA 8
+%endmacro
+
+KERNEL k_top2_save
+    SLOT_REDUCE
+    S_STG_E_128 R4,4096,R12,ALU
+    FINISH
+
+%macro SLOT_MASS 3
+    TOP2_UNKEY %1
+    S_FSUB_R %1,%1,R16,ALU
+    S_FMUL_R %1,%1,R8,ALU
+    S_FMUL_I %1,%1,0x3fb8aa3b,ALU
+    XU MUFU_EX2,%1,%1
+    S_FADD_R %2,%3,%1,ALU
+%endmacro
+
+; Near a nucleus or draw boundary leave RNG untouched for host replay.
+%macro SLOT_CUT 5
+    S_FSUB_R R20,%1,%2,ALU
+    S_LOP3_I R20,R20,0x7fffffff,LOP3_AND,ALU
+    S_ISETP_U32_I CMP_LE,P0,R20,0x37800000,CTRL_YLD(13)
+    S_MOV_I R30,-1,ALU,PRED_P0
+    S_ISETP_U32_R %3,P0,%1,%2,CTRL_YLD(13)
+    S_MOV_R %4,%5,ALU,PRED_P0
+%endmacro
+
+KERNEL k_slot_draw
+    SLOT_REDUCE
+    LOAD R16,R4,4096,S_LDG_E_128
+    PTR R6,3
+    LOAD R24,R6,128,S_LDG_E_128
+    LOAD R8,R6,144
+    S_ISETP_U32_I CMP_EQ,P0,R26,0,CTRL_YLD(13)
+    S_EXIT PRED_P0,ALU
+    TOP2_UNKEY R16
+    S_MOV_I R32,0x3f800000,ALU
+    SLOT_MASS R18,R33,R32
+    SLOT_MASS R12,R34,R33
+    SLOT_MASS R14,R35,R34
+    S_ISETP_U32_I CMP_LT,P0,R26,4,CTRL_YLD(13)
+    S_MOV_R R35,R34,ALU,PRED_P0
+    S_ISETP_U32_I CMP_LT,P0,R26,3,CTRL_YLD(13)
+    S_MOV_R R34,R33,ALU,PRED_P0
+    S_MOV_R R35,R33,ALU,PRED_P0
+    S_MOV_I R30,0,ALU
+    S_ISETP_U32_I CMP_EQ,P0,R27,0x3f800000,CTRL_YLD(13)
+    S_BRA .draw,PRED_P0,CTRL_ALU(5)
+    S_FMUL_R R27,R27,R35,ALU
+    SLOT_CUT R27,R34,CMP_LE,R35,R34
+    SLOT_CUT R27,R33,CMP_LE,R35,R33
+    SLOT_CUT R27,R32,CMP_LE,R35,R32
+.draw:
+    TOP2_RANDOM
+    S_FMUL_I R28,R28,0x33800000,CTRL_WAIT(1,6)
+    S_FMUL_R R28,R28,R35,ALU
+    S_MOV_R R29,R15,ALU
+    SLOT_CUT R28,R34,CMP_LT,R29,R13
+    SLOT_CUT R28,R33,CMP_LT,R29,R19
+    SLOT_CUT R28,R32,CMP_LT,R29,R17
+    S_ISETP_U32_I CMP_EQ,P0,R30,0,CTRL_YLD(13)
+    S_MOV_I R29,-1,ALU,PRED_NP0
+    S_STG_E_64 R6,128,R24,ALU,PRED_P0
+    PUT R6,12,R29
+    FINISH
+%endif

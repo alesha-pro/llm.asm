@@ -32,6 +32,10 @@ slot_cursor: resq 1
 slot_end: resq 1
 slot_idptr: resq 1
 %ifdef Q4_SLOT_SAMPLE
+%ifdef Q4_SLOT_TOPK
+slot_defaults: resd 3
+slot_distribution: resd 4
+%endif
 slot_default_seed: resq 1
 slot_begin_seed: resd 1
 alignb 8
@@ -76,10 +80,17 @@ slot_check_options:
     je .width
     cmp byte [slots_on],1
     jne usage_error
+%ifdef Q4_SLOT_TOPK
+    mov esi,temperature
+    mov edi,slot_defaults
+    mov ecx,3
+    rep movsd
+%else
     cmp dword [sample_k],2
     jne usage_error
     cmp dword [sample_p],0x3f800000
     jne usage_error
+%endif
     mov rax,[rng_state]
     mov [slot_default_seed],rax
 .width:
@@ -133,6 +144,10 @@ slot_state_base equ slot_offset
     SLOT_FIELD position,8
 %ifdef Q4_SLOT_SAMPLE
     SLOT_FIELD rng_state,8
+%ifdef Q4_SLOT_TOPK
+    SLOT_FIELD logits,8
+    SLOT_FIELD temperature,12
+%endif
 %endif
     SLOT_FIELD s_ple_hist,8
     SLOT_FIELD ple_prev,8
@@ -196,6 +211,16 @@ slot_loop:
     call alloc_checked
     mov [s_ple_emb],rax
 %endif
+%ifdef Q4_SLOT_TOPK
+    mov esi,slot_defaults
+    mov edi,temperature
+    mov ecx,3
+    rep movsd
+    mov edi,4<<20
+    xor esi,esi
+    call alloc_checked
+    mov [logits],rax
+%endif
     call allocate_history
     mov rdi,[hc_dim]
     imul rdi,36
@@ -247,8 +272,21 @@ slot_read:
     jz success
     js usage_error
 %ifdef Q4_SLOT_SAMPLE
+%ifdef Q4_SLOT_TOPK
+%ifdef Q4_HTTP
+    cmp byte [slot_http_sampling],0
+    je .stream
+    cmp dword [slot_req],11
+    je slot_http_sample
+    jmp .plain
+.stream:
+%endif
+    cmp dword [slot_req],10
+    je slot_begin_topk
+%endif
     cmp dword [slot_req],4
     je slot_seeded_begin
+.plain:
 %endif
     cmp dword [slot_req],1
     je slot_begin
@@ -324,6 +362,39 @@ slot_policy_begin:
     jmp slot_begin.check
 
 %ifdef Q4_SLOT_SAMPLE
+%ifdef Q4_SLOT_TOPK
+slot_begin_topk:
+    cmp dword [slot_defaults],0
+    je slot_discard
+.read:
+    cmp dword [slot_req+8],16
+    jbe slot_discard
+    sub dword [slot_req+8],16
+    mov edi,slot_distribution
+    mov esi,16
+    call abi_read_exact
+    cmp eax,1
+    jne usage_error
+    mov eax,[slot_distribution+4]
+    dec eax
+    cmp eax,0x7f7fffff
+    jae slot_discard
+    cmp dword [slot_distribution+12],0x3f800000
+    ja slot_discard
+%ifdef Q4_HTTP
+    cmp dword [slot_req],11
+    jne slot_begin
+    cmp dword [slot_distribution+4],0x40000000
+    ja slot_discard
+    mov eax,[slot_distribution+8]
+    dec eax
+    cmp eax,4
+    jae slot_discard
+    jmp slot_begin.length
+%else
+    jmp slot_begin
+%endif
+%endif
 slot_seeded_begin:
     cmp dword [temperature],0
     je slot_discard
@@ -482,14 +553,66 @@ slot_begin:
     test rax,rax
     jnz usage_error
 %ifdef Q4_SLOT_SAMPLE
+%ifdef Q4_SLOT_TOPK
+    mov esi,slot_defaults
+    mov edi,temperature
+    mov ecx,3
+    rep movsd
+%ifdef Q4_HTTP
+    cmp dword [slot_req],11
+    je .distribution
+%endif
+    cmp dword [slot_req],10
+    jne .default_policy
+.distribution:
+    mov eax,[slot_distribution]
+    mov [slot_begin_seed],eax
+    mov eax,[slot_distribution+4]
+    mov [temperature],eax
+    mov eax,[slot_distribution+8]
+    mov [sample_k],eax
+    mov eax,[slot_distribution+12]
+    mov [sample_p],eax
+    jmp .override
+.default_policy:
+%endif
     mov rax,[slot_default_seed]
     cmp dword [slot_req],4
     jne .seed
+.override:
     mov eax,[slot_begin_seed]
     inc rax                         ; same u32 seed mapping as --seed
 .seed:
     mov [rng_state],rax
     call init_sampling
+%ifdef Q4_SLOT_TOPK
+    mov rdx,[state_va]
+    mov rax,[rng_state]
+    mov [rdx+128],rax
+    mov dword [rdx+136],0
+    cmp dword [repeat_penalty],0x3f800000
+    jne .fallback
+    cmp dword [temperature],0x39800000
+    jb .fallback
+    cmp dword [temperature],0x45800000
+    ja .fallback
+    mov eax,[sample_k]
+    cmp eax,2
+    jb .fallback
+    cmp eax,4
+    ja .fallback
+    cmp dword [vocab],4
+    jb .fallback
+    mov [rdx+136],eax
+    mov eax,[sample_p]
+    mov [rdx+140],eax
+    mov eax,0x3f800000
+    movd xmm0,eax
+    divss xmm0,[temperature]
+    movss [rdx+144],xmm0
+.fallback:
+    sfence
+%endif
 %endif
     jmp slot_done
 
@@ -728,10 +851,12 @@ slot_step:
     je .prefill
 %ifndef SASS_SM120
     mov byte [pair_hold],0
+%ifndef Q4_SLOT_TOPK
 %ifdef Q4_SLOT_SAMPLE
     ; A linked peer would overwrite the shared logits before the host draw.
     cmp dword [temperature],0
     jne .decode
+%endif
 %endif
     lea rcx,[rax+work_size]
     cmp rcx,[slot_end]
@@ -827,6 +952,36 @@ slot_complete:
 
 %ifdef Q4_SLOT_SAMPLE
 slot_sample:
+%ifdef Q4_SLOT_TOPK
+    mov rdx,[state_va]
+    cmp dword [rdx+136],0
+    je .host
+    cmp eax,-1
+    je .retry
+    cmp byte [slot_trace],0
+    je .done
+    push rax
+    mov eax,1
+    mov edi,2
+    mov esi,.msg
+    mov edx,.done-.msg
+    syscall
+    pop rax
+    ret
+.msg: db 'Q4_SLOT_TOPK draw',10
+.done:
+    ret
+.retry:
+    mov rax,[rdx+128]
+    mov [rng_state],rax
+    call sample_logits
+    mov rdx,[state_va]
+    mov rcx,[rng_state]
+    mov [rdx+128],rcx
+    sfence
+    ret
+.host:
+%endif
     cmp dword [repeat_penalty],0x3f800000
     je sample_logits
     ; sb_complete committed this row, including the last input to decode.

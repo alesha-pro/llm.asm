@@ -1,6 +1,7 @@
 ; One command at a time. An ACK commits the new live mask; until then
 ; even a disconnected owner's slot cannot be reassigned.
 %define Q4_BEGIN 1
+%define Q4_BEGIN_SAMPLE 11
 %define Q4_STEP 2
 %define Q4_CANCEL 3
 %define Q4_MASKED_STEP 5
@@ -45,12 +46,21 @@ q4_max_overtakes: resd 1
 q4_target: resd 1
 q4_seen: resd 1
 q4_flow_control: resd 1
+q4_sampling: resd 1
+q4_seed: resq 1                       ; -1 means generate a fresh u32
+q4_k: resd 1
+q4_p: resd 1
 q4_grant: resd 1
 q4_starts: resd 1
 q4_refill_wait: resd 1
 
 section .rodata
-q4_keys: dq k_prompt, k_max, k_model, k_stream, k_temperature, k_stop, k_options
+k_top_k: db 'top_k',0
+k_top_p: db 'top_p',0
+k_seed: db 'seed',0
+q4_one: dq 1.0
+q4_keys: dq k_prompt, k_max, k_model, k_stream, k_stop, k_options
+q4_sample_keys: dq k_top_k, k_top_p, k_seed, k_temperature
 q4_keys_end:
 
 section .text
@@ -64,6 +74,10 @@ q4_slot:
 q4_validate:
     cmp dword [chat], 0
     jne .bad
+    mov dword [temperature], 0
+    mov dword [q4_k], 2
+    mov dword [q4_p], 0x3f800000
+    mov qword [q4_seed], -1
     mov r12d, q4_keys
     mov r13d, nodes+J_SIZE
 .key:
@@ -76,7 +90,7 @@ q4_validate:
     cmp qword [r12], k_stop
     je .stop
     cmp qword [r12], k_options
-    jne .temperature
+    jne .sampling
     cmp byte [rax+J_TYPE], '{'
     jne .bad
     mov rdi, rax
@@ -103,21 +117,51 @@ q4_validate:
     cmp byte [rax+J_TYPE], 't'
     jne .bad
     jmp .next
-.temperature:
-    cmp qword [r12], k_temperature
-    jne .next
+.sampling:
+    cmp r12, q4_sample_keys
+    jb .next
     cmp byte [rax+J_TYPE], '#'
     jne .bad
-    mov rsi, [rax+J_DATA]
-    mov rcx, [rax+J_LEN]
-.zero:
-    lodsb
-    or al, 32
-    cmp al, 'e'
+    cmp qword [r12], k_temperature
+    je .temperature
+    cmp dword [q4_sampling], 0
+    je .bad
+    ; Temperature comes last in the table and overrides this default.
+    mov dword [temperature], 0x3f800000
+    cmp qword [r12], k_top_p
+    je .probability
+    mov rdi, [rax+J_DATA]
+    mov rsi, [rax+J_LEN]
+    mov r11d, 0xffffffff
+    call unsigned.limited
+    test rax, rax
+    js .bad
+    cmp qword [r12], k_seed
+    jne .k
+    mov [q4_seed], rax
+    jmp .next
+.k:
+    test eax, eax
+    jz .bad
+    cmp eax, 4
+    ja .bad
+    mov [q4_k], eax
+    jmp .next
+.probability:
+    movsd xmm1, [q4_one]
+    call read_temperature
+    jc .bad
+    movss [q4_p], xmm0
+    jmp .next
+.temperature:
+    movsd xmm1, [two]
+    call read_temperature
+    jc .bad
+    movss [temperature], xmm0
+    cmp dword [temperature], 0
     je .next
-    cmp al, '1'
-    jae .bad
-    loop .zero
+    cmp dword [q4_sampling], 0
+    je .bad
 .next:
     add r12, 8
     cmp r12, q4_keys_end
@@ -321,6 +365,21 @@ begin_inference:
     xor eax, eax
     repne scasb
     je .bad
+    cmp dword [temperature], 0
+    je .reserve
+    cmp qword [q4_seed], -1
+    jne .reserve
+.random:
+    mov eax, 318                       ; getrandom
+    mov edi, q4_seed
+    mov esi, 4
+    xor edx, edx
+    syscall
+    cmp eax, -4
+    je .random
+    cmp eax, 4
+    jne .busy
+.reserve:
     ; Reserve one raw byte plus up to six JSON bytes per piece byte.
     mov eax, 9                         ; mmap
     xor edi, edi
@@ -409,10 +468,25 @@ q4_command:
     mov [ipc_tx+8], ecx
     mov eax, [max_tokens]
     mov [ipc_tx+12], eax
-    lea edx, [rcx+16]
     mov edi, ipc_tx+16
+    cmp dword [temperature], 0
+    je .prompt
+    ; Leave outstanding as BEGIN: the ACK contract is identical.
+    mov dword [ipc_tx], Q4_BEGIN_SAMPLE
+    add dword [ipc_tx+8], 20           ; count limit and distribution too
+    mov eax, [q4_seed]
+    stosd
+    mov eax, [temperature]
+    stosd
+    mov eax, [q4_k]
+    stosd
+    mov eax, [q4_p]
+    stosd
+.prompt:
     mov esi, prompt
     rep movsb
+    mov edx, edi
+    sub edx, ipc_tx
     jmp engine_send
 
 q4_reply:

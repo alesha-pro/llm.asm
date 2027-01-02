@@ -140,13 +140,39 @@ curl http://127.0.0.1:8080/v1/completions -H 'Content-Type: application/json' \
 ```
 
 The prompt is one nonempty user turn without NUL bytes. The engine applies
-its no-thinking template. Generation is greedy, with `max_tokens` 1–2048
+its no-thinking template. By default generation is greedy, with `max_tokens` 1–2048
 (default 64) and optional `temperature: 0`. Omit `stream` or set it to
 `false` for one JSON response. Chat, unsupported fields, duplicate keys
 and requests exceeding the engine context return HTTP 400. A mismatched
 model returns 404. A TCP reset cancels active work after the current command drains.
 A write-half close still permits delivery. Wait for `q4_ready 1` in
 `/metrics` before benchmarking.
+
+To enable per-request sampling on SM86, build the engine with
+`SASS_DEFINES="-DQ4_MIXED -DQ4_HTTP -DQ4_SLOT_SAMPLE -DQ4_SLOT_TOPK"`.
+Add `--q4-sampling` to the server command above. The server starts the
+engine with `--slot-http-sampling` in place of `--slot-http`.
+
+```sh
+curl http://127.0.0.1:8080/v1/completions -H 'Content-Type: application/json' \
+  -d '{"prompt":"List five flowers.","temperature":0.8,"top_k":4,"top_p":0.9,"seed":42}'
+```
+
+Omit all four fields for greedy output. Supplying any field enables
+sampling unless you set `temperature` to zero. The server validates all
+supplied fields even for greedy requests. Invalid values return HTTP 400.
+
+| Field | Accepted JSON value | Sampling default |
+| --- | --- | --- |
+| `temperature` | Number from 0 to 2 | 1 |
+| `top_k` | Integer from 1 to 4 | 2 |
+| `top_p` | Number from 0 to 1 | 1 |
+| `seed` | Integer from 0 to 4294967295 | Fresh u32 from `getrandom` |
+
+Positive decimals must remain nonzero in FP32. Each request starts
+its own RNG, including after cancellation or prompt replay. See the
+[SM86 sampler](../../kernels/sm86/qwen35-moe/README.md#per-request-gpu-sampling-on-sm86)
+for the GPU path and host fallback.
 
 For incremental text, add `"stream":true` to the completion request
 and use `curl -N`. After the engine accepts the prompt, each STEP can
@@ -223,11 +249,14 @@ with `make -C "$K" test-slots` and run
 
 ### Slot pipe format
 
-The server injects `--slot-http --no-think` and forwards `--engine-arg`
-values. It rejects `--slots` and `--slot-stream` as forwarded arguments
-to keep the slot count and protocol in sync.
+The server injects the slot protocol and `--no-think`. It rejects
+`--slots`, `--slot-stream`, `--slot-http`, and `--slot-http-sampling`
+as forwarded `--engine-arg` values.
 Slot HTTP uses little-endian (operation, slot, byte count) u32 triples.
-BEGIN (1) adds a u32 generation limit followed by the counted prompt.
+Greedy BEGIN (1) adds a u32 generation limit followed by the counted prompt.
+BEGIN_SAMPLE (11) counts the entire payload, including the limit and
+[16-byte distribution](../../kernels/sm86/qwen35-moe/README.md#slot-http).
+Both use the same BEGIN ACK.
 STEP (2) advances all live slots; CANCEL (3) releases one. Both have
 zero byte count. With `--q4-flow-control`, the server replaces each STEP
 with the triple `(5, 0, 4)` followed by a little-endian u32 readiness mask.
