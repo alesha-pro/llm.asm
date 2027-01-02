@@ -108,8 +108,42 @@ app_fs_init:
     jl .done
     mov [wm_active_app],eax
 .done:
+%ifdef USB_MSC
+    call app_store_load_all             ; what was saved on the boot drive (os/app_store.inc)
+%endif
     pop rbx
     ret
+
+%ifdef USB_MSC
+; ----------------------------------------------------------------------------
+; app_fs_is_builtin(edi = slot) -> eax = 1: the starter app as it is built in
+; ----------------------------------------------------------------------------
+app_fs_is_builtin:
+    push rbx
+    mov ebx,edi
+    call app_meta_ptr
+    cmp dword [rax+AM_SRC_LEN],K_APP_SYSMON_CODE_LEN
+    jne .no
+    mov rdi,rax
+    lea rsi,[k_app_sysmon_name]
+    mov ecx,7                           ; with its zero
+    repe cmpsb
+    jne .no
+    mov edi,ebx
+    call app_src_ptr
+    mov rdi,rax
+    lea rsi,[k_app_sysmon_code]
+    mov ecx,K_APP_SYSMON_CODE_LEN
+    repe cmpsb
+    jne .no
+    mov eax,1
+    pop rbx
+    ret
+.no:
+    xor eax,eax
+    pop rbx
+    ret
+%endif
 
 ; ----------------------------------------------------------------------------
 ; app_fs_find(rdi=name_ptr, esi=name_len) -> eax = slot_idx (0..15) or -1
