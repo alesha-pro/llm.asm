@@ -161,11 +161,18 @@ wide_row: resd 1
 %include "wide_park.inc"
 section .text
 wide_init:
+%ifndef Q4_RAGGED_PREFILL
     cmp dword [slot_count],4
     jb .done
+%endif
     call body_supported
     test eax,eax
     jz .done
+%ifdef Q4_RAGGED_PREFILL
+    mov byte [ragged_enabled],1
+    cmp dword [slot_count],4
+    jb .done
+%endif
     mov edi,[slot_count]
     imul edi,WIDE_ROW_QMDS
     add edi,WIDE_FIXED_QMDS

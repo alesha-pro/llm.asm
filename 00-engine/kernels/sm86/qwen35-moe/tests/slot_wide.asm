@@ -23,6 +23,9 @@ align 16
     dq %5, (%1-$$)*0x100000, (%3)*(%5)*(%8), %6
 %endif
 %endmacro
+%ifdef Q4_RAGGED_PREFILL
+prompt_lengths: dd 17,31,16,19,15
+%endif
 TENSOR emb_w,2048,248320,8,2176
 TENSOR head_w,2048,248320,14,1680
 TENSOR hdown,8192,256,8,8704
@@ -67,6 +70,12 @@ test_pool: resb HOST_QMDS*1024
 test_ctrl: resb 65536
 test_states: resb SLOT_MAX*256
 replacement: resb 256
+%ifdef Q4_RAGGED_PREFILL
+alignb 1024
+test_dynamic: resb NORMAL_QMDS*1024
+test_input: resb SLOT_MAX*32*8192
+test_angles: resb SLOT_MAX*32*1024
+%endif
 test_ple: resb SLOT_MAX*8192
 test_rope: resb SLOT_MAX*1024
 test_prompt: resd 2048
@@ -123,6 +132,11 @@ check_slot_wide:
     movzx eax,byte [options+5]
     call slot_set_count
     mov dword [prefill_limit],512
+%ifdef Q4_RAGGED_PREFILL
+    mov dword [prefill_limit],64
+    mov qword [token_ids_va],test_ctrl+0x3100
+    mov qword [qmd_pool],test_dynamic
+%endif
     mov qword [max_seq],2048
     mov qword [nlayer],40
     mov qword [nlinear],30
@@ -291,10 +305,20 @@ check_slot_wide:
     shl eax,8
     lea rdx,[test_states+rax]
     mov [state_va],rdx
+%ifdef Q4_RAGGED_PREFILL
+    imul edx,ebx,32*1024
+    add edx,test_angles
+%else
     lea rdx,[test_rope+rax*4]
+%endif
     mov [rope_va],rdx
     shl eax,5
+%ifdef Q4_RAGGED_PREFILL
+    imul edx,ebx,32*8192
+    add edx,test_input
+%else
     lea rdx,[test_ple+rax]
+%endif
     mov [s_ple_emb],rdx
     imul eax,ebx,DECODE_QMDS*1024
     add eax,test_private
@@ -317,6 +341,22 @@ check_slot_wide:
 %ifdef Q4_RADIX
     call test_shared_tail
     jmp .admit
+%elifdef Q4_RAGGED_PREFILL
+    call build_decode_graph
+    mov edx,[prompt_lengths+rbx*4]
+    mov [slot_prompt+rbx*4],edx
+    imul edi,ebx,SLOT_IDS*4
+    add edi,slot_ids
+    lea eax,[rbx+100]
+    mov ecx,edx
+    rep stosd
+    mov rdi,[slot_arena]
+    mov esi,ebx
+    mov ecx,15
+    call sb_admit
+    test rax,rax
+    jnz usage_error
+    jmp .skip
 %endif
     lea eax,[rbx+10]
     test ebx,1
@@ -465,7 +505,18 @@ __wrap_gpu_submit_compute:
     cmp qword [rbx+192],k_embed_q8_fast
     jne .args
     mov rax,[rbx+0x270]
+%ifdef Q4_RAGGED_PREFILL
+    mov rsi,rax
+    mov ecx,[rbx+52]
+    xor eax,eax
+.prompt_hash:
+    imul eax,31
+    add eax,[rsi]
+    add rsi,4
+    loop .prompt_hash
+%else
     mov eax,[rax+4]
+%endif
 .args:
     stosd
     lea rsi,[rbx+0x260]

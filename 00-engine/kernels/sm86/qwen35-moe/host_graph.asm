@@ -5790,6 +5790,17 @@ emit_forward_layers:
     test rax,rax
     jnz .broadcast
 %endif
+%ifdef Q4_RAGGED_PREFILL
+    mov rax,[ragged_total]
+    test eax,eax
+    jz .ordinary
+    mov rcx,[batch]
+    mov [ragged_chunk],rcx
+    cmp qword [ragged_offset],0
+    jne .emb_q35
+    mov [batch],rax
+.ordinary:
+%endif
     call emit_embed
 %ifdef Q4_BATCH_WIDE
     cmp byte [body_baking],0
@@ -9571,9 +9582,16 @@ forward:
     ret
 
 .dynamic_batch:
+%ifdef Q4_RAGGED_PREFILL
+    cmp qword [ragged_total],0
+    jne .ids_ready
+%endif
     mov rdi,[token_ids_va]
     mov rcx,rdx
     rep movsd
+%ifdef Q4_RAGGED_PREFILL
+.ids_ready:
+%endif
     mov rdx,[state_va]
     mov ecx,[position]
     mov [rdx+4],ecx                 ; state[4] = start_pos

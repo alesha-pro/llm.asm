@@ -1518,6 +1518,13 @@ emit_hc_read:
     mov r14,r8                      ; inj_t (or 0)
     mov r15,r9                      ; mixed_out_va
 
+%ifdef Q4_RAGGED_PREFILL
+    cmp qword [ragged_chunk],0
+    je .lower
+    cmp qword [ragged_offset],0
+    jne .split
+.lower:
+%endif
     ; 1. sR_norm = hc_norm4(R_va, norm_t)
     mov rdx,[sR_norm]
     call emit_hc_norm4
@@ -1565,6 +1572,17 @@ emit_hc_read:
     shr rsi,8
     OP_EX k_hc_down_silu,rsi,256,32,1024
 
+%ifdef Q4_RAGGED_PREFILL
+    ; K-quant reads the request's own batch from state_va. Restore the
+    ; slot length before HC Up and all position-dependent projections.
+    cmp qword [ragged_chunk],0
+    je .ragged_up
+.split:
+    mov rax,[ragged_chunk]
+    mov [batch],rax
+    mov qword [ragged_chunk],0
+.ragged_up:
+%endif
     ; 5. s_hc_gate = s_hc_lo @ up_t.T  ([batch, 256] -> [batch, 8192])
     mov qword [imma_input],0
     mov qword [decode_q_input],0
