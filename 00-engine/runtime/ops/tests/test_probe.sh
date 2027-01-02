@@ -52,6 +52,8 @@ for o in --chat "--temp 0.7" --serve-abi; do
 done
 run qwen35.gguf hybrid "the op runtime keeps the KV cache in FP16 (--kv-fp16)"
 run qwen4exp.gguf hybrid "an option the op runtime does not take" --ple-gguf ple.gguf --kv-fp16
+run qwen4exp.gguf hybrid "no graph program serves this file" --slot-stream --kv-fp16
+run qwen3.gguf dense "an option the op runtime does not take" --slot-stream --slots 4 --kv-fp16
 run qwen35moe.gguf hybrid "the op runtime keeps the KV cache in FP16 (--kv-fp16)" --raw
 run qwen3.gguf dense "the op runtime keeps the KV cache in FP16 (--kv-fp16)" --raw
 run cut-040.gguf dense "the op runtime keeps the KV cache in FP16 (--kv-fp16)"
@@ -60,6 +62,7 @@ run qwen35.gguf hybrid "an option the op runtime does not take" --kv-fp16 -n 0
 # an engine's option that takes a value skips it (--ple-gguf -m: a file
 # named -m), and a prompt file that cannot be read sends the run on too
 pre=1
+run qwen4exp.gguf hybrid "an option the op runtime does not take" --slot-stream --slots 16 --ple-gguf ple.gguf --kv-fp16
 for o in --chat "--temp 0" --serve-abi "--top-k 40 --seed 7" "--ple-gguf -m"; do
 	run qwen35.gguf hybrid "an option the op runtime does not take" --kv-fp16 $o
 	run qwen4exp.gguf hybrid "an option the op runtime does not take" $o --kv-fp16

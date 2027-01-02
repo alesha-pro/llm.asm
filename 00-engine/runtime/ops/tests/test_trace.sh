@@ -54,6 +54,7 @@ same() {
 		|| { head -20 "$out/$2.cmp"; echo "test_trace: $2 differs from $1"; rc=1; }
 }
 m4=$tr/build/qwen3-4b.gguf
+(cd "$out" && python3 -B "$ops/tests/test_slots.py" "$me" "$m4" "$tr/build/qwen35-0.8b.gguf") || rc=1
 run dense-short "$dense" -m "$m4" --gpu 0 --kv-fp16 --raw --tokens -n 8 -p "$short"
 run ops-short "$me" -m "$m4" --gpu 0 --kv-fp16 --raw --tokens -n 8 -p "$short"
 same dense-short ops-short
